@@ -3145,9 +3145,13 @@ its declared mirror behavior and removes destination-only files, including
 files written by the earlier operation; the exact deletion set is reviewed
 before mutation. The fake filesystem does not model `/sdcard` and
 `/storage/emulated/0` as one backing tree. This host-side planning and review
-support does not establish device behavior or physical qualification. Phase 6E
-remains in progress for other workflow qualification and physical/full
-end-to-end work; Phase 6D retains its missing physical and UI-smoke evidence.
+support does not establish device behavior or physical qualification. The
+bounded KONKR ROM Add/Update slice covers only that operation. Full KONKR
+support requires Engine qualification of the accepted APK, ROM, BIOS,
+configuration, storage, applicable execution strategy, and emulator usability,
+plus the required physical evidence. Phase 6E remains in progress for other
+workflow qualification; Phase 6D retains its missing physical and UI-smoke
+evidence.
 This work does not waive those requirements.
 
 ### Protected App Target qualification
