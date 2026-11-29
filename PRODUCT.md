@@ -6,35 +6,40 @@
 
 desktop
 
-Native Apple Silicon macOS via Tauri/React and a trusted Rust/sidecar runtime.
-The product is not a web-hosted service. Intel/universal macOS, Windows, Linux
-and other packaging targets are outside the initial release scope.
+The target product is a reusable Rust Engine with a local Operator CLI. Initial
+native behavior qualification covers macOS ARM64, Windows x86-64, and Linux
+x86-64. These host targets do not establish release support or production
+execution eligibility. The existing React/Tauri applications are frozen and
+retired from active supported use; GUI distribution is deferred. EmuChef is not
+a web-hosted service.
 
 ## Users
 
 ### EmuChef proper
 
 Nontechnical Android handheld owners configuring one connected supported device
-through a guided setup, with visible recommendations, storage/content choices,
-app-specific settings, mandatory review, supported staged execution and
-truthful recovery/reporting.
+through the Operator CLI, with visible recommendations, storage/content
+choices, app-specific settings, mandatory review, qualified execution, and
+truthful recovery and reporting.
 
 ### Config Editor
 
 Technical authors maintaining App Definitions, Recipes, Device Profiles and
-Device Plans. **New Config Editor feature work is deferred**; only narrowly
-necessary compatibility maintenance preventing loss of new authored schema
-fields is in the current program.
+Device Plans. The existing Config Editor is frozen and retired from active
+supported use. Its source and authored data are retained; feature work, bug
+fixes, compatibility maintenance, and API adaptation are not part of Engine
+development.
 
 ### Qualification operator
 
 An operator who records bounded evidence for approved physical targets using
-the existing product authority, not a separate privileged user pathway.
+the same Engine authority and Operator CLI, not a separate privileged user
+pathway.
 
 ## Product Purpose
 
-EmuChef proper makes Android emulation handheld installation and configuration
-approachable, portable and reviewable. Simulation is optional. Real execution
+EmuChef proper makes installation and configuration on supported Android
+emulation handhelds approachable, portable and reviewable. Simulation is optional. Real execution
 is controlled by exact target/strategy and evidence, and remains disabled in
 ordinary production pending explicit release authorization.
 
@@ -47,8 +52,9 @@ trusted plan. Existing apps can be configured without reinstalling when safe.
 App Definitions own intrinsic app facts and managed configuration rules;
 Recipes define bounded workflows and exposed per-app settings; Device Profiles
 and Plans determine capabilities and recommendations. Matching observed device facts yields compatible Profiles, not necessarily a unique retail model: competing non-generic matches require explicit session-bound user selection before choosing a Device Plan. The trusted Rust runtime
-resolves all authority, files and device actions; React presents sanitized
-projections and opaque handles.
+Engine resolves authority, files, and device actions. The Operator CLI presents
+prompts and results while calling the Engine in process. It does not create a
+second execution authority or a separate enrollment workflow.
 
 Non-rooted devices with manufacturer-provided script runners may use a
 **Device Profile-owned OEM execution strategy** with user-triggered privileged
@@ -58,8 +64,10 @@ present implementation or qualification.
 
 ## Operating Context
 
-One Android device at a time on Apple Silicon macOS. Android SDK Platform-Tools
-is user supplied; EmuChef does not bundle, download or silently acquire it.
+One Android device at a time. Android SDK Platform-Tools are user supplied;
+EmuChef does not bundle, download, or silently acquire them. Host behavior is
+qualified on the initial three native targets; exact release scope remains a
+separate decision.
 Users may select logical internal/SD Storage Targets and Setup Locations,
 ROMs/BIOS, a generated app configuration or a reusable template, and reviewed
 copy policies. Saved intent never stores reusable execution authority.
@@ -78,9 +86,10 @@ imply whole-setup rollback.
   `docs/product/emuchef-requirements.md`; evidence obligations are tracked in
   `docs/product/qualification-obligations.md`.
 - Mandatory review and immutable, scoped execution authority; simulation optional.
-- Rust/Tauri alone holds device, filesystem, planning, backup, update and
-  external-navigation authority. The frontend never holds raw device identities,
-  executable paths, secrets or unredacted command logs.
+- The Rust Engine alone holds device, filesystem, planning, backup, update, and
+  external-navigation authority. The Operator CLI calls it in process and does
+  not retain reusable authority. Frozen graphical clients are not part of the
+  target ownership model.
 - Real execution feature-gated and default-off for production. No implicit
   privilege escalation, background auto-replay, whole-device rollback or
   credentialed update delivery without separate approval.
@@ -128,5 +137,7 @@ physically qualified. Evidence contracts and outstanding repetitions are in
 
 Keyboard-complete and screen-reader-operable flows, semantic landmarks,
 accessible validation and progress, deterministic focus and safe fallback,
-reduced motion, forced-colors, narrow-window and zoom resilience are
-requirements of the end-user app and guided OEM stage handoffs.
+reduced motion, forced-colors, narrow-window and zoom resilience remain
+requirements for any Client UI included in an explicitly approved scope. They do
+not make either frozen graphical application an active product or release
+target.

@@ -4,15 +4,24 @@
 
 **Accepted normative product intent:** [EmuChef requirements](docs/product/emuchef-requirements.md) contains Q1–Q83 and UX-1 A, including generated configuration, device-profile OEM root-script execution, **atomic invocation admission/closure**, per-file recovery originals and cleanup. These are **accepted requirements, not yet implemented or physically qualified**; their presence in this document does not attest that the running app supports them.
 
-**Architectural decisions:** [ADRs 0005–0013](docs/adr/) record accepted design boundaries and rationale. **Current implemented runtime behavior:** the detailed sections below and the [architecture documents](docs/architecture/) describe existing Rust/Tauri/sidecar code, which is authoritative for what currently works; do not infer code behavior from future product requirements. **Qualification evidence:** the [qualification-obligation register](docs/product/qualification-obligations.md) indexes open target/phase evidence, while original records, runbooks and validators decide actual passing, missing or deferred status. **Active scheduling/tracking:** [EmuChef wayfinder map #43](https://github.com/whatobiplays/EmuChef/issues/43) and its 23 original child issues plus three owner-approved additional workstreams own work order and direct body-level blockers, not execution authority or physical evidence.
+**Architectural decisions:** [ADRs 0005–0014](docs/adr/) record accepted product and architecture decisions. [ADR 0014](docs/adr/0014-rust-engine-and-operator-cli-ownership.md) defines the Rust Engine and Operator CLI target. **Current implemented runtime behavior:** the detailed sections below and the [architecture documents](docs/architecture/) describe the existing Rust, Tauri, React, and sidecar implementation; this is an as-built record, not the target architecture or a claim of active product support. Both graphical applications are frozen and retired from active supported use; their source and historical evidence are retained. **Qualification evidence:** the [qualification-obligation register](docs/product/qualification-obligations.md) and its inherited-evidence disposition index obligations; original records, runbooks, and validators establish whether evidence passed, is missing, or is deferred. **Active scheduling/tracking:** [EmuChef wayfinder map #43](https://github.com/whatobiplays/EmuChef/issues/43) and its linked issue bodies own work order and direct body-level blockers, not execution authority or physical evidence.
 
-**Scoped release authority:** The initial EmuChef proper public-release target is Apple Silicon macOS with applicable _current-product_ Developer ID, notarization, Gatekeeper, clean-Mac, host artifact inspection, privacy/accessibility and selected supported-workflow evidence. See [release readiness](docs/release/release-readiness.md). The Config Editor public release and additional host platforms/cross-platform release automation are separately scoped/deferred, not unconditional prerequisites. Historical Config Editor signed artifacts remain evidence for those artifacts alone. This local documentation and GitHub tracking reconciliation does **not** authorize runtime work, commits/pushes, physical device operations, production enablement or release.
+**Release authority:** Initial native Engine behavior qualification covers macOS ARM64, Windows x86-64, and Linux x86-64. This host matrix is not a release-support promise. Exact release scope, packaging evidence, production trust, and any enablement of real execution require the separate evidence and authorization recorded by [release readiness](docs/release/release-readiness.md). Existing Apple Silicon GUI signing and packaging records apply only to their recorded artifacts.
 
 ## Language
 
 **EmuChef proper**:
-The consumer application for choosing, reviewing, and applying a supported handheld setup. Simulation is optional rather than a prerequisite for an otherwise eligible reviewed apply.
+The user-operated workflow for choosing, reviewing, and applying a supported handheld setup through the Operator CLI and Rust Engine. Simulation is optional rather than a prerequisite for an otherwise eligible reviewed apply.
 _Avoid_: Config Editor, technical authoring UI
+
+**Engine**:
+The reusable Rust library that owns setup planning, review, consent, admission, execution, cancellation, reporting, and recovery. It runs in process with the Operator CLI and is not yet the current runtime implementation.
+
+**Operator CLI**:
+The local command-line client for expressing setup intent, presenting prompts and progress, forwarding operating-system signals, and exporting results. It does not own mutation authority.
+
+**Client**:
+A user-facing interface that calls the Engine. The Operator CLI is the current target client. Every client included in a release must meet the included-client acceptance gate for that exact candidate; a graphical client requires a separate owner decision. A Client does not own mutation authority.
 
 **Device Profile**:
 An authored description of matching criteria, supported device-level capabilities and execution-feature eligibility. A matching profile does not by itself prove a uniquely identified physical retail model.
@@ -196,7 +205,12 @@ _Avoid_: Sync
 
 This document is the standalone current-state contract for the repository.
 
-## Product
+## Product and qualification state
+
+The following sections describe current implementation, accepted requirements,
+and evidence limits. A requirement is not proof that code exists or has been
+qualified. They do not change the Engine target or imply support for either
+frozen graphical application.
 
 ### Qualification-only restricted execution
 
@@ -2035,11 +2049,12 @@ catalog startup are independent from Platform-Tools setup.
 A missing ADB installation blocks only device discovery and displays the
 Platform-Tools setup flow.
 
-The end-user app's maintained macOS packaging target is a thin Apple Silicon
-`aarch64-apple-darwin` release bundle with a macOS 11.0 minimum. It bundles the
-release Rust sidecar, authored catalog snapshot, and checked-in qualification
-policy through Tauri resources. Intel and universal end-user bundles are not
-qualified. Platform-Tools and user content remain external.
+The last implemented EmuChef GUI packaging target is a thin Apple Silicon
+`aarch64-apple-darwin` bundle with a macOS 11.0 minimum. It bundles the Rust
+sidecar, authored catalog snapshot, and checked-in qualification policy through
+Tauri resources. Intel and universal GUI bundles are not qualified. This
+as-built package description does not establish an active GUI release target.
+Platform-Tools and user content remain external.
 
 The checked-in `app-icon.png` is the byte-preserved approved branding master.
 Tauri packages a generated 512-by-512 `icon.png` and a multi-resolution
@@ -2436,7 +2451,15 @@ The canonical operator procedure for macOS release bundles is
 packaged sidecar, packaged runtime, and interactive editor evidence. The editor
 exposes side-effect-free planning, but not apply, through its Tauri and JSONL
 command surfaces.
-The **current EmuChef proper Apple Silicon macOS** release remains blocked until its exact-build packaged GUI/sidecar and macOS artifact inspection, Developer ID/hardened runtime, notarization/stapling/Gatekeeper, clean-Mac behavior, production update trust/hosting and signed metadata, qualified supported device/workflow evidence and explicit release authority are established. The Config Editor's separate release remains deferred; historical editor artifacts/checklists do not satisfy current EmuChef proper evidence. Other host platforms and their cross-platform release automation are separately scoped, **not unconditional blockers** of the initial Apple Silicon EmuChef proper release. See `docs/release/release-readiness.md` and `docs/product/qualification-obligations.md`.
+No Engine or Operator CLI release target is approved. Both graphical applications
+are frozen and retired from active supported use. Historical Apple Silicon GUI
+package evidence applies only to its recorded build and cannot qualify the
+Engine. Native Engine behavior qualification targets macOS ARM64, Windows
+x86-64, and Linux x86-64; that host matrix does not establish release support.
+The exact-build release gate records any proposed release scope and its
+applicable evidence. See
+`docs/release/release-readiness.md` and
+`docs/product/qualification-obligations.md`.
 
 The macOS `0.1.0` application and disk image built from commit
 `93f816fc1ea59cd034a40432e4e2a269e11eead7` have completed Developer ID signing,

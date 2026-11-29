@@ -1,14 +1,18 @@
 > **Release scope authority:** This document describes existing historical
-> release evidence and continuing release checks. The approved initial product
-> scope and new OEM/configuration requirements live in
+> release evidence and continuing checks for the as-built GUI. The approved
+> Engine architecture is in
+> [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md); product
+> requirements and OEM/configuration obligations live in
 > [EmuChef requirements](../product/emuchef-requirements.md); exact open
 > obligations and source contracts are indexed by
 > [qualification obligations](../product/qualification-obligations.md).
 > Evidence recorded for prior Config Editor builds, ad-hoc EmuChef packages,
-> or specific device workflows is not release approval for current EmuChef
-> proper. Current production `real-execution` remains default-off. T17Q
-> evaluates applicable obligations for a separately approved release scope;
-> T17 requires exact-build qualification and explicit release authorization.
+> or specific device workflows applies only to those recorded artifacts and
+> targets. Both graphical applications are frozen and retired from active
+> supported use. Current production `real-execution` remains default-off.
+> The exact-build release gate evaluates obligations for a separately approved
+> release scope; this document does not establish a release target or grant
+> authorization.
 >
 # Release Readiness
 
@@ -42,20 +46,47 @@
   notarization and stapling, and local Gatekeeper acceptance for commit
   `93f816fc1ea59cd034a40432e4e2a269e11eead7`.
 
-## Mandatory for the Initial EmuChef Proper Apple Silicon macOS Release
+## Exact Engine release gate
 
-The initial approved **EmuChef proper** release/support scope is native Apple Silicon macOS. The following checks remain **mandatory for that scope**; T17 and a separate explicit release decision govern readiness. The older Config Editor evidence is preserved but does not attest the current EmuChef proper build.
+No Engine or CLI release target is approved by the host qualification matrix.
+The exact-build release gate must record the release scope, build identity, and
+applicable evidence before any release claim. Native behavior qualification targets macOS
+ARM64, Windows x86-64, and Linux x86-64; each target requires native behavioral
+CI and representative host qualification. These requirements do not establish
+GUI distribution or support on other architectures.
 
-- Inspect the **current EmuChef proper macOS app/DMG artifact** (sidecar identity, metadata, entitlements, hardened runtime, signatures and path independence) and run the relevant [macOS packaged GUI validation runbook](../manual/macos-packaged-gui-validation.md) with an **EmuChef proper-specific** checklist. Prior Config Editor checklist success is not a substitute.
-- Complete Developer ID signing, hardened runtime, notarization, stapling and Gatekeeper verification for the **exact release app/DMG** under the [macOS signing and notarization runbook](../manual/macos-signing-notarization.md); retain external Apple submission evidence and validate on a separate **clean Mac**.
-- Qualify the selected rooted/non-rooted package, permission, configuration, copy, OEM and target-app workflows included in the **actual approved support scope**. T17Q must classify every applicable inherited/manual/physical obligation by its governing evidence contract; absence of required evidence blocks that claimed capability or release. Individual physical runs still require separate authorization.
-- Review and configure the Phase 4B manifest/DMG origin and trusted metadata key, publish signed production metadata and prove clean-Mac manual DMG replacement as required by the [Phase 4B contract](../product/phase-4b-secure-end-user-update-delivery.md) before claiming that update path production-ready. Existing unconfigured/fail-closed trust remains in force until separately authorized.
-- Preserve applicable macOS build reproducibility, artifact inspection, accessibility, privacy, device/identity and release-scope proof. Do not enable normal production `real-execution` merely because tracking tickets close.
+- Bind the complete Engine identity—source, dependencies, features, target,
+  toolchain, and helpers—and the exact Operator CLI identity. Keep run inputs
+  separate from observed results.
+- Require applicable Engine implementation and representative qualification,
+  including emulator-side usability, the complete RetroArch journey, the
+  mandatory second-format milestone, and full KONKR obligations. File-transfer
+  success alone does not prove that the emulator can use the result.
+- Keep production real execution default-off until separate owner/security
+  authorization. Qualification eligibility does not grant production
+  eligibility. Unresolved or uncertain mutation state blocks automatic retry.
+- Require enforceable publication protection against frozen-client or
+  unqualified artifacts before retiring or weakening existing GUI-related
+  gates. Draft documentation PRs are not product releases.
+- Before exact-release acceptance, enumerate each Client included in the
+  candidate and bind its exact artifact identity to the supported host scope.
+  The Operator CLI is the current target Client. When included, it must
+  demonstrate the guided operator path from supported-setup selection through
+  exact plan review to a qualified Engine application or a truthful staged or
+  blocked result, with clear completion or recovery guidance on a clean,
+  supported host. Its instructions must use plain operator language and must
+  not require runtime or protocol knowledge. Apply graphical accessibility,
+  privacy, packaging, signing, notarization, and clean-host requirements only
+  to an explicitly included graphical Client. Any excluded Client surface
+  requires a contract-grounded scope decision; historical GUI evidence cannot
+  qualify an Engine or CLI release.
+- Keep Phase 4B production trust fail-closed until its separate trust
+  configuration and exact-release evidence are approved.
 
 ## Separately Scoped and Deferred Releases
 
-- **Config Editor:** New feature/refinement work and its public release remain owner-deferred. Historical Config Editor Developer ID/notarization and packaged-GUI evidence remain valid **for those recorded artifacts only**; Config Editor release is **not** an unconditional prerequisite for EmuChef proper.
-- **Additional host platforms:** Intel/universal macOS, Windows, Linux and their cross-platform release automation/inspection/clean-host requirements remain separately scoped, not unconditional blockers for the initial Apple Silicon EmuChef proper release. If support is later explicitly approved, their own applicable evidence becomes mandatory.
+- **Graphical applications:** EmuChef and Config Editor remain frozen and retired from active supported use. Retain source and historical evidence. Do not perform compatibility maintenance, API adaptation, or packaging changes during Engine development.
+- **GUI distribution:** The Apple Silicon Tauri package records an as-built target, not current release scope. Windows and Linux are initial Engine behavior hosts, not GUI packaging promises. Intel/universal macOS and other architectures remain deferred.
 - **Additional Android models/firmware:** OEM runner feature eligibility for AYN/Retroid/AYANEO is Device Profile-based, not firmware-allowlisted or per-model rollout gated. Exact supported *workflow* claims still require applicable physical and emulator-usage evidence; unsupported targets and deferred product scopes do not become automatic release obligations.
 
 

@@ -1,8 +1,16 @@
 # EmuChef
 
-EmuChef is a Rust application for planning and applying reproducible Android
-handheld configurations. The repository contains separate React/Tauri apps for
-the guided end-user workflow and authored recipe editing.
+EmuChef's accepted target is a reusable Rust Engine called in process by a local
+Operator CLI for planning and applying reproducible Android handheld setups.
+The repository also contains React/Tauri graphical applications; both are
+frozen and retired from active supported use.
+
+> **Current target:** The Engine and Operator CLI architecture is defined in
+> [ADR 0014](docs/adr/0014-rust-engine-and-operator-cli-ownership.md). This
+> README's graphical application and package sections describe as-built code and
+> historical evidence. They do not establish active GUI support or a release
+> target. Initial native Engine behavior qualification covers macOS ARM64,
+> Windows x86-64, and Linux x86-64; it does not promise release support.
 
 **Product requirements:** [EmuChef requirements](docs/product/emuchef-requirements.md)
 **Delivery specification:** [Reviewed setup and OEM-assisted execution](docs/superpowers/specs/2026-10-25-emuchef-proper-delivery-spec.md) ([GitHub reference spec #67](https://github.com/whatobiplays/EmuChef/issues/67); not a new delivery ticket).
@@ -15,20 +23,22 @@ the live work queue. The [EmuChef wayfinder map](https://github.com/whatobiplays
 active priority/status/dependency tracker after publication. A local document
 is not a published GitHub file until committed and pushed separately.
 
-This documentation cutover preserves the distinction between **EmuChef proper**
-(`apps/emuchef-app`), **Config Editor** (`apps/config-editor`), and the
-trusted shared Rust runtime. Config Editor features remain on hold. Accepted
-generated-config, SD location, OEM root-script, and recovery behavior described
-in requirements is **planned**, not a statement that those runtime features
-already exist or are qualified.
+The existing EmuChef GUI (`apps/emuchef-app`) and Config Editor
+(`apps/config-editor`) are separate as-built clients over a shared Rust runtime.
+Retain their source and authored data. Do not add features, bug fixes,
+compatibility maintenance, or API adaptations. Accepted generated-config, SD
+location, OEM root-script, and recovery requirements are not claims that the
+Engine implements or qualifies those behaviors.
 
 ## Runtime
 
-Rust is the sole product runtime. It owns the `emuchef` CLI, authored-data
+**As built:** Rust is the sole product runtime. It owns the `emuchef` CLI, authored-data
 validation, planning, execution, real-ADB apply, the editor document protocol,
 and the JSONL sidecar used by Tauri. The retired Python implementation, tests,
 package metadata, and entrypoints are absent from the repository. Python is not
 a product, development, test, packaging, or release prerequisite.
+The accepted Engine and in-process Operator CLI target is not implemented yet;
+no pre-v1 CLI, schema, or sidecar compatibility is promised.
 The canonical repository policy and evidence checklist are documented in
 [Phase 4A Python runtime retirement](docs/product/phase-4a-python-runtime-retirement.md).
 
@@ -131,9 +141,9 @@ or use the network. `make clean` is not guaranteed safe while builds or tests ar
 running; run cleanup only after builds, tests, development servers, and
 packaging are idle.
 
-## End-User App
+## End-User App (frozen as-built implementation)
 
-The Apple Silicon end-user app includes a user-triggered Updates dialog for
+The existing Apple Silicon end-user app includes a user-triggered Updates dialog for
 signed fixed-origin release discovery and manual DMG delivery. Rust validates
 one bounded canonical Ed25519-signed manifest and can open only its retained
 newer stable DMG URL in the default browser after safety revalidation. React
@@ -193,8 +203,8 @@ atomically supersedes it. Recovery excludes all runtime authority and omits
 sensitive binding values according to authored input metadata. See the
 [Phase 3D contract](docs/product/phase-3d-crash-safe-draft-restoration.md).
 
-Phase 3E qualifies the end-user app's thin Apple Silicon macOS package. The
-maintained local path builds an ad-hoc-signed app and DMG, verifies their
+Phase 3E records the end-user app's thin Apple Silicon macOS package process.
+The historical local path built an ad-hoc-signed app and DMG, verified their
 sidecar, resources, metadata, signatures, capabilities, and path independence,
 and runs a clean copied-app probe. Its sanitized manifest distinguishes
 normalized semantic repeatability from per-build raw artifact hashes; it does
@@ -220,7 +230,7 @@ Readiness refreshes after app-service restart and managed Platform-Tools
 install, replacement, or removal without exposing executable paths or command
 output to React.
 
-## Config Editor
+## Config Editor (frozen as-built implementation)
 
 ```bash
 cd apps/config-editor
@@ -232,17 +242,18 @@ npm run tauri dev
 The editor launches the Rust `emuchef --sidecar` process. No alternate backend
 or backend selector exists.
 
-## Current Limitations
+## As-built implementation and evidence
 
 Artifact resolution supports absolute `file://`, HTTP, and HTTPS URLs. Network
 downloads use strict Rustls verification, bounded redirects and timeouts,
 same-directory partial files, and no-clobber cache publication. Developer ID
 signing, hardened runtime, app and DMG notarization, stapling, and local
 Gatekeeper validation are complete for the recorded Config Editor macOS release
-artifacts. The end-user app has qualified Apple Silicon ad-hoc packaging and an
-explicit credentialed verification path, but it has no recorded Developer ID,
-notarization, stapling, Gatekeeper, or clean-Mac evidence. Updater support and
-cross-platform release automation remain future work. The packaged frontend
+artifacts. The end-user app has historical Apple Silicon ad-hoc packaging
+evidence and an explicit credentialed verification path, but it has no recorded
+Developer ID, notarization, stapling, Gatekeeper, or clean-Mac evidence. These
+records apply only to their exact artifacts. No Engine or Operator CLI release
+target is approved. The packaged frontend
 uses a local-only production CSP. The
 completed local and HTTP(S) device run is
 recorded in the

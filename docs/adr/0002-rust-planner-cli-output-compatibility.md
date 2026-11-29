@@ -4,6 +4,10 @@
 
 Accepted
 
+**Applicability:** The output contract below describes current CLI behavior. It
+does not promise pre-v1 compatibility for future Engine commands, schemas, or
+protocols; see ADR 0014.
+
 ## Decision
 
 `emuchef plan` emits a concise human-readable summary by default, structured

@@ -1,8 +1,15 @@
 # EmuChef Proper — Product Realignment and Execution Proposal
 
+> **Architecture and scope note:** This proposal preserves the accepted Q1–Q83
+> product decisions and their historical rationale. [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md)
+> governs the target Rust Engine and Operator CLI, the native host qualification
+> boundary, the frozen graphical applications, and compatibility policy. The
+> Apple Silicon/Tauri delivery assumptions and Config Editor compatibility
+> language below are historical planning context and do not override ADR 0014.
+
 **Status:** Accepted product direction Q1–Q83 and UX-1 A. Owner authorized T01 documentation consolidation and T02 GitHub map/ticket publication on 2026-10-25; no implementation or release authorization.  
 **Basis:** Accepted owner decisions Q1–Q83 and UX-1 A; repository baseline inspection at main `4c504ae47c5c986f96bc0dabce336978158ced8e` on 2026-10-25.  
-**Scope:** EmuChef proper, required shared Rust/Tauri runtime changes, and necessary catalog/editor compatibility maintenance. Config Editor feature work remains deferred.  
+**Historical scope:** EmuChef proper product direction and Q1–Q83 requirements. ADR 0014 governs the current runtime and compatibility target.
 **Authorization boundary:** T01 documentation consolidation and T02 GitHub issue reconciliation/publication are authorized. This document does **not** authorize runtime/source implementation, commits/pushes, physical device operations, production real-execution enablement, or release. It describes future requirements and still-open engineering contracts; it is not evidence that any future behavior is implemented or qualified.
 
 ## 1. Decision state, non-regression, and boundaries
@@ -270,9 +277,9 @@ No evidence is removed or promoted by this proposal. The evidence directory and 
 | Phase 6G production real execution, identity/permission gates, new config recovery and release-mode gating | **Carried to early gate specification, final assessment deferred** | T01 specifies; T17 assesses signed/current build; never enable automatically |
 | EmuChef proper Developer ID, hardened runtime, notarization, stapling, clean-Mac installation, packaged-GUI/real-device qualification | **Not qualified by prior Config Editor or old per-commit artifacts** | T17, release scope-specific exact build and current runbooks |
 | Phase 4B signed update metadata and manual DMG handoff trust | **Production trust still fail closed/unconfigured**; release scope must explicitly include credentialed trust and clean-Mac manual replacement or retain the existing fail-closed limitation | T01 release-scoping; T17 acceptance |
-| Config Editor enhancement backlog | **Deferred**; only compatibility maintenance required to avoid data loss is allowed in T07 | Separate Config Editor owner approval required for any new feature work |
-| Config Editor packaged/signing/public-release obligations | **Deferred, separate target**, no transfer to EmuChef proper G2; prior evidence remains app/build-scoped | Later Config Editor release plan, not T15 |
-| Windows/Linux, Intel/universal macOS and cross-platform packaging | **Deferred outside Apple Silicon first-release target**; preserve documented obligations if support scope later expands | Separate future target-specific issues, not G2 or current T17 |
+| Config Editor enhancement backlog | **Frozen**; retain source and user-authored data without feature, bug-fix, compatibility, or API-adaptation work | Any future reactivation requires a separate owner decision |
+| Config Editor packaged/signing/public-release obligations | **Frozen with the application**; retain historical evidence for its recorded artifacts. Any reactivation or release needs a separate owner decision and exact-client evidence. | No active release work; any later scope requires explicit approval |
+| Windows/Linux Engine hosts, Intel/universal macOS and cross-platform packaging | Native Engine behavior targets macOS ARM64, Windows x86-64, and Linux x86-64; this is not a release-support promise. GUI packaging and other architectures remain deferred. | Native Engine behavior CI; release-readiness contract records exact scope and evidence |
 | Root-only capability, broad device classes and additional app variants | **Scope to specifically accepted device/root matrix**; no inferred coverage from generic profiles | T06b/T15 for approved targets; other combinations separately deferred |
 | User-supplied Platform-Tools, sanitized diagnostics, accessibility, cancellation, repair, saved-intent restrictions | **Continuing non-regression obligations**, not "completed" by this document | T13a/T13b/T14/T15 tests; T17 checks exact release applicability |
 

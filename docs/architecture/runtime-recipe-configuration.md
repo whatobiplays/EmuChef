@@ -1,5 +1,11 @@
 # Runtime Recipe Configuration
 
+**As-built contract:** The behavior below describes the current Rust runtime and
+its existing callers. The accepted target makes the reusable Engine the sole
+owner of this state and invokes it in process through the Operator CLI. The
+target is not implemented; see
+[ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md).
+
 ## 1. Purpose and ownership
 
 Recipe inputs are EmuChef's public runtime-configuration surface. The Rust
@@ -591,4 +597,4 @@ retains unknown properties for the T09 boundary.
 Normative future intent also includes device-profile OEM runner capability, typed privileged-action parity, per-stage reviewed effective backup mode, and separate immutable per-invocation start/result evidence. See [EmuChef requirements](../product/emuchef-requirements.md) and [ADR 0011](../adr/0011-oem-assisted-privileged-execution.md). Existing schema and persisted saved configurations do not yet express that authority.
 
 
-The [EmuChef product realignment proposal](../product/emuchef-product-realignment-proposal.md) assigns T05/T05b portable logical Setup Locations, T08 template rendering, and T09 per-destination composition. App-owned configuration schemas and Recipe exposure are part of the current authored contract. The user-configuration documents and input precedence described above remain the implemented runtime configuration contract until an explicitly approved and tested breaking pre-1.0 cutover occurs. Config Editor, CLI, protocol, and catalog tools must preserve fields they understand or refuse before changing source bytes.
+The [EmuChef product realignment proposal](../product/emuchef-product-realignment-proposal.md) assigns T05/T05b portable logical Setup Locations, T08 template rendering, and T09 per-destination composition. App-owned configuration schemas and Recipe exposure remain part of the authored contract. The user-configuration documents and input precedence described above describe current behavior; the target does not promise pre-v1 CLI, schema, or protocol compatibility. Preserve user-authored configurations and definitions, reject incompatible or unreadable data without silent loss, and do not add a permanent migration framework. The frozen Config Editor receives no compatibility or API adaptation work.

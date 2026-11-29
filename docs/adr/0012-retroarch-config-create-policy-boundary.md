@@ -4,6 +4,10 @@
 
 **Supersedes:** The 2026-11-16 probe-based evidence gate for RetroArch `config` writes.
 
+**Target ownership:** The Rust Engine owns configuration-write planning,
+authorization, admission, and recovery under ADR 0014. Tauri currently presents
+the implemented confirmation flow; no pre-v1 Client compatibility is promised.
+
 ## Context
 
 RetroArch configuration Create and Replace operate on the trusted, native-resolved `config` App Target. The target is an app-owned file destination with a frozen source, operation, and original-file precondition. Generic protected writes continue to follow their existing capability policy.
@@ -38,6 +42,10 @@ This decision does not establish physical-device qualification or production ena
 
 The KONKR Pocket Advance had a product Device Profile and linked base Device Plan with conservative capability defaults. Ambiguous eligible KONKR and AYANEO matches required a choice bound to the current device session. Host regressions covered unavailable required APK-install and app-launch steps and test-scoped evidence for the create-only `config` App Target. The production protected-app-data probe and trusted evidence bridge were absent, so real configuration creation remained blocked.
 
-## Current implementation status — 2026-11-21
+## Implementation record — 2026-11-21
 
 The Issue #56 implementation adds native one-use authorization for Create and Replace, default private backups, a report-bound backup-failure waiver, and host-side replacement checks. Host and fake-device checks do not establish Android behavior. No physical-device operation or production enablement has been performed.
+
+The implementation work item is closed. Create and Replace remain a narrow
+foundation; full KONKR qualification, broader recovery, and exact-release
+evidence remain open.

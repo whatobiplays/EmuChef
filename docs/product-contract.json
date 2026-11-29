@@ -2,20 +2,14 @@
   "schema_version": 1,
   "product": {
     "name": "EmuChef",
-    "purpose": "Guide nontechnical Android handheld owners through one reviewed installation and configuration journey on Apple Silicon macOS, with optional simulation, model/brand recommendations, logical storage, generated app settings, and separately qualified direct-ADB/OEM-assisted execution; Rust/Tauri alone holds trusted authority and Config Editor feature work is deferred."
+    "purpose": "Guide owners of supported Android handhelds through one reviewed setup using a reusable Rust Engine and local Operator CLI. Initial native behavior qualification covers macOS ARM64, Windows x86-64, and Linux x86-64; this does not promise release support or production execution. Existing graphical applications are frozen and retired from active supported use."
   },
   "primary_users": [
     {
       "id": "emuchef-end-user",
       "role": "Nontechnical Android handheld owner using EmuChef proper",
-      "technical_level": "Nontechnical and needs clear guidance instead of runtime or protocol concepts",
-      "work_context": "Uses native Apple Silicon macOS/Tauri with one connected device: selects supported setup, internal/SD content and app settings, reviews exact scoped actions, then applies only through a separately qualified and authorized executor or OEM user-mediated script stage."
-    },
-    {
-      "id": "config-author",
-      "role": "Technical author maintaining Config Editor catalog content",
-      "technical_level": "Technical and responsible for authored recipes, application definitions, device profiles, and validation evidence",
-      "work_context": "Maintains App Definitions, Recipes, Device Profiles and Plans; Config Editor new feature work is deferred except safe typed-schema compatibility and refuse-unsafe-save behavior."
+      "technical_level": "Nontechnical; needs guided, plain-language CLI steps without runtime or protocol concepts",
+      "work_context": "Uses the local Operator CLI with one connected device. The CLI guides the operator through supported-setup selection, internal/SD content and app settings, exact plan review, and clear completion or recovery guidance. Changes are applied only through a separately qualified and authorized Engine workflow or an eligible OEM user-mediated stage."
     }
   ],
   "jobs_to_be_done": [
@@ -33,22 +27,22 @@
     },
     {
       "id": "qualify-authored-workflow",
-      "statement": "Establish automated, evidence-backed qualification for an authored workflow before broader release or physical-device claims."
+      "statement": "Establish automated, evidence-backed qualification for authored definitions before broader release or physical-device claims. This is an internal qualification responsibility, not a supported authoring Client."
     },
     {
       "id": "author-catalog-content",
-      "statement": "Create, validate, and maintain recipes, application definitions, device profiles, and generated catalog content."
+      "statement": "Preserve authored recipes, application definitions, device profiles, and generated catalog content. Interactive catalog authoring is outside the current Client scope; any future authoring workflow requires separate product approval."
     },
     {
       "id": "diagnose-and-recover",
-      "statement": "Inspect bounded diagnostics and recover unsaved intent or failed workflow state without requiring a terminal."
+      "statement": "Inspect bounded diagnostics and recover saved intent or failed workflow state through explicit Engine and Operator CLI operations."
     }
   ],
   "must_reduce": [
     "Uncertainty before device changes",
     "Repeated manual configuration work",
     "Unsafe or unreviewed real-device execution",
-    "Authority confusion between Rust/Tauri and React",
+    "Authority confusion between the Rust Engine and its clients",
     "Unrecoverable failures and loss of user intent",
     "Leakage of sensitive device or configuration data"
   ],
@@ -62,16 +56,18 @@
   ],
   "experience_principles": [
     "Mandatory immutable review; simulation is optional",
-    "Trusted Rust/Tauri authority with sanitized presentation",
+    "Trusted Rust Engine authority with an in-process Operator CLI",
     "Truthful accessible status and recovery",
     "Bounded local control",
     "Explicit separation of EmuChef proper and Config Editor",
     "Evidence before qualification or release claims",
     "End-user device compatibility uses supported or not supported language; qualification and evidence terminology stays internal to engineering and operator workflows",
     "Internal qualification tooling observes the ordinary EmuChef workflow and never creates a parallel source of device, planning, review, or execution authority",
-    "OEM-assisted execution is a Device Profile-owned user-invoked strategy, not direct ADB root; invoked attempts preserve immutable evidence and cleanup warnings remain separately tracked."
+    "OEM-assisted execution is a Device Profile-owned user-invoked strategy, not direct ADB root; invoked attempts preserve immutable evidence and cleanup warnings remain separately tracked.",
+    "Frozen graphical applications do not remain in the active Engine authority or compatibility path."
   ],
   "canonical_docs": [
+    "README.md",
     "PRODUCT.md",
     "docs/product/emuchef-requirements.md",
     "CONTEXT.md",
@@ -83,8 +79,12 @@
     "docs/adr/0009-device-scoped-recommendations.md",
     "docs/adr/0010-per-file-configuration-recovery.md",
     "docs/adr/0011-oem-assisted-privileged-execution.md",
+    "docs/adr/0014-rust-engine-and-operator-cli-ownership.md",
+    "docs/architecture/runtime-ownership.md",
     "docs/architecture/planner-executor.md",
     "docs/architecture/runtime-recipe-configuration.md",
+    "docs/architecture/editor-runtime.md",
+    "docs/qualification/inherited-evidence-disposition.md",
     "docs/release/release-readiness.md"
   ],
   "governance": {
