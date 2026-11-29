@@ -1,29 +1,42 @@
 # Runtime Ownership
 
-| Surface | Owner | Status |
+**As-built inventory:** This table describes code that exists today. It is not
+the target architecture or a statement that a surface remains supported.
+Accepted target ownership is in [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md).
+The Engine extraction is not implemented. EmuChef and Config Editor graphical
+applications are frozen and retired from active supported use; retain their
+source and existing evidence.
+
+| Surface | As-built owner | As-built status |
 | --- | --- | --- |
-| Product CLI | Rust | Active |
-| Planner | Rust | Active |
-| Validation | Rust | Active |
-| Executor | Rust | Active |
-| Real-ADB apply | Rust | Active; manual device validation required |
-| Tauri editor backend | Rust JSONL sidecar | Active |
-| Phase 0 end-user runtime protocol | Rust JSONL sidecar | Active backend contract |
-| End-user desktop app | React UI with trusted Rust/Tauri bridge | Phase 3E Apple Silicon packaging qualification active; guarded real execution remains default-disabled |
-| Platform-Tools import and verification | Rust/Tauri | User-supplied, app-managed, macOS-only |
-| Device storage discovery and selection | Rust sidecar and Tauri | Passive ADB volume observation; selection is intent only |
-| Catalog source resolution | Rust | Bundled/local snapshots active; cached remote reserved |
-| Execution reports and incremental events | Rust JSONL sidecar | Active in-memory session contract |
+| Existing Rust CLI | Rust | Present as built; target Operator CLI ownership and in-process Engine boundary remain future work. |
+| Planner | Rust | Present as built; target Engine owner. |
+| Validation | Rust | Present as built; target Engine owner. |
+| Executor | Rust | Present as built; target Engine owner. |
+| Real-ADB apply | Rust | Legacy route exists as built; cutover and state reconciliation must precede supported Engine mutation. |
+| Tauri editor backend | Rust JSONL sidecar | Frozen graphical-client backend; no active use or compatibility maintenance. |
+| Phase 0 end-user runtime protocol | Rust JSONL sidecar | Existing backend contract; no pre-v1 compatibility promise for the target Engine. |
+| End-user desktop app | React UI with trusted Rust/Tauri bridge | Frozen as-built application; not in active supported use or the target distribution. |
+| Platform-Tools import and verification | Rust/Tauri | Existing frozen-client behavior; target Engine uses a user-provided executable and explicit path policy. |
+| Device storage discovery and selection | Rust sidecar and Tauri | Existing passive ADB volume observation; target Engine owns resolution and reviewed selection. |
+| Catalog source resolution | Rust | Existing bundled/local snapshots; target source policy is defined by ADR 0014. |
+| Execution reports and incremental events | Rust JSONL sidecar | Existing in-memory session contract; target Engine owns durable progress, evidence, and recovery. |
 | Python runtime | None | Retired; no implementation, package, dependency, or entrypoint is retained |
 | Compatibility fixtures | Frozen v1 evidence | No Python regeneration |
-| Network artifact download | Rust | Active; manual device evidence required |
-| End-user macOS package qualification | Rust/Tauri and local Node tooling | Apple Silicon ad-hoc content qualification active; credentialed verification is explicit and separate |
-| End-user update discovery | Rust/Tauri | User-triggered signed metadata validation and retained fixed-origin DMG browser handoff; production trust unconfigured |
-| End-user release signing/notarization/manual replacement | External Apple release operation | Credentialed artifact verification and manifest tooling implemented; hosting, production trust, and clean-Mac evidence pending |
+| Network artifact download | Rust | Existing implementation; Engine behavior and host qualification remain separate from release evidence. |
+| Graphical-client package qualification | Rust/Tauri and local Node tooling | Historical as-built process; retain checks until enforceable publication protection and reviewed replacements exist. |
+| End-user update discovery | Rust/Tauri | Existing frozen-client behavior; production trust remains unconfigured and fail-closed. |
+| GUI release signing/notarization/manual replacement | External Apple release operation | Evidence applies only to the recorded GUI artifacts; it does not establish Engine or CLI release readiness. |
 
 There is no supported alternate runtime, planner backend selector, fallback,
 or secondary product executable. Python is not a repository prerequisite and
 does not participate in product verification.
+
+The target Engine owns one ordinary workflow lifecycle and invokes through the
+Operator CLI in process. Before enabling its mutating workflow, the legacy
+apply/start paths and outstanding safety state must be cut over and reconciled.
+The target makes no compatibility promise for the frozen GUI protocols or
+pre-v1 CLI, schema, and command interfaces.
 
 The additive `phase0_end_user_runtime` protocol extension is negotiated
 explicitly. It exposes product catalog inventory, reviewed-plan digests,

@@ -1,5 +1,11 @@
 # Editor Runtime
 
+> **Frozen as-built record.** This document describes the existing React/Tauri
+> Config Editor and sidecar integration. The application is retired from active
+> supported use; retain its source without feature, bug-fix, compatibility, or
+> API-adaptation work. The target Engine and Operator CLI are defined in
+> [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md).
+
 The React frontend invokes Tauri commands. Tauri forwards document operations
 to one long-running `emuchef --sidecar` process over JSONL. The Rust sidecar
 owns document loading, canonical YAML, diagnostics, ref indexes, command

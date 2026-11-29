@@ -1,5 +1,11 @@
 # Planner and Executor
 
+**As-built contract:** This document describes the current Rust backend and its
+existing Tauri callers. The accepted target is a reusable Engine called in
+process by the Operator CLI; it is not implemented yet. See
+[ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md). The frozen
+graphical clients have no compatibility promise under the target architecture.
+
 The Rust package `crates/emuchef-rust-backend` is the sole planner and executor
 implementation. There is no alternate backend, compatibility executable, or
 runtime fallback.
@@ -304,7 +310,8 @@ Tauri to issue a new handle after a failed attempt while preventing duplicate
 use of any individual handle.
 
 ## Future accepted product direction, not implemented
-The normative future contract is [EmuChef requirements](../product/emuchef-requirements.md): a reviewed OEM bundle freezes content, destination, backup mode and strategy across separate invocation attempts; an actual invocation start is different from staging/acknowledgement, and unknown start evidence blocks changed-preference authority. The required implementation must stop before an unapproved overwrite on enabled-backup failure, reconcile all started attempts under a serial OEM barrier, retain Recovery Originals independently of ZIPs/staging, and treat an individual verified-owned cleanup failure as a warning with pending retry. This paragraph does not describe existing executor behavior.
+
+The normative future contract is in [EmuChef requirements](../product/emuchef-requirements.md) and [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md). A reviewed OEM bundle freezes content, destination, backup mode, and strategy across separate invocation attempts. An actual invocation start differs from staging or acknowledgement, and unknown start evidence blocks changed-preference authority. The Engine must stop before an unapproved overwrite when an enabled backup fails, reconcile started attempts under a serial OEM barrier, retain Recovery Originals independently of ZIPs and staging, and report an individual verified-owned cleanup failure as a warning with pending retry. This section does not describe existing executor behavior.
 
 
-The [EmuChef product realignment proposal](../product/emuchef-product-realignment-proposal.md) records accepted owner requirements for app-generated configuration, per-file backups/restoration, and staged review. T05 Setup Locations provide logical destinations only for the supported T03 `copy_files` writers described above; they do not add backup, restoration, or transactional setup rollback. Until the corresponding broader requirements are implemented and qualified, the current no-backup/no-restoration statements remain factual. Any file-level restoration must be separately bounded and must not imply a transactional setup rollback or reactivation of old execution authority.
+The [EmuChef product realignment proposal](../product/emuchef-product-realignment-proposal.md) records accepted requirements for app-generated configuration, per-file backups/restoration, and staged review. T05 Setup Locations provide logical destinations only for the supported T03 `copy_files` writers described above; they do not add backup, restoration, or transactional setup rollback. Broader per-file restoration remains separately scoped under its existing recovery contract. Pre-v1 CLI, schema, and protocol compatibility is not promised; preserve authored data and recovery originals, and reject incompatible data without silent loss.

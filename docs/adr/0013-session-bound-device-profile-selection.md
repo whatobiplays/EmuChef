@@ -2,6 +2,10 @@
 
 **Status:** Accepted (2026-11-15). Session-bound Device Profile selection is implemented and locally validated; target-specific physical qualification evidence remains pending.
 
+**Target ownership:** This status describes the current implementation. ADR
+0014 assigns current-session Profile selection and its authority invalidation to
+the future Rust Engine; no frozen GUI compatibility path is required.
+
 ## Context
 
 Device Profiles express *compatibility criteria*, not uniquely attested retail identities. The KONKR Pocket Advance and AYANEO Pocket Air Mini may both match ADB-observed `ARBOR` / `GT78-VN` facts. Ranking one as the "best" match does not prove which physical product is connected. An incorrect profile can select unsafe storage locations, recommendations, Recipes or execution strategies, especially when saved intent or asynchronous responses outlive a device session.

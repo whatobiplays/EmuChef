@@ -2,6 +2,10 @@
 
 **Status:** Accepted owner direction Q47–Q83 and UX-1 A; specific engineering/physical evidence contracts pending. Not implemented, qualified or released.
 
+**Target ownership:** The Rust Engine owns OEM strategy admission, stage
+reconciliation, and recovery under ADR 0014. The existing Tauri/sidecar flow is
+as-built and is not a required compatibility surface.
+
 ## Decision and authority
 
 EmuChef supports manufacturer-provided **OEM Root Script Runners** as an **alternative execution strategy for the same typed Recipes** when direct ADB root is unavailable at planning time. Device Profiles own the distinct runner capability, instructions, applicable internal staging location and constraints; shared manufacturer defaults may be reused. The capability is not an ADB `root_shell`/`app_data_write` grant and is not firmware-gated. Initial availability covers AYN, Retroid and AYANEO eligible Profiles with user-confirmed OEM menu. Devices without matching Profiles must be registered first; no per-model rollout mandate, but representative runner qualification and evidence for claimed supported setup results remain required.

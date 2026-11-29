@@ -2,6 +2,10 @@
 
 **Status:** Accepted product direction; device identity and discovery proof details open.
 
+**Target ownership:** The Rust Engine owns storage resolution and revalidation
+under ADR 0014. The current implementation status is described in the runtime
+architecture records.
+
 User-selected storage destinations are logical Storage Targets combining a Device Storage Volume with a relative location, rather than embedding device-specific `/storage/XXXX-XXXX` mount paths in authored Recipes or saved setups. Initial coverage is internal shared storage and portable/removable SD cards; adopted/private storage and USB drives are deferred. If an SD card changes, EmuChef requires confirmation and a fresh destination review, rather than permanently pinning the original UUID or silently selecting another card. An absent or ambiguous SD card cannot silently fall back to internal storage. Volume identity and the resolved path are rechecked before execution.
 
 A Setup Location names one user selection, such as a ROM library destination, reusable across Recipes and generated configurations. This differs from an app-owned App Target. SD-backed locations may be used for user content and application-supported configurable directories, but cannot arbitrarily redirect Android-managed installation or private app data. EmuChef checks the volume, mount state, write capability, and relevant application access assumptions; ADB copy success alone is not proof that an application can use files. When app-level usability cannot be established, report the uncertainty rather than claim success.

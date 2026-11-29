@@ -1,11 +1,18 @@
 # Phase 3E macOS Packaging and Release Readiness
 
+**Status:** Frozen as-built packaging record. It does not define the target
+Engine architecture or authorize a current GUI release. Keep existing checks
+until enforceable publication protection and reviewed replacement gates exist.
+See [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md).
+
 ## 1. Scope and qualified target
 
-Phase 3E defines the maintained packaging and qualification contract for the
-end-user `apps/emuchef-app` desktop application. The qualified target is a thin
-Apple Silicon release bundle for `aarch64-apple-darwin`, with macOS 11.0 as the
-minimum system version. Intel and universal bundles are not qualified.
+Phase 3E records the existing packaging and qualification contract for the
+`apps/emuchef-app` desktop application. The recorded target is a thin Apple
+Silicon bundle for `aarch64-apple-darwin`, with macOS 11.0 as its minimum system
+version. Intel and universal bundles were not qualified by this procedure. The
+Engine's initial native behavior hosts are macOS ARM64, Windows x86-64, and Linux
+x86-64; that host matrix does not establish a product release target.
 
 The application bundle contains the release `emuchef --sidecar` executable,
 the authored apps, device plans, device profiles, and recipes, and a checked-in
