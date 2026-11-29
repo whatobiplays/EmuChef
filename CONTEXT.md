@@ -11,17 +11,17 @@
 ## Language
 
 **EmuChef proper**:
-The user-operated workflow for choosing, reviewing, and applying a supported handheld setup through the Operator CLI and Rust Engine. Simulation is optional rather than a prerequisite for an otherwise eligible reviewed apply.
-_Avoid_: Config Editor, technical authoring UI
+The end-user product for choosing, reviewing, and applying a supported handheld setup through an approved user-facing Client and the Rust Engine. Nontechnical user requirements remain in force for a future GUI. The internal Operator CLI does not replace that GUI or define public distribution. Simulation is optional when a reviewed apply is otherwise eligible.
+_Avoid_: treating the frozen Config Editor as an active client or treating its retirement as the end of repository catalog authorship.
 
 **Engine**:
 The reusable Rust library that owns setup planning, review, consent, admission, execution, cancellation, reporting, and recovery. It runs in process with the Operator CLI and is not yet the current runtime implementation.
 
 **Operator CLI**:
-The local command-line client for expressing setup intent, presenting prompts and progress, forwarding operating-system signals, and exporting results. It does not own mutation authority.
+Internal operator interface for Engine development and qualification. It calls the Engine in process, supports scriptable workflows, provides operator guidance and meaningful errors, presents structured results, forwards operating-system signals, and exports evidence. It does not own mutation authority, constitute a consumer product, or carry an independent distribution commitment.
 
 **Client**:
-A user-facing interface that calls the Engine. The Operator CLI is the current target client. Every client included in a release must meet the included-client acceptance gate for that exact candidate; a graphical client requires a separate owner decision. A Client does not own mutation authority.
+A user-facing interface that calls the Engine and does not own mutation authority. The Operator CLI is an internal development and qualification interface, not the approved consumer Client. Reevaluate graphical Client scope after Engine completion; any selected Client must meet the applicable exact-candidate acceptance gate.
 
 **Device Profile**:
 An authored description of matching criteria, supported device-level capabilities and execution-feature eligibility. A matching profile does not by itself prove a uniquely identified physical retail model.
@@ -314,6 +314,14 @@ docs/product-contract.json. It is a bounded projection of PRODUCT.md and
 the canonical product and qualification documents used for product-grounded
 planning. Product decisions remain authoritative in the human-readable
 documents; update the contract when those decisions change.
+
+## Repository catalog authorship
+
+Technical authors maintain App Definitions, Recipes, Device Profiles, and
+Device Plans as repository YAML, directly or through in-repository authoring
+skills. The Rust Engine validates authored content. The Config Editor GUI is
+frozen, but its retirement does not remove catalog authorship or require a
+replacement authoring Client.
 
 ## Config Editor Authored Generation
 

@@ -2,14 +2,26 @@
   "schema_version": 1,
   "product": {
     "name": "EmuChef",
-    "purpose": "Guide owners of supported Android handhelds through one reviewed setup using a reusable Rust Engine and local Operator CLI. Initial native behavior qualification covers macOS ARM64, Windows x86-64, and Linux x86-64; this does not promise release support or production execution. Existing graphical applications are frozen and retired from active supported use."
+    "purpose": "Provide a reusable Rust Engine and internal in-process Operator CLI for development and qualification while preserving nontechnical end-user requirements for a future GUI. Initial native behavior qualification covers macOS ARM64, Windows x86-64, and Linux x86-64; this does not promise release support or production execution. Existing graphical applications are frozen and retired from active supported use."
   },
   "primary_users": [
     {
       "id": "emuchef-end-user",
-      "role": "Nontechnical Android handheld owner using EmuChef proper",
-      "technical_level": "Nontechnical; needs guided, plain-language CLI steps without runtime or protocol concepts",
-      "work_context": "Uses the local Operator CLI with one connected device. The CLI guides the operator through supported-setup selection, internal/SD content and app settings, exact plan review, and clear completion or recovery guidance. Changes are applied only through a separately qualified and authorized Engine workflow or an eligible OEM user-mediated stage."
+      "role": "Nontechnical Android handheld owner using a future approved GUI",
+      "technical_level": "Nontechnical; requires the retained plain-language end-user experience without runtime or protocol concepts",
+      "work_context": "Uses a user-facing Client for supported-setup selection, storage/content choices, app settings, exact plan review, and truthful completion or recovery. GUI scope is reevaluated after Engine completion."
+    },
+    {
+      "id": "technical-catalog-author",
+      "role": "Technical catalog author",
+      "technical_level": "Technical; maintains repository YAML and validates it with the Engine",
+      "work_context": "Maintains App Definitions, Recipes, Device Profiles, and Device Plans directly or through in-repository authoring skills. The frozen Config Editor UI does not remove catalog authorship."
+    },
+    {
+      "id": "engine-qualification-operator",
+      "role": "Developer or qualification operator using the internal Operator CLI",
+      "technical_level": "Technical; needs scriptability, operator guidance, structured results, and meaningful errors",
+      "work_context": "Exercises Engine workflows and records bounded development or qualification evidence through the in-process CLI. This does not define a consumer product or public CLI distribution target."
     }
   ],
   "jobs_to_be_done": [
@@ -31,7 +43,7 @@
     },
     {
       "id": "author-catalog-content",
-      "statement": "Preserve authored recipes, application definitions, device profiles, and generated catalog content. Interactive catalog authoring is outside the current Client scope; any future authoring workflow requires separate product approval."
+      "statement": "Maintain App Definitions, Recipes, Device Profiles, and Device Plans as repository YAML directly or through in-repository authoring skills, and validate the catalog with the Engine. Catalog authorship does not require an authoring Client."
     },
     {
       "id": "diagnose-and-recover",
@@ -56,7 +68,7 @@
   ],
   "experience_principles": [
     "Mandatory immutable review; simulation is optional",
-    "Trusted Rust Engine authority with an in-process Operator CLI",
+    "Trusted Rust Engine authority; in-process Operator CLI for development and qualification",
     "Truthful accessible status and recovery",
     "Bounded local control",
     "Explicit separation of EmuChef proper and Config Editor",
@@ -64,7 +76,8 @@
     "End-user device compatibility uses supported or not supported language; qualification and evidence terminology stays internal to engineering and operator workflows",
     "Internal qualification tooling observes the ordinary EmuChef workflow and never creates a parallel source of device, planning, review, or execution authority",
     "OEM-assisted execution is a Device Profile-owned user-invoked strategy, not direct ADB root; invoked attempts preserve immutable evidence and cleanup warnings remain separately tracked.",
-    "Frozen graphical applications do not remain in the active Engine authority or compatibility path."
+    "Frozen graphical applications do not remain in the active Engine authority or compatibility path.",
+    "The internal Operator CLI is not a consumer Client or an independently approved distribution target; future GUI scope is reevaluated after Engine completion."
   ],
   "canonical_docs": [
     "README.md",

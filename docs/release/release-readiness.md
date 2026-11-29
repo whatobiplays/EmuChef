@@ -56,8 +56,9 @@ CI and representative host qualification. These requirements do not establish
 GUI distribution or support on other architectures.
 
 - Bind the complete Engine identity—source, dependencies, features, target,
-  toolchain, and helpers—and the exact Operator CLI identity. Keep run inputs
-  separate from observed results.
+  toolchain, and helpers—and the exact Operator CLI identity used for
+  qualification. That record does not authorize CLI distribution. Keep run
+  inputs separate from observed results.
 - Require applicable Engine implementation and representative qualification,
   including emulator-side usability, the complete RetroArch journey, the
   mandatory second-format milestone, and full KONKR obligations. File-transfer
@@ -67,17 +68,17 @@ GUI distribution or support on other architectures.
   eligibility. Unresolved or uncertain mutation state blocks automatic retry.
 - Require enforceable publication protection against frozen-client or
   unqualified artifacts before retiring or weakening existing GUI-related
-  gates. Draft documentation PRs are not product releases.
-- Before exact-release acceptance, enumerate each Client included in the
-  candidate and bind its exact artifact identity to the supported host scope.
-  The Operator CLI is the current target Client. When included, it must
-  demonstrate the guided operator path from supported-setup selection through
-  exact plan review to a qualified Engine application or a truthful staged or
-  blocked result, with clear completion or recovery guidance on a clean,
-  supported host. Its instructions must use plain operator language and must
-  not require runtime or protocol knowledge. Apply graphical accessibility,
-  privacy, packaging, signing, notarization, and clean-host requirements only
-  to an explicitly included graphical Client. Any excluded Client surface
+  gates. Acceptance must demonstrate refusal to publish both a frozen-client
+  artifact and an unqualified Engine candidate. Draft documentation PRs are not
+  product releases.
+- Before exact-release acceptance, enumerate each user-facing Client included
+  in the candidate and bind its exact artifact identity to the supported host
+  scope. The Operator CLI remains an internal development and qualification
+  interface; its exact identity belongs in applicable evidence, but it is not
+  the consumer Client and does not establish public CLI distribution. Reevaluate
+  GUI scope after Engine completion. Apply graphical accessibility, privacy,
+  packaging, signing, notarization, and clean-host requirements to a GUI only
+  when its owner selects it for an exact release. Any excluded Client surface
   requires a contract-grounded scope decision; historical GUI evidence cannot
   qualify an Engine or CLI release.
 - Keep Phase 4B production trust fail-closed until its separate trust

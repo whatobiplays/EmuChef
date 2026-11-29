@@ -6,42 +6,51 @@
 
 desktop
 
-The target product is a reusable Rust Engine with a local Operator CLI. Initial
-native behavior qualification covers macOS ARM64, Windows x86-64, and Linux
-x86-64. These host targets do not establish release support or production
-execution eligibility. The existing React/Tauri applications are frozen and
-retired from active supported use; GUI distribution is deferred. EmuChef is not
-a web-hosted service.
+The target architecture is a reusable Rust Engine with an in-process Operator
+CLI for development and qualification. The CLI is an internal operator tool,
+not a consumer product or an independently approved distribution target.
+Nontechnical users' product requirements remain in force for a future GUI; GUI
+scope is reevaluated after Engine completion. Initial native behavior
+qualification covers macOS ARM64, Windows x86-64, and Linux x86-64. These host
+targets do not establish release support or production execution eligibility.
+The existing React/Tauri applications are frozen and retired from active
+supported use. EmuChef is not a web-hosted service.
 
 ## Users
 
 ### EmuChef proper
 
-Nontechnical Android handheld owners configuring one connected supported device
-through the Operator CLI, with visible recommendations, storage/content
-choices, app-specific settings, mandatory review, qualified execution, and
-truthful recovery and reporting.
+Nontechnical Android handheld owners configuring one connected supported
+device through a future approved GUI. Their requirements include visible
+recommendations, storage and content choices, app-specific settings, mandatory
+review, qualified execution, and truthful recovery and reporting. The internal
+Operator CLI does not satisfy or replace this user-facing product scope.
 
 ### Config Editor
 
-Technical authors maintaining App Definitions, Recipes, Device Profiles and
-Device Plans. The existing Config Editor is frozen and retired from active
-supported use. Its source and authored data are retained; feature work, bug
-fixes, compatibility maintenance, and API adaptation are not part of Engine
-development.
+Technical authors maintain App Definitions, Recipes, Device Profiles, and
+Device Plans as repository YAML, directly or through in-repository authoring
+skills, and validate them with the Engine. The existing Config Editor is frozen
+and retired from active supported use. Its source and authored data are
+retained; feature work, bug fixes, compatibility maintenance, and API
+adaptation are not part of Engine development.
 
 ### Qualification operator
 
-An operator who records bounded evidence for approved physical targets using
-the same Engine authority and Operator CLI, not a separate privileged user
-pathway.
+An operator who records bounded evidence for approved targets through the same
+Engine authority and the internal Operator CLI. The CLI supports scriptable
+workflows, operator guidance, structured results, and meaningful errors; it
+does not provide separate mutation authority or imply public distribution.
 
 ## Product Purpose
 
-EmuChef proper makes installation and configuration on supported Android
-emulation handhelds approachable, portable and reviewable. Simulation is optional. Real execution
-is controlled by exact target/strategy and evidence, and remains disabled in
-ordinary production pending explicit release authorization.
+EmuChef proper is intended to make installation and configuration on supported
+Android emulation handhelds approachable, portable, and reviewable through an
+approved user-facing Client. Simulation is optional. Real execution is
+controlled by exact target, strategy, and evidence, and remains disabled in
+ordinary production pending explicit release authorization. The internal CLI
+provides Engine workflow coverage and operator evidence; it is not a substitute
+for the eventual GUI.
 
 The end-user journey is **one guided setup** (UX-1 A), with additional reviews
 when first-run defaults, new file bytes or OEM-script observations change the
@@ -51,10 +60,15 @@ trusted plan. Existing apps can be configured without reinstalling when safe.
 
 App Definitions own intrinsic app facts and managed configuration rules;
 Recipes define bounded workflows and exposed per-app settings; Device Profiles
-and Plans determine capabilities and recommendations. Matching observed device facts yields compatible Profiles, not necessarily a unique retail model: competing non-generic matches require explicit session-bound user selection before choosing a Device Plan. The trusted Rust runtime
-Engine resolves authority, files, and device actions. The Operator CLI presents
-prompts and results while calling the Engine in process. It does not create a
-second execution authority or a separate enrollment workflow.
+and Plans determine capabilities and recommendations. Matching observed device
+facts yields compatible Profiles, not necessarily a unique retail model:
+competing non-generic matches require explicit session-bound user selection
+before choosing a Device Plan. The trusted Rust Engine resolves authority,
+files, and device actions. The internal Operator CLI calls the Engine in
+process and supports operator guidance, scriptability, structured results, and
+actionable errors. It is not a consumer-facing Client or an independently
+approved distribution target. Reevaluate GUI scope after Engine completion;
+any selected GUI must meet the retained end-user requirements.
 
 Non-rooted devices with manufacturer-provided script runners may use a
 **Device Profile-owned OEM execution strategy** with user-triggered privileged
@@ -103,7 +117,7 @@ imply whole-setup rollback.
 
 ## Brand Commitments
 
-Use clear language for nontechnical users: app, device, storage choice, setup
+The future GUI uses clear language for nontechnical users: app, device, storage choice, setup
 and permissions rather than raw Recipe IDs, serials and runtime jargon.
 Prefer truthful support information, explicit consent and actionable recovery
 over unsupported automation.

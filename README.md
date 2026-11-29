@@ -1,7 +1,11 @@
 # EmuChef
 
-EmuChef's accepted target is a reusable Rust Engine called in process by a local
-Operator CLI for planning and applying reproducible Android handheld setups.
+EmuChef's accepted target architecture is a reusable Rust Engine called in
+process by an internal Operator CLI for development and qualification. The CLI
+supports operator guidance, scriptable workflows, structured results, and
+meaningful errors; it is not a consumer product or an independently approved
+distribution target. Nontechnical users' product requirements remain in force
+for a future GUI, whose scope is reevaluated after Engine completion.
 The repository also contains React/Tauri graphical applications; both are
 frozen and retired from active supported use.
 

@@ -6,6 +6,11 @@
 > boundary, the frozen graphical applications, and compatibility policy. The
 > Apple Silicon/Tauri delivery assumptions and Config Editor compatibility
 > language below are historical planning context and do not override ADR 0014.
+> The Operator CLI is an internal development and qualification interface, not
+> a consumer product or distribution commitment. Technical contributors
+> maintain catalog YAML directly or through in-repository authoring skills and
+> validate it with the Engine; the frozen Config Editor does not remove this
+> authoring path.
 
 **Status:** Accepted product direction Q1–Q83 and UX-1 A. Owner authorized T01 documentation consolidation and T02 GitHub map/ticket publication on 2026-10-25; no implementation or release authorization.  
 **Basis:** Accepted owner decisions Q1–Q83 and UX-1 A; repository baseline inspection at main `4c504ae47c5c986f96bc0dabce336978158ced8e` on 2026-10-25.  

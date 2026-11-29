@@ -34,7 +34,7 @@ The probe-based evidence gate also depended on a test-only evidence insertion pa
 
 ## Consequences
 
-RetroArch `config` writes have an operation-specific native authorization path. General `appDataWrite` behavior and permissions for other App Targets remain unchanged. Backups remain available in the private host folder without automatic pruning. V1 adds no Backup History, deletion UI, automatic rollback, or in-app restoration.
+RetroArch `config` writes have an operation-specific native authorization path. General `appDataWrite` behavior and permissions for other App Targets remain unchanged. Backups remain available in the private host folder without automatic pruning. The RetroArch Create/Replace slice adds no Backup History, deletion UI, automatic rollback, or in-app restoration. Broader fresh-reviewed per-file restoration remains under ADR 0010 and Issue #58; neither scope authorizes whole-setup rollback.
 
 This decision does not establish physical-device qualification or production enablement. The KONKR target remains pending physical qualification.
 
