@@ -392,6 +392,21 @@ test("empty and incomplete Engine and CLI identities are rejected", () => {
   }
 });
 
+test("Operator CLI identity source must match the candidate revision", () => {
+  const input = syntheticPolicyEvidence();
+  const staleIdentity = {
+    ...CLI_IDENTITY,
+    source: "b476000000000000000000000000000000000000",
+  };
+  input.candidate.operatorCliIdentity = staleIdentity;
+  input.artifact.manifest.candidate.operatorCliIdentity = { ...staleIdentity };
+
+  const result = evaluatePublicationAdmission(input);
+  assert.equal(result.predicates.operatorCliIdentityComplete, false);
+  assert.equal(result.predicates.evidenceValid, false);
+  assert.ok(denialCodes(input).has("operator_cli_identity_incomplete"));
+});
+
 test("an untrusted manifest timestamp cannot refresh authenticated run chronology", () => {
   const input = syntheticPolicyEvidence();
   input.sourceRun.createdAt = "2025-11-30T11:00:00.000Z";

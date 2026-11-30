@@ -56,8 +56,9 @@ function hasCompleteEngineIdentity(value, revision) {
       isNonEmptyString(name) && isNonEmptyString(digest));
 }
 
-function hasCompleteOperatorCliIdentity(value) {
-  return hasBaseBuildIdentity(value);
+/** Binds the exact Operator CLI identity to the candidate repository revision. */
+function hasCompleteOperatorCliIdentity(value, revision) {
+  return hasBaseBuildIdentity(value) && value.source === revision;
 }
 
 /** Checks GitHub run and artifact timestamp order; elapsed age alone never expires evidence. */
@@ -297,10 +298,10 @@ export function evaluatePublicationAdmission(input) {
   );
   const operatorCliIdentityComplete = gate(
     "operatorCliIdentityComplete",
-    hasCompleteOperatorCliIdentity(candidate.operatorCliIdentity)
-      && hasCompleteOperatorCliIdentity(manifestCandidate.operatorCliIdentity),
+    hasCompleteOperatorCliIdentity(candidate.operatorCliIdentity, candidateRevision)
+      && hasCompleteOperatorCliIdentity(manifestCandidate.operatorCliIdentity, candidateRevision),
     "operator_cli_identity_incomplete",
-    "The Operator CLI identity must include its source, dependencies, features, target, and toolchain.",
+    "The Operator CLI identity must include its source, dependencies, features, target, and toolchain, and match the candidate revision.",
   );
   const operatorCliIdentityMatches = gate(
     "operatorCliIdentityMatches",
