@@ -1,6 +1,7 @@
 const ADMISSION_WORKFLOW_PATH = ".github/workflows/publication-admission.yml";
-/** Only authenticated runs of this workflow on the repository default branch supply candidate Engine check records. */
+/** Candidate Engine checks require an authenticated same-repository push to its default branch. */
 const EXPECTED_ENGINE_WORKFLOW_PATH = ".github/workflows/emuchef-execution-feature-matrix.yml";
+const EXPECTED_ENGINE_SOURCE_EVENT = "push";
 /** Exact job names from the current Engine feature-matrix workflow; update this inventory when that contract changes. */
 const EXPECTED_ENGINE_CHECKS = Object.freeze([
   "Backend and frontend behavior",
@@ -237,9 +238,12 @@ export function evaluatePublicationAdmission(input) {
   const sourceWorkflowTrusted = gate(
     "sourceWorkflowTrusted",
     isNonEmptyString(repository.defaultBranch)
+      && isPositiveInteger(sourceRun.headRepositoryId)
+      && sourceRun.headRepositoryId === repository.id
+      && sourceRun.event === EXPECTED_ENGINE_SOURCE_EVENT
       && sourceRun.headBranch === repository.defaultBranch,
     "source_workflow_untrusted",
-    "Required Engine checks must come from a run on the repository default branch.",
+    "Required Engine checks must come from a same-repository push to its default branch.",
   );
 
   const artifactIdentityIsValid = gate(
@@ -459,6 +463,8 @@ export function evaluatePublicationAdmission(input) {
         runAttempt: sourceRun.runAttempt ?? null,
         latestRunAttempt: sourceRun.latestRunAttempt ?? null,
         repositoryId: sourceRun.repositoryId ?? null,
+        headRepositoryId: sourceRun.headRepositoryId ?? null,
+        event: sourceRun.event ?? null,
         workflowId: sourceRun.workflowId ?? null,
         workflowPath: sourceRun.workflowPath ?? null,
         headSha: sourceRun.headSha ?? null,

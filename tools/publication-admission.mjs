@@ -336,6 +336,8 @@ async function loadEvidence(env) {
     runAttempt: sourceRun.run_attempt,
     latestRunAttempt: latestSourceRun.run_attempt,
     repositoryId: sourceRun.repository?.id ?? sourceRun.repository_id,
+    headRepositoryId: sourceRun.head_repository?.id,
+    event: sourceRun.event,
     headSha: sourceRun.head_sha,
     headBranch: sourceRun.head_branch,
     workflowId: sourceRun.workflow_id,

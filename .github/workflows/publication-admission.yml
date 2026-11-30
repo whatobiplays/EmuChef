@@ -64,9 +64,6 @@ permissions:
 
 jobs:
   policy-tests:
-    if: >-
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'workflow_dispatch' && inputs.evaluation_mode == 'synthetic_policy')
     name: Publication policy tests
     runs-on: ubuntu-latest
     steps:
@@ -75,7 +72,7 @@ jobs:
         with:
           node-version: 22
       - name: Identify synthetic policy-fixture run
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.evaluation_mode == 'synthetic_policy'
         run: |
           {
             echo "## Synthetic policy-fixture run"

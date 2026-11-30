@@ -26,12 +26,14 @@ Create an active branch ruleset for the repository's verified default branch, cu
 | --- | --- |
 | Name | `EmuChef publication policy check` |
 | Target | Default branch (`main`; confirm before activation) |
+| Require a pull request before merging | Yes |
+| Required human approvals | None |
 | Required check | `Publication policy tests` |
-| Expected source | GitHub Actions app (`github-actions`, ID `15368`), observed on the final candidate's passing check |
+| Expected source | GitHub Actions app (`github-actions`, ID `15368`), observed on the policy check |
 | Require up-to-date branch | Yes |
 | Bypass actors | None |
 
-The check runs the publication policy regressions. A passing check means the tests passed; it does not mean a candidate was admitted or a Release was authorized. The check protects changes to the evaluator only when the branch ruleset and its source selection are active. It does not block the Release API or other publishing routes.
+The check runs the publication policy regressions. A passing check means the tests passed; it does not mean a candidate was admitted or a Release was authorized. The branch ruleset protects evaluator changes when active, but it does not block the Release API or other publishing routes. Any later change to the protected publication set or its rules requires explicit repository-owner authorization.
 
 ## Current read-only snapshot
 
@@ -41,11 +43,8 @@ Read through the `whatobiplays` GitHub connection on 2026-11-30:
 - Tag refs: zero, from the repository's matching tag refs endpoint.
 - Releases: zero.
 - Repository and inherited rulesets: zero, with parent rulesets included in the query.
-- Final candidate: `7ea00a6cc95b1f5607fe368db1ac7399504b431c`; workflow run `46471654895`.
-- `Publication policy tests`: success from the GitHub Actions app (`15368`).
-- `Candidate admission evaluation`: skipped. No admission decision was made.
 
-This records read-only inventory and CI metadata only. No EmuChef settings or credentials were changed.
+This records the read-only repository inventory. No EmuChef settings or credentials were changed.
 
 ## Remaining read-only inventory
 

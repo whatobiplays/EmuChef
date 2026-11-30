@@ -72,6 +72,8 @@ function syntheticPolicyEvidence() {
       runAttempt: 1,
       latestRunAttempt: 1,
       repositoryId: REPOSITORY_ID,
+      headRepositoryId: REPOSITORY_ID,
+      event: "push",
       headSha: REVISION,
       headBranch: "main",
       workflowId: 42,
@@ -176,6 +178,8 @@ test("a complete synthetic policy fixture passes evidence predicates but remains
       runAttempt: 1,
       latestRunAttempt: 1,
       repositoryId: REPOSITORY_ID,
+      headRepositoryId: REPOSITORY_ID,
+      event: "push",
       workflowId: 42,
       workflowPath: ".github/workflows/emuchef-execution-feature-matrix.yml",
       headSha: REVISION,
@@ -220,6 +224,28 @@ test("Engine qualification runs from another branch are not trusted", () => {
   const result = evaluatePublicationAdmission(input);
   assert.ok(denialCodes(input).has("source_workflow_untrusted"));
   assert.equal(result.predicates.evidenceValid, false);
+});
+
+test("a fork branch named main is not trusted as the repository default branch", () => {
+  const input = syntheticPolicyEvidence();
+  input.sourceRun.headRepositoryId = REPOSITORY_ID + 1;
+
+  const result = evaluatePublicationAdmission(input);
+
+  assert.equal(result.predicates.sourceWorkflowTrusted, false);
+  assert.equal(result.predicates.evidenceValid, false);
+  assert.ok(denialCodes(input).has("source_workflow_untrusted"));
+});
+
+test("source workflow events other than a default-branch push are not trusted", () => {
+  const input = syntheticPolicyEvidence();
+  input.sourceRun.event = "pull_request";
+
+  const result = evaluatePublicationAdmission(input);
+
+  assert.equal(result.predicates.sourceWorkflowTrusted, false);
+  assert.equal(result.predicates.evidenceValid, false);
+  assert.ok(denialCodes(input).has("source_workflow_untrusted"));
 });
 
 test("an untrusted dispatch workflow revision cannot establish owner evaluation approval", () => {

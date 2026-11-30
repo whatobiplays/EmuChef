@@ -87,9 +87,11 @@ GUI distribution or support on other architectures.
   repository, workflow, revision, exact run attempt, Engine and CLI identities,
   artifact digest, and release scope; reject an attempt superseded by a later
   attempt of the same run.
-  Require the exact five named checks from authenticated runs of the existing
-  Engine feature-matrix workflow on the repository's current default branch;
-  candidate metadata cannot choose the workflow or reduce the check set. The
+  Require the exact five named checks from authenticated `push` runs of the
+  existing Engine feature-matrix workflow. Bind the run's head-repository ID
+  to the repository and its head branch to the current default branch; a fork
+  branch named `main` is not trusted. Candidate metadata cannot choose the
+  workflow or reduce the check set. The
   feature-matrix workflow currently produces no `publication-candidate.json`,
   so its authenticated run/job metadata are available but candidate
   qualification artifacts and Engine/CLI identities are not. Synthetic policy
