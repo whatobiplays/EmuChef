@@ -43,7 +43,7 @@ Read through the `whatobiplays` GitHub connection on 2026-11-30:
 - Repository and inherited rulesets: zero, with parent rulesets included in the query.
 - Final candidate: `7ea00a6cc95b1f5607fe368db1ac7399504b431c`; workflow run `46471654895`.
 - `Publication policy tests`: success from the GitHub Actions app (`15368`).
-- `Candidate admission evaluation`: skipped. No candidate evidence was admitted.
+- `Candidate admission evaluation`: skipped. No admission decision was made.
 
 This records read-only inventory and CI metadata only. No EmuChef settings or credentials were changed.
 
