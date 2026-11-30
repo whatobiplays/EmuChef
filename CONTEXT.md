@@ -8,6 +8,8 @@
 
 **Release authority:** Initial native Engine behavior qualification covers macOS ARM64, Windows x86-64, and Linux x86-64. This host matrix is not a release-support promise. Exact release scope, packaging evidence, production trust, and any enablement of real execution require the separate evidence and authorization recorded by [release readiness](docs/release/release-readiness.md). Existing Apple Silicon GUI signing and packaging records apply only to their recorded artifacts.
 
+**Publication admission:** The publication policy workflow evaluates evidence but cannot publish. Publication and production security authority remain disabled. The GitHub API source-run update and artifact creation timestamps must both be within 15 minutes. Required checks come only from authenticated runs of the existing Engine feature-matrix workflow on the repository's current default branch; the candidate artifact cannot choose which workflow or checks count. In a disposable GitHub fixture, an active tag ruleset blocked a Release that needed a new tag but allowed a Release using an existing tag. Tag protection alone therefore does not establish the publication freeze. EmuChef's hosted publication controls remain unverified; no repository settings change is recorded.
+
 ## Language
 
 **EmuChef proper**:

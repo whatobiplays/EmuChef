@@ -1,0 +1,105 @@
+name: Publication admission policy
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      candidate_kind:
+        description: Candidate surface to evaluate
+        type: choice
+        required: true
+        options:
+          - engine
+          - gui_app
+          - config_editor
+      candidate_revision:
+        description: Full commit SHA recorded in the candidate evidence artifact
+        type: string
+        required: true
+      candidate_run_id:
+        description: GitHub Actions run ID that produced the candidate evidence artifact
+        type: number
+        required: true
+      candidate_run_attempt:
+        description: Exact run attempt that produced the candidate evidence artifact
+        type: number
+        required: true
+      artifact_id:
+        description: GitHub artifact ID for publication-candidate.json
+        type: number
+        required: true
+      artifact_digest:
+        description: GitHub SHA-256 digest for the evidence artifact archive
+        type: string
+        required: true
+      engine_identity:
+        description: JSON Engine identity recorded in the candidate evidence artifact
+        type: string
+        required: true
+      operator_cli_identity:
+        description: JSON Operator CLI identity recorded in the candidate evidence artifact
+        type: string
+        required: true
+      release_scope:
+        description: Exact release scope recorded in the candidate evidence artifact
+        type: string
+        required: true
+      owner_approval:
+        description: Approve this read-only evaluation only; this does not authorize publication
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+
+jobs:
+  policy-tests:
+    if: github.event_name == 'pull_request'
+    name: Publication policy tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Test publication policy decisions
+        run: >-
+          node --test --experimental-test-coverage
+          --test-coverage-include=tools/publication-admission-policy.mjs
+          --test-coverage-lines=90
+          --test-coverage-functions=90
+          --test-coverage-branches=90
+          tools/publication-admission.test.mjs
+          tools/publication-admission-adapter.test.mjs
+
+  candidate-evaluation:
+    if: github.event_name == 'workflow_dispatch'
+    name: Candidate admission evaluation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Evaluate candidate evidence without publication authority
+        run: node tools/publication-admission.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          INPUT_CANDIDATE_KIND: ${{ inputs.candidate_kind }}
+          INPUT_CANDIDATE_REVISION: ${{ inputs.candidate_revision }}
+          INPUT_CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          INPUT_CANDIDATE_RUN_ATTEMPT: ${{ inputs.candidate_run_attempt }}
+          INPUT_ARTIFACT_ID: ${{ inputs.artifact_id }}
+          INPUT_ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+          INPUT_ENGINE_IDENTITY: ${{ inputs.engine_identity }}
+          INPUT_OPERATOR_CLI_IDENTITY: ${{ inputs.operator_cli_identity }}
+          INPUT_RELEASE_SCOPE: ${{ inputs.release_scope }}
+          INPUT_OWNER_APPROVAL: ${{ inputs.owner_approval }}

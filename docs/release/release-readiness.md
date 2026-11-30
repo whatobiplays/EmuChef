@@ -71,6 +71,16 @@ GUI distribution or support on other architectures.
   gates. Acceptance must demonstrate refusal to publish both a frozen-client
   artifact and an unqualified Engine candidate. Draft documentation PRs are not
   product releases.
+- Keep publication disabled until the publication policy, its evidence bindings,
+  and every release path meet this gate. GitHub's source-run update and artifact
+  creation timestamps must both fall within 15 minutes.
+  Required checks come only from authenticated runs of the existing
+  Engine feature-matrix workflow on the repository's current default branch;
+  candidate metadata cannot choose the workflow or reduce the check set. The
+  [disposable tag-ruleset fixture](evidence/publication-freeze-fixture-2026-11-30.md)
+  showed that the ruleset blocked a Release requiring a new tag but allowed one
+  using an existing tag. Tag protection alone does not satisfy this requirement;
+  EmuChef's hosted controls were not changed or verified by that fixture.
 - Before exact-release acceptance, enumerate each user-facing Client included
   in the candidate and bind its exact artifact identity to the supported host
   scope. The Operator CLI remains an internal development and qualification
