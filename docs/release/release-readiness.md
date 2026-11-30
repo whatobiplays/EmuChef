@@ -46,6 +46,16 @@
   notarization and stapling, and local Gatekeeper acceptance for commit
   `93f816fc1ea59cd034a40432e4e2a269e11eead7`.
 
+## Publication protection status
+
+| Stage | Status |
+| --- | --- |
+| Implementation | The evaluator reports independent denial predicates, always returns denied, keeps production security authority unconfigured, and cannot publish. Its synthetic policy mode tests the same evaluator without fetching or uploading candidate evidence. |
+| Activation | No EmuChef rulesets, branch checks, credentials, collaborator permissions, or integrations were changed. The current task inventory reports zero tags, zero Releases, and no returned rulesets. |
+| Verified enforcement | The disposable fixture blocked a Release that needed a new tag but allowed a Release against an existing tag. This confirms the tag-rule limitation only; enforcement on EmuChef remains unverified. |
+
+The proposed tag and branch rulesets, plus the remaining read-only inventory, are recorded in [publication-freeze-proposal.md](publication-freeze-proposal.md). The existing Engine feature-matrix workflow does not produce `publication-candidate.json`; current authenticated run and job metadata do not establish Engine or Operator CLI qualification evidence. A separate producer and its qualification contract remain future work.
+
 ## Exact Engine release gate
 
 No Engine or CLI release target is approved by the host qualification matrix.
@@ -72,15 +82,24 @@ GUI distribution or support on other architectures.
   artifact and an unqualified Engine candidate. Draft documentation PRs are not
   product releases.
 - Keep publication disabled until the publication policy, its evidence bindings,
-  and every release path meet this gate. GitHub's source-run update and artifact
-  creation timestamps must both fall within 15 minutes.
-  Required checks come only from authenticated runs of the existing
+  and every release path meet this gate. Validate authenticated run and artifact
+  timestamp chronology without applying a fixed age limit. Bind evidence to the
+  repository, workflow, revision, exact run attempt, Engine and CLI identities,
+  artifact digest, and release scope; reject an attempt superseded by a later
+  attempt of the same run.
+  Require the exact five named checks from authenticated runs of the existing
   Engine feature-matrix workflow on the repository's current default branch;
   candidate metadata cannot choose the workflow or reduce the check set. The
+  feature-matrix workflow currently produces no `publication-candidate.json`,
+  so its authenticated run/job metadata are available but candidate
+  qualification artifacts and Engine/CLI identities are not. Synthetic policy
+  fixtures test the evaluator and do not qualify a candidate. The
   [disposable tag-ruleset fixture](evidence/publication-freeze-fixture-2026-11-30.md)
   showed that the ruleset blocked a Release requiring a new tag but allowed one
   using an existing tag. Tag protection alone does not satisfy this requirement;
-  EmuChef's hosted controls were not changed or verified by that fixture.
+  the owner's current read-only inventory reported zero EmuChef tags, zero
+  Releases, and no returned rulesets. No EmuChef settings were changed, and
+  verified enforcement on EmuChef has not been established.
 - Before exact-release acceptance, enumerate each user-facing Client included
   in the candidate and bind its exact artifact identity to the supported host
   scope. The Operator CLI remains an internal development and qualification

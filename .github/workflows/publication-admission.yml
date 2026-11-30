@@ -4,46 +4,55 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      evaluation_mode:
+        description: Run synthetic fixtures or evaluate a candidate if a trusted producer exists
+        type: choice
+        required: true
+        default: synthetic_policy
+        options:
+          - synthetic_policy
+          - candidate_evaluation
       candidate_kind:
         description: Candidate surface to evaluate
         type: choice
-        required: true
+        required: false
+        default: engine
         options:
           - engine
           - gui_app
           - config_editor
       candidate_revision:
-        description: Full commit SHA recorded in the candidate evidence artifact
+        description: Full commit SHA recorded in candidate evidence artifact
         type: string
-        required: true
+        required: false
       candidate_run_id:
-        description: GitHub Actions run ID that produced the candidate evidence artifact
+        description: Run ID from a trusted qualification producer; the current feature matrix has none
         type: number
-        required: true
+        required: false
       candidate_run_attempt:
         description: Exact run attempt that produced the candidate evidence artifact
         type: number
-        required: true
+        required: false
       artifact_id:
-        description: GitHub artifact ID for publication-candidate.json
+        description: Artifact ID for publication-candidate.json; no current workflow produces this file
         type: number
-        required: true
+        required: false
       artifact_digest:
         description: GitHub SHA-256 digest for the evidence artifact archive
         type: string
-        required: true
+        required: false
       engine_identity:
         description: JSON Engine identity recorded in the candidate evidence artifact
         type: string
-        required: true
+        required: false
       operator_cli_identity:
         description: JSON Operator CLI identity recorded in the candidate evidence artifact
         type: string
-        required: true
+        required: false
       release_scope:
         description: Exact release scope recorded in the candidate evidence artifact
         type: string
-        required: true
+        required: false
       owner_approval:
         description: Approve this read-only evaluation only; this does not authorize publication
         type: boolean
@@ -51,13 +60,13 @@ on:
         default: false
 
 permissions:
-  actions: read
-  checks: read
   contents: read
 
 jobs:
   policy-tests:
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && inputs.evaluation_mode == 'synthetic_policy')
     name: Publication policy tests
     runs-on: ubuntu-latest
     steps:
@@ -65,6 +74,16 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      - name: Identify synthetic policy-fixture run
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          {
+            echo "## Synthetic policy-fixture run"
+            echo
+            echo "The policy tests call the canonical evaluator with synthetic regression fixtures."
+            echo "No candidate source run or artifact is fetched; no synthetic evidence is uploaded."
+            echo "A passing test suite means the tests passed only; publication remains denied."
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Test publication policy decisions
         run: >-
           node --test --experimental-test-coverage
@@ -76,9 +95,15 @@ jobs:
           tools/publication-admission-adapter.test.mjs
 
   candidate-evaluation:
-    if: github.event_name == 'workflow_dispatch'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.evaluation_mode == 'candidate_evaluation'
     name: Candidate admission evaluation
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      checks: read
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

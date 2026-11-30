@@ -1,8 +1,14 @@
 const ADMISSION_WORKFLOW_PATH = ".github/workflows/publication-admission.yml";
 /** Only authenticated runs of this workflow on the repository default branch supply candidate Engine check records. */
 const EXPECTED_ENGINE_WORKFLOW_PATH = ".github/workflows/emuchef-execution-feature-matrix.yml";
-/** Qualification evidence is current for at most fifteen minutes. */
-const EVIDENCE_MAX_AGE_MS = 15 * 60 * 1000;
+/** Exact job names from the current Engine feature-matrix workflow; update this inventory when that contract changes. */
+const EXPECTED_ENGINE_CHECKS = Object.freeze([
+  "Backend and frontend behavior",
+  "Phase 6C.1 Android fixture contract",
+  "Execution feature policy",
+  "Tauri Rust (simulation-only)",
+  "Tauri Rust (real-execution)",
+]);
 const PUBLICATION_ENABLED = false;
 const SECURITY_AUTHORITY_CONFIGURED = false;
 const SHA_RE = /^[a-f0-9]{40}$/i;
@@ -16,12 +22,59 @@ function isPositiveInteger(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
-function isFreshTimestamp(value, now) {
+function timestamp(value) {
   const timestamp = typeof value === "string" ? Date.parse(value) : Number.NaN;
-  return Number.isFinite(now)
-    && Number.isFinite(timestamp)
-    && timestamp <= now
-    && now - timestamp <= EVIDENCE_MAX_AGE_MS;
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.length > 0 && value.trim() === value;
+}
+
+function hasNonEmptyFeatures(value) {
+  return Array.isArray(value)
+    && value.length > 0
+    && value.every(isNonEmptyString);
+}
+
+function hasBaseBuildIdentity(value) {
+  return isRecord(value)
+    && SHA_RE.test(value.source ?? "")
+    && isNonEmptyString(value.dependencies)
+    && hasNonEmptyFeatures(value.features)
+    && isNonEmptyString(value.target)
+    && isNonEmptyString(value.toolchain);
+}
+
+/** Validates the Engine identity fields defined by ADR 0014 and binds its source to the candidate revision. */
+function hasCompleteEngineIdentity(value, revision) {
+  return hasBaseBuildIdentity(value)
+    && value.source === revision
+    && isRecord(value.helpers)
+    && Object.keys(value.helpers).length > 0
+    && Object.entries(value.helpers).every(([name, digest]) =>
+      isNonEmptyString(name) && isNonEmptyString(digest));
+}
+
+function hasCompleteOperatorCliIdentity(value) {
+  return hasBaseBuildIdentity(value);
+}
+
+/** Checks GitHub run and artifact timestamp order; elapsed age alone never expires evidence. */
+function hasBoundAuthenticatedTimestamps(sourceRun, artifact, now) {
+  const sourceCreatedAt = timestamp(sourceRun.createdAt);
+  const sourceUpdatedAt = timestamp(sourceRun.updatedAt);
+  const artifactCreatedAt = timestamp(artifact.createdAt);
+  const evaluatedAt = timestamp(now);
+  return sourceCreatedAt !== null
+    && sourceUpdatedAt !== null
+    && artifactCreatedAt !== null
+    && evaluatedAt !== null
+    && sourceCreatedAt <= sourceUpdatedAt
+    && sourceCreatedAt <= artifactCreatedAt
+    && artifactCreatedAt <= sourceUpdatedAt
+    && sourceUpdatedAt <= evaluatedAt
+    && artifactCreatedAt <= evaluatedAt;
 }
 
 function canonicalJson(value) {
@@ -55,6 +108,23 @@ export function ownerAuthorizationPredicates(evidence) {
   };
 }
 
+/** A dispatch can authorize evaluation only when the checked workflow revision is on the default branch. */
+export function trustedEvaluationWorkflowIdentity(evidence) {
+  const repository = isRecord(evidence?.repository) ? evidence.repository : {};
+  const invocation = isRecord(evidence?.invocation) ? evidence.invocation : {};
+  return invocation.event === "workflow_dispatch"
+    && invocation.workflowPath === ADMISSION_WORKFLOW_PATH
+    && isPositiveInteger(invocation.workflowId)
+    && isPositiveInteger(invocation.runId)
+    && invocation.runId === invocation.contextRunId
+    && invocation.runAttempt === invocation.contextRunAttempt
+    && invocation.runAttempt === 1
+    && SHA_RE.test(invocation.workflowSha ?? "")
+    && invocation.workflowSha === invocation.headSha
+    && isNonEmptyString(repository.defaultBranch)
+    && invocation.headBranch === repository.defaultBranch;
+}
+
 /**
  * Evaluates a candidate against authenticated GitHub run and artifact evidence.
  *
@@ -74,7 +144,6 @@ export function evaluatePublicationAdmission(input) {
   const manifestCandidate = isRecord(manifest.candidate) ? manifest.candidate : {};
   const qualification = isRecord(manifest.qualification) ? manifest.qualification : {};
   const checks = Array.isArray(evidence.checks) ? evidence.checks : [];
-  const now = Date.parse(evidence.now);
   const denials = [];
   const predicates = {};
   const ownerAuthorization = ownerAuthorizationPredicates(evidence);
@@ -88,16 +157,6 @@ export function evaluatePublicationAdmission(input) {
     return result;
   }
 
-  const invocationIsFirstOwnerDispatch = gate(
-    "ownerAuthorized",
-    invocation.event === "workflow_dispatch"
-      && ownerAuthorization.ownerIsUser
-      && ownerAuthorization.actorIsOwner
-      && ownerAuthorization.triggeringActorIsOwner
-      && ownerAuthorization.explicitlyApproved,
-    "owner_authorization_invalid",
-    "A verified repository owner must explicitly approve this workflow dispatch.",
-  );
   gate(
     "ownerApprovalExplicit",
     ownerAuthorization.explicitlyApproved,
@@ -115,22 +174,26 @@ export function evaluatePublicationAdmission(input) {
 
   const validInvocationAttempt = gate(
     "firstAttempt",
-    invocation.runAttempt === 1
-      && sourceRun.runAttempt === 1
-      && qualification.runAttempt === 1,
+    invocation.runAttempt === 1,
     "workflow_rerun_rejected",
-    "Reruns cannot reuse an earlier owner approval or candidate artifact.",
+    "A rerun cannot reuse an earlier owner approval.",
+  );
+  const validCandidateAttempt = gate(
+    "candidateFirstAttempt",
+    sourceRun.runAttempt === 1 && qualification.runAttempt === 1,
+    "workflow_rerun_rejected",
+    "Candidate evidence from a workflow rerun cannot reuse an earlier attempt.",
+  );
+  const candidateAttemptIsCurrent = gate(
+    "candidateAttemptIsCurrent",
+    isPositiveInteger(sourceRun.latestRunAttempt)
+      && sourceRun.latestRunAttempt === sourceRun.runAttempt,
+    "candidate_run_attempt_superseded",
+    "A later attempt superseded the selected candidate workflow attempt.",
   );
   const validWorkflowIdentity = gate(
     "workflowIdentity",
-    invocation.event === "workflow_dispatch"
-      && invocation.workflowPath === ADMISSION_WORKFLOW_PATH
-      && isPositiveInteger(invocation.workflowId)
-      && isPositiveInteger(invocation.runId)
-      && invocation.runId === invocation.contextRunId
-      && invocation.runAttempt === invocation.contextRunAttempt
-      && SHA_RE.test(invocation.workflowSha ?? "")
-      && invocation.workflowSha === invocation.headSha,
+    trustedEvaluationWorkflowIdentity(evidence),
     "workflow_identity_mismatch",
     "The dispatch did not run the expected workflow revision and identity.",
   );
@@ -146,7 +209,9 @@ export function evaluatePublicationAdmission(input) {
     "sourceRunBound",
     isPositiveInteger(candidate.sourceRunId)
       && candidate.sourceRunId === sourceRun.id
+      && isPositiveInteger(candidate.sourceRunAttempt)
       && candidate.sourceRunAttempt === sourceRun.runAttempt
+      && isPositiveInteger(sourceRun.workflowId)
       && sourceRun.id === artifact.workflowRunId
       && sourceRun.repositoryId === repository.id
       && artifact.repositoryId === repository.id,
@@ -168,10 +233,9 @@ export function evaluatePublicationAdmission(input) {
     "The candidate source workflow did not complete successfully.",
   );
 
-  gate(
+  const sourceWorkflowTrusted = gate(
     "sourceWorkflowTrusted",
-    typeof repository.defaultBranch === "string"
-      && repository.defaultBranch.length > 0
+    isNonEmptyString(repository.defaultBranch)
       && sourceRun.headBranch === repository.defaultBranch,
     "source_workflow_untrusted",
     "Required Engine checks must come from a run on the repository default branch.",
@@ -203,7 +267,7 @@ export function evaluatePublicationAdmission(input) {
 
   const candidateKind = candidate.kind;
   const manifestKindMatches = candidateKind === manifestCandidate.kind;
-  gate(
+  const candidateKindSupported = gate(
     "candidateKindSupported",
     manifestKindMatches && candidateKind === "engine",
     candidateKind === "gui_app"
@@ -218,11 +282,25 @@ export function evaluatePublicationAdmission(input) {
         : "Only an Engine candidate can be evaluated by this gate.",
   );
 
+  const engineIdentityComplete = gate(
+    "engineIdentityComplete",
+    hasCompleteEngineIdentity(candidate.engineIdentity, candidateRevision)
+      && hasCompleteEngineIdentity(manifestCandidate.engineIdentity, candidateRevision),
+    "engine_identity_incomplete",
+    "The Engine identity must include its source, dependencies, features, target, toolchain, and helper digests.",
+  );
   const engineIdentityMatches = gate(
     "engineIdentityMatches",
     sameJson(candidate.engineIdentity, manifestCandidate.engineIdentity),
     "engine_identity_mismatch",
     "The Engine identity differs from the identity recorded in the candidate artifact.",
+  );
+  const operatorCliIdentityComplete = gate(
+    "operatorCliIdentityComplete",
+    hasCompleteOperatorCliIdentity(candidate.operatorCliIdentity)
+      && hasCompleteOperatorCliIdentity(manifestCandidate.operatorCliIdentity),
+    "operator_cli_identity_incomplete",
+    "The Operator CLI identity must include its source, dependencies, features, target, and toolchain.",
   );
   const operatorCliIdentityMatches = gate(
     "operatorCliIdentityMatches",
@@ -232,35 +310,40 @@ export function evaluatePublicationAdmission(input) {
   );
   const releaseScopeMatches = gate(
     "releaseScopeMatches",
-    typeof candidate.releaseScope === "string"
-      && candidate.releaseScope.length > 0
+    isNonEmptyString(candidate.releaseScope)
       && candidate.releaseScope === manifestCandidate.releaseScope,
     "release_scope_mismatch",
     "The requested release scope differs from the scope recorded in the candidate artifact.",
   );
 
-  const evidenceIsFresh = gate(
-    "evidenceFresh",
-    isFreshTimestamp(sourceRun.updatedAt, now)
-      && isFreshTimestamp(artifact.createdAt, now),
-    "evidence_stale",
-    "The authenticated source-run or artifact timestamp is missing, from the future, or older than fifteen minutes.",
+  const authenticatedTimestampsValid = gate(
+    "authenticatedTimestampsValid",
+    hasBoundAuthenticatedTimestamps(sourceRun, artifact, evidence.now),
+    "evidence_timestamp_invalid",
+    "Authenticated run and artifact timestamps are missing, future-dated, or outside their run chronology.",
   );
 
-  const checksArePresent = checks.length > 0
-    && checks.every((check) => isRecord(check)
-      && typeof check.name === "string"
-      && check.name.trim() === check.name
-      && check.name.length > 0);
-  gate(
+  const namedChecks = checks.filter((check) => isRecord(check) && isNonEmptyString(check.name));
+  const checkCounts = new Map();
+  for (const check of namedChecks) {
+    checkCounts.set(check.name, (checkCounts.get(check.name) ?? 0) + 1);
+  }
+  const missingChecks = EXPECTED_ENGINE_CHECKS.filter((name) => checkCounts.get(name) !== 1);
+  const unexpectedChecks = namedChecks.filter(({ name }) => !EXPECTED_ENGINE_CHECKS.includes(name));
+  const malformedChecks = namedChecks.length !== checks.length;
+  const checksArePresent = missingChecks.length === 0
+    && unexpectedChecks.length === 0
+    && !malformedChecks
+    && checks.length === EXPECTED_ENGINE_CHECKS.length;
+  const requiredChecksPresent = gate(
     "requiredChecksPresent",
     checksArePresent,
     "required_check_missing",
-    "The authenticated Engine workflow returned no usable check records.",
+    "The authenticated Engine workflow must return each expected check exactly once and no unexpected checks.",
   );
   let allChecksPassed = checksArePresent;
-  if (checksArePresent) {
-    for (const check of checks) {
+  for (const check of namedChecks) {
+    if (isRecord(check)) {
       const sameRun = check.runId === sourceRun.id
         && check.runAttempt === sourceRun.runAttempt
         && check.headSha === candidateRevision;
@@ -283,22 +366,38 @@ export function evaluatePublicationAdmission(input) {
   predicates.requiredChecksPassed = allChecksPassed;
 
   const evidenceValid = validInvocationAttempt
+    && validCandidateAttempt
+    && candidateAttemptIsCurrent
     && validWorkflowIdentity
     && candidateRevisionIsValid
     && sourceRunIsBound
     && candidateRevisionMatches
     && sourceRunIsSuccessful
+    && sourceWorkflowTrusted
     && artifactIdentityIsValid
     && manifestIsBound
-    && manifestKindMatches
+    && candidateKindSupported
+    && engineIdentityComplete
     && engineIdentityMatches
+    && operatorCliIdentityComplete
     && operatorCliIdentityMatches
     && releaseScopeMatches
-    && evidenceIsFresh
+    && authenticatedTimestampsValid
+    && requiredChecksPresent
     && allChecksPassed;
   predicates.evidenceValid = evidenceValid;
-  const ownerAuthorized = invocationIsFirstOwnerDispatch && validInvocationAttempt && validWorkflowIdentity;
-  predicates.ownerAuthorized = ownerAuthorized;
+  const ownerAuthorized = gate(
+    "ownerAuthorized",
+    invocation.event === "workflow_dispatch"
+      && ownerAuthorization.ownerIsUser
+      && ownerAuthorization.actorIsOwner
+      && ownerAuthorization.triggeringActorIsOwner
+      && ownerAuthorization.explicitlyApproved
+      && validInvocationAttempt
+      && validWorkflowIdentity,
+    "owner_authorization_invalid",
+    "A verified repository owner must approve evaluation from the trusted workflow revision.",
+  );
 
   predicates.publicationEnabled = PUBLICATION_ENABLED;
   predicates.securityAuthorityConfigured = SECURITY_AUTHORITY_CONFIGURED;
@@ -318,23 +417,81 @@ export function evaluatePublicationAdmission(input) {
     predicates,
     denials: uniqueDenials,
     authorizationBinding: {
-      explicitApproval: ownerAuthorization.explicitlyApproved,
-      actorId: invocation.actorId ?? null,
-      workflowId: invocation.workflowId ?? null,
-      workflowPath: invocation.workflowPath ?? null,
-      workflowSha: invocation.workflowSha ?? null,
-      runId: invocation.runId ?? null,
-      runAttempt: invocation.runAttempt ?? null,
-      contextRunId: invocation.contextRunId ?? null,
-      contextRunAttempt: invocation.contextRunAttempt ?? null,
-      candidateRevision: candidateRevision ?? null,
-      sourceRunId: candidate.sourceRunId ?? null,
-      sourceRunAttempt: candidate.sourceRunAttempt ?? null,
-      artifactId: candidate.artifact?.id ?? null,
-      artifactDigest: candidate.artifact?.digest ?? null,
-      engineIdentity: candidate.engineIdentity ?? null,
-      operatorCliIdentity: candidate.operatorCliIdentity ?? null,
-      releaseScope: candidate.releaseScope ?? null,
+      evaluationPurpose: "read_only_candidate_evaluation",
+      releaseAuthorized: false,
+      repository: {
+        id: repository.id ?? null,
+        ownerId: repository.ownerId ?? null,
+        ownerType: repository.ownerType ?? null,
+        defaultBranch: repository.defaultBranch ?? null,
+      },
+      invocation: {
+        event: invocation.event ?? null,
+        explicitEvaluationApproval: ownerAuthorization.explicitlyApproved,
+        actorId: invocation.actorId ?? null,
+        triggeringActorId: invocation.triggeringActorId ?? null,
+        workflowId: invocation.workflowId ?? null,
+        workflowPath: invocation.workflowPath ?? null,
+        workflowSha: invocation.workflowSha ?? null,
+        headSha: invocation.headSha ?? null,
+        headBranch: invocation.headBranch ?? null,
+        runId: invocation.runId ?? null,
+        runAttempt: invocation.runAttempt ?? null,
+        contextRunId: invocation.contextRunId ?? null,
+        contextRunAttempt: invocation.contextRunAttempt ?? null,
+      },
+      candidate: {
+        kind: candidate.kind ?? null,
+        revision: candidateRevision ?? null,
+        sourceRunId: candidate.sourceRunId ?? null,
+        sourceRunAttempt: candidate.sourceRunAttempt ?? null,
+        artifact: {
+          id: candidate.artifact?.id ?? null,
+          digest: candidate.artifact?.digest ?? null,
+        },
+        engineIdentity: candidate.engineIdentity ?? null,
+        operatorCliIdentity: candidate.operatorCliIdentity ?? null,
+        releaseScope: candidate.releaseScope ?? null,
+      },
+      sourceRun: {
+        id: sourceRun.id ?? null,
+        runAttempt: sourceRun.runAttempt ?? null,
+        latestRunAttempt: sourceRun.latestRunAttempt ?? null,
+        repositoryId: sourceRun.repositoryId ?? null,
+        workflowId: sourceRun.workflowId ?? null,
+        workflowPath: sourceRun.workflowPath ?? null,
+        headSha: sourceRun.headSha ?? null,
+        headBranch: sourceRun.headBranch ?? null,
+        status: sourceRun.status ?? null,
+        conclusion: sourceRun.conclusion ?? null,
+        createdAt: sourceRun.createdAt ?? null,
+        updatedAt: sourceRun.updatedAt ?? null,
+      },
+      artifact: {
+        id: artifact.id ?? null,
+        digest: artifact.digest ?? null,
+        downloadedDigest: artifact.downloadedDigest ?? null,
+        createdAt: artifact.createdAt ?? null,
+        expired: artifact.expired ?? null,
+        repositoryId: artifact.repositoryId ?? null,
+        workflowRunId: artifact.workflowRunId ?? null,
+        headSha: artifact.headSha ?? null,
+        manifestSchemaVersion: manifest.schemaVersion ?? null,
+        manifestCandidate: {
+          kind: manifestCandidate.kind ?? null,
+          revision: manifestCandidate.revision ?? null,
+          engineIdentity: manifestCandidate.engineIdentity ?? null,
+          operatorCliIdentity: manifestCandidate.operatorCliIdentity ?? null,
+          releaseScope: manifestCandidate.releaseScope ?? null,
+        },
+        qualification: {
+          runId: qualification.runId ?? null,
+          runAttempt: qualification.runAttempt ?? null,
+          workflowId: qualification.workflowId ?? null,
+          workflowPath: qualification.workflowPath ?? null,
+          createdAt: qualification.createdAt ?? null,
+        },
+      },
     },
   };
 }

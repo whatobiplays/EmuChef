@@ -11,6 +11,7 @@ import path from "node:path";
 import {
   evaluatePublicationAdmission,
   ownerAuthorizationPredicates,
+  trustedEvaluationWorkflowIdentity,
 } from "./publication-admission-policy.mjs";
 
 const API_VERSION = "2022-11-28";
@@ -228,6 +229,16 @@ function writeSummary(result, error, env) {
   if (error) {
     lines.push("", `Evidence could not be fully evaluated: ${error.message}`);
   }
+  lines.push(
+    "",
+    "### Owner evaluation binding",
+    "",
+    "Owner approval authorizes this read-only evaluation only. It is not release authorization.",
+    "",
+    "```json",
+    JSON.stringify(result.authorizationBinding, null, 2),
+    "```",
+  );
   lines.push("", "### Decision predicates", "", "| Predicate | Result |", "| --- | --- |");
   for (const [name, passed] of Object.entries(result.predicates)) {
     lines.push(`| ${name} | ${passed ? "pass" : "deny"} |`);
@@ -281,6 +292,7 @@ async function loadEvidence(env) {
       workflowPath: workflowFilePath(currentRun.path),
       workflowSha: env.GITHUB_WORKFLOW_SHA,
       headSha: currentRun.head_sha,
+      headBranch: currentRun.head_branch,
     },
     approval: { explicit: env.INPUT_OWNER_APPROVAL === "true" },
     candidate,
@@ -294,11 +306,9 @@ async function loadEvidence(env) {
     && ownerAuthorization.ownerIsUser
     && ownerAuthorization.actorIsOwner
     && ownerAuthorization.triggeringActorIsOwner
-    && evidence.invocation.event === "workflow_dispatch"
-    && evidence.invocation.runAttempt === 1
+    && trustedEvaluationWorkflowIdentity(evidence)
     && evidence.invocation.runId === currentRunId
-    && evidence.invocation.runAttempt === currentRunAttempt
-    && evidence.invocation.workflowPath === ".github/workflows/publication-admission.yml";
+    && evidence.invocation.runAttempt === currentRunAttempt;
   if (!authorizedForEvidenceRead
     || !candidate.sourceRunId
     || !candidate.sourceRunAttempt
@@ -319,10 +329,12 @@ async function loadEvidence(env) {
   const artifactBytes = await apiBytes(`${root}/actions/artifacts/${candidate.artifact.id}/zip`, token);
   const downloadedDigest = `sha256:${createHash("sha256").update(artifactBytes).digest("hex")}`;
   const manifest = await readManifest(artifactBytes);
+  const latestSourceRun = await apiJson(`${root}/actions/runs/${candidate.sourceRunId}`, token);
 
   evidence.sourceRun = {
     id: sourceRun.id,
     runAttempt: sourceRun.run_attempt,
+    latestRunAttempt: latestSourceRun.run_attempt,
     repositoryId: sourceRun.repository?.id ?? sourceRun.repository_id,
     headSha: sourceRun.head_sha,
     headBranch: sourceRun.head_branch,
@@ -330,6 +342,7 @@ async function loadEvidence(env) {
     workflowPath: workflowFilePath(sourceRun.path),
     status: sourceRun.status,
     conclusion: sourceRun.conclusion,
+    createdAt: sourceRun.created_at,
     updatedAt: sourceRun.updated_at,
   };
   evidence.artifact = {

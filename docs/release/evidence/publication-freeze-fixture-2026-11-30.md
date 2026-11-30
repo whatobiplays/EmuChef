@@ -45,3 +45,9 @@ Under this fixture configuration, the tag ruleset blocked a Release that needed 
 The probes used synthetic content and covered only the two Release routes relevant to the freeze assumption. No general GitHub behavior suite was run.
 
 Cleanup completed on 2026-11-30. GitHub displayed `repository "whatobiplays/emuchef-publication-gate-fixture-20261130" successfully deleted`. A follow-up repository GET through the `whatobiplays` connection returned HTTP 404. The temporary clone at `/tmp/emuchef-publication-fixture.g6jfky` was removed.
+
+## Related evaluator worktree record
+
+The publication-policy correction work used the existing worktree at `/Users/daniel/.codex/worktrees/engine-publication-protection/EmuChef`, on branch `codex/engine-publication-protection`. Its pinned development-process disposition is `never-enrolled`: no GPT Repo MCP root registration or task-bound enrollment was attempted for this worktree. Local CodeGraph, TokenSave, and Serena indexing does not constitute GPT Repo MCP enrollment. The work was performed manually in this existing task worktree, without creating a Delegation v3 worktree. This records the applicable disposition under the [pinned development process](https://github.com/danielbyon/development-process/blob/a536fa90a473c346ac5df8b12125a6d2e877ee78/docs/PROCESS.md).
+
+The evaluator implementation, hosted proposal, and current evidence distinctions are documented in [publication-freeze-proposal.md](../publication-freeze-proposal.md) and [release-readiness.md](../release-readiness.md). The fixture results above remain the only hosted enforcement experiment; no fixture was recreated for the evaluator corrections.
