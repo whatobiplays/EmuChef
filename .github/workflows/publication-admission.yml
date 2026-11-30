@@ -1,0 +1,127 @@
+name: Publication admission policy
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      evaluation_mode:
+        description: Run synthetic fixtures or evaluate a candidate if a trusted producer exists
+        type: choice
+        required: true
+        default: synthetic_policy
+        options:
+          - synthetic_policy
+          - candidate_evaluation
+      candidate_kind:
+        description: Candidate surface to evaluate
+        type: choice
+        required: false
+        default: engine
+        options:
+          - engine
+          - gui_app
+          - config_editor
+      candidate_revision:
+        description: Full commit SHA recorded in candidate evidence artifact
+        type: string
+        required: false
+      candidate_run_id:
+        description: Run ID from a trusted qualification producer; the current feature matrix has none
+        type: number
+        required: false
+      candidate_run_attempt:
+        description: Exact run attempt that produced the candidate evidence artifact
+        type: number
+        required: false
+      artifact_id:
+        description: Artifact ID for publication-candidate.json; no current workflow produces this file
+        type: number
+        required: false
+      artifact_digest:
+        description: GitHub SHA-256 digest for the evidence artifact archive
+        type: string
+        required: false
+      engine_identity:
+        description: JSON Engine identity recorded in the candidate evidence artifact
+        type: string
+        required: false
+      operator_cli_identity:
+        description: JSON Operator CLI identity recorded in the candidate evidence artifact
+        type: string
+        required: false
+      release_scope:
+        description: Exact release scope recorded in the candidate evidence artifact
+        type: string
+        required: false
+      owner_approval:
+        description: Approve this read-only evaluation only; this does not authorize publication
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  policy-tests:
+    name: Publication policy tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Identify synthetic policy-fixture run
+        if: github.event_name == 'workflow_dispatch' && inputs.evaluation_mode == 'synthetic_policy'
+        run: |
+          {
+            echo "## Synthetic policy-fixture run"
+            echo
+            echo "The policy tests call the canonical evaluator with synthetic regression fixtures."
+            echo "No candidate source run or artifact is fetched; no synthetic evidence is uploaded."
+            echo "A passing test suite means the tests passed only; publication remains denied."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Test publication policy decisions
+        run: >-
+          node --test --experimental-test-coverage
+          --test-coverage-include=tools/publication-admission-policy.mjs
+          --test-coverage-lines=90
+          --test-coverage-functions=90
+          --test-coverage-branches=90
+          tools/publication-admission.test.mjs
+          tools/publication-admission-adapter.test.mjs
+
+  candidate-evaluation:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.evaluation_mode == 'candidate_evaluation'
+    name: Candidate admission evaluation
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Evaluate candidate evidence without publication authority
+        run: node tools/publication-admission.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          INPUT_CANDIDATE_KIND: ${{ inputs.candidate_kind }}
+          INPUT_CANDIDATE_REVISION: ${{ inputs.candidate_revision }}
+          INPUT_CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          INPUT_CANDIDATE_RUN_ATTEMPT: ${{ inputs.candidate_run_attempt }}
+          INPUT_ARTIFACT_ID: ${{ inputs.artifact_id }}
+          INPUT_ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+          INPUT_ENGINE_IDENTITY: ${{ inputs.engine_identity }}
+          INPUT_OPERATOR_CLI_IDENTITY: ${{ inputs.operator_cli_identity }}
+          INPUT_RELEASE_SCOPE: ${{ inputs.release_scope }}
+          INPUT_OWNER_APPROVAL: ${{ inputs.owner_approval }}
