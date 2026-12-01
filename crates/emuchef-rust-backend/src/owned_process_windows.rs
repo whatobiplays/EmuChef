@@ -698,11 +698,16 @@ mod tests {
     #[test]
     fn creation_assigns_the_job_and_inherits_only_listed_standard_handles() {
         let mut event_security = inheritable_security_attributes();
-        let event = own_handle(unsafe { CreateEventW(&mut event_security, FALSE, FALSE, null()) })
-            .expect("an inheritable marker event should be created");
+        let event_name = format!("Local\\EmuChefOwnedProcessTest-{}", std::process::id());
+        let wide_name = event_name.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let event = own_handle(unsafe {
+            CreateEventW(&mut event_security, FALSE, FALSE, wide_name.as_ptr())
+        })
+        .expect("an inheritable marker event should be created");
         let marker_handle = event.as_raw_handle() as usize;
         let mut input = tempfile::NamedTempFile::new().expect("stdin fixture should be created");
-        writeln!(input, "{marker_handle}").expect("stdin fixture should contain the marker handle");
+        writeln!(input, "{marker_handle}\n{event_name}")
+            .expect("stdin fixture should contain the marker handle and name");
         input.flush().expect("stdin fixture should be flushed");
 
         let output = crate::owned_process::run_owned_process_with_stdin_file(
@@ -809,18 +814,31 @@ mod tests {
         std::io::stdin()
             .read_to_string(&mut marker)
             .expect("the marker handle should arrive on stdin");
-        let marker = marker
-            .trim()
+        let mut input = marker.lines();
+        let marker = input
+            .next()
+            .expect("the marker handle should arrive on stdin")
             .parse::<usize>()
             .expect("the marker handle should be numeric") as Handle;
+        let event_name = input.next().expect("the marker needs an event name");
         let mut in_job = FALSE;
         assert_ne!(
             unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) },
             FALSE,
             "the child should belong to the job at its first instruction"
         );
-        let mut flags = 0;
-        let marker_inherited = unsafe { GetHandleInformation(marker, &mut flags) } != FALSE;
+        // Capture the candidate before opening the named event. Opening it may
+        // allocate the same number as an unused handle in this child process.
+        let candidate = match duplicate_handle(marker) {
+            Ok(handle) => Some(handle),
+            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_HANDLE) => None,
+            Err(error) => panic!("could not inspect the candidate handle: {error}"),
+        };
+        let wide_name = event_name.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let expected = own_handle(unsafe { OpenEventW(SYNCHRONIZE, FALSE, wide_name.as_ptr()) })
+            .expect("the parent marker event should be available by name");
+        let marker_inherited =
+            candidate.is_some_and(|candidate| same_kernel_object(&candidate, &expected));
         println!(
             "job_member={}; unrelated_handle_inherited={marker_inherited}",
             in_job != FALSE
@@ -879,13 +897,41 @@ unsafe extern "system" {
         initial_state: Bool,
         name: *const u16,
     ) -> Handle;
-    fn GetHandleInformation(object: Handle, flags: *mut Dword) -> Bool;
+    fn OpenEventW(access: Dword, inherit_handle: Bool, name: *const u16) -> Handle;
     fn IsProcessInJob(process: Handle, job: Handle, result: *mut Bool) -> Bool;
     fn OpenProcess(access: Dword, inherit_handle: Bool, process_id: Dword) -> Handle;
+    fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn GetProcAddress(
+        module: Handle,
+        name: *const std::ffi::c_char,
+    ) -> Option<unsafe extern "system" fn() -> isize>;
+}
+
+#[cfg(test)]
+fn same_kernel_object(first: &OwnedHandle, second: &OwnedHandle) -> bool {
+    let name = "KernelBase.dll"
+        .encode_utf16()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    assert!(!module.is_null(), "KernelBase should be loaded by Windows");
+    let function = unsafe { GetProcAddress(module, c"CompareObjectHandles".as_ptr()) }
+        .expect("object identity comparison requires Windows 10 or Server 2016");
+    // GetProcAddress returns a generic pointer. Use the documented signature.
+    let compare: unsafe extern "system" fn(Handle, Handle) -> Bool =
+        unsafe { std::mem::transmute(function) };
+    unsafe {
+        compare(
+            first.as_raw_handle() as Handle,
+            second.as_raw_handle() as Handle,
+        ) != FALSE
+    }
 }
 
 #[cfg(test)]
 const SYNCHRONIZE: Dword = 0x0010_0000;
+#[cfg(test)]
+const ERROR_INVALID_HANDLE: i32 = 6;
 
 #[cfg(test)]
 fn duplicate_handle(source: Handle) -> io::Result<OwnedHandle> {
