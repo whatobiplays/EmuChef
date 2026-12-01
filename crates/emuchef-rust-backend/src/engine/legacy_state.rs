@@ -5,6 +5,7 @@ const LEGACY_MARKER_RELATIVE_PATH: &str = "com.emuchef.desktop/active-device-ope
 
 #[derive(Debug)]
 pub(crate) enum LegacyStateError {
+    Account(io::Error),
     Io { path: PathBuf, source: io::Error },
     Unresolved(PathBuf),
 }
@@ -12,6 +13,9 @@ pub(crate) enum LegacyStateError {
 impl std::fmt::Display for LegacyStateError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Account(source) => {
+                write!(formatter, "cannot resolve legacy state account: {source}")
+            }
             Self::Io { path, source } => {
                 write!(formatter, "cannot inspect {}: {source}", path.display())
             }
@@ -27,6 +31,7 @@ impl std::fmt::Display for LegacyStateError {
 impl std::error::Error for LegacyStateError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Account(source) => Some(source),
             Self::Io { source, .. } => Some(source),
             Self::Unresolved(_) => None,
         }
@@ -34,34 +39,40 @@ impl std::error::Error for LegacyStateError {
 }
 
 pub(crate) fn check_known_legacy_obligations() -> Result<(), LegacyStateError> {
-    let paths = known_legacy_marker_paths();
+    let account =
+        super::account::AccountDirectories::current().map_err(LegacyStateError::Account)?;
+    let paths = known_legacy_marker_paths(&account);
     check_paths(&paths)
 }
 
-fn known_legacy_marker_paths() -> Vec<PathBuf> {
+fn known_legacy_marker_paths(account: &super::account::AccountDirectories) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME") {
+    {
         paths.push(
-            PathBuf::from(home)
+            account
+                .home
                 .join("Library/Application Support")
                 .join(LEGACY_MARKER_RELATIVE_PATH),
         );
     }
 
     #[cfg(target_os = "windows")]
-    if let Some(app_data) = std::env::var_os("APPDATA") {
-        paths.push(PathBuf::from(app_data).join(LEGACY_MARKER_RELATIVE_PATH));
+    if let Some(app_data) = &account.roaming_app_data {
+        paths.push(app_data.join(LEGACY_MARKER_RELATIVE_PATH));
     }
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            paths.push(home.join(".local/share").join(LEGACY_MARKER_RELATIVE_PATH));
-        }
-        if let Some(xdg_data_home) = std::env::var_os("XDG_DATA_HOME") {
-            let xdg_data_home = PathBuf::from(xdg_data_home);
+        paths.push(
+            account
+                .home
+                .join(".local/share")
+                .join(LEGACY_MARKER_RELATIVE_PATH),
+        );
+        if let Some(xdg_data_home) =
+            super::account::AccountDirectories::xdg_directory("XDG_DATA_HOME")
+        {
             if xdg_data_home.is_absolute() {
                 paths.push(xdg_data_home.join(LEGACY_MARKER_RELATIVE_PATH));
             }

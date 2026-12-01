@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const FORMAT_VERSION: u8 = 1;
+const RECEIPT_VERSION: u8 = 2;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const FORMAT_FILE: &str = "state-format.json";
 const OBLIGATIONS_DIR: &str = "obligations";
@@ -54,7 +55,7 @@ impl OperationObligation {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, tag = "kind")]
 /// Evidence that permits an admitted operation to stop blocking later work.
-pub enum SettlementEvidence {
+pub(super) enum SettlementEvidence {
     /// Evidence that the operation never reached external dispatch.
     NotDispatched { reason: String },
     /// Evidence that remote work is quiescent and local cleanup has a known result.
@@ -63,6 +64,10 @@ pub enum SettlementEvidence {
         source: String,
         evidence_digest: String,
         host_cleanup_complete: bool,
+    },
+    ControlledTerminal {
+        outcome: SettledOutcome,
+        evidence_digest: String,
     },
 }
 
@@ -86,6 +91,9 @@ impl SettlementEvidence {
                 ))
             }
             Self::NotDispatched { .. } => Ok(()),
+            Self::ControlledTerminal {
+                evidence_digest, ..
+            } => validate_digest(evidence_digest, "controlled terminal evidence"),
             Self::RemoteQuiescent {
                 outcome: _,
                 source,
@@ -207,7 +215,7 @@ impl StoredReceipt {
         obligation: &StoredObligation,
         file_id: &str,
     ) -> Result<(), SafetyStateError> {
-        if self.version != FORMAT_VERSION || self.operation_id != file_id {
+        if self.version != RECEIPT_VERSION || self.operation_id != file_id {
             return Err(SafetyStateError::InvalidState(
                 "receipt version or file identity does not match".to_owned(),
             ));
@@ -275,8 +283,17 @@ impl SafetyState {
     }
 
     /// Publishes a pre-dispatch obligation and refuses to proceed over unresolved work.
+    #[cfg(test)]
     pub(crate) fn admit(&self, obligation: OperationObligation) -> Result<(), SafetyStateError> {
         self.ensure_admission_clear()?;
+        self.publish_obligation(obligation)
+    }
+
+    /// Writes the obligation after the locked caller checks outstanding work and revalidates review.
+    pub(super) fn publish_obligation(
+        &self,
+        obligation: OperationObligation,
+    ) -> Result<(), SafetyStateError> {
         obligation.validate()?;
         let stored = StoredObligation::from(obligation);
         let bytes = canonical_json(&stored)?;
@@ -294,10 +311,28 @@ impl SafetyState {
     }
 
     /// Publishes a settlement receipt without replacing prior evidence.
-    pub(crate) fn settle(
+    pub(super) fn settle_verified(
+        &self,
+        proof: super::reviewed::VerifiedTerminal,
+    ) -> Result<(), SafetyStateError> {
+        let (obligation, evidence) = proof.into_record();
+        self.write_receipt(&obligation.operation_id, evidence, Some(&obligation))
+    }
+
+    #[cfg(test)]
+    pub(super) fn settle(
         &self,
         operation_id: &str,
         evidence: SettlementEvidence,
+    ) -> Result<(), SafetyStateError> {
+        self.write_receipt(operation_id, evidence, None)
+    }
+
+    fn write_receipt(
+        &self,
+        operation_id: &str,
+        evidence: SettlementEvidence,
+        expected_obligation: Option<&OperationObligation>,
     ) -> Result<(), SafetyStateError> {
         if !valid_identifier(operation_id) {
             return Err(SafetyStateError::InvalidState(
@@ -308,12 +343,19 @@ impl SafetyState {
         let obligation_path = self.obligation_path(operation_id);
         let obligation: StoredObligation = read_canonical_json(&obligation_path)?;
         obligation.validate(operation_id)?;
+        if let Some(expected) = expected_obligation {
+            if obligation != StoredObligation::from(expected.clone()) {
+                return Err(SafetyStateError::InvalidEvidence(
+                    "terminal observation does not bind the admitted operation".to_owned(),
+                ));
+            }
+        }
         let receipt_path = self.receipt_path(operation_id);
         if receipt_path.exists() {
             return Err(SafetyStateError::AlreadySettled(operation_id.to_owned()));
         }
         let receipt = StoredReceipt {
-            version: FORMAT_VERSION,
+            version: RECEIPT_VERSION,
             operation_id: operation_id.to_owned(),
             obligation_digest: digest_hex(&canonical_json(&obligation)?),
             evidence,

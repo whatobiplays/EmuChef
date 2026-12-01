@@ -837,6 +837,8 @@ pub(crate) enum ProcessFailureKind {
     StdoutOverflow,
     StderrOverflow,
     TimedOut,
+    Cancelled,
+    DescendantsRemain,
     ReaderJoin,
     ProtocolReady,
     ProtocolWrite,
@@ -862,6 +864,35 @@ impl OwnedProcessError {
     fn new(kind: ProcessFailureKind, cleanup: ProcessCleanup) -> Self {
         Self { kind, cleanup }
     }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct SupervisionSetupFailure(ProcessCleanup, io::Error);
+
+#[cfg(windows)]
+impl std::fmt::Display for SupervisionSetupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "cannot supervise the newly created process: {}",
+            self.1
+        )
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for SupervisionSetupFailure {}
+
+fn spawn_failure(_error: io::Error) -> OwnedProcessError {
+    #[cfg(windows)]
+    if let Some(failure) = _error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<SupervisionSetupFailure>())
+    {
+        return OwnedProcessError::new(ProcessFailureKind::Spawn, failure.0);
+    }
+    OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
 }
 
 /// Bounded output and exit status from a fully settled one-shot child process.
@@ -1023,6 +1054,7 @@ enum ProcessEvent {
     Exited(Result<i32, ()>),
     Output(Result<(StreamCapture, StreamCapture), ProcessFailureKind>),
     TimedOut,
+    Cancelled,
 }
 
 /// Poll process output, exit status, and deadline in their established
@@ -1133,21 +1165,130 @@ struct SpawnedOwnedProcess {
 }
 
 #[cfg(not(windows))]
-struct OwnedProcessChild(Child);
+struct OwnedProcessChild {
+    child: Child,
+    #[cfg(unix)]
+    group: libc::pid_t,
+    #[cfg(unix)]
+    may_signal_group: bool,
+}
 #[cfg(windows)]
 struct OwnedProcessChild(windows_process::WindowsChild);
 
+#[cfg(unix)]
+impl Drop for OwnedProcessChild {
+    fn drop(&mut self) {
+        if self.may_signal_group {
+            let _ = self.signal_group(libc::SIGKILL);
+        }
+    }
+}
+
 impl OwnedProcessChild {
     fn try_status(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.0.try_status()
+        #[cfg(windows)]
+        return self.0.try_status();
+        #[cfg(not(windows))]
+        {
+            let status = self.child.try_status();
+            #[cfg(unix)]
+            if !matches!(status, Ok(None)) {
+                self.may_signal_group = false;
+            }
+            status
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&self, signal: libc::c_int) -> io::Result<()> {
+        if !self.may_signal_group {
+            return Err(io::Error::other(
+                "the process group leader was already collected",
+            ));
+        }
+        // The live or unreaped child pins the positive PGID until it is collected.
+        let result = unsafe { libc::kill(-self.group, signal) };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    #[cfg(unix)]
+    fn leader_has_exited(&self) -> io::Result<bool> {
+        // WNOWAIT leaves the exact leader unreaped, so its PID still pins the
+        // group while we terminate descendants before collecting its status.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.group as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if status != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        Ok(unsafe { info.si_pid() } == self.group)
     }
 
     fn kill(&mut self) -> io::Result<()> {
-        self.0.kill()
+        #[cfg(unix)]
+        return self.signal_group(libc::SIGKILL);
+        #[cfg(windows)]
+        return self.0.kill();
+        #[cfg(not(any(unix, windows)))]
+        self.child.kill()
     }
 
     fn status(&mut self) -> Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + '_>> {
-        Box::pin(self.0.status())
+        #[cfg(windows)]
+        return Box::pin(self.0.status());
+        #[cfg(unix)]
+        return Box::pin(async {
+            while self.may_signal_group {
+                match self.leader_has_exited() {
+                    Ok(false) => Timer::after(Duration::from_millis(10)).await,
+                    Ok(true) => {
+                        let _ = self.signal_group(libc::SIGKILL);
+                        break;
+                    }
+                    Err(error) => {
+                        // A failed waitid observation alone says nothing about
+                        // ownership. Signal only if the exact child can still
+                        // be observed running without collecting its status.
+                        if matches!(self.child.try_status(), Ok(None)) {
+                            let _ = self.signal_group(libc::SIGKILL);
+                        }
+                        self.may_signal_group = false;
+                        return Err(error);
+                    }
+                };
+            }
+            self.may_signal_group = false;
+            self.child.status().await
+        });
+        #[cfg(not(any(unix, windows)))]
+        Box::pin(self.child.status())
+    }
+
+    fn local_tree_is_empty(&self) -> bool {
+        #[cfg(unix)]
+        return !process_group_exists(self.group);
+        #[cfg(windows)]
+        return self.0.job_is_empty().unwrap_or(false);
+        #[cfg(not(any(unix, windows)))]
+        false
     }
 }
 
@@ -1177,17 +1318,34 @@ fn spawn_owned_process(
         ProcessStdin::Piped => Stdio::piped(),
         ProcessStdin::File(file) => Stdio::from(file),
     };
-    let mut child = Command::new(program)
+    let mut command = std::process::Command::new(program);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = Command::from(command)
         .args(args)
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    #[cfg(unix)]
+    let group = libc::pid_t::try_from(child.id())
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| {
+            let _ = cleanup_child(&mut child, ProcessFailureKind::Spawn);
+            io::Error::other("owned child did not have a positive group identity")
+        })?;
     Ok(SpawnedOwnedProcess {
         stdin: child.stdin.take(),
         stdout: child.stdout.take(),
         stderr: child.stderr.take(),
-        child: OwnedProcessChild(child),
+        child: OwnedProcessChild {
+            child,
+            #[cfg(unix)]
+            group,
+            #[cfg(unix)]
+            may_signal_group: true,
+        },
     })
 }
 
@@ -1223,11 +1381,12 @@ fn cleanup_owned_process_child(
     child: &mut OwnedProcessChild,
     primary: ProcessFailureKind,
 ) -> OwnedProcessError {
+    // Signal before any wait that could release the Unix group leader's PID.
+    let _ = child.kill();
     let already_reaped = child.try_status().ok().flatten().is_some();
     let reaped = if already_reaped {
         true
     } else {
-        let _ = child.kill();
         if child.try_status().ok().flatten().is_some() {
             true
         } else {
@@ -1242,12 +1401,42 @@ fn cleanup_owned_process_child(
     };
     OwnedProcessError::new(
         primary,
-        if reaped {
+        if reaped && block_on(wait_for_local_tree_exit(child)) {
             ProcessCleanup::Confirmed
         } else {
             ProcessCleanup::Uncertain
         },
     )
+}
+
+async fn wait_for_local_tree_exit(child: &OwnedProcessChild) -> bool {
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    while !child.local_tree_is_empty() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        Timer::after(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+fn completed_output(
+    status_code: i32,
+    stdout: StreamCapture,
+    stderr: StreamCapture,
+    local_tree_exited: bool,
+) -> Result<CapturedProcessOutput, OwnedProcessError> {
+    if !local_tree_exited {
+        return Err(OwnedProcessError::new(
+            ProcessFailureKind::DescendantsRemain,
+            ProcessCleanup::Uncertain,
+        ));
+    }
+    Ok(CapturedProcessOutput {
+        status_code: Some(status_code),
+        stdout: stdout.bytes,
+        stderr: stderr.bytes,
+    })
 }
 
 async fn run_child<Stdout, Stderr>(
@@ -1256,6 +1445,7 @@ async fn run_child<Stdout, Stderr>(
     stderr: Stderr,
     deadline: Duration,
     observation: Option<OwnedProcessObservationContext>,
+    cancellation: Option<&crate::engine::CancellationToken>,
 ) -> Result<CapturedProcessOutput, OwnedProcessError>
 where
     Stdout: AsyncRead + Unpin,
@@ -1271,7 +1461,16 @@ where
     if let Some(observation) = observation.as_ref() {
         observation.install_deadline_basis(deadline_basis);
     }
-    run_child_with_deadline_signal(child, stdout, stderr, timer, Some(deadline), observation).await
+    run_child_with_deadline_signal(
+        child,
+        stdout,
+        stderr,
+        timer,
+        Some(deadline),
+        observation,
+        cancellation,
+    )
+    .await
 }
 
 async fn run_child_with_deadline_signal<D, Stdout, Stderr>(
@@ -1281,6 +1480,7 @@ async fn run_child_with_deadline_signal<D, Stdout, Stderr>(
     deadline_signal: D,
     deadline: Option<Duration>,
     observation: Option<OwnedProcessObservationContext>,
+    cancellation: Option<&crate::engine::CancellationToken>,
 ) -> Result<CapturedProcessOutput, OwnedProcessError>
 where
     D: Future,
@@ -1293,6 +1493,7 @@ where
         deadline_signal,
         deadline,
         observation,
+        cancellation,
     )
     .await
 }
@@ -1303,6 +1504,7 @@ async fn run_child_with_output_future<D, O>(
     deadline_signal: D,
     deadline: Option<Duration>,
     observation: Option<OwnedProcessObservationContext>,
+    cancellation: Option<&crate::engine::CancellationToken>,
 ) -> Result<CapturedProcessOutput, OwnedProcessError>
 where
     D: Future,
@@ -1312,6 +1514,7 @@ where
     let mut output_future = Box::pin(output);
     let mut timer = Box::pin(deadline_signal);
     let mut sampled_status = None;
+    let mut cancellation_poll = Timer::interval(Duration::from_millis(10));
 
     let event = poll_fn(|context| {
         if let Some(observation) = observation.as_ref() {
@@ -1351,6 +1554,15 @@ where
                 }
                 Poll::Ready(ProcessEvent::TimedOut)
             }
+            Poll::Pending if cancellation.is_some_and(|token| token.is_requested()) => {
+                Poll::Ready(ProcessEvent::Cancelled)
+            }
+            Poll::Pending => {
+                if cancellation.is_some() {
+                    let _ = Pin::new(&mut cancellation_poll).poll(context);
+                }
+                Poll::Pending
+            }
             other => other,
         }
     })
@@ -1373,11 +1585,12 @@ where
                         settle_status(status_future).await
                     };
                     match settled_status {
-                        SettledStatus::Complete(Ok(status_code)) => Ok(CapturedProcessOutput {
-                            status_code: Some(status_code),
-                            stdout: stdout.bytes,
-                            stderr: stderr.bytes,
-                        }),
+                        SettledStatus::Complete(Ok(status_code)) => completed_output(
+                            status_code,
+                            stdout,
+                            stderr,
+                            wait_for_local_tree_exit(&child).await,
+                        ),
                         SettledStatus::Complete(Err(())) => Err(cleanup_owned_process_child(
                             &mut child,
                             ProcessFailureKind::Wait,
@@ -1401,20 +1614,33 @@ where
                     ))
                 }
                 Ok(status_code) => match settle_output(output_future).await {
-                    SettledOutput::Complete(Ok((stdout, stderr))) => Ok(CapturedProcessOutput {
-                        status_code: Some(status_code),
-                        stdout: stdout.bytes,
-                        stderr: stderr.bytes,
-                    }),
+                    SettledOutput::Complete(Ok((stdout, stderr))) => completed_output(
+                        status_code,
+                        stdout,
+                        stderr,
+                        wait_for_local_tree_exit(&child).await,
+                    ),
                     SettledOutput::Complete(Err(kind)) => {
-                        Err(OwnedProcessError::new(kind, ProcessCleanup::Confirmed))
+                        Err(cleanup_owned_process_child(&mut child, kind))
                     }
-                    SettledOutput::TimedOut => Err(OwnedProcessError::new(
+                    SettledOutput::TimedOut => Err(cleanup_owned_process_child(
+                        &mut child,
                         ProcessFailureKind::ReaderJoin,
-                        ProcessCleanup::Confirmed,
                     )),
                 },
             }
+        }
+        ProcessEvent::Cancelled => {
+            drop(status_future);
+            drop(output_future);
+            #[cfg(unix)]
+            if child.signal_group(libc::SIGTERM).is_ok() {
+                Timer::after(Duration::from_millis(250)).await;
+            }
+            Err(cleanup_owned_process_child(
+                &mut child,
+                ProcessFailureKind::Cancelled,
+            ))
         }
         ProcessEvent::TimedOut => {
             drop(status_future);
@@ -1450,6 +1676,7 @@ fn run_owned_process_with_deadline_and_observer(
         operation,
         observer,
         ProcessStdin::Null,
+        None,
     )
 }
 
@@ -1460,15 +1687,14 @@ fn run_owned_process_with_deadline_and_observer_and_stdin(
     operation: ProcessOperation,
     observer: Option<OwnedProcessObservationHandle>,
     stdin: ProcessStdin,
+    cancellation: Option<&crate::engine::CancellationToken>,
 ) -> Result<CapturedProcessOutput, OwnedProcessError> {
     let SpawnedOwnedProcess {
         mut child,
         stdin: _,
         mut stdout,
         mut stderr,
-    } = spawn_owned_process(program, args, stdin).map_err(|_| {
-        OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
-    })?;
+    } = spawn_owned_process(program, args, stdin).map_err(spawn_failure)?;
     let observation =
         observer.map(|observer| OwnedProcessObservationContext::begin(observer, operation));
     let stdout = match stdout.take() {
@@ -1500,6 +1726,7 @@ fn run_owned_process_with_deadline_and_observer_and_stdin(
         stderr,
         deadline,
         observation.clone(),
+        cancellation,
     ));
     if let Some(observation) = observation.as_ref() {
         observation.terminal();
@@ -1519,9 +1746,7 @@ fn run_owned_process_with_deadline_signal<D: Future + 'static>(
         stdin: _,
         mut stdout,
         mut stderr,
-    } = spawn_owned_process(program, args, ProcessStdin::Null).map_err(|_| {
-        OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
-    })?;
+    } = spawn_owned_process(program, args, ProcessStdin::Null).map_err(spawn_failure)?;
     let stdout = stdout
         .take()
         .ok_or_else(|| cleanup_owned_process_child(&mut child, ProcessFailureKind::Spawn))?;
@@ -1535,7 +1760,25 @@ fn run_owned_process_with_deadline_signal<D: Future + 'static>(
         deadline_signal,
         None,
         None,
+        None,
     ))
+}
+
+#[cfg(test)]
+pub(crate) fn run_owned_process_cancelable(
+    program: &str,
+    args: &[String],
+    cancellation: &crate::engine::CancellationToken,
+) -> Result<CapturedProcessOutput, OwnedProcessError> {
+    run_owned_process_with_deadline_and_observer_and_stdin(
+        program,
+        args,
+        Duration::from_secs(20),
+        ProcessOperation::Probe,
+        None,
+        ProcessStdin::Null,
+        Some(cancellation),
+    )
 }
 
 /// Execute one command without a shell and retain explicit ownership until its
@@ -1564,6 +1807,7 @@ pub(crate) fn run_owned_process_with_stdin_file(
         operation,
         None,
         ProcessStdin::File(stdin),
+        None,
     )
 }
 
@@ -1644,9 +1888,7 @@ where
         mut stdin,
         mut stdout,
         mut stderr,
-    } = spawn_owned_process(program, args, ProcessStdin::Piped).map_err(|_| {
-        OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
-    })?;
+    } = spawn_owned_process(program, args, ProcessStdin::Piped).map_err(spawn_failure)?;
     let observation =
         observer.map(|observer| OwnedProcessObservationContext::begin(observer, operation));
     let stdin = match stdin.take() {
@@ -1705,6 +1947,7 @@ where
         timer,
         Some(deadline),
         observation.clone(),
+        None,
     ));
     if let Some(observation) = observation.as_ref() {
         observation.terminal();
@@ -1739,6 +1982,7 @@ pub(crate) fn run_owned_process_observed_with_stdin_file(
         operation,
         Some(observer),
         ProcessStdin::File(stdin),
+        None,
     )
 }
 
@@ -1801,6 +2045,31 @@ mod tests {
             owned.cleanup(Duration::from_secs(2)),
             "cleanup should terminate and reap the isolated child group"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_runner_stops_descendants_when_the_leader_exits_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let sentinel = temp.path().join("descendant-finished");
+        let result = run_owned_process_for_test(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                "(sleep 1; : > \"$1\") </dev/null >/dev/null 2>&1 & exit 0".into(),
+                "fixture".into(),
+                sentinel.to_str().unwrap().into(),
+            ],
+            Duration::from_secs(5),
+        );
+        if let Err(error) = result {
+            assert_eq!(error.kind, ProcessFailureKind::DescendantsRemain);
+            assert_eq!(error.cleanup, ProcessCleanup::Uncertain);
+        }
+        // Some hosts keep an orphaned zombie in the group until its new
+        // parent reaps it. The descendant must never reach the sentinel write.
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!sentinel.exists());
     }
 
     #[cfg(unix)]

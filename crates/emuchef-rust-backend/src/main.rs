@@ -6,6 +6,16 @@ use std::os::unix::io::FromRawFd;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["--engine-artifact-identity"] {
+        let Some(identity) =
+            emuchef_rust_backend::qualification_build::restricted_engine_artifact_identity()
+        else {
+            eprintln!("verified Engine artifact identity requires a restricted debug candidate");
+            std::process::exit(2);
+        };
+        println!("{identity}");
+        return;
+    }
     if args.as_slice() == ["--qualification-build-provenance"] {
         let Some(provenance) = emuchef_rust_backend::qualification_build::sidecar_provenance()
         else {

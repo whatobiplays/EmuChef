@@ -1,25 +1,42 @@
 //! Invocation-scoped native execution authority.
 
+pub use adb_identity::AdbIdentity;
 pub use cancellation::CancellationToken;
 use root::{resolve_engine_root, ResolvedRoot, RootError};
-pub use safety_state::{OperationObligation, SafetyStateError, SettledOutcome, SettlementEvidence};
-
-/// A single native Engine instance bound to the current user's durable state root.
+/// Invocation state for review, consent, and cancellation. Inspection and
+/// admission acquire mutation exclusion only while touching durable state.
 ///
-/// The root binding owns the permanent cross-process mutation lock for the lifetime of this
-/// invocation. A second process cannot admit work while this Engine is active.
+/// A caller cannot clear an obligation by supplying a reason, digest, or cleanup flag.
+///
+/// ```compile_fail
+/// use emuchef_rust_backend::engine::{Engine, SettlementEvidence};
+/// let mut engine = Engine::open().unwrap();
+/// engine.settle_operation("operation-a", SettlementEvidence::NotDispatched {
+///     reason: "claimed terminal evidence".into(),
+/// }).unwrap();
+/// ```
+///
+/// ```compile_fail
+/// use emuchef_rust_backend::engine::{Engine, SettledOutcome, SettlementEvidence};
+/// let mut engine = Engine::open().unwrap();
+/// engine.settle_operation("operation-a", SettlementEvidence::RemoteQuiescent {
+///     outcome: SettledOutcome::Applied,
+///     source: "helper_terminal_ack".into(),
+///     evidence_digest: "a".repeat(64),
+///     host_cleanup_complete: true,
+/// }).unwrap();
+/// ```
 pub struct Engine {
-    _root: ResolvedRoot,
-    safety_state: safety_state::SafetyState,
-    cancellation: cancellation::CancellationToken,
+    cancellation: CancellationToken,
     _signal_registration: Option<cancellation::SignalRegistration>,
+    #[allow(dead_code)]
+    reviews: reviewed::ReviewSession,
 }
 
 impl Engine {
-    /// Opens or initializes durable safety state and connects CLI signals to this Engine.
+    /// Starts an Engine invocation and connects CLI signals to its cancellation token.
     pub fn open() -> Result<Self, EngineError> {
-        let root = resolve_engine_root().map_err(EngineError::root)?;
-        let mut engine = Self::open_with_root(root)?;
+        let mut engine = Self::new();
         engine._signal_registration = Some(
             cancellation::register_cli_signals(&engine.cancellation)
                 .map_err(EngineError::signal_handler)?,
@@ -27,49 +44,42 @@ impl Engine {
         Ok(engine)
     }
 
-    fn open_with_root(mut root: ResolvedRoot) -> Result<Self, EngineError> {
-        let safety_state = if root.needs_initialization() {
-            let safety_state = safety_state::SafetyState::initialize(root.state_root())
-                .map_err(EngineError::safety_state)?;
-            root.mark_initialized().map_err(EngineError::root)?;
-            safety_state
-        } else {
-            safety_state::SafetyState::open_existing(root.state_root())
-                .map_err(EngineError::safety_state)?
-        };
-        Ok(Self {
-            _root: root,
-            safety_state,
-            cancellation: cancellation::CancellationToken::new(),
+    fn new() -> Self {
+        Self {
+            cancellation: CancellationToken::new(),
             _signal_registration: None,
-        })
+            reviews: reviewed::ReviewSession::default(),
+        }
     }
 
-    /// Rechecks durable obligations and receipts before an operation is considered admissible.
+    fn lock_state(&self) -> Result<LockedState, EngineError> {
+        let root = resolve_engine_root().map_err(EngineError::root)?;
+        LockedState::open(root)
+    }
+
+    /// Inspects current safety state under mutation exclusion and releases it on return.
     pub fn ensure_admission_clear(&self) -> Result<(), EngineError> {
-        legacy_state::check_known_legacy_obligations().map_err(EngineError::legacy_state)?;
-        self.safety_state
-            .ensure_admission_clear()
-            .map_err(EngineError::safety_state)
+        self.lock_state()?.ensure_admission_clear()
     }
 
-    /// Persists a pre-dispatch obligation while this Engine owns mutation exclusion.
-    pub fn admit_operation(&mut self, obligation: OperationObligation) -> Result<(), EngineError> {
-        self.ensure_admission_clear()?;
-        self.safety_state
-            .admit(obligation)
-            .map_err(EngineError::safety_state)
+    /// Observes one device through an operator-supplied ADB client and existing local server.
+    pub fn observe_adb_identity(
+        &self,
+        explicit_path: Option<&std::path::Path>,
+        serial: &str,
+    ) -> Result<AdbIdentity, EngineError> {
+        AdbIdentity::observe(explicit_path, serial).map_err(EngineError::device_identity)
     }
 
-    /// Validates and persists terminal evidence for an operation admitted by this Engine.
-    pub fn settle_operation(
-        &mut self,
-        operation_id: &str,
-        evidence: SettlementEvidence,
+    /// Checks that the selected executable and transport still match the reviewed observation.
+    pub fn revalidate_adb_identity(
+        &self,
+        explicit_path: Option<&std::path::Path>,
+        identity: &AdbIdentity,
     ) -> Result<(), EngineError> {
-        self.safety_state
-            .settle(operation_id, evidence)
-            .map_err(EngineError::safety_state)
+        identity
+            .revalidate(explicit_path)
+            .map_err(EngineError::device_identity)
     }
 
     /// Returns a token that execution code can poll while Engine-owned work is active.
@@ -77,9 +87,40 @@ impl Engine {
         self.cancellation.clone()
     }
 
-    /// Records a graceful cancellation request for the active Engine invocation.
+    /// Records graceful cancellation for this invocation.
     pub fn request_cancellation(&self) {
         self.cancellation.request();
+    }
+}
+
+struct LockedState {
+    // Drop the safety store before releasing exclusion.
+    safety: safety_state::SafetyState,
+    _root: ResolvedRoot,
+}
+
+impl LockedState {
+    fn open(mut root: ResolvedRoot) -> Result<Self, EngineError> {
+        let safety = if root.needs_initialization() {
+            let safety = safety_state::SafetyState::initialize(root.state_root())
+                .map_err(EngineError::safety_state)?;
+            root.mark_initialized().map_err(EngineError::root)?;
+            safety
+        } else {
+            safety_state::SafetyState::open_existing(root.state_root())
+                .map_err(EngineError::safety_state)?
+        };
+        Ok(Self {
+            safety,
+            _root: root,
+        })
+    }
+
+    fn ensure_admission_clear(&self) -> Result<(), EngineError> {
+        legacy_state::check_known_legacy_obligations().map_err(EngineError::legacy_state)?;
+        self.safety
+            .ensure_admission_clear()
+            .map_err(EngineError::safety_state)
     }
 }
 
@@ -90,6 +131,13 @@ pub struct EngineError {
 }
 
 impl EngineError {
+    fn device_identity(error: std::io::Error) -> Self {
+        Self {
+            context: "Engine device identity is unavailable",
+            source: Box::new(error),
+        }
+    }
+
     fn root(error: RootError) -> Self {
         Self {
             context: "Engine root is unavailable",
@@ -163,87 +211,14 @@ mod tests {
     #[test]
     fn opens_new_and_existing_durable_state() {
         let state_root = temporary_state_root();
-        let engine = Engine::open_with_root(root::ResolvedRoot::for_test(state_root.clone(), true))
+        let locked = LockedState::open(root::ResolvedRoot::for_test(state_root.clone(), true))
             .expect("initialize Engine state");
         assert!(state_root.join("root.witness").is_file());
-        engine._root.release_fixture_lock();
+        locked._root.release_fixture_lock();
 
-        let engine =
-            Engine::open_with_root(root::ResolvedRoot::for_test(state_root.clone(), false))
-                .expect("open existing Engine state");
-        drop(engine);
-        fs::remove_dir_all(state_root).expect("remove temporary Engine root");
-    }
-
-    #[test]
-    fn engine_rechecks_unresolved_work_after_reacquiring_mutation_exclusion() {
-        let state_root = temporary_state_root();
-        let mut engine_b =
-            Engine::open_with_root(root::ResolvedRoot::for_test(state_root.clone(), true))
-                .expect("invocation B initializes Engine state");
-        let operation_b =
-            safety_state::OperationObligation::new("operation-b", "a".repeat(64), "b".repeat(64))
-                .expect("valid operation B obligation");
-        engine_b
-            .admit_operation(operation_b)
-            .expect("invocation B persists its pre-dispatch obligation");
-        engine_b._root.release_fixture_lock();
-
-        let mut engine_a =
-            Engine::open_with_root(root::ResolvedRoot::for_test(state_root.clone(), false))
-                .expect("invocation A reacquires mutation exclusion");
-        let operation_a =
-            safety_state::OperationObligation::new("operation-a", "c".repeat(64), "d".repeat(64))
-                .expect("valid operation A obligation");
-
-        assert!(matches!(
-            engine_a.ensure_admission_clear(),
-            Err(EngineError { .. })
-        ));
-        assert!(engine_a.admit_operation(operation_a).is_err());
-        assert!(!state_root.join("obligations/operation-a.json").exists());
-
-        engine_a
-            .settle_operation(
-                "operation-b",
-                safety_state::SettlementEvidence::RemoteQuiescent {
-                    outcome: safety_state::SettledOutcome::Applied,
-                    source: "helper_terminal_ack".to_owned(),
-                    evidence_digest: "e".repeat(64),
-                    host_cleanup_complete: true,
-                },
-            )
-            .expect("invocation A records validated terminal evidence");
-        engine_a
-            .ensure_admission_clear()
-            .expect("settled obligation no longer blocks admission");
-        drop(engine_a);
-        fs::remove_dir_all(state_root).expect("remove temporary Engine root");
-    }
-
-    #[test]
-    fn engine_cancellation_token_stops_a_controlled_effect() {
-        use std::time::Duration;
-
-        let state_root = temporary_state_root();
-        let mut engine =
-            Engine::open_with_root(root::ResolvedRoot::for_test(state_root.clone(), true))
-                .expect("initialize Engine state");
-        let cancellation = engine.cancellation_token();
-        let effect = std::thread::spawn(move || {
-            while !cancellation.is_requested() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            "cancelled"
-        });
-
-        engine.request_cancellation();
-
-        assert_eq!(
-            effect.join().expect("controlled effect should stop"),
-            "cancelled"
-        );
-        drop(engine);
+        let locked = LockedState::open(root::ResolvedRoot::for_test(state_root.clone(), false))
+            .expect("open existing Engine state");
+        drop(locked);
         fs::remove_dir_all(state_root).expect("remove temporary Engine root");
     }
 
@@ -303,10 +278,13 @@ mod tests {
     }
 }
 
+mod account;
+mod adb_identity;
 mod cancellation;
 mod legacy_state;
 #[cfg(windows)]
 mod platform_sync;
+mod reviewed;
 mod root;
 mod safety_state;
 
@@ -317,3 +295,9 @@ mod safety_state_tests;
 #[cfg(test)]
 #[path = "engine/cancellation_tests.rs"]
 mod cancellation_tests;
+
+#[cfg(test)]
+mod admission_tests;
+
+#[cfg(test)]
+mod test_support;

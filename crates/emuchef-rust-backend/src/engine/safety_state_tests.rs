@@ -19,6 +19,34 @@ fn quiescence_evidence() -> SettlementEvidence {
 }
 
 #[test]
+fn structurally_valid_old_receipts_cannot_clear_an_obligation() {
+    for evidence in [
+        SettlementEvidence::NotDispatched {
+            reason: "claimed no dispatch".into(),
+        },
+        quiescence_evidence(),
+    ] {
+        let root = TempDir::new().unwrap();
+        let store = SafetyState::initialize(root.path()).unwrap();
+        store.admit(new_obligation("operation-a")).unwrap();
+        // Recreate a structurally valid receipt from the old writer, which
+        // accepted arbitrary claims through its public settlement method.
+        store.settle("operation-a", evidence).unwrap();
+        let path = root.path().join("receipts/operation-a.json");
+        let previous =
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .replacen("\"version\":2", "\"version\":1", 1);
+        std::fs::write(path, previous).unwrap();
+        assert!(matches!(
+            store.admit(new_obligation("operation-b")),
+            Err(SafetyStateError::InvalidState(reason)) if reason.contains("receipt version")
+        ));
+        assert!(!root.path().join("obligations/operation-b.json").exists());
+    }
+}
+
+#[test]
 fn an_unsettled_obligation_blocks_new_admission() {
     let root = TempDir::new().expect("temporary safety-state root");
     let store = SafetyState::initialize(root.path()).expect("initialize safety state");

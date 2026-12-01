@@ -124,12 +124,13 @@ fn main() {
     {
         let compiler = tool_bin.join("aarch64-linux-android24-clang");
         let x86_64_compiler = tool_bin.join("x86_64-linux-android24-clang");
-        compile_android_helper(&compiler, &source, &aarch64_output);
-        compile_android_helper(&x86_64_compiler, &source, &x86_64_output);
+        let linker = ndk_linker(&tool_bin);
+        compile_android_helper(&compiler, &linker, &source, &aarch64_output);
+        compile_android_helper(&x86_64_compiler, &linker, &source, &x86_64_output);
         HelperToolchain {
             compiler,
             additional_compilers: vec![x86_64_compiler],
-            linker: ndk_linker(&tool_bin),
+            linker,
             linker_version_args: vec!["--version"],
         }
     } else {
@@ -164,6 +165,20 @@ fn main() {
         &ndk_revision,
         &helper_toolchain,
     );
+    for (name, artifact) in [
+        (
+            "EMU_CHEF_COPY_COMMIT_HELPER_AARCH64_SHA256",
+            &aarch64_output,
+        ),
+        ("EMU_CHEF_COPY_COMMIT_HELPER_X86_64_SHA256", &x86_64_output),
+    ] {
+        use sha2::{Digest, Sha256};
+        let bytes = fs::read(artifact).expect("read built Android helper for verification");
+        println!(
+            "cargo:rustc-env={name}={}",
+            hex::encode(Sha256::digest(bytes))
+        );
+    }
 
     #[cfg(unix)]
     {
@@ -372,7 +387,7 @@ fn command_version(program: &std::ffi::OsStr, arguments: &[&str], description: &
     sanitize_provenance(description, version)
 }
 
-fn compile_android_helper(compiler: &Path, source: &Path, output: &Path) {
+fn compile_android_helper(compiler: &Path, linker: &Path, source: &Path, output: &Path) {
     if !compiler.is_file() {
         panic!(
             "Android NDK helper compiler is missing: {}",
@@ -381,6 +396,7 @@ fn compile_android_helper(compiler: &Path, source: &Path, output: &Path) {
     }
     run_compiler(
         Command::new(compiler)
+            .arg(format!("--ld-path={}", linker.display()))
             .arg("-std=c11")
             .arg("-O2")
             .arg("-Wall")

@@ -1,36 +1,17 @@
+use super::reviewed::{ControlledRun, Effect, ExecutionResult};
+use super::test_support::{
+    controlled_effect, fixture_directory, make_child_command, result_path, wait_for_exit,
+    CHILD_MODE, READY_PATH, RESULT_PATH,
+};
 use crate::engine::Engine;
-use crate::engine::{OperationObligation, SettlementEvidence};
 use std::fs;
-use std::process::{Child, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const CHILD_MODE: &str = "EMUCHEF_ENGINE_SIGNAL_TEST_CHILD";
-const READY_PATH: &str = "EMUCHEF_ENGINE_SIGNAL_TEST_READY";
-const RESULT_PATH: &str = "EMUCHEF_ENGINE_SIGNAL_TEST_RESULT";
-
 #[test]
 fn os_signal_requests_engine_cancellation_and_stops_a_controlled_effect() {
-    if let Some(mode) = std::env::var_os(CHILD_MODE).and_then(|mode| mode.into_string().ok()) {
-        if mode == "signal" {
-            run_signal_test_child();
-        } else if mode == "owner-loss" {
-            run_owner_loss_child();
-        } else if mode == "restart" {
-            run_restart_child();
-        } else if mode == "write-ambiguous-receipt" {
-            run_ambiguous_receipt_child();
-        } else if mode == "revalidate-receipt" {
-            let engine = Engine::open().expect("open fresh Engine after receipt sync failure");
-            engine
-                .ensure_admission_clear()
-                .expect("fresh process should validate and synchronize the receipt");
-        } else {
-            panic!("unknown child mode: {mode}");
-        }
-        return;
-    }
-
     let temp = tempfile::tempdir().expect("create temporary signal-test directory");
     let home = temp.path().join("home");
     let local_app_data = temp.path().join("local-app-data");
@@ -40,9 +21,6 @@ fn os_signal_requests_engine_cancellation_and_stops_a_controlled_effect() {
     fs::create_dir_all(&state_home).expect("create temporary state root");
     let ready_path = temp.path().join("ready");
     let result_path = temp.path().join("result");
-
-    #[cfg(windows)]
-    let _console = windows_signal::ensure_console();
 
     #[cfg(windows)]
     let _console = windows_signal::ensure_console();
@@ -59,23 +37,12 @@ fn os_signal_requests_engine_cancellation_and_stops_a_controlled_effect() {
 
     assert_eq!(
         fs::read_to_string(result_path).expect("controlled effect should report its outcome"),
-        "cancelled"
+        "cancelled; local tree exited; obligation unresolved"
     );
 }
 
 #[test]
 fn abrupt_owner_loss_keeps_the_obligation_blocking_after_restart() {
-    if let Some(mode) = std::env::var_os(CHILD_MODE).and_then(|mode| mode.into_string().ok()) {
-        if mode == "owner-loss" {
-            run_owner_loss_child();
-        } else if mode == "restart" {
-            run_restart_child();
-        } else {
-            panic!("unexpected child mode: {mode}");
-        }
-        return;
-    }
-
     let temp = tempfile::tempdir().expect("create temporary owner-loss directory");
     let home = temp.path().join("home");
     let local_app_data = temp.path().join("local-app-data");
@@ -89,6 +56,7 @@ fn abrupt_owner_loss_keeps_the_obligation_blocking_after_restart() {
     let mut owner = make_child_command(&home, &local_app_data, &state_home)
         .env(CHILD_MODE, "owner-loss")
         .env(READY_PATH, &ready_path)
+        .env(RESULT_PATH, &result_path)
         .spawn()
         .expect("spawn Engine owner-loss child");
     wait_for_ready(&mut owner, &ready_path);
@@ -99,6 +67,21 @@ fn abrupt_owner_loss_keeps_the_obligation_blocking_after_restart() {
         "owner loss must terminate the child process"
     );
 
+    // On Unix the orphaned fixture is allowed to exit via its normal test protocol.
+    // A Job Object closes the entire fixture tree on Windows.
+    fs::write(ready_path.with_extension("release"), b"release").unwrap();
+    #[cfg(unix)]
+    {
+        let done = ready_path.with_extension("done");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            done.exists(),
+            "orphaned Unix fixture did not reap its descendant"
+        );
+    }
     let status = make_child_command(&home, &local_app_data, &state_home)
         .env(CHILD_MODE, "restart")
         .env(RESULT_PATH, &result_path)
@@ -114,147 +97,104 @@ fn abrupt_owner_loss_keeps_the_obligation_blocking_after_restart() {
     );
 }
 
-#[test]
-fn a_fresh_engine_process_revalidates_a_receipt_after_ambiguous_sync_failure() {
-    let temp = tempfile::tempdir().expect("create temporary Engine account");
-    let home = temp.path().join("home");
-    let local_app_data = temp.path().join("local-app-data");
-    let state_home = temp.path().join("state-home");
-    for path in [&home, &local_app_data, &state_home] {
-        fs::create_dir(path).expect("create temporary Engine account directory");
-    }
-
-    for mode in ["write-ambiguous-receipt", "revalidate-receipt"] {
-        let mut child = make_child_command(&home, &local_app_data, &state_home)
-            .env(CHILD_MODE, mode)
-            .spawn()
-            .expect("spawn fresh Engine process");
-        wait_for_exit(&mut child);
-    }
-}
-
-fn run_ambiguous_receipt_child() {
-    let mut engine = Engine::open().expect("open Engine before receipt sync failure");
-    let obligation = OperationObligation::new("receipt-operation", "a".repeat(64), "b".repeat(64))
-        .expect("create receipt-test obligation");
-    engine
-        .admit_operation(obligation)
-        .expect("persist obligation before controlled work");
-    engine.safety_state.fail_next_receipt_directory_sync();
-    let error = engine
-        .settle_operation(
-            "receipt-operation",
-            SettlementEvidence::NotDispatched {
-                reason: "the operation stopped before dispatch".to_owned(),
-            },
-        )
-        .expect_err("receipt directory synchronization should fail after write");
-    assert!(error
+pub(super) fn run_signal_test_child() {
+    let result = run_owned_effect("signal-operation");
+    assert_eq!(result, ExecutionResult::Unresolved);
+    let raw = fs::read_to_string(fixture_directory().join("process-observation")).unwrap();
+    assert!(raw.contains("kind: Cancelled"), "{raw}");
+    assert!(raw.contains("cleanup: Confirmed"), "{raw}");
+    let engine = Engine::open().unwrap();
+    assert!(engine
+        .ensure_admission_clear()
+        .unwrap_err()
         .to_string()
-        .contains("injected directory synchronization failure"));
+        .contains("signal-operation"));
+    fs::write(
+        result_path(),
+        "cancelled; local tree exited; obligation unresolved",
+    )
+    .unwrap();
 }
 
-fn run_signal_test_child() {
-    let mut engine = Engine::open().expect("open Engine and install CLI signal handling");
-    engine
-        .admit_operation(
-            OperationObligation::new("signal-operation", "a".repeat(64), "b".repeat(64))
-                .expect("create valid signal-test obligation"),
-        )
-        .expect("persist obligation before the controlled effect");
-    let cancellation = engine.cancellation_token();
-    fs::write(
-        std::env::var_os(READY_PATH).expect("test parent provides ready path"),
-        "ready",
-    )
-    .expect("publish signal-test readiness");
+pub(super) fn run_owner_loss_child() {
+    assert_eq!(
+        run_owned_effect("owner-loss-operation"),
+        ExecutionResult::Unresolved
+    );
+}
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !cancellation.is_requested() && Instant::now() < deadline {
+fn run_owned_effect(id: &str) -> ExecutionResult {
+    let directory = fixture_directory();
+    let mut engine = Engine::open().expect("open Engine for owned process");
+    let mut effect = controlled_effect(
+        &directory,
+        id,
+        ControlledRun::OwnedProcess {
+            program: std::env::current_exe()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            args: helper_args("owned_fixture_leader"),
+        },
+    );
+    let Effect::Controlled(ref mut fixture) = effect;
+    fixture.output = directory.join("process-observation");
+    let review = engine.review_effect(effect).unwrap();
+    let mut consent = engine.consent_to(review).unwrap();
+    engine.admit_reviewed(&mut consent).unwrap().outcome()
+}
+
+#[test]
+#[ignore = "launched by the Engine cancellation regression"]
+fn owned_fixture_leader() {
+    let ready = PathBuf::from(std::env::var_os(READY_PATH).unwrap());
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let cancelled = cancelled.clone();
+        ctrlc::set_handler(move || cancelled.store(true, std::sync::atomic::Ordering::Release))
+            .unwrap();
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(helper_args("owned_fixture_descendant"))
+        .spawn()
+        .unwrap();
+    let descendant_ready = ready.with_extension("descendant");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !descendant_ready.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        cancellation.is_requested(),
-        "Engine should receive the OS signal"
-    );
-    engine
-        .settle_operation(
-            "signal-operation",
-            SettlementEvidence::NotDispatched {
-                reason: "the controlled effect stopped before dispatch".to_owned(),
-            },
-        )
-        .expect("persist terminal evidence for the controlled effect");
-    engine
-        .ensure_admission_clear()
-        .expect("settled controlled effect should leave admission clear");
-    fs::write(
-        std::env::var_os(RESULT_PATH).expect("test parent provides result path"),
-        "cancelled",
-    )
-    .expect("controlled effect should report cancellation");
-}
-
-fn run_owner_loss_child() {
-    let mut engine = Engine::open().expect("open Engine before simulated owner loss");
-    let obligation =
-        OperationObligation::new("owner-loss-operation", "e".repeat(64), "f".repeat(64))
-            .expect("create valid test obligation");
-    engine
-        .admit_operation(obligation)
-        .expect("persist the obligation before controlled work");
-    fs::write(
-        std::env::var_os(READY_PATH).expect("test parent provides ready path"),
-        "ready",
-    )
-    .expect("publish owner-loss readiness");
-
-    loop {
-        thread::sleep(Duration::from_secs(1));
-    }
-}
-
-fn run_restart_child() {
-    let engine = Engine::open().expect("open fresh Engine after owner loss");
-    assert!(
-        engine.ensure_admission_clear().is_err(),
-        "unresolved work must block admission after restart"
-    );
-    fs::write(
-        std::env::var_os(RESULT_PATH).expect("test parent provides result path"),
-        "blocked",
-    )
-    .expect("report restart admission result");
-}
-
-fn make_child_command(
-    home: &std::path::Path,
-    local_app_data: &std::path::Path,
-    state_home: &std::path::Path,
-) -> Command {
-    let mut command = Command::new(std::env::current_exe().expect("locate test executable"));
-    command
-        .args([
-            "--exact",
-            "engine::cancellation_tests::os_signal_requests_engine_cancellation_and_stops_a_controlled_effect",
-            "--nocapture",
-        ])
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("APPDATA", home.join("roaming-app-data"))
-        .env("LOCALAPPDATA", local_app_data)
-        .env("XDG_DATA_HOME", home.join("data-home"))
-        .env("XDG_STATE_HOME", state_home)
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-
-    #[cfg(windows)]
+    assert!(descendant_ready.exists(), "owned descendant did not start");
+    fs::write(&ready, format!("{}", child.id())).unwrap();
+    while !cancelled.load(std::sync::atomic::Ordering::Acquire)
+        && !ready.with_extension("release").exists()
+        && Instant::now() < deadline
     {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_signal::CREATE_NEW_PROCESS_GROUP);
+        thread::sleep(Duration::from_millis(5));
     }
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+        child.wait().unwrap();
+    }
+    fs::write(ready.with_extension("done"), b"descendant reaped").unwrap();
+}
 
-    command
+#[test]
+#[ignore = "launched by the owned process fixture"]
+fn owned_fixture_descendant() {
+    let path = PathBuf::from(std::env::var_os(READY_PATH).unwrap());
+    fs::write(path.with_extension("descendant"), b"ready").unwrap();
+    thread::sleep(Duration::from_secs(12));
+}
+
+fn helper_args(name: &str) -> Vec<String> {
+    vec![
+        "--exact".into(),
+        format!("engine::cancellation_tests::{name}"),
+        "--ignored".into(),
+        "--nocapture".into(),
+    ]
 }
 
 fn wait_for_ready(child: &mut Child, ready_path: &std::path::Path) {
@@ -267,21 +207,6 @@ fn wait_for_ready(child: &mut Child, ready_path: &std::path::Path) {
             Instant::now() < deadline,
             "signal-test child did not become ready"
         );
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn wait_for_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = child.try_wait().expect("check signal-test child") {
-            assert!(status.success(), "signal-test child failed: {status}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().expect("stop hung signal-test child");
-            panic!("signal-test child did not exit after cancellation");
-        }
         thread::sleep(Duration::from_millis(10));
     }
 }

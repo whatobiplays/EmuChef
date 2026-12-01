@@ -41,6 +41,7 @@ const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000d;
 const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
 const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
 const EXTENDED_STARTUPINFO_PRESENT: Dword = 0x0008_0000;
+const CREATE_NEW_PROCESS_GROUP: Dword = 0x0000_0200;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
 const WAIT_OBJECT_0: Dword = 0;
@@ -190,6 +191,13 @@ unsafe extern "system" {
         overlapped: *mut c_void,
     ) -> Bool;
     fn SetHandleInformation(object: Handle, mask: Dword, flags: Dword) -> Bool;
+    fn QueryInformationJobObject(
+        job: Handle,
+        information_class: i32,
+        information: *mut c_void,
+        information_length: Dword,
+        return_length: *mut Dword,
+    ) -> Bool;
     fn SetInformationJobObject(
         job: Handle,
         information_class: i32,
@@ -225,6 +233,10 @@ pub(super) struct WindowsChild {
 }
 
 impl WindowsChild {
+    pub(super) fn job_is_empty(&self) -> io::Result<bool> {
+        job_is_empty(&self.job)
+    }
+
     pub(super) fn try_status(&mut self) -> io::Result<Option<ExitStatus>> {
         let result = unsafe { WaitForSingleObject(self.process.as_raw_handle() as Handle, 0) };
         match result {
@@ -244,7 +256,42 @@ impl WindowsChild {
 
     pub(super) async fn status(&mut self) -> io::Result<ExitStatus> {
         self.process.ready().await?;
-        get_exit_status(self.process.as_raw_handle() as Handle)
+        let status = get_exit_status(self.process.as_raw_handle() as Handle)?;
+        if !self.job_is_empty().unwrap_or(false) {
+            let _ = self.kill();
+        }
+        Ok(status)
+    }
+}
+
+fn job_is_empty(job: &OwnedHandle) -> io::Result<bool> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicAccounting {
+        total_user_time: i64,
+        total_kernel_time: i64,
+        period_user_time: i64,
+        period_kernel_time: i64,
+        total_page_fault_count: u32,
+        total_processes: u32,
+        active_processes: u32,
+        total_terminated_processes: u32,
+    }
+    const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
+    let mut accounting = BasicAccounting::default();
+    let status = unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle() as Handle,
+            JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+            (&mut accounting as *mut BasicAccounting).cast(),
+            std::mem::size_of::<BasicAccounting>() as Dword,
+            null_mut(),
+        )
+    };
+    if status == FALSE {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(accounting.active_processes == 0)
     }
 }
 
@@ -420,7 +467,7 @@ pub(super) fn spawn(
             null_mut(),
             null_mut(),
             TRUE,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP,
             null(),
             null(),
             &mut startup.startup_info,
@@ -440,7 +487,20 @@ pub(super) fn spawn(
     drop(child_stdout);
     drop(child_stderr);
 
-    let process = Waitable::new(process_handle)?;
+    let process = Waitable::new(process_handle).map_err(|error| {
+        let _ = unsafe { TerminateJobObject(job.as_raw_handle() as Handle, 1) };
+        let deadline = std::time::Instant::now() + super::CLEANUP_TIMEOUT;
+        let cleanup = loop {
+            match job_is_empty(&job) {
+                Ok(true) => break super::ProcessCleanup::Confirmed,
+                Ok(false) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(PIPE_POLL_INTERVAL);
+                }
+                _ => break super::ProcessCleanup::Uncertain,
+            }
+        };
+        io::Error::other(super::SupervisionSetupFailure(cleanup, error))
+    })?;
     Ok(SpawnedProcess {
         child: WindowsChild { job, process },
         stdin: parent_stdin,

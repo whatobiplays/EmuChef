@@ -1080,27 +1080,27 @@ pub(crate) trait AndroidCopyCommitDevice {
         let _ = expected_entry;
         match mutation {
             CopyCommitMutation::EnsureDirectory { relative_path } => {
-                let destination = checked_child(Path::new(selected_root), relative_path)
+                let destination = android_child(selected_root, relative_path)
                     .map_err(|error| super::DeviceOperationError::other(error.to_string()))?;
-                self.mkdir_p(&destination.to_string_lossy())
+                self.mkdir_p(&destination)
             }
             CopyCommitMutation::RemoveFile { relative_path } => {
-                let destination = checked_child(Path::new(selected_root), relative_path)
+                let destination = android_child(selected_root, relative_path)
                     .map_err(|error| super::DeviceOperationError::other(error.to_string()))?;
-                self.remove_file(&destination.to_string_lossy())
+                self.remove_file(&destination)
             }
             CopyCommitMutation::RemoveDirectory { relative_path } => {
-                let destination = checked_child(Path::new(selected_root), relative_path)
+                let destination = android_child(selected_root, relative_path)
                     .map_err(|error| super::DeviceOperationError::other(error.to_string()))?;
-                self.remove_empty_directory(&destination.to_string_lossy())
+                self.remove_empty_directory(&destination)
             }
             CopyCommitMutation::PublishFile { relative_path, .. } => {
-                let source = checked_child(Path::new(stage_root), relative_path)
+                let source = android_child(stage_root, relative_path)
                     .map_err(|error| super::DeviceOperationError::other(error.to_string()))?;
-                let destination = checked_child(Path::new(selected_root), relative_path)
+                let destination = android_child(selected_root, relative_path)
                     .map_err(|error| super::DeviceOperationError::other(error.to_string()))?;
                 let _ = helper_path;
-                self.copy_file(&source.to_string_lossy(), &destination.to_string_lossy())
+                self.copy_file(&source, &destination)
             }
         }
     }
@@ -1689,11 +1689,11 @@ impl<'a, D: AndroidCopyCommitDevice> AndroidCopyCommitAdapter<'a, D> {
         }
 
         let stage_root = unique_stage_root();
-        let stage_parent = Path::new(&stage_root).parent().ok_or_else(|| {
-            CopyCommitError::Rejected("Android staging root has no parent".to_string())
-        })?;
+        let (stage_parent, _) = stage_root
+            .rsplit_once('/')
+            .expect("unique staging root has a parent");
         self.device
-            .mkdir_p(&stage_parent.to_string_lossy())
+            .mkdir_p(stage_parent)
             .map_err(CopyCommitError::from)?;
         let actions = android_stage_actions(request, &stage_root)?;
         if !matches!(
@@ -2576,11 +2576,11 @@ impl<D: AndroidCopyCommitDevice> CopyCommitAdapter for AndroidCopyCommitAdapter<
         }
 
         let stage_root = unique_stage_root();
-        let stage_parent = Path::new(&stage_root).parent().ok_or_else(|| {
-            CopyCommitError::Rejected("Android staging root has no parent".to_string())
-        })?;
+        let (stage_parent, _) = stage_root
+            .rsplit_once('/')
+            .expect("unique staging root has a parent");
         self.device
-            .mkdir_p(&stage_parent.to_string_lossy())
+            .mkdir_p(stage_parent)
             .map_err(CopyCommitError::from)?;
         let actions = android_stage_actions(request, &stage_root)?;
         if !matches!(
@@ -2901,22 +2901,40 @@ fn unique_stage_root() -> String {
     )
 }
 
-fn validate_android_destination(path: &str) -> Result<(), CopyCommitError> {
-    let path = Path::new(path);
-    if !path.is_absolute()
-        || path == Path::new("/")
-        || path.components().any(|component| {
-            matches!(
-                component,
-                Component::CurDir | Component::ParentDir | Component::Prefix(_)
-            )
-        })
-    {
+fn android_destination_components(
+    path: &str,
+) -> Result<impl Iterator<Item = &str>, CopyCommitError> {
+    let relative = path.strip_prefix('/').ok_or_else(|| {
+        CopyCommitError::Rejected("Android destination must be absolute".to_string())
+    })?;
+    if !is_portable_copy_path(relative) {
         return Err(CopyCommitError::Rejected(
-            "Android destination must be a non-root absolute path without traversal".to_string(),
+            "Android destination must be a non-root path with safe components".to_string(),
         ));
     }
-    Ok(())
+    Ok(relative.split('/'))
+}
+
+fn is_portable_copy_path(relative: &str) -> bool {
+    !relative.contains(['\\', ':'])
+        && !relative.chars().any(char::is_control)
+        && relative
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn validate_android_destination(path: &str) -> Result<(), CopyCommitError> {
+    android_destination_components(path).map(|_| ())
+}
+
+fn android_child(root: &str, relative: &str) -> Result<String, CopyCommitError> {
+    validate_android_destination(root)?;
+    if !is_portable_copy_path(relative) {
+        return Err(CopyCommitError::Rejected(
+            "unsafe reviewed relative path".into(),
+        ));
+    }
+    Ok(format!("{root}/{relative}"))
 }
 
 fn cleanup_stage<D: AndroidCopyCommitDevice>(
@@ -2940,18 +2958,14 @@ fn cleanup_stage<D: AndroidCopyCommitDevice>(
         .iter()
         .filter(|entry| entry.kind == CopyEntryKind::File)
     {
-        let path = checked_child(Path::new(stage_root), &entry.relative_path)?
-            .to_string_lossy()
-            .into_owned();
+        let path = android_child(stage_root, &entry.relative_path)?;
         device.remove_file(&path).map_err(CopyCommitError::from)?;
     }
     for entry in entries
         .iter()
         .filter(|entry| entry.kind == CopyEntryKind::Directory)
     {
-        let path = checked_child(Path::new(stage_root), &entry.relative_path)?
-            .to_string_lossy()
-            .into_owned();
+        let path = android_child(stage_root, &entry.relative_path)?;
         device
             .remove_empty_directory(&path)
             .map_err(CopyCommitError::from)?;
@@ -3001,23 +3015,8 @@ fn android_stage_actions(
     request: &CopyCommitRequest,
     stage_root: &str,
 ) -> Result<Vec<AndroidStageAction>, CopyCommitError> {
-    let stage_path = Path::new(stage_root);
-    if !stage_path.is_absolute()
-        || stage_path.components().any(|component| {
-            matches!(
-                component,
-                Component::CurDir | Component::ParentDir | Component::Prefix(_)
-            )
-        })
-    {
-        return Err(CopyCommitError::Rejected(
-            "Android staging root must be an absolute path without traversal".to_string(),
-        ));
-    }
-
-    let mut actions = vec![AndroidStageAction::CreateDirectory(
-        stage_path.to_string_lossy().into_owned(),
-    )];
+    validate_android_destination(stage_root)?;
+    let mut actions = vec![AndroidStageAction::CreateDirectory(stage_root.to_owned())];
     let mut directories = request
         .source_manifest
         .iter()
@@ -3030,10 +3029,8 @@ fn android_stage_actions(
         )
     });
     for entry in directories {
-        let destination = checked_child(stage_path, &entry.relative_path)?;
-        actions.push(AndroidStageAction::CreateDirectory(
-            destination.to_string_lossy().into_owned(),
-        ));
+        let destination = android_child(stage_root, &entry.relative_path)?;
+        actions.push(AndroidStageAction::CreateDirectory(destination));
     }
 
     let mut files = request
@@ -3043,7 +3040,7 @@ fn android_stage_actions(
         .collect::<Vec<_>>();
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     for entry in files {
-        let destination = checked_child(stage_path, &entry.relative_path)?;
+        let destination = android_child(stage_root, &entry.relative_path)?;
         actions.push(AndroidStageAction::PushFile {
             relative_path: entry.relative_path.clone(),
             expected_sha256: entry.sha256.clone().ok_or_else(|| {
@@ -3052,7 +3049,7 @@ fn android_stage_actions(
                     entry.relative_path
                 ))
             })?,
-            destination: destination.to_string_lossy().into_owned(),
+            destination: destination,
         });
     }
     Ok(actions)
@@ -4266,23 +4263,14 @@ fn no_follow_unavailable() -> CopyCommitError {
 }
 
 fn selected_path(root: &Path, device_path: &str) -> Result<PathBuf, CopyCommitError> {
-    let path = Path::new(device_path);
-    if !path.is_absolute() {
-        return Err(CopyCommitError::Rejected(
-            "selected destination identity must be absolute".to_string(),
-        ));
-    }
     let mut selected = root.to_path_buf();
-    for component in path.components() {
-        match component {
-            Component::RootDir => {}
-            Component::Normal(part) => selected.push(part),
-            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
-                return Err(CopyCommitError::Rejected(
-                    "selected destination identity contains traversal components".to_string(),
-                ));
-            }
+    for part in android_destination_components(device_path)? {
+        if cfg!(windows) && part.ends_with(['.', ' ']) {
+            return Err(CopyCommitError::Rejected(
+                "Android path cannot be mapped without aliasing on the host".into(),
+            ));
         }
+        selected.push(part);
     }
     Ok(selected)
 }
@@ -5106,6 +5094,30 @@ mod tests {
             validate_android_destination(path)
                 .unwrap_or_else(|error| panic!("{path:?} should be accepted: {error}"));
         }
+    }
+
+    #[test]
+    fn android_copy_paths_keep_device_separators_and_reject_host_prefixes() {
+        let root = tempfile::tempdir().unwrap();
+        let remote = android_child("/storage/ABCD-1234/EmuChef", "Game ROMs/file.bin").unwrap();
+        assert_eq!(remote, "/storage/ABCD-1234/EmuChef/Game ROMs/file.bin");
+        assert_eq!(
+            selected_path(root.path(), &remote).unwrap(),
+            root.path()
+                .join("storage/ABCD-1234/EmuChef/Game ROMs/file.bin"),
+        );
+        for invalid in [
+            "/storage/../root",
+            "/storage/./root",
+            "//storage/root",
+            "C:/root",
+            "/C:/root",
+            "/storage\\root",
+        ] {
+            assert!(selected_path(root.path(), invalid).is_err(), "{invalid:?}");
+        }
+        assert!(android_child("/sdcard/EmuChef", "../outside").is_err());
+        assert!(android_child("/sdcard/EmuChef", "/outside").is_err());
     }
 
     #[test]

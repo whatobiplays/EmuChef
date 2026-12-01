@@ -1,43 +1,45 @@
 # Native Engine safety and ownership
 
-The Rust backend owns device-mutation admission through one in-process `Engine` per invocation. An Engine resolves the user's state directory when it opens and holds a per-user operating-system file lock until it is dropped. Lock contention reports the Engine as busy. The Engine does not use a daemon, IPC service, database, or separate lifecycle controller.
+The Rust backend keeps one Engine for each invocation. The Engine retains the operation proposed for review and accepts consent for that review. An operator may consider the review while other invocations have access to the mutation lock.
 
-## State directory
+## Account and state directory
 
-The state directory is selected from the platform's user-scoped application state location:
+The state store uses the OS account's home or known folders. On Unix, the Engine asks the account database for the effective UID's home. On Windows, it uses the Windows known folder API. Invocation overrides for `HOME`, `USERPROFILE`, `APPDATA`, or `LOCALAPPDATA` cannot select a new account anchor.
 
-| Platform | State directory |
+| Platform | Engine state directory |
 | --- | --- |
-| macOS | `~/Library/Application Support/EmuChef/Engine` |
-| Windows | `%LOCALAPPDATA%/EmuChef/Engine` |
-| Linux | `$XDG_STATE_HOME/emuchef/engine`, or `~/.local/state/emuchef/engine` when XDG state is unset |
+| macOS | Account home under `Library/Application Support/EmuChef/Engine` |
+| Windows | Account Local AppData under `EmuChef/Engine` |
+| Linux | `$XDG_STATE_HOME/emuchef/engine`, with `~/.local/state/emuchef/engine` as the fallback |
 
-On Linux, a fixed per-account anchor records initialization intent and a witness for the chosen state root. If the XDG setting later changes, the binding can be restored only to the previously witnessed directory. If that established directory is missing, startup fails closed instead of creating a new one. Deleting the entire anchor is outside the protection offered by this design.
+The per-account Linux anchor is fixed under the trusted account home. Under its permanent lock, the first invocation checks the configured and fallback roots for existing safety state. Without initialization intent, existing state in either root blocks startup. If initialization was interrupted, the durable intent identifies the directory to resume. A completed binding can only be restored to the root recorded in its witness. A missing directory or permanent lock after initialization blocks admission. Deliberate deletion of the entire anchor is outside this contract.
 
-On macOS and Windows, the state root is fixed. Once initialized, a missing directory is an error. Startup does not recreate it and discard its prior safety state.
+Legacy marker discovery starts with the same account information. Linux checks the trusted fallback data root and the current absolute XDG data root. Previously configured, unknown XDG data paths require separate inspection. A present marker or an inspection error blocks admission, and the Engine preserves the original record.
 
-Startup checks whether the root witness and permanent lock exist, then acquires the per-user lock before reading witness contents or creating or validating the Engine state directory. A witnessed root with a missing lock fails closed without recreating the lock.
+## Reviewed admission and settlement
 
-## Admission records
+Admission acquires mutation exclusion, inspects the durable store and legacy markers, and observes the reviewed operation again. The Engine checks that consent belongs to the retained review and that the retained inputs and target still match. It writes and synchronizes an immutable obligation before consuming consent and dispatching. A persistence failure prevents dispatch. Reviews and consent exist only in memory for their invocation.
 
-The safety-state primitives represent each operation with an immutable obligation and, after completion, an immutable receipt bound to that obligation. Their admission contract publishes and synchronizes the obligation before dispatch. A receipt includes terminal evidence for remote work and records whether local cleanup completed. The operating system reporting that a child process exited is not evidence that a remote device operation has stopped.
+A verified terminal observation records what the Engine established about the exact admitted operation. Only that observation can produce an immutable settlement receipt. A reason string, expected digest, source label, or local cleanup flag supplied by a caller cannot clear an obligation. Earlier receipt versions that lacked this authority remain on disk and block admission. Fresh admission revalidates and synchronizes visible receipts under mutation exclusion, including after an ambiguous directory sync error.
 
-The Engine exposes `admit_operation` and `settle_operation` while it holds mutation exclusion. Admission checks existing legacy markers and safety records before it persists an obligation. Settlement validates terminal evidence and persists the matching receipt. The CLI does not yet connect these methods to review, consent revalidation, or device dispatch, so real device mutation remains disabled. After an ambiguous directory-sync error, the safety store rereads persisted records before deciding whether an operation remains unresolved.
-
-Malformed, tampered, orphaned, or unresolved records block admission. The store does not provide a database, force-clear command, or general recovery framework. Records are written without replacement; directory synchronization uses platform primitives, and a platform that cannot establish the required durability fails closed.
+The controlled foundation tests can establish pre-dispatch cancellation or a completed local fixture write. Local process exit and group cleanup cannot establish device quiescence. Real recovery needs a trusted device or transport observation for the exact operation.
 
 ## Process ownership
 
-The CLI connects supported termination events to the active Engine's cancellation token. The first event requests graceful cancellation; another event exits the process. The signal handler never forwards events directly to child processes. Engine-owned execution code decides how to stop its child. The current production mutation path does not consume the token; a controlled effect tests the signal boundary. The process runner keeps asynchronous supervision, bounded concurrent output draining, and its existing deadlines. On Windows, it creates the child with a Job Object assigned at process creation and restricts inherited handles. The Job Object closes with the owning Engine process. Owner loss and graceful cancellation remain distinct outcomes, and neither proves that a device-side operation has quiesced.
+The first supported operating system termination event requests Engine cancellation. Further termination exits the owner. The cancelable host process path observes the token and handles its process tree. On Unix the runner starts the child in a private process group. It signals the group only while the exact leader is live or unreaped. After collecting the leader, the runner can check group emptiness. A group member that escapes cannot be proven quiescent by this check. On Windows the process is assigned to its Job Object at creation. The runner can check active job membership after terminating the job.
 
-## Qualification build provenance
+The runner drains stdout and stderr asynchronously with size and time bounds. The ready/commit protocol uses the same ownership and supervision, with its existing commit and settlement ordering. Abrupt Engine loss and orderly cancellation are tested separately. An unproven local or remote outcome leaves the durable obligation unresolved.
 
-Qualification sidecars expose provenance through the exact command `emuchef --qualification-build-provenance`. The result binds source identity, backend features, build host and target, Rust compiler version, Android NDK revision, helper compiler and linker versions, and both embedded helper targets and SHA-256 digests. The helper targets are `aarch64-linux-android24` and `x86_64-linux-android24`.
+## Identity and evidence
 
-The NDK, helper compiler, and linker describe how the candidate was built. They remain separate from runtime prerequisites, which describe what a user needs to run the sidecar.
+The ADB observation boundary resolves the explicit executable or searches absolute entries on `PATH` if no executable was supplied. It binds the canonical path and executable digest, the loopback endpoint, the transport ID and serial, and the observed hardware serial and firmware fingerprint. It checks that the inventory and executable still match after observation. Platform-Tools and the shared local server are operator supplied.
+
+Android destinations use slash-separated Android paths on every host. Portable relative paths can include spaces and reject traversal and ambiguous separators. Host path mapping stays under the chosen host root.
+
+The restricted candidate reports its source identity, Cargo lock digest, compile features, target, toolchain, verified helper identities, and the digest of the running CLI through `emuchef --engine-artifact-identity`. The matrix independently reads the binary and the lockfile, verifies the report, and records the Engine source tree from Git. Each embedded Android helper must match its build digest and target ELF architecture. Its NDK, compiler, and linker are build prerequisites.
+
+Optional qualification export runs after mandatory settlement. A failed export leaves the recorded execution outcome intact.
 
 ## Runtime boundary
 
-Real device mutation remains disabled at the CLI and sidecar entry points until a later implementation provides the complete reviewed-admission and dispatch contract. Planning, validation, and dry runs remain available. Authored catalog edits, local recovery evidence, backups, and execution history are not cleared by Engine initialization or cache cleanup.
-
-The Engine safety store and platform process adapters have focused tests. Native Windows behavior and the full macOS, Windows, and Linux feature matrix must be confirmed by their native CI jobs before their platform-specific guarantees are treated as verified.
+The CLI and sidecar reject production device mutation. Planning, validation, dry runs, authored catalog edits, and local recovery remain available. The operator workflow will connect concrete device review, consent, dispatch, progress, and trusted remote reconciliation using these foundations. Physical qualification and production eligibility require separate decisions.

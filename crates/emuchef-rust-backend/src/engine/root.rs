@@ -171,21 +171,16 @@ struct RootInputs {
 
 impl RootInputs {
     fn from_environment() -> Result<Self, RootError> {
-        let home = env::var_os("HOME")
-            .or_else(|| env::var_os("USERPROFILE"))
-            .or_else(|| env::var_os("LOCALAPPDATA"))
-            .map(PathBuf::from)
-            .ok_or_else(|| RootError::Configuration {
-                reason: "HOME, USERPROFILE, and LOCALAPPDATA are not set".to_string(),
-            })?;
-        let xdg_state_home = env::var_os("XDG_STATE_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        let local_app_data = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let account = super::account::AccountDirectories::current().map_err(|error| {
+            RootError::Configuration {
+                reason: format!("cannot resolve the current OS account: {error}"),
+            }
+        })?;
+        let xdg_state_home = super::account::AccountDirectories::xdg_directory("XDG_STATE_HOME");
         Ok(Self {
-            home,
+            home: account.home,
             xdg_state_home,
-            local_app_data,
+            local_app_data: account.local_app_data,
         })
     }
 }
@@ -312,7 +307,30 @@ fn resolve_linux(inputs: &RootInputs, home: &Path) -> Result<ResolvedRoot, RootE
     if anchor_witness.is_none() {
         let selected_root = match intent_root.as_ref() {
             Some(intent_root) => intent_root.clone(),
-            None => selected_linux_root(inputs, home)?,
+            None => {
+                let selected = selected_linux_root(inputs, home)?;
+                let fallback = normalize_absolute(&home.join(".local/state/emuchef/engine"))?;
+                for candidate in [&selected, &fallback] {
+                    if is_directory_without_following_links(candidate)?
+                        && fs::read_dir(candidate)
+                            .map_err(|error| {
+                                io_error("inspect unbound Engine state", candidate, error)
+                            })?
+                            .next()
+                            .transpose()
+                            .map_err(|error| {
+                                io_error("inspect unbound Engine state", candidate, error)
+                            })?
+                            .is_some()
+                    {
+                        return Err(integrity(
+                            candidate,
+                            "unbound Engine state exists without an initialization intent",
+                        ));
+                    }
+                }
+                selected
+            }
         };
         write_record_if_missing(&intent_path, "intent", &selected_root)?;
         intent_root = Some(selected_root);
@@ -1217,6 +1235,40 @@ mod tests {
             normalize_absolute(&path).expect("normalize absolute root path"),
             root.path().join("state")
         );
+    }
+
+    #[test]
+    fn linux_first_use_refuses_existing_unbound_state_in_either_candidate_root() {
+        for (fallback_exists, xdg_exists) in [(true, false), (false, true), (true, true)] {
+            let temp = TestRoot::new();
+            let home = temp.path().join("home");
+            let xdg = temp.path().join("xdg");
+            let fallback = home.join(".local/state/emuchef/engine");
+            let configured = xdg.join("emuchef/engine");
+            for (present, path) in [(fallback_exists, &fallback), (xdg_exists, &configured)] {
+                if present {
+                    fs::create_dir_all(path).unwrap();
+                    fs::write(path.join("state-format.json"), b"existing state").unwrap();
+                }
+            }
+            assert!(matches!(
+                resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux),
+                Err(RootError::Integrity { .. })
+            ));
+            assert!(!home
+                .join(".local/state/emuchef/engine-root-intent")
+                .exists());
+            for (present, path) in [(fallback_exists, &fallback), (xdg_exists, &configured)] {
+                if present {
+                    assert_eq!(
+                        fs::read(path.join("state-format.json")).unwrap(),
+                        b"existing state"
+                    );
+                } else {
+                    assert!(!path.exists());
+                }
+            }
+        }
     }
 
     #[test]
