@@ -22,6 +22,7 @@ The ruleset blocks creation and mutation of tag refs. The disposable fixture sho
 | Setting | Verified value |
 | --- | --- |
 | Ruleset ID | `28427950` |
+| Name | `EmuChef publication policy check` |
 | Target | Branch `main` |
 | Enforcement | Active |
 | Pull request required | Yes |
@@ -47,11 +48,11 @@ The verified repository snapshot on 2026-11-30 had default branch `main`, zero t
 | Publication-admission workflow | `.github/workflows/publication-admission.yml` evaluates candidate evidence and runs policy tests with read-only permissions. It has no publishing job or upload step. | Records allow/deny predicates. The canonical evaluator always denies publication. |
 | GitHub Release UI/API with an existing tag | The disposable fixture successfully published a Release against an existing tag while the tag ruleset was active. | This is a demonstrated GitHub route outside the repository workflows. EmuChef had no tags in the snapshot, and its active tag ruleset restricts creating, updating, or deleting all tags. Actor-by-actor access to this route is not established by this source inventory. |
 
-The repository contains three workflows: the macOS qualification workflow, the Engine feature-matrix workflow, and the publication-admission workflow. The inspected workflows do not configure GitHub Release creation, npm or Cargo publication, Packages or container uploads, Pages publication, deployments, or external registry uploads. Those are hypothetical future routes in this repository, not currently configured publication capabilities.
+The bounded source inventory found no configured workflow that publishes GitHub Releases, npm or Cargo packages, GitHub Packages or container images, Pages sites, deployments, or external registry artifacts. GitHub Pages was independently confirmed disabled. The existing-tag Release UI/API route described above is a hosted platform capability, not a configured publishing workflow.
 
 The currently available authenticated evidence is GitHub run, job, check, and artifact metadata. The policy run also uses synthetic fixtures to test denial behavior. Neither those metadata nor the synthetic fixtures qualify an Engine or Operator CLI build. A trusted qualification producer and its candidate manifest do not yet exist.
 
-This inventory covers repository workflows and packaging configuration related to release publication. It does not claim that every third-party credential or app permission has been audited. No permissions or credentials were changed.
+This inventory is limited to checked-in workflows, packaging configuration, and the separately verified Pages setting. It does not exhaustively audit external credentials, installed-app permissions, or independent hosted publication services. Those remain outside the findings here. No permissions or credentials were changed.
 
 ## Qualification still required
 
