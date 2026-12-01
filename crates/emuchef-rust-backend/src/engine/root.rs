@@ -1470,11 +1470,12 @@ mod tests {
 
     #[test]
     fn absolute_root_paths_normalize_parent_components_and_reject_root_escape() {
-        let normalized = normalize_absolute(Path::new("/var/tmp/../lib"))
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let normalized = normalize_absolute(&root.join("var/tmp/../lib"))
             .expect("parent components within the root should normalize");
-        assert_eq!(normalized, Path::new("/var/lib"));
+        assert_eq!(normalized, root.join("var/lib"));
         assert!(matches!(
-            normalize_absolute(Path::new("/../escape")),
+            normalize_absolute(&root.join("../escape")),
             Err(RootError::Configuration { .. })
         ));
     }

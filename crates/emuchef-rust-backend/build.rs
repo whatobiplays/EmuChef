@@ -439,6 +439,9 @@ fn compile_android_helper_with_host_tools(
     });
     let compiler = PathBuf::from(&clang);
     let linker = rust_lld.clone();
+    #[cfg(windows)]
+    let linker_version_args = vec!["--version"];
+    #[cfg(not(windows))]
     let linker_version_args = vec!["-flavor", "gnu", "--version"];
     #[cfg(unix)]
     let lld_path = {
@@ -525,11 +528,13 @@ fn find_rust_lld(host: &str) -> Option<PathBuf> {
         }
         let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
         let linker_directory = sysroot.join("lib/rustlib").join(host).join("bin");
-        let rust_lld = linker_directory.join(if cfg!(windows) {
-            "rust-lld.exe"
+        // Clang invokes its linker in GNU mode. The Windows Rust toolchain
+        // provides a wrapper that selects that mode for rust-lld.exe.
+        let rust_lld = if cfg!(windows) {
+            linker_directory.join("gcc-ld/ld.lld.exe")
         } else {
-            "rust-lld"
-        });
+            linker_directory.join("rust-lld")
+        };
         if rust_lld.is_file() {
             return Some(rust_lld);
         }

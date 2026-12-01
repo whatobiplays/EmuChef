@@ -346,7 +346,7 @@ impl SafetyState {
             let (obligation, obligation_bytes) =
                 read_canonical_json_with_bytes::<StoredObligation>(&obligation_path)?;
             obligation.validate(&id)?;
-            File::open(&obligation_path)?.sync_all()?;
+            sync_record_file(&obligation_path)?;
 
             let receipt_path = self.receipt_path(&id);
             if !receipt_path.exists() {
@@ -359,7 +359,7 @@ impl SafetyState {
                     "receipt obligation digest changed during validation".to_owned(),
                 ));
             }
-            File::open(&receipt_path)?.sync_all()?;
+            sync_record_file(&receipt_path)?;
         }
         sync_directory(&obligations_path)?;
         if !receipt_ids.is_empty() {
@@ -589,6 +589,15 @@ fn require_regular_file(path: &Path, label: &str) -> Result<(), SafetyStateError
         ),
         Err(error) => Err(SafetyStateError::Io(error)),
     }
+}
+
+fn sync_record_file(path: &Path) -> io::Result<()> {
+    // Windows requires write access to flush a file handle, even if no bytes change.
+    OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
 }
 
 fn sync_directory(path: &Path) -> Result<(), SafetyStateError> {

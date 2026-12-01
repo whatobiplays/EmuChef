@@ -10,7 +10,7 @@ on:
       - "crates/emuchef-rust-backend/src/engine/**"
       - "crates/emuchef-rust-backend/src/owned_process.rs"
       - "crates/emuchef-rust-backend/src/owned_process_windows.rs"
-      - "tools/run-restricted-engine-tests.mjs"
+      - "tools/run-native-engine-tests.mjs"
       - "docs/manual/phase-6c-1-non-root-executor-qualification.md"
       - "docs/qualification/phase-6c2-root-executor.md"
       - "docs/qualification/phase-6c2-root-executor-evidence-template.md"
@@ -38,7 +38,7 @@ on:
       - "crates/emuchef-rust-backend/src/engine/**"
       - "crates/emuchef-rust-backend/src/owned_process.rs"
       - "crates/emuchef-rust-backend/src/owned_process_windows.rs"
-      - "tools/run-restricted-engine-tests.mjs"
+      - "tools/run-native-engine-tests.mjs"
       - "docs/manual/phase-6c-1-non-root-executor-qualification.md"
       - "docs/qualification/phase-6c2-root-executor.md"
       - "docs/qualification/phase-6c2-root-executor-evidence-template.md"
@@ -148,12 +148,7 @@ jobs:
         run: |
           sdkmanager --install "ndk;$ANDROID_NDK_VERSION"
           ndk_home="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
-          case "$RUNNER_OS" in
-            macOS) host_tag=darwin-arm64 ;;
-            Linux) host_tag=linux-x86_64 ;;
-            *) echo "unsupported NDK host: $RUNNER_OS" >&2; exit 1 ;;
-          esac
-          test -d "$ndk_home/toolchains/llvm/prebuilt/$host_tag"
+          test -d "$ndk_home/toolchains/llvm/prebuilt"
           printf 'ANDROID_NDK_HOME=%s\nANDROID_NDK_ROOT=%s\n' "$ndk_home" "$ndk_home" >> "$GITHUB_ENV"
       - name: Install pinned Android NDK (Windows)
         if: runner.os == 'Windows' && contains(fromJSON('["android-copy-commit-helper", "combined", "restricted-candidate"]'), matrix.configuration)
@@ -167,28 +162,16 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_ENV -Value "ANDROID_NDK_HOME=$ndkHome" -Encoding utf8
           Add-Content -Path $env:GITHUB_ENV -Value "ANDROID_NDK_ROOT=$ndkHome" -Encoding utf8
-      - name: Run full backend behavioral suite
-        if: matrix.configuration != 'restricted-candidate'
-        shell: bash
+      - name: Run native Engine behavioral suite
         env:
           CONFIGURATION: ${{ matrix.configuration }}
-        run: |
-          case "$CONFIGURATION" in
-            default) cargo_args=() ;;
-            real-execution) cargo_args=(--no-default-features --features real-execution) ;;
-            android-copy-commit-helper) cargo_args=(--no-default-features --features android-copy-commit-helper) ;;
-            combined) cargo_args=(--no-default-features --features "real-execution,android-copy-commit-helper") ;;
-            *) echo "unknown backend configuration: $CONFIGURATION" >&2; exit 2 ;;
-          esac
-          cargo test --locked --manifest-path crates/emuchef-rust-backend/Cargo.toml "${cargo_args[@]}"
-      - name: Run restricted candidate behavioral suite
-        if: matrix.configuration == 'restricted-candidate'
-        run: node tools/run-restricted-engine-tests.mjs
+        shell: bash
+        run: node tools/run-native-engine-tests.mjs "$CONFIGURATION"
       - name: Report Unix-only helper harness coverage on Windows
         if: runner.os == 'Windows' && contains(fromJSON('["android-copy-commit-helper", "combined", "restricted-candidate"]'), matrix.configuration)
         shell: pwsh
         run: |
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Windows runs the full native backend suite. The POSIX host-helper harness is compiled and tested only on Unix, so its contract cases run in the macOS and Linux matrix entries."
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "The POSIX host-helper harness is compiled and tested on Unix. Its contract cases run in the macOS and Linux matrix entries."
 
   android-qualification-fixture:
     name: Phase 6C.1 Android fixture contract

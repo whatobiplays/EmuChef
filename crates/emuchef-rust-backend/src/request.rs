@@ -3215,12 +3215,7 @@ steps:
                 json!({ "mode": "dry_run" }),
                 "plan",
             ),
-            (
-                "authored-edit",
-                "saveRecipe",
-                json!({}),
-                "documentId",
-            ),
+            ("authored-edit", "saveRecipe", json!({}), "documentId"),
             (
                 "recovery",
                 "listCatalogChangeRecoveries",

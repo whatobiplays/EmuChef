@@ -77,13 +77,33 @@ fn check_paths(paths: &[PathBuf]) -> Result<(), LegacyStateError> {
     for path in paths {
         match std::fs::symlink_metadata(path) {
             Ok(_) => return Err(LegacyStateError::Unresolved(path.clone())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Windows can report a missing path when a parent is a regular file.
+                if let Err(source) = check_marker_parent(path) {
+                    return Err(LegacyStateError::Io {
+                        path: path.clone(),
+                        source,
+                    });
+                }
+            }
             Err(source) => {
                 return Err(LegacyStateError::Io {
                     path: path.clone(),
                     source,
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+fn check_marker_parent(path: &std::path::Path) -> io::Result<()> {
+    for parent in path.ancestors().skip(1) {
+        match std::fs::metadata(parent) {
+            Ok(metadata) if metadata.is_dir() => return Ok(()),
+            Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         }
     }
     Ok(())
