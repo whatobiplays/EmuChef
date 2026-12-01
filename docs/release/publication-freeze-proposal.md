@@ -36,7 +36,7 @@ The required check runs publication policy regressions. Passing it means those t
 
 ## Read-only hosted snapshot
 
-The verified repository snapshot on 2026-11-30 had default branch `main`, zero tag refs, and zero Releases. Both rulesets above were active. Their complete configuration and empty bypass lists were independently checked in the repository settings.
+The verified repository snapshot on 2026-11-30 had default branch `main`, zero tag refs, and zero Releases. Both rulesets above were active. Their complete configuration and empty bypass lists were independently checked in the repository settings. The read-only repository response from `GET /repos/whatobiplays/EmuChef` returned `has_pages: false` on 2026-11-30, confirming GitHub Pages was disabled.
 
 ## Repository-controlled publication routes
 
