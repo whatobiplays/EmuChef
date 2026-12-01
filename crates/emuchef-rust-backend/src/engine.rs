@@ -166,7 +166,7 @@ mod tests {
         let engine = Engine::open_with_root(root::ResolvedRoot::for_test(state_root.clone(), true))
             .expect("initialize Engine state");
         assert!(state_root.join("root.witness").is_file());
-        drop(engine);
+        engine._root.release_fixture_lock();
 
         let engine =
             Engine::open_with_root(root::ResolvedRoot::for_test(state_root.clone(), false))
@@ -187,7 +187,7 @@ mod tests {
         engine_b
             .admit_operation(operation_b)
             .expect("invocation B persists its pre-dispatch obligation");
-        drop(engine_b);
+        engine_b._root.release_fixture_lock();
 
         let mut engine_a =
             Engine::open_with_root(root::ResolvedRoot::for_test(state_root.clone(), false))

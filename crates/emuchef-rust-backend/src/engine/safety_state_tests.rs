@@ -34,6 +34,20 @@ fn an_unsettled_obligation_blocks_new_admission() {
 }
 
 #[test]
+fn an_oversized_obligation_blocks_admission() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let record = root.path().join("obligations/operation-a.json");
+    std::fs::write(&record, vec![b' '; 65 * 1024]).expect("write oversized obligation");
+
+    assert!(matches!(
+        store.admit(new_obligation("operation-b")),
+        Err(SafetyStateError::InvalidState(message)) if message.contains("exceeds the size limit")
+    ));
+    assert!(!root.path().join("obligations/operation-b.json").exists());
+}
+
+#[test]
 fn initialization_reopens_existing_state_without_clearing_unresolved_work() {
     let root = TempDir::new().expect("temporary safety-state root");
     let store = SafetyState::initialize(root.path()).expect("initialize safety state");

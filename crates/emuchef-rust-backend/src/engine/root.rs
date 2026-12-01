@@ -148,6 +148,12 @@ impl ResolvedRoot {
             _lock_file: lock_file,
         }
     }
+
+    pub(super) fn release_fixture_lock(self) {
+        // Other tests can fork while this fixture is open. Release the lock
+        // explicitly so those children cannot delay the next fixture step.
+        self._lock_file.unlock().expect("release fixture lock");
+    }
 }
 
 /// Resolves the platform's fixed Engine state root and acquires its permanent lock.
@@ -1100,7 +1106,7 @@ mod tests {
             resolve_with_inputs(linux_inputs(&home, &state_home), HostPlatform::Linux)
                 .expect("resolve initial Linux root");
         resolved.mark_initialized().expect("write the root witness");
-        drop(resolved);
+        resolved.release_fixture_lock();
 
         let anchor_witness = home.join(".local/state/emuchef.anchor-witness");
         fs::remove_file(anchor_witness).expect("remove only the fixed-anchor witness");
@@ -1229,7 +1235,7 @@ mod tests {
             .mark_initialized()
             .expect("root witness should persist");
         assert!(!first.needs_initialization());
-        drop(first);
+        first.release_fixture_lock();
 
         let second = resolve_with_inputs(linux_inputs(&home, &second_xdg), HostPlatform::Linux)
             .expect("a changed XDG value should not move the bound root");
@@ -1252,7 +1258,7 @@ mod tests {
         resolved
             .mark_initialized()
             .expect("root witness should persist");
-        drop(resolved);
+        resolved.release_fixture_lock();
         fs::remove_dir_all(&target).expect("test should remove the witnessed target");
 
         let result = resolve_with_inputs(linux_inputs(&home, &second_xdg), HostPlatform::Linux);
@@ -1271,7 +1277,7 @@ mod tests {
         let first = resolve_with_inputs(linux_inputs(&home, &first_xdg), HostPlatform::Linux)
             .expect("initial root should resolve");
         let expected = first.state_root().to_path_buf();
-        drop(first);
+        first.release_fixture_lock();
 
         let resumed = resolve_with_inputs(linux_inputs(&home, &second_xdg), HostPlatform::Linux)
             .expect("the durable intent should select the original target");
@@ -1297,7 +1303,7 @@ mod tests {
             .as_ref()
             .expect("Linux root has a binding")
             .clone();
-        drop(first);
+        first.release_fixture_lock();
         fs::remove_file(binding).expect("test should remove the binding");
 
         let restored = resolve_with_inputs(linux_inputs(&home, &second_xdg), HostPlatform::Linux)
@@ -1320,7 +1326,7 @@ mod tests {
                 .mark_initialized()
                 .expect("root witness should persist");
             let anchor = home.join(".local/state/emuchef");
-            drop(resolved);
+            resolved.release_fixture_lock();
 
             overwrite_root_record(
                 &anchor.join(record_name),
@@ -1350,7 +1356,7 @@ mod tests {
             .as_ref()
             .expect("Linux root has an initialization intent")
             .clone();
-        drop(resolved);
+        resolved.release_fixture_lock();
         fs::remove_file(intent).expect("remove initialization intent");
 
         assert!(is_integrity_error(resolve_with_inputs(
@@ -1371,7 +1377,7 @@ mod tests {
             .as_ref()
             .expect("Linux root has an initialization intent")
             .clone();
-        drop(resolved);
+        resolved.release_fixture_lock();
         fs::remove_file(intent).expect("remove initialization intent");
 
         assert!(is_integrity_error(resolve_with_inputs(
@@ -1387,7 +1393,7 @@ mod tests {
         let xdg = temp.path().join("state");
         let resolved = resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux)
             .expect("initial root should resolve");
-        drop(resolved);
+        resolved.release_fixture_lock();
         let anchor_witness = home.join(".local/state/emuchef.anchor-witness");
         overwrite_root_record(
             &anchor_witness,
@@ -1413,7 +1419,7 @@ mod tests {
             .as_ref()
             .expect("Linux root has a binding")
             .clone();
-        drop(resolved);
+        resolved.release_fixture_lock();
         overwrite_root_record(&binding, "binding", &temp.path().join("alternate-root"));
 
         assert!(is_integrity_error(resolve_with_inputs(
@@ -1430,7 +1436,7 @@ mod tests {
         let resolved = resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux)
             .expect("initial root should resolve");
         let state_root = resolved.state_root().to_path_buf();
-        drop(resolved);
+        resolved.release_fixture_lock();
         fs::remove_dir_all(&state_root).expect("remove not-yet-initialized bound root");
 
         assert!(is_integrity_error(resolve_with_inputs(
@@ -1494,7 +1500,7 @@ mod tests {
             .mark_initialized()
             .expect("root witness should persist");
         let anchor = home.join(".local/state/emuchef");
-        drop(resolved);
+        resolved.release_fixture_lock();
 
         for name in [
             "engine-root-intent",
@@ -1521,7 +1527,7 @@ mod tests {
             .mark_initialized()
             .expect("root witness should persist");
         let anchor = home.join(".local/state/emuchef");
-        drop(resolved);
+        resolved.release_fixture_lock();
         fs::remove_dir_all(anchor).expect("test should remove the fixed anchor");
 
         let result = resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux);
@@ -1538,7 +1544,7 @@ mod tests {
             .expect("first resolver should acquire the lock");
         let second = resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux);
         assert!(matches!(second, Err(RootError::Busy { .. })));
-        drop(first);
+        first.release_fixture_lock();
 
         let available = resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux);
         assert!(available.is_ok(), "released lock should be available");
@@ -1577,7 +1583,7 @@ mod tests {
                 resolve_with_inputs(inputs.clone(), platform),
                 Err(RootError::Busy { .. })
             ));
-            drop(first);
+            first.release_fixture_lock();
             assert!(is_integrity_error(resolve_with_inputs(inputs, platform)));
         }
     }
@@ -1593,7 +1599,7 @@ mod tests {
             .mark_initialized()
             .expect("root witness should persist");
         let lock_path = resolved.mutation_lock_path.clone();
-        drop(resolved);
+        resolved.release_fixture_lock();
         fs::remove_file(&lock_path).expect("test should remove the permanent lock");
 
         let result = resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux);
@@ -1615,7 +1621,7 @@ mod tests {
             let state_root = root.state_root().to_path_buf();
             root.mark_initialized()
                 .expect("fixed root witness should persist");
-            drop(root);
+            root.release_fixture_lock();
             fs::remove_dir_all(&state_root).expect("remove the bound Engine state directory");
 
             let result = resolve_with_inputs(fixed_inputs(&home, &local_app_data), platform);
@@ -1660,7 +1666,7 @@ mod tests {
         let root = resolve_with_inputs(linux_inputs(&home, &state_home), HostPlatform::Linux)
             .expect("root should initialize");
         let lock_path = root.mutation_lock_path.clone();
-        drop(root);
+        root.release_fixture_lock();
 
         let ready_path = temp.path().join("child-ready");
         let release_path = temp.path().join("child-release");

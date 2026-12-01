@@ -126,6 +126,20 @@ jobs:
             macOS:ARM64|Windows:X64|Linux:X64) ;;
             *) echo "unexpected native runner: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
           esac
+      - name: Verify Windows safety state test filesystem
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tempFile = [IO.Path]::GetTempFileName()
+          try {
+            $fileSystem = (Get-Volume -FilePath $tempFile -ErrorAction Stop).FileSystem
+            if ($fileSystem -ne 'NTFS') {
+              throw "Engine safety state tests require an NTFS temporary directory. Found: $fileSystem"
+            }
+            Write-Output 'Engine safety state tests use an NTFS temporary directory.'
+          } finally {
+            Remove-Item -LiteralPath $tempFile
+          }
       - uses: actions/setup-node@v7
         with:
           node-version: 22
