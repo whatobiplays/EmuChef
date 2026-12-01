@@ -14534,6 +14534,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn qualification_report_write_failure_preserves_the_product_outcome() {
+        let (_repository_root, _app_root, app, execution_handle, candidate) =
+            begin_monitor_qualification_attempt();
+        let state = app.state::<AppState>();
+        let repository = state.qualification_repository.get().unwrap();
+        let evidence_path = repository
+            .candidate_root()
+            .join(&candidate)
+            .join("session-terminal-report.json");
+        fs::create_dir(&evidence_path).expect("block the qualification report file");
+        let mapping = state
+            .executions
+            .lock()
+            .unwrap()
+            .mapping(
+                ExecutionKind::Real,
+                &execution_handle,
+                REAL_EXECUTION_UNAVAILABLE,
+            )
+            .unwrap();
+        let report = json!({
+            "planId": "plan.one",
+            "status": "succeeded",
+            "startedAt": "2026-08-23T12:00:00Z",
+            "finishedAt": "2026-08-23T12:00:01Z",
+            "recipes": [],
+            "warnings": [],
+            "errors": [],
+        });
+        let result = retain_terminal_real_execution_with_claim_builder(
+            &state,
+            &mapping,
+            &report,
+            "succeeded",
+            "2026-08-23T12:00:01Z",
+            |_| Ok(()),
+            |_| Ok(crate::qualification_session::RestrictedQualificationReport::NotApplicable),
+        )
+        .expect("retain the product result despite the qualification write failure");
+        let Some(RealExecutionMonitorEvent::Terminal { observation }) = result else {
+            panic!("the established terminal result must remain available");
+        };
+        assert_eq!(observation.status.as_deref(), Some("succeeded"));
+        let executions = state.executions.lock().unwrap();
+        assert!(executions.terminal_retained(ExecutionKind::Real, &execution_handle));
+        let bytes = production_execution_report_bytes(&executions, &execution_handle).unwrap();
+        let document: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(document["execution"]["status"], "succeeded");
+        assert!(!repository.load_candidate(&candidate).unwrap().promotable);
+    }
+
+    #[test]
     fn product_terminal_monitor_keeps_authority_loss_inside_qualification_evidence() {
         let (_repository_root, _app_root, app, execution_handle, candidate) =
             begin_monitor_qualification_attempt();

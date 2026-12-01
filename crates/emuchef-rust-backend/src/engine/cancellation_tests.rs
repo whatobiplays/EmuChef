@@ -18,6 +18,13 @@ fn os_signal_requests_engine_cancellation_and_stops_a_controlled_effect() {
             run_owner_loss_child();
         } else if mode == "restart" {
             run_restart_child();
+        } else if mode == "write-ambiguous-receipt" {
+            run_ambiguous_receipt_child();
+        } else if mode == "revalidate-receipt" {
+            let engine = Engine::open().expect("open fresh Engine after receipt sync failure");
+            engine
+                .ensure_admission_clear()
+                .expect("fresh process should validate and synchronize the receipt");
         } else {
             panic!("unknown child mode: {mode}");
         }
@@ -107,6 +114,46 @@ fn abrupt_owner_loss_keeps_the_obligation_blocking_after_restart() {
     );
 }
 
+#[test]
+fn a_fresh_engine_process_revalidates_a_receipt_after_ambiguous_sync_failure() {
+    let temp = tempfile::tempdir().expect("create temporary Engine account");
+    let home = temp.path().join("home");
+    let local_app_data = temp.path().join("local-app-data");
+    let state_home = temp.path().join("state-home");
+    for path in [&home, &local_app_data, &state_home] {
+        fs::create_dir(path).expect("create temporary Engine account directory");
+    }
+
+    for mode in ["write-ambiguous-receipt", "revalidate-receipt"] {
+        let mut child = make_child_command(&home, &local_app_data, &state_home)
+            .env(CHILD_MODE, mode)
+            .spawn()
+            .expect("spawn fresh Engine process");
+        wait_for_exit(&mut child);
+    }
+}
+
+fn run_ambiguous_receipt_child() {
+    let mut engine = Engine::open().expect("open Engine before receipt sync failure");
+    let obligation = OperationObligation::new("receipt-operation", "a".repeat(64), "b".repeat(64))
+        .expect("create receipt-test obligation");
+    engine
+        .admit_operation(obligation)
+        .expect("persist obligation before controlled work");
+    engine.safety_state.fail_next_receipt_directory_sync();
+    let error = engine
+        .settle_operation(
+            "receipt-operation",
+            SettlementEvidence::NotDispatched {
+                reason: "the operation stopped before dispatch".to_owned(),
+            },
+        )
+        .expect_err("receipt directory synchronization should fail after write");
+    assert!(error
+        .to_string()
+        .contains("injected directory synchronization failure"));
+}
+
 fn run_signal_test_child() {
     let mut engine = Engine::open().expect("open Engine and install CLI signal handling");
     engine
@@ -194,7 +241,9 @@ fn make_child_command(
         ])
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env("APPDATA", home.join("roaming-app-data"))
         .env("LOCALAPPDATA", local_app_data)
+        .env("XDG_DATA_HOME", home.join("data-home"))
         .env("XDG_STATE_HOME", state_home)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
