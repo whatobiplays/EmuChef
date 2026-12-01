@@ -7,6 +7,7 @@
 //! cases.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use emuchef_rust_backend::request::handle_sidecar_value;
@@ -92,9 +93,12 @@ fn write_existing_app(catalog: &tempfile::TempDir, review: &Value) -> String {
         .expect("canonical App YAML");
     let path = catalog.path().join(&relative);
     fs::write(&path, yaml).unwrap();
-    let mut permissions = fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o640);
-    fs::set_permissions(&path, permissions).unwrap();
+    #[cfg(unix)]
+    {
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o640);
+        fs::set_permissions(&path, permissions).unwrap();
+    }
     relative
 }
 
@@ -311,15 +315,18 @@ fn existing_app_publication_appends_the_reviewed_artifact_and_preserves_the_file
     let app_text = fs::read_to_string(catalog.path().join(&app_relative)).unwrap();
     assert!(app_text.contains("extra"), "{app_text}");
     assert!(app_text.contains("apk"), "{app_text}");
-    let mode = fs::metadata(catalog.path().join(&app_relative))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        mode, 0o640,
-        "the published App must keep its original file mode"
-    );
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(catalog.path().join(&app_relative))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o640,
+            "the published App must keep its original file mode"
+        );
+    }
 }
 
 #[test]
@@ -795,6 +802,7 @@ fn permission_automation_review_reports_the_request_intent_flag() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn unreadable_catalog_entry_blocks_existing_app_selection() {
     let catalog = catalog();

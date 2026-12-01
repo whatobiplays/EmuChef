@@ -23,6 +23,31 @@ export const QUALIFICATION_BACKEND_FEATURES = Object.freeze([
   "real-execution",
   "android-copy-commit-helper",
 ]);
+const QUALIFICATION_PROVENANCE_COMMAND = Object.freeze([
+  "emuchef",
+  "--qualification-build-provenance",
+]);
+const QUALIFICATION_HELPER_TARGETS = Object.freeze([
+  "aarch64-linux-android24",
+  "x86_64-linux-android24",
+]);
+const QUALIFICATION_PROVENANCE_FIELDS = Object.freeze([
+  "schemaVersion",
+  "provenanceCommand",
+  "backendFeatures",
+  "buildHost",
+  "buildTarget",
+  "rustcVersion",
+  "androidNdkRevision",
+  "helperCompilerVersion",
+  "helperLinkerVersion",
+  "helperTargets",
+  "arm64HelperSha256",
+  "x86_64HelperSha256",
+  "gitCommit",
+  "materialBuildDigest",
+  "materialInputsDigest",
+]);
 export const SIDECAR_BUILD_LOCK_TOKEN_ENV = "EMUCHEF_SIDECAR_BUILD_LOCK_TOKEN";
 
 /** Treat dangling links and symlinked parents as present protected state. */
@@ -889,8 +914,14 @@ export function validateQualificationSidecarProvenance(
   value,
   { sourceIdentity = null, materialInputsDigest = null } = {},
 ) {
-  if (!value || value.schemaVersion !== 1) {
+  if (!value || value.schemaVersion !== 2) {
     throw new Error("qualification sidecar provenance schema is unsupported");
+  }
+  if (
+    JSON.stringify(value.provenanceCommand) !==
+    JSON.stringify(QUALIFICATION_PROVENANCE_COMMAND)
+  ) {
+    throw new Error("qualification sidecar provenance command is invalid");
   }
   if (
     JSON.stringify(value.backendFeatures) !==
@@ -900,9 +931,33 @@ export function validateQualificationSidecarProvenance(
       "qualification sidecar does not report the required backend features",
     );
   }
-  if (!/^sha256:[0-9a-f]{64}$/.test(value.arm64HelperSha256 ?? "")) {
+  if (
+    JSON.stringify(value.helperTargets) !==
+    JSON.stringify(QUALIFICATION_HELPER_TARGETS)
+  ) {
+    throw new Error("qualification sidecar helper targets are invalid");
+  }
+  const requiredMetadata = [
+    value.buildHost,
+    value.buildTarget,
+    value.rustcVersion,
+    value.androidNdkRevision,
+    value.helperCompilerVersion,
+    value.helperLinkerVersion,
+  ];
+  if (
+    requiredMetadata.some(
+      (metadata) => typeof metadata !== "string" || metadata.trim().length === 0,
+    )
+  ) {
+    throw new Error("qualification sidecar provenance is missing build metadata");
+  }
+  if (
+    !/^sha256:[0-9a-f]{64}$/.test(value.arm64HelperSha256 ?? "") ||
+    !/^sha256:[0-9a-f]{64}$/.test(value.x86_64HelperSha256 ?? "")
+  ) {
     throw new Error(
-      "qualification sidecar did not report a valid embedded ARM64 helper digest",
+      "qualification sidecar did not report valid embedded helper digests",
     );
   }
   if (
@@ -966,6 +1021,23 @@ export function validateQualificationSidecarManifest(
     provenance,
     { sourceIdentity, materialInputsDigest },
   );
+  const manifestProvenance = validateQualificationSidecarProvenance(
+    manifest.provenance,
+    { sourceIdentity, materialInputsDigest },
+  );
+  if (
+    !QUALIFICATION_PROVENANCE_FIELDS.every((field) =>
+      Array.isArray(checkedProvenance[field]) ||
+      Array.isArray(manifestProvenance[field])
+        ? JSON.stringify(checkedProvenance[field]) ===
+          JSON.stringify(manifestProvenance[field])
+        : checkedProvenance[field] === manifestProvenance[field],
+    )
+  ) {
+    throw new Error(
+      "recorded build provenance differs from the compiled qualification sidecar",
+    );
+  }
   if (manifest.arm64HelperSha256 !== checkedProvenance.arm64HelperSha256) {
     throw new Error(
       "embedded ARM64 helper digest differs from the recorded build identity",

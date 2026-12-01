@@ -3091,7 +3091,6 @@ fn stage_reviewed_source_file(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FakeFilesystemCopyCommitAdapter;
 
-#[cfg(unix)]
 fn fake_post_mutation_report(
     request: &CopyCommitRequest,
     selected: &SelectedRootMutator,
@@ -4249,7 +4248,12 @@ impl SelectedRootMutator {
         Err(no_follow_unavailable())
     }
 
-    fn publish_file(&self, _source: &Path, _relative_path: &str) -> Result<(), std::io::Error> {
+    fn publish_file(
+        &self,
+        _source: &SourceTreeReader,
+        _relative_path: &str,
+        _expected_sha256: &str,
+    ) -> Result<(), std::io::Error> {
         Err(std::io::Error::other(no_follow_unavailable().to_string()))
     }
 }

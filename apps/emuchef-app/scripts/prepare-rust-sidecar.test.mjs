@@ -19,6 +19,32 @@ import { externalBinArtifactName } from "./sidecar-packaging.mjs";
 
 const TARGET = "aarch64-apple-darwin";
 
+function sidecarProvenance({
+  gitCommit = "a".repeat(40),
+  materialBuildDigest = `sha256:${"b".repeat(64)}`,
+  materialInputsDigest = `sha256:${"c".repeat(64)}`,
+  arm64HelperSha256 = `sha256:${"d".repeat(64)}`,
+  x86_64HelperSha256 = `sha256:${"e".repeat(64)}`,
+} = {}) {
+  return {
+    schemaVersion: 2,
+    provenanceCommand: ["emuchef", "--qualification-build-provenance"],
+    backendFeatures: ["real-execution", "android-copy-commit-helper"],
+    buildHost: "fixture-build-host",
+    buildTarget: TARGET,
+    rustcVersion: "fixture-rustc-version",
+    androidNdkRevision: "fixture-ndk-revision",
+    helperCompilerVersion: "fixture-helper-compiler-version",
+    helperLinkerVersion: "fixture-helper-linker-version",
+    helperTargets: ["aarch64-linux-android24", "x86_64-linux-android24"],
+    arm64HelperSha256,
+    x86_64HelperSha256,
+    gitCommit,
+    materialBuildDigest,
+    materialInputsDigest,
+  };
+}
+
 test("restricted debug sidecar embeds a clean source identity with real execution support", (t) => {
   const state = fixture(t, { pinned: false });
   const identity = {
@@ -347,14 +373,11 @@ test("partial sidecar backup is removed after an interrupted copy", (t) => {
     materialBuildDigest: `sha256:${"b".repeat(64)}`,
   };
   const materialInputs = { digest: `sha256:${"c".repeat(64)}` };
-  const backendProvenance = {
-    schemaVersion: 1,
-    backendFeatures: ["real-execution", "android-copy-commit-helper"],
-    arm64HelperSha256: `sha256:${"d".repeat(64)}`,
+  const backendProvenance = sidecarProvenance({
     gitCommit: identity.gitCommit,
     materialBuildDigest: identity.materialBuildDigest,
     materialInputsDigest: materialInputs.digest,
-  };
+  });
   const runCommand = (program) => {
     if (program === "rustc") return { status: 0, stdout: `${TARGET}\n` };
     if (program === "git") return { status: 0, stdout: "" };
@@ -443,14 +466,12 @@ test("qualification source identity changes during Cargo build reject publicatio
     if (program === source) {
       return {
         status: 0,
-        stdout: JSON.stringify({
-          schemaVersion: 1,
-          backendFeatures: ["real-execution", "android-copy-commit-helper"],
+        stdout: JSON.stringify(sidecarProvenance({
           arm64HelperSha256: `sha256:${"1".repeat(64)}`,
           gitCommit: sourceIdentityA.gitCommit,
           materialBuildDigest: sourceIdentityA.materialBuildDigest,
           materialInputsDigest: materialInputsA.digest,
-        }),
+        })),
       };
     }
     throw new Error(`unexpected command: ${program}`);
@@ -516,14 +537,11 @@ test("qualification publication rolls back sidecars when state pin creation lose
     materialBuildDigest: `sha256:${"b".repeat(64)}`,
   };
   const materialInputs = { digest: `sha256:${"c".repeat(64)}` };
-  const backendProvenance = {
-    schemaVersion: 1,
-    backendFeatures: ["real-execution", "android-copy-commit-helper"],
-    arm64HelperSha256: `sha256:${"d".repeat(64)}`,
+  const backendProvenance = sidecarProvenance({
     gitCommit: identity.gitCommit,
     materialBuildDigest: identity.materialBuildDigest,
     materialInputsDigest: materialInputs.digest,
-  };
+  });
   const runCommand = (program, args) => {
     if (program === "rustc") return { status: 0, stdout: `${TARGET}\n` };
     if (program === "git") return { status: 0, stdout: "" };
@@ -592,14 +610,11 @@ test("publication rollback preserves the build lock when staged cleanup fails", 
     materialBuildDigest: `sha256:${"b".repeat(64)}`,
   };
   const materialInputs = { digest: `sha256:${"c".repeat(64)}` };
-  const backendProvenance = {
-    schemaVersion: 1,
-    backendFeatures: ["real-execution", "android-copy-commit-helper"],
-    arm64HelperSha256: `sha256:${"d".repeat(64)}`,
+  const backendProvenance = sidecarProvenance({
     gitCommit: identity.gitCommit,
     materialBuildDigest: identity.materialBuildDigest,
     materialInputsDigest: materialInputs.digest,
-  };
+  });
   const originalWriteFileSync = fs.writeFileSync;
   const originalRenameSync = fs.renameSync;
   const originalRmSync = fs.rmSync;
@@ -793,6 +808,7 @@ test("prepared pin is verified by launch and reused by Tauri's dev sidecar hook"
     materialBuildDigest: "sha256:" + "b".repeat(64),
     materialInputsDigest: "sha256:" + "c".repeat(64),
     sourceWorktreeClean: true,
+    provenance: sidecarProvenance(),
     backendFeatures: ["real-execution", "android-copy-commit-helper"],
     arm64HelperSha256: "sha256:" + "d".repeat(64),
     sidecarSha256,

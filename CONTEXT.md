@@ -12,6 +12,18 @@
 
 The active all-tag ruleset `28427619` is a tag control, and active ruleset `28427950` is a branch control for `main`. The verified 2026-11-30 snapshot had zero tags and zero Releases. Hosted read-only evaluations on integrated `main` denied the frozen EmuChef GUI, frozen Config Editor, and unqualified Engine without qualification artifacts or release authorization. They establish evaluator denial only; no Release was attempted against EmuChef, so actual publication enforcement there remains unverified. The disposable fixture blocked a Release requiring a new tag but allowed one using an existing tag, which remains a route outside these tag and branch controls. See the canonical [publication protection status and route inventory](docs/release/publication-freeze-proposal.md), [hosted admission evidence](docs/release/evidence/publication-admission-hosted-2026-11-30.md), [fixture evidence](docs/release/evidence/publication-freeze-fixture-2026-11-30.md), and [release readiness](docs/release/release-readiness.md) for the full configuration and remaining gates.
 
+## Native Engine and device-mutation authority
+
+The Rust backend provides one in-process `Engine` per invocation. Opening an Engine resolves the user's state directory and holds a nonblocking per-user lock for the Engine's lifetime. The state directory is under `~/Library/Application Support/EmuChef/Engine` on macOS, `%LOCALAPPDATA%/EmuChef/Engine` on Windows, and `$XDG_STATE_HOME/emuchef/engine` on Linux, with `~/.local/state/emuchef/engine` as the Linux fallback. Linux records a fixed account anchor and a durable root binding. If an established state directory disappears, Engine startup fails closed instead of silently creating a replacement.
+
+Startup checks whether the root witness and permanent lock exist, then acquires the per-user lock before reading witness contents or creating or validating the Engine state directory. A witnessed root with a missing lock fails closed without recreating the lock.
+
+The Engine safety store represents device-mutation admission with immutable obligations and receipts. Its admission contract makes an obligation durable before dispatch. A receipt must match its obligation and include terminal evidence for remote work; the local child process exiting does not prove that a device operation has stopped. Unresolved, malformed, or mismatched state prevents a new admission. Ambiguous directory-sync failures are resolved by reading the persisted records again.
+
+The Engine exposes `admit_operation` and `settle_operation` under its invocation-scoped mutation lock. Admission checks known legacy markers and persisted safety state before writing an obligation. Settlement validates terminal evidence and stores the matching receipt. `Engine::open` connects supported CLI termination events to the active Engine's cancellation token. The first event requests graceful cancellation; another event exits the process. The signal handler does not forward events to child processes. A controlled test effect exercises cancellation because the production mutation path does not yet consume the token.
+
+The current runtime keeps real device mutation disabled at the CLI and sidecar entry points while the native Engine foundation is established. Planning, validation, dry runs, authored catalog edits, recovery evidence, backups, and execution history remain available. Recovery drafts that are malformed or unsupported are retained for inspection rather than deleted during load.
+
 ## Language
 
 **EmuChef proper**:
@@ -249,6 +261,11 @@ adapter cannot establish a guarded ordinary route.
 Physical acceptance is `NOT RUN` pending separate authorization and a physical
 run. Success under the restricted path qualifies only the tested unprivileged
 workflow. OEM-assisted execution requires separate on-runner evidence.
+
+Qualification sidecar provenance binds the source identity, backend feature set,
+exact producer command, build host and target, Rust compiler version, Android
+NDK revision, helper compiler and linker versions, both helper targets and
+their digests. These build tools are not runtime prerequisites.
 
 Native Device Profile resolution retains one opaque resolution handle and one selected-profile handle per current setup session. Every authored profile participates independently of Device Plans, including profiles with no plans. Known conflicts exclude a profile; missing declared evidence leaves it incomplete. A plausible incomplete non-generic competitor blocks model resolution even when another profile is eligible. Multiple eligible non-generics require an affirmative user choice regardless of rank or confidence. Generics require complete independent evidence and their explicit limitations acknowledgment. Profile auto-resolution does not select arbitrarily among multiple plans.
 

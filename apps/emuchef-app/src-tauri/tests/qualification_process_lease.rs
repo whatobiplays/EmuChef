@@ -24,12 +24,42 @@ fn verified_record(launch_pid: u32) -> Value {
             "gitCommit": "b".repeat(40),
             "materialBuildDigest": format!("sha256:{}", "c".repeat(64)),
             "materialInputsDigest": format!("sha256:{}", "d".repeat(64)),
+            "provenance": {
+                "schemaVersion": 2,
+                "provenanceCommand": ["emuchef", "--qualification-build-provenance"],
+                "backendFeatures": ["real-execution", "android-copy-commit-helper"],
+                "buildHost": "fixture-build-host",
+                "buildTarget": "fixture-build-target",
+                "rustcVersion": "fixture-rustc-version",
+                "androidNdkRevision": "fixture-ndk-revision",
+                "helperCompilerVersion": "fixture-helper-compiler-version",
+                "helperLinkerVersion": "fixture-helper-linker-version",
+                "helperTargets": ["aarch64-linux-android24", "x86_64-linux-android24"],
+                "arm64HelperSha256": format!("sha256:{}", "e".repeat(64)),
+                "x86_64HelperSha256": format!("sha256:{}", "7".repeat(64)),
+                "gitCommit": "b".repeat(40),
+                "materialBuildDigest": format!("sha256:{}", "c".repeat(64)),
+                "materialInputsDigest": format!("sha256:{}", "d".repeat(64))
+            },
             "backendFeatures": ["real-execution", "android-copy-commit-helper"],
             "arm64HelperSha256": format!("sha256:{}", "e".repeat(64)),
             "sidecarSha256": format!("sha256:{}", "f".repeat(64)),
             "runtimeSidecarSha256": format!("sha256:{}", "f".repeat(64))
         }
     })
+}
+
+#[test]
+fn native_claim_rejects_incomplete_helper_provenance_without_rewriting() {
+    let root = tempdir().unwrap();
+    let (config, _) = fixture(root.path(), "verified", std::process::id());
+    let mut record = verified_record(std::process::id());
+    record["verifiedArtifact"]["provenance"]["x86_64HelperSha256"] = json!("sha256:invalid");
+    fs::write(&config.session_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let original = fs::read(&config.session_path).unwrap();
+
+    assert!(QualificationProcessLease::start(config.clone()).is_err());
+    assert_eq!(fs::read(&config.session_path).unwrap(), original);
 }
 
 fn fixture(root: &Path, status: &str, launch_pid: u32) -> (LaunchConfig, Value) {

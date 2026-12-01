@@ -434,15 +434,13 @@ fn run_validate(args: &[String]) -> ProcessOutput {
 struct ApplyCliConfig {
     plan_file: String,
     dry_run: bool,
-    adb: String,
-    serial: Option<String>,
 }
 
 fn run_apply(args: &[String]) -> ProcessOutput {
     run_apply_with_real_device_factory(args, RealAdbDevice::new)
 }
 
-fn run_apply_with_real_device_factory<D, F>(args: &[String], factory: F) -> ProcessOutput
+fn run_apply_with_real_device_factory<D, F>(args: &[String], _factory: F) -> ProcessOutput
 where
     D: ExecutorDevice,
     F: FnOnce(String, Option<String>) -> D,
@@ -514,24 +512,28 @@ where
         let _ = fs::remove_dir_all(workspace.fake_device_root);
         output
     } else {
-        let device = factory(config.adb, config.serial);
-        let adapters = ExecutorAdapters::with_device_and_sandbox_roots(
-            device,
-            workspace.runtime_root,
-            workspace.cache_root,
-            workspace.fake_device_root,
-            workspace.read_only_roots,
-            true,
-        );
-        execute_apply_plan(&plan, adapters, false)
+        let admission =
+            crate::engine::Engine::open().and_then(|engine| engine.ensure_admission_clear());
+        let stderr = match admission {
+            Ok(()) => {
+                "Error: real apply remains disabled until an Engine-authorized workflow is available.\n"
+                    .to_string()
+            }
+            Err(error) => format!(
+                "Error: Engine admission check failed; real apply remains disabled: {error}\n"
+            ),
+        };
+        ProcessOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr,
+        }
     }
 }
 
 fn parse_apply_args(args: &[String]) -> Result<ApplyCliConfig, ProcessOutput> {
     let mut plan_file: Option<String> = None;
     let mut dry_run = false;
-    let mut adb: Option<String> = None;
-    let mut serial: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let option = args[index].as_str();
@@ -546,8 +548,7 @@ fn parse_apply_args(args: &[String]) -> Result<ApplyCliConfig, ProcessOutput> {
                 };
                 match option {
                     "--plan-file" => plan_file = Some(value.clone()),
-                    "--adb" => adb = Some(value.clone()),
-                    "--serial" => serial = Some(value.clone()),
+                    "--adb" | "--serial" => {}
                     _ => unreachable!("matched apply option should be handled"),
                 }
             }
@@ -581,12 +582,7 @@ fn parse_apply_args(args: &[String]) -> Result<ApplyCliConfig, ProcessOutput> {
             "emuchef apply: error: the following arguments are required: --plan-file",
         ));
     };
-    Ok(ApplyCliConfig {
-        plan_file,
-        dry_run,
-        adb: adb.unwrap_or_else(|| "adb".to_string()),
-        serial,
-    })
+    Ok(ApplyCliConfig { plan_file, dry_run })
 }
 
 #[derive(Debug)]
@@ -2303,7 +2299,7 @@ mod tests {
     }
 
     #[test]
-    fn non_dry_run_apply_constructs_real_device_with_exact_adb_and_serial() {
+    fn real_apply_fails_closed_without_constructing_a_device() {
         let temp = TempDir::new().expect("temp dir should be created");
         let plan_path = temp.path().join("plan.yaml");
         fs::write(
@@ -2353,6 +2349,7 @@ steps:
         )
         .expect("plan should be written");
 
+        let factory_calls = Cell::new(0);
         let output = run_apply_with_real_device_factory(
             &[
                 "--plan-file".to_string(),
@@ -2363,8 +2360,7 @@ steps:
                 "device-123".to_string(),
             ],
             |adb, serial| {
-                assert_eq!(adb, "/opt/android/adb");
-                assert_eq!(serial.as_deref(), Some("device-123"));
+                factory_calls.set(factory_calls.get() + 1);
                 RealAdbDevice::with_executor(
                     adb,
                     serial.as_deref(),
@@ -2373,9 +2369,10 @@ steps:
             },
         );
 
-        assert_eq!(output.exit_code, 0, "stderr: {}", output.stderr);
-        assert!(output.stdout.contains("Execution: success"));
-        assert!(!output.stderr.contains("supports only --dry-run"));
+        assert_eq!(output.exit_code, 1);
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.contains("real apply remains disabled"));
+        assert_eq!(factory_calls.get(), 0);
     }
 
     #[test]

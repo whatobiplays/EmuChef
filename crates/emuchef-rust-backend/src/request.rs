@@ -114,6 +114,27 @@ fn handle_validated_sidecar_object(
     if request_type != "startExecution" && control.claims.is_some() {
         return Err(authentication_error());
     }
+    if request_type == "launchExecutionApp" {
+        return Err(engine_gated_device_route_error(
+            crate::errors::ApiErrorCode::LaunchUnavailable,
+            "launchExecutionApp",
+            "Direct app launch is disabled until an Engine-authorized workflow is available.",
+        ));
+    }
+    if request_type == "startExecution"
+        && object
+            .get("payload")
+            .and_then(Value::as_object)
+            .and_then(|payload| payload.get("mode"))
+            .and_then(Value::as_str)
+            == Some("real")
+    {
+        return Err(engine_gated_device_route_error(
+            crate::errors::ApiErrorCode::ExecutionStartFailed,
+            "startExecution",
+            "Real execution is disabled until an Engine-authorized workflow is available.",
+        ));
+    }
     if request_type == "prepareExecutionReview" {
         validate_prepare_execution_review_payload(object)?;
     } else {
@@ -199,7 +220,6 @@ fn handle_validated_sidecar_object(
         "retireSetupLocationLeaseAttempt" => {
             handle_retire_setup_location_lease_attempt(object, sessions)
         }
-        "launchExecutionApp" => handle_launch_execution_app(object, sessions),
         "openRecipe" => handle_open_recipe(object, sessions),
         "openAppDefinition" => handle_open_app_definition(object, sessions),
         "createRecipeFromTemplate" => handle_create_recipe_from_template(object, sessions),
@@ -228,6 +248,22 @@ fn handle_validated_sidecar_object(
             "Unknown request type: {unknown}"
         ))),
     }
+}
+
+fn engine_gated_device_route_error(
+    code: crate::errors::ApiErrorCode,
+    route: &str,
+    disabled_message: &str,
+) -> ApiError {
+    let admission =
+        crate::engine::Engine::open().and_then(|engine| engine.ensure_admission_clear());
+    let message = match admission {
+        Ok(()) => disabled_message.to_string(),
+        Err(error) => {
+            format!("Engine admission check failed; {route} remains disabled: {error}")
+        }
+    };
+    ApiError::new(code, message, json!({ "route": route }))
 }
 
 fn handle_negotiate_capabilities(object: &Map<String, Value>) -> Result<Value, ApiError> {
@@ -1121,18 +1157,6 @@ fn handle_retire_setup_location_lease_attempt(
         sessions
             .executions()
             .retire_setup_location_lease_attempt(&context)?,
-    ))
-}
-
-fn handle_launch_execution_app(
-    object: &Map<String, Value>,
-    sessions: &DocumentSessionManager,
-) -> Result<Value, ApiError> {
-    let payload = payload_object(object)?;
-    Ok(envelope::success(
-        sessions
-            .executions()
-            .launch_app(required_string(payload, "executionId")?)?,
     ))
 }
 
@@ -3096,7 +3120,7 @@ steps:
     }
 
     #[test]
-    fn retire_setup_location_attempt_dispatches_through_the_trusted_session_manager() {
+    fn setup_location_lease_attempt_can_be_retired() {
         let mut sessions = crate::session::DocumentSessionManager::default();
         sessions.executions().set_runtime_generation(7).unwrap();
         let context = crate::storage_targets::SetupLocationExecutionLease {
@@ -3117,6 +3141,108 @@ steps:
         );
         assert_eq!(response["ok"], true);
         assert_eq!(response["result"]["retired"], true);
+    }
+
+    #[test]
+    fn real_sidecar_start_checks_engine_then_fails_closed() {
+        let mut sessions = crate::session::DocumentSessionManager::default();
+        let response = handle_sidecar_value(
+            json!({
+                "id": "real-start",
+                "type": "startExecution",
+                "payload": { "mode": "real" },
+            }),
+            &mut sessions,
+        );
+
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["code"], "execution_start_failed");
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("disabled"));
+        assert_eq!(response["error"]["details"]["route"], "startExecution");
+    }
+
+    #[test]
+    fn dry_run_start_still_uses_existing_sidecar_validation() {
+        let mut sessions = crate::session::DocumentSessionManager::default();
+        let response = handle_sidecar_value(
+            json!({
+                "id": "dry-run-start",
+                "type": "startExecution",
+                "payload": { "mode": "dry_run" },
+            }),
+            &mut sessions,
+        );
+
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["details"]["field"], "plan");
+        assert!(!response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("disabled"));
+    }
+
+    #[test]
+    fn direct_app_launch_checks_engine_then_fails_closed() {
+        let mut sessions = crate::session::DocumentSessionManager::default();
+        let response = handle_sidecar_value(
+            json!({
+                "id": "launch-app",
+                "type": "launchExecutionApp",
+                "payload": {},
+            }),
+            &mut sessions,
+        );
+
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["code"], "launch_unavailable");
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("disabled"));
+        assert_eq!(response["error"]["details"]["route"], "launchExecutionApp");
+    }
+
+    #[test]
+    fn sidecar_cutoff_preserves_review_authoring_and_recovery_dispatch() {
+        let mut sessions = crate::session::DocumentSessionManager::default();
+        for (id, request_type, payload, expected_field) in [
+            (
+                "review",
+                "prepareExecutionReview",
+                json!({ "mode": "dry_run" }),
+                "plan",
+            ),
+            (
+                "authored-edit",
+                "saveRecipe",
+                json!({}),
+                "documentId",
+            ),
+            (
+                "recovery",
+                "listCatalogChangeRecoveries",
+                json!({}),
+                "authoredRoot",
+            ),
+        ] {
+            let response = handle_sidecar_value(
+                json!({ "id": id, "type": request_type, "payload": payload }),
+                &mut sessions,
+            );
+
+            assert_eq!(response["ok"], false, "{request_type}: {response:#}");
+            assert_eq!(
+                response["error"]["details"]["field"], expected_field,
+                "{request_type}: {response:#}"
+            );
+            assert!(!response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("disabled"));
+        }
     }
 
     #[test]

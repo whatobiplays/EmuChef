@@ -10,9 +10,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
+use std::io;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::pin::Pin;
+use std::process::ExitStatus;
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
@@ -21,9 +24,19 @@ use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
 use async_io::{block_on, Timer};
-use async_process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+#[cfg(not(windows))]
+use async_process::ChildStderr;
+#[cfg(not(windows))]
+use async_process::Command;
+use async_process::{Child, ChildStdin, ChildStdout};
 use futures_lite::future::{self, poll_fn};
-use futures_lite::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use futures_lite::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+
+#[cfg(windows)]
+#[path = "owned_process_windows.rs"]
+mod windows_process;
 
 pub(crate) const OUTPUT_CAPTURE_LIMIT: usize = 4 * 1024 * 1024;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -913,10 +926,14 @@ async fn capture_stream<R: AsyncRead + Unpin>(
     }
 }
 
-async fn read_streams(
-    stdout: ChildStdout,
-    stderr: ChildStderr,
-) -> Result<(StreamCapture, StreamCapture), ProcessFailureKind> {
+async fn read_streams<Stdout, Stderr>(
+    stdout: Stdout,
+    stderr: Stderr,
+) -> Result<(StreamCapture, StreamCapture), ProcessFailureKind>
+where
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+{
     let mut stdout_future = Box::pin(capture_stream(stdout, OutputStream::Stdout));
     let mut stderr_future = Box::pin(capture_stream(stderr, OutputStream::Stderr));
     let mut stdout_result = None;
@@ -951,16 +968,19 @@ async fn read_streams(
     .await
 }
 
-async fn read_ready_commit_streams<F>(
-    stdout: ChildStdout,
-    stderr: ChildStderr,
-    mut stdin: ChildStdin,
+async fn read_ready_commit_streams<F, Stdin, Stdout, Stderr>(
+    stdout: Stdout,
+    stderr: Stderr,
+    mut stdin: Stdin,
     expected_ready: Vec<u8>,
     commit_frame: Vec<u8>,
     before_commit: F,
 ) -> Result<(StreamCapture, StreamCapture), ProcessFailureKind>
 where
     F: FnOnce() -> Result<(), ProcessFailureKind>,
+    Stdin: AsyncWrite + Unpin,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
 {
     let stdout_future = async move {
         let mut reader = BufReader::new(stdout);
@@ -1009,7 +1029,7 @@ enum ProcessEvent {
 /// precedence order. Keeping the arbitration here lets unit tests supply
 /// deterministic futures while the production loop uses the same decision
 /// path.
-fn poll_process_event<O, S, T>(
+fn poll_process_event<O, S: ?Sized, T>(
     context: &mut Context<'_>,
     mut output_future: Pin<&mut O>,
     sampled_status: &mut Option<Result<i32, ()>>,
@@ -1065,11 +1085,10 @@ async fn settle_output(
     .await
 }
 
-async fn settle_status(
-    mut status_future: Pin<
-        Box<impl Future<Output = Result<async_process::ExitStatus, std::io::Error>>>,
-    >,
-) -> SettledStatus {
+async fn settle_status<S>(mut status_future: Pin<Box<S>>) -> SettledStatus
+where
+    S: Future<Output = io::Result<ExitStatus>> + ?Sized,
+{
     let mut timer = Box::pin(Timer::after(CLEANUP_TIMEOUT));
     poll_fn(|context| {
         if let Poll::Ready(result) = status_future.as_mut().poll(context) {
@@ -1085,6 +1104,91 @@ async fn settle_status(
         Poll::Pending
     })
     .await
+}
+
+pub(super) enum ProcessStdin {
+    Null,
+    Piped,
+    File(File),
+}
+
+#[cfg(not(windows))]
+type OwnedProcessStdin = ChildStdin;
+#[cfg(windows)]
+type OwnedProcessStdin = windows_process::WindowsPipeWriter;
+#[cfg(not(windows))]
+type OwnedProcessStdout = ChildStdout;
+#[cfg(windows)]
+type OwnedProcessStdout = windows_process::WindowsPipeReader;
+#[cfg(not(windows))]
+type OwnedProcessStderr = ChildStderr;
+#[cfg(windows)]
+type OwnedProcessStderr = windows_process::WindowsPipeReader;
+
+struct SpawnedOwnedProcess {
+    child: OwnedProcessChild,
+    stdin: Option<OwnedProcessStdin>,
+    stdout: Option<OwnedProcessStdout>,
+    stderr: Option<OwnedProcessStderr>,
+}
+
+#[cfg(not(windows))]
+struct OwnedProcessChild(Child);
+#[cfg(windows)]
+struct OwnedProcessChild(windows_process::WindowsChild);
+
+impl OwnedProcessChild {
+    fn try_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.0.try_status()
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        self.0.kill()
+    }
+
+    fn status(&mut self) -> Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + '_>> {
+        Box::pin(self.0.status())
+    }
+}
+
+#[cfg(windows)]
+fn spawn_owned_process(
+    program: &str,
+    args: &[String],
+    stdin: ProcessStdin,
+) -> io::Result<SpawnedOwnedProcess> {
+    let parts = windows_process::spawn(program, args, stdin)?;
+    Ok(SpawnedOwnedProcess {
+        child: OwnedProcessChild(parts.child),
+        stdin: parts.stdin,
+        stdout: Some(parts.stdout),
+        stderr: Some(parts.stderr),
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_owned_process(
+    program: &str,
+    args: &[String],
+    stdin: ProcessStdin,
+) -> io::Result<SpawnedOwnedProcess> {
+    let stdin = match stdin {
+        ProcessStdin::Null => Stdio::null(),
+        ProcessStdin::Piped => Stdio::piped(),
+        ProcessStdin::File(file) => Stdio::from(file),
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    Ok(SpawnedOwnedProcess {
+        stdin: child.stdin.take(),
+        stdout: child.stdout.take(),
+        stderr: child.stderr.take(),
+        child: OwnedProcessChild(child),
+    })
 }
 
 fn cleanup_child(child: &mut Child, primary: ProcessFailureKind) -> OwnedProcessError {
@@ -1115,13 +1219,48 @@ fn cleanup_child(child: &mut Child, primary: ProcessFailureKind) -> OwnedProcess
     )
 }
 
-async fn run_child(
-    child: Child,
-    stdout: ChildStdout,
-    stderr: ChildStderr,
+fn cleanup_owned_process_child(
+    child: &mut OwnedProcessChild,
+    primary: ProcessFailureKind,
+) -> OwnedProcessError {
+    let already_reaped = child.try_status().ok().flatten().is_some();
+    let reaped = if already_reaped {
+        true
+    } else {
+        let _ = child.kill();
+        if child.try_status().ok().flatten().is_some() {
+            true
+        } else {
+            block_on(async {
+                future::race(async { child.status().await.is_ok() }, async {
+                    Timer::after(CLEANUP_TIMEOUT).await;
+                    false
+                })
+                .await
+            })
+        }
+    };
+    OwnedProcessError::new(
+        primary,
+        if reaped {
+            ProcessCleanup::Confirmed
+        } else {
+            ProcessCleanup::Uncertain
+        },
+    )
+}
+
+async fn run_child<Stdout, Stderr>(
+    child: OwnedProcessChild,
+    stdout: Stdout,
+    stderr: Stderr,
     deadline: Duration,
     observation: Option<OwnedProcessObservationContext>,
-) -> Result<CapturedProcessOutput, OwnedProcessError> {
+) -> Result<CapturedProcessOutput, OwnedProcessError>
+where
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+{
     // Capture the wall observation adjacent to the authoritative monotonic
     // start so DeadlineClockStarted.at correlates with actual timer-basis
     // construction rather than later observer installation.
@@ -1135,14 +1274,19 @@ async fn run_child(
     run_child_with_deadline_signal(child, stdout, stderr, timer, Some(deadline), observation).await
 }
 
-async fn run_child_with_deadline_signal<D: Future>(
-    child: Child,
-    stdout: ChildStdout,
-    stderr: ChildStderr,
+async fn run_child_with_deadline_signal<D, Stdout, Stderr>(
+    child: OwnedProcessChild,
+    stdout: Stdout,
+    stderr: Stderr,
     deadline_signal: D,
     deadline: Option<Duration>,
     observation: Option<OwnedProcessObservationContext>,
-) -> Result<CapturedProcessOutput, OwnedProcessError> {
+) -> Result<CapturedProcessOutput, OwnedProcessError>
+where
+    D: Future,
+    Stdout: AsyncRead + Unpin,
+    Stderr: AsyncRead + Unpin,
+{
     run_child_with_output_future(
         child,
         read_streams(stdout, stderr),
@@ -1154,7 +1298,7 @@ async fn run_child_with_deadline_signal<D: Future>(
 }
 
 async fn run_child_with_output_future<D, O>(
-    mut child: Child,
+    mut child: OwnedProcessChild,
     output: O,
     deadline_signal: D,
     deadline: Option<Duration>,
@@ -1164,7 +1308,7 @@ where
     D: Future,
     O: Future<Output = Result<(StreamCapture, StreamCapture), ProcessFailureKind>>,
 {
-    let mut status_future = Box::pin(child.status());
+    let mut status_future = child.status();
     let mut output_future = Box::pin(output);
     let mut timer = Box::pin(deadline_signal);
     let mut sampled_status = None;
@@ -1218,7 +1362,7 @@ where
             match result {
                 Err(kind) => {
                     drop(status_future);
-                    Err(cleanup_child(&mut child, kind))
+                    Err(cleanup_owned_process_child(&mut child, kind))
                 }
                 Ok((stdout, stderr)) => {
                     drop(timer);
@@ -1234,12 +1378,14 @@ where
                             stdout: stdout.bytes,
                             stderr: stderr.bytes,
                         }),
-                        SettledStatus::Complete(Err(())) => {
-                            Err(cleanup_child(&mut child, ProcessFailureKind::Wait))
-                        }
-                        SettledStatus::TimedOut => {
-                            Err(cleanup_child(&mut child, ProcessFailureKind::TimedOut))
-                        }
+                        SettledStatus::Complete(Err(())) => Err(cleanup_owned_process_child(
+                            &mut child,
+                            ProcessFailureKind::Wait,
+                        )),
+                        SettledStatus::TimedOut => Err(cleanup_owned_process_child(
+                            &mut child,
+                            ProcessFailureKind::TimedOut,
+                        )),
                     }
                 }
             }
@@ -1249,7 +1395,10 @@ where
             match result {
                 Err(()) => {
                     drop(output_future);
-                    Err(cleanup_child(&mut child, ProcessFailureKind::Wait))
+                    Err(cleanup_owned_process_child(
+                        &mut child,
+                        ProcessFailureKind::Wait,
+                    ))
                 }
                 Ok(status_code) => match settle_output(output_future).await {
                     SettledOutput::Complete(Ok((stdout, stderr))) => Ok(CapturedProcessOutput {
@@ -1270,7 +1419,10 @@ where
         ProcessEvent::TimedOut => {
             drop(status_future);
             drop(output_future);
-            Err(cleanup_child(&mut child, ProcessFailureKind::TimedOut))
+            Err(cleanup_owned_process_child(
+                &mut child,
+                ProcessFailureKind::TimedOut,
+            ))
         }
     }
 }
@@ -1297,7 +1449,7 @@ fn run_owned_process_with_deadline_and_observer(
         deadline,
         operation,
         observer,
-        Stdio::null(),
+        ProcessStdin::Null,
     )
 }
 
@@ -1307,33 +1459,32 @@ fn run_owned_process_with_deadline_and_observer_and_stdin(
     deadline: Duration,
     operation: ProcessOperation,
     observer: Option<OwnedProcessObservationHandle>,
-    stdin: Stdio,
+    stdin: ProcessStdin,
 ) -> Result<CapturedProcessOutput, OwnedProcessError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| {
-            OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
-        })?;
+    let SpawnedOwnedProcess {
+        mut child,
+        stdin: _,
+        mut stdout,
+        mut stderr,
+    } = spawn_owned_process(program, args, stdin).map_err(|_| {
+        OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
+    })?;
     let observation =
         observer.map(|observer| OwnedProcessObservationContext::begin(observer, operation));
-    let stdout = match child.stdout.take() {
+    let stdout = match stdout.take() {
         Some(stdout) => stdout,
         None => {
-            let error = cleanup_child(&mut child, ProcessFailureKind::Spawn);
+            let error = cleanup_owned_process_child(&mut child, ProcessFailureKind::Spawn);
             if let Some(observation) = observation.as_ref() {
                 observation.terminal();
             }
             return Err(error);
         }
     };
-    let stderr = match child.stderr.take() {
+    let stderr = match stderr.take() {
         Some(stderr) => stderr,
         None => {
-            let error = cleanup_child(&mut child, ProcessFailureKind::Spawn);
+            let error = cleanup_owned_process_child(&mut child, ProcessFailureKind::Spawn);
             if let Some(observation) = observation.as_ref() {
                 observation.terminal();
             }
@@ -1363,23 +1514,20 @@ fn run_owned_process_with_deadline_signal<D: Future + 'static>(
     args: &[String],
     deadline_signal: D,
 ) -> Result<CapturedProcessOutput, OwnedProcessError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| {
-            OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
-        })?;
-    let stdout = child
-        .stdout
+    let SpawnedOwnedProcess {
+        mut child,
+        stdin: _,
+        mut stdout,
+        mut stderr,
+    } = spawn_owned_process(program, args, ProcessStdin::Null).map_err(|_| {
+        OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
+    })?;
+    let stdout = stdout
         .take()
-        .ok_or_else(|| cleanup_child(&mut child, ProcessFailureKind::Spawn))?;
-    let stderr = child
-        .stderr
+        .ok_or_else(|| cleanup_owned_process_child(&mut child, ProcessFailureKind::Spawn))?;
+    let stderr = stderr
         .take()
-        .ok_or_else(|| cleanup_child(&mut child, ProcessFailureKind::Spawn))?;
+        .ok_or_else(|| cleanup_owned_process_child(&mut child, ProcessFailureKind::Spawn))?;
     block_on(run_child_with_deadline_signal(
         child,
         stdout,
@@ -1415,7 +1563,7 @@ pub(crate) fn run_owned_process_with_stdin_file(
         deadline,
         operation,
         None,
-        Stdio::from(stdin),
+        ProcessStdin::File(stdin),
     )
 }
 
@@ -1491,41 +1639,40 @@ where
         ));
     }
 
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| {
-            OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
-        })?;
+    let SpawnedOwnedProcess {
+        mut child,
+        mut stdin,
+        mut stdout,
+        mut stderr,
+    } = spawn_owned_process(program, args, ProcessStdin::Piped).map_err(|_| {
+        OwnedProcessError::new(ProcessFailureKind::Spawn, ProcessCleanup::NotRequired)
+    })?;
     let observation =
         observer.map(|observer| OwnedProcessObservationContext::begin(observer, operation));
-    let stdin = match child.stdin.take() {
+    let stdin = match stdin.take() {
         Some(stdin) => stdin,
         None => {
-            let error = cleanup_child(&mut child, ProcessFailureKind::Spawn);
+            let error = cleanup_owned_process_child(&mut child, ProcessFailureKind::Spawn);
             if let Some(observation) = observation.as_ref() {
                 observation.terminal();
             }
             return Err(error);
         }
     };
-    let stdout = match child.stdout.take() {
+    let stdout = match stdout.take() {
         Some(stdout) => stdout,
         None => {
-            let error = cleanup_child(&mut child, ProcessFailureKind::Spawn);
+            let error = cleanup_owned_process_child(&mut child, ProcessFailureKind::Spawn);
             if let Some(observation) = observation.as_ref() {
                 observation.terminal();
             }
             return Err(error);
         }
     };
-    let stderr = match child.stderr.take() {
+    let stderr = match stderr.take() {
         Some(stderr) => stderr,
         None => {
-            let error = cleanup_child(&mut child, ProcessFailureKind::Spawn);
+            let error = cleanup_owned_process_child(&mut child, ProcessFailureKind::Spawn);
             if let Some(observation) = observation.as_ref() {
                 observation.terminal();
             }
@@ -1591,7 +1738,7 @@ pub(crate) fn run_owned_process_observed_with_stdin_file(
         deadline,
         operation,
         Some(observer),
-        Stdio::from(stdin),
+        ProcessStdin::File(stdin),
     )
 }
 
@@ -1618,6 +1765,43 @@ fn run_owned_process_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_cleanup_signals_the_configured_child_group() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "ps -o pgid= -p $$; exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let group = isolate_process_group(&mut command)
+            .expect("Unix process group isolation should be available");
+        let child = Command::from(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the helper process should start");
+        let child_id = child.id();
+        let mut owned = group.attach_to(child);
+        let stdout = owned
+            .take_stdout()
+            .expect("the helper should have a process-group output pipe");
+        let mut group_line = Vec::new();
+        block_on(BufReader::new(stdout).read_until(b'\n', &mut group_line))
+            .expect("the helper should report its process group");
+        let reported_group = std::str::from_utf8(&group_line)
+            .expect("the process group should be text")
+            .trim()
+            .parse::<u32>()
+            .expect("the helper should report a numeric process group");
+        assert_eq!(reported_group, child_id);
+        assert!(
+            owned.cleanup(Duration::from_secs(2)),
+            "cleanup should terminate and reap the isolated child group"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

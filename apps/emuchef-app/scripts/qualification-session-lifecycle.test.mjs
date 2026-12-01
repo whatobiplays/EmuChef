@@ -51,6 +51,23 @@ function fixture(t) {
     materialBuildDigest: digest("b"),
     materialInputsDigest: digest("c"),
     sourceWorktreeClean: true,
+    provenance: {
+      schemaVersion: 2,
+      provenanceCommand: ["emuchef", "--qualification-build-provenance"],
+      backendFeatures: BACKEND_FEATURES,
+      buildHost: "fixture-build-host",
+      buildTarget: "fixture-build-target",
+      rustcVersion: "fixture-rustc-version",
+      androidNdkRevision: "fixture-ndk-revision",
+      helperCompilerVersion: "fixture-helper-compiler-version",
+      helperLinkerVersion: "fixture-helper-linker-version",
+      helperTargets: ["aarch64-linux-android24", "x86_64-linux-android24"],
+      arm64HelperSha256: digest("d"),
+      x86_64HelperSha256: digest("f"),
+      gitCommit: "a".repeat(40),
+      materialBuildDigest: digest("b"),
+      materialInputsDigest: digest("c"),
+    },
     backendFeatures: BACKEND_FEATURES,
     arm64HelperSha256: digest("d"),
     sidecarSha256: digest("e"),
@@ -213,6 +230,7 @@ test("verification binds the current owner to the pinned artifact identity", (t)
   assert.deepEqual(record.verifiedArtifact.backendFeatures, BACKEND_FEATURES);
   assert.equal(record.verifiedArtifact.gitCommit, state.manifest.gitCommit);
   assert.equal(record.verifiedArtifact.arm64HelperSha256, digest("d"));
+  assert.deepEqual(record.verifiedArtifact.provenance, state.manifest.provenance);
   assert.equal(record.verifiedArtifact.sidecarSha256, digest("e"));
   assert.equal(verified.manifestSha256.startsWith("sha256:"), true);
 });

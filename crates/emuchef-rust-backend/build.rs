@@ -3,6 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Identifies the compiler and linker selected for both embedded Android helpers.
+struct HelperToolchain {
+    compiler: PathBuf,
+    additional_compilers: Vec<PathBuf>,
+    linker: PathBuf,
+    linker_version_args: Vec<&'static str>,
+}
+
 const RESTRICTED_EXECUTION_BUILD_IDENTITY_ENV: &str =
     "EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY";
 
@@ -60,6 +68,7 @@ fn main() {
         "ANDROID_SDK_ROOT",
         "ANDROID_HOME",
         "CC",
+        "PATH",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -68,9 +77,21 @@ fn main() {
         return;
     }
 
+    let target = required_env("TARGET");
+    let host = required_env("HOST");
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    let rustc = env::var_os("RUSTC")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| panic!("Cargo did not provide RUSTC"));
+    let rustc_version = command_version(
+        rustc.as_os_str(),
+        &["--version"],
+        "configured Rust compiler",
+    );
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by Cargo"));
     let ndk = find_ndk()
         .unwrap_or_else(|| panic!("android-copy-commit-helper requires an installed Android NDK"));
+    let ndk_revision = ndk_revision(&ndk);
     let host_tag = match (env::consts::OS, env::consts::ARCH) {
         ("macos", "aarch64") => "darwin-arm64",
         ("macos", "x86_64") => "darwin-x86_64",
@@ -96,22 +117,23 @@ fn main() {
     let tool_bin = toolchain.join("bin");
     let aarch64_output = out_dir.join("copy-commit-helper-aarch64");
     let x86_64_output = out_dir.join("copy-commit-helper-x86_64");
-    if has_native_ndk_tools
+    let helper_toolchain = if !cfg!(windows)
+        && has_native_ndk_tools
         && tool_bin.join("aarch64-linux-android24-clang").is_file()
         && tool_bin.join("x86_64-linux-android24-clang").is_file()
     {
-        compile_android_helper(
-            &tool_bin.join("aarch64-linux-android24-clang"),
-            &source,
-            &aarch64_output,
-        );
-        compile_android_helper(
-            &tool_bin.join("x86_64-linux-android24-clang"),
-            &source,
-            &x86_64_output,
-        );
+        let compiler = tool_bin.join("aarch64-linux-android24-clang");
+        let x86_64_compiler = tool_bin.join("x86_64-linux-android24-clang");
+        compile_android_helper(&compiler, &source, &aarch64_output);
+        compile_android_helper(&x86_64_compiler, &source, &x86_64_output);
+        HelperToolchain {
+            compiler,
+            additional_compilers: vec![x86_64_compiler],
+            linker: ndk_linker(&tool_bin),
+            linker_version_args: vec!["--version"],
+        }
     } else {
-        compile_android_helper_with_host_tools(
+        let aarch64_toolchain = compile_android_helper_with_host_tools(
             &toolchain,
             &source,
             &aarch64_output,
@@ -119,7 +141,7 @@ fn main() {
             "aarch64-linux-android",
             "aarch64",
         );
-        compile_android_helper_with_host_tools(
+        let x86_64_toolchain = compile_android_helper_with_host_tools(
             &toolchain,
             &source,
             &x86_64_output,
@@ -127,22 +149,43 @@ fn main() {
             "x86_64-linux-android",
             "x86_64",
         );
-    }
+        if aarch64_toolchain.compiler != x86_64_toolchain.compiler
+            || aarch64_toolchain.linker != x86_64_toolchain.linker
+        {
+            panic!("Android helper targets selected different compiler or linker tools");
+        }
+        aarch64_toolchain
+    };
 
-    let host_compiler = env::var_os("CC").unwrap_or_else(|| "cc".into());
-    let host_output = out_dir.join("copy-commit-helper-host");
-    run_compiler(
-        Command::new(host_compiler)
-            .arg("-std=c11")
-            .arg("-O2")
-            .arg("-Wall")
-            .arg("-Wextra")
-            .arg("-Werror")
-            .arg(&source)
-            .arg("-o")
-            .arg(&host_output),
-        "host contract helper",
+    emit_provenance(
+        &target,
+        &host,
+        &rustc_version,
+        &ndk_revision,
+        &helper_toolchain,
     );
+
+    #[cfg(unix)]
+    {
+        let host_compiler = env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let host_output = out_dir.join("copy-commit-helper-host");
+        run_compiler(
+            Command::new(host_compiler)
+                .arg("-std=c11")
+                .arg("-O2")
+                .arg("-Wall")
+                .arg("-Wextra")
+                .arg("-Werror")
+                .arg(&source)
+                .arg("-o")
+                .arg(&host_output),
+            "host contract helper",
+        );
+        println!(
+            "cargo:rustc-env=EMU_CHEF_COPY_COMMIT_HELPER_HOST={}",
+            host_output.display()
+        );
+    }
 
     println!(
         "cargo:rustc-env=EMU_CHEF_COPY_COMMIT_HELPER_AARCH64={}",
@@ -151,10 +194,6 @@ fn main() {
     println!(
         "cargo:rustc-env=EMU_CHEF_COPY_COMMIT_HELPER_X86_64={}",
         out_dir.join("copy-commit-helper-x86_64").display()
-    );
-    println!(
-        "cargo:rustc-env=EMU_CHEF_COPY_COMMIT_HELPER_HOST={}",
-        host_output.display()
     );
 }
 
@@ -215,6 +254,124 @@ fn find_ndk() -> Option<PathBuf> {
     None
 }
 
+/// Reads the NDK revision from the selected installation's package metadata.
+fn ndk_revision(ndk: &Path) -> String {
+    let properties = ndk.join("source.properties");
+    println!("cargo:rerun-if-changed={}", properties.display());
+    let contents = fs::read_to_string(&properties).unwrap_or_else(|error| {
+        panic!(
+            "could not read Android NDK metadata at {}: {error}",
+            properties.display()
+        )
+    });
+    let revision = contents
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name.trim() == "Pkg.Revision").then(|| value.trim())
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "Android NDK metadata has no Pkg.Revision: {}",
+                properties.display()
+            )
+        });
+    sanitize_provenance("Android NDK revision", revision)
+}
+
+fn ndk_linker(tool_bin: &Path) -> PathBuf {
+    let linker = tool_bin.join("ld.lld");
+    if !linker.is_file() {
+        panic!("Android NDK linker is missing: {}", linker.display());
+    }
+    linker
+}
+
+/// Emits build provenance after both Android helpers compile with one toolchain.
+fn emit_provenance(
+    target: &str,
+    host: &str,
+    rustc_version: &str,
+    ndk_revision: &str,
+    toolchain: &HelperToolchain,
+) {
+    let compiler_version = command_version(
+        toolchain.compiler.as_os_str(),
+        &["--version"],
+        "Android helper compiler",
+    );
+    for compiler in &toolchain.additional_compilers {
+        let version = command_version(
+            compiler.as_os_str(),
+            &["--version"],
+            "Android helper compiler",
+        );
+        if version != compiler_version {
+            panic!("Android helper targets selected compiler versions that do not match");
+        }
+    }
+    let linker_version = command_version(
+        toolchain.linker.as_os_str(),
+        &toolchain.linker_version_args,
+        "Android helper linker",
+    );
+    for (name, value) in [
+        ("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_BUILD_TARGET", target),
+        ("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_BUILD_HOST", host),
+        (
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_RUSTC_VERSION",
+            rustc_version,
+        ),
+        (
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_ANDROID_NDK_REVISION",
+            ndk_revision,
+        ),
+        (
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_HELPER_COMPILER_VERSION",
+            &compiler_version,
+        ),
+        (
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_HELPER_LINKER_VERSION",
+            &linker_version,
+        ),
+    ] {
+        let value = sanitize_provenance(name, value);
+        println!("cargo:rustc-env={name}={value}");
+    }
+}
+
+fn required_env(name: &str) -> String {
+    let value =
+        env::var(name).unwrap_or_else(|error| panic!("Cargo did not provide {name}: {error}"));
+    sanitize_provenance(name, &value)
+}
+
+fn sanitize_provenance(name: &str, value: &str) -> String {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        panic!("{name} is empty or contains a forbidden control character");
+    }
+    value.to_owned()
+}
+
+fn command_version(program: &std::ffi::OsStr, arguments: &[&str], description: &str) -> String {
+    let output = Command::new(program)
+        .args(arguments)
+        .output()
+        .unwrap_or_else(|error| panic!("could not query {description} version: {error}"));
+    if !output.status.success() {
+        panic!("could not query {description} version: {}", output.status);
+    }
+    let bytes = if output.stdout.is_empty() {
+        &output.stderr
+    } else {
+        &output.stdout
+    };
+    let text = String::from_utf8(bytes.clone())
+        .unwrap_or_else(|error| panic!("{description} version is not valid UTF-8: {error}"));
+    let version = text.lines().next().unwrap_or_default().trim();
+    sanitize_provenance(description, version)
+}
+
 fn compile_android_helper(compiler: &Path, source: &Path, output: &Path) {
     if !compiler.is_file() {
         panic!(
@@ -243,8 +400,19 @@ fn compile_android_helper_with_host_tools(
     target: &str,
     sysroot_triple: &str,
     architecture: &str,
-) {
-    let clang = env::var_os("CC").unwrap_or_else(|| "clang".into());
+) -> HelperToolchain {
+    let host = env::var("HOST").expect("Cargo sets HOST for build scripts");
+    let clang = if cfg!(windows) {
+        ndk_toolchain.join("bin/clang.exe").into_os_string()
+    } else {
+        env::var_os("CC").unwrap_or_else(|| "clang".into())
+    };
+    if cfg!(windows) && !PathBuf::from(&clang).is_file() {
+        panic!(
+            "Android NDK host Clang is missing: {}",
+            PathBuf::from(&clang).display()
+        );
+    }
     let sysroot = ndk_toolchain.join("sysroot");
     let resource_root = ndk_toolchain.join("lib/clang");
     let resource_version = fs::read_dir(&resource_root)
@@ -264,33 +432,43 @@ fn compile_android_helper_with_host_tools(
                 resource_root.display()
             )
         });
-    let host = env::var("HOST").expect("Cargo sets HOST for build scripts");
     let rust_lld = find_rust_lld(&host).unwrap_or_else(|| {
         panic!(
             "host Clang fallback requires native rust-lld for Cargo host {host}; checked Cargo RUSTC and the active rustup toolchain"
         )
     });
-    let lld_alias = output.with_file_name(format!(
-        "{}-ld.lld",
-        output.file_name().unwrap().to_string_lossy()
-    ));
-    if lld_alias.exists() {
-        fs::remove_file(&lld_alias).unwrap_or_else(|error| {
+    let compiler = PathBuf::from(&clang);
+    let linker = rust_lld.clone();
+    let linker_version_args = vec!["-flavor", "gnu", "--version"];
+    #[cfg(unix)]
+    let lld_path = {
+        let lld_alias = output.with_file_name(format!(
+            "{}-ld.lld",
+            output.file_name().unwrap().to_string_lossy()
+        ));
+        if lld_alias.exists() {
+            fs::remove_file(&lld_alias).unwrap_or_else(|error| {
+                panic!(
+                    "could not replace linker alias {}: {error}",
+                    lld_alias.display()
+                )
+            });
+        }
+        std::os::unix::fs::symlink(&rust_lld, &lld_alias).unwrap_or_else(|error| {
             panic!(
-                "could not replace linker alias {}: {error}",
+                "could not create Rust LLD alias {}: {error}",
                 lld_alias.display()
             )
         });
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&rust_lld, &lld_alias).unwrap_or_else(|error| {
-        panic!(
-            "could not create Rust LLD alias {}: {error}",
-            lld_alias.display()
-        )
-    });
-    #[cfg(not(unix))]
-    panic!("host Clang Android fallback requires a Unix linker alias");
+        lld_alias
+    };
+    #[cfg(windows)]
+    let lld_path = rust_lld;
+    #[cfg(not(any(unix, windows)))]
+    let lld_path = {
+        let _ = rust_lld;
+        panic!("Android helper linking is unsupported on this host");
+    };
 
     let sysroot_library = sysroot.join("usr/lib").join(sysroot_triple).join("24");
     let compiler_runtime = resource_version.join("lib/linux").join(architecture);
@@ -299,7 +477,7 @@ fn compile_android_helper_with_host_tools(
             .arg(format!("--target={target}"))
             .arg(format!("--sysroot={}", sysroot.display()))
             .arg(format!("-resource-dir={}", resource_version.display()))
-            .arg(format!("--ld-path={}", lld_alias.display()))
+            .arg(format!("--ld-path={}", lld_path.display()))
             .arg("-rtlib=compiler-rt")
             .arg("-unwindlib=none")
             .arg(format!("-L{}", compiler_runtime.display()))
@@ -314,6 +492,12 @@ fn compile_android_helper_with_host_tools(
             .arg(output),
         "Android selected-root helper through host Clang and Rust LLD",
     );
+    HelperToolchain {
+        compiler,
+        additional_compilers: Vec::new(),
+        linker,
+        linker_version_args,
+    }
 }
 
 fn find_rust_lld(host: &str) -> Option<PathBuf> {
@@ -340,7 +524,12 @@ fn find_rust_lld(host: &str) -> Option<PathBuf> {
             continue;
         }
         let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-        let rust_lld = sysroot.join("lib/rustlib").join(host).join("bin/rust-lld");
+        let linker_directory = sysroot.join("lib/rustlib").join(host).join("bin");
+        let rust_lld = linker_directory.join(if cfg!(windows) {
+            "rust-lld.exe"
+        } else {
+            "rust-lld"
+        });
         if rust_lld.is_file() {
             return Some(rust_lld);
         }
