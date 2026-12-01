@@ -12,6 +12,18 @@
 
 The active all-tag ruleset `28427619` is a tag control, and active ruleset `28427950` is a branch control for `main`. The verified 2026-11-30 snapshot had zero tags and zero Releases. Hosted read-only evaluations on integrated `main` denied the frozen EmuChef GUI, frozen Config Editor, and unqualified Engine without qualification artifacts or release authorization. They establish evaluator denial only; no Release was attempted against EmuChef, so actual publication enforcement there remains unverified. The disposable fixture blocked a Release requiring a new tag but allowed one using an existing tag, which remains a route outside these tag and branch controls. See the canonical [publication protection status and route inventory](docs/release/publication-freeze-proposal.md), [hosted admission evidence](docs/release/evidence/publication-admission-hosted-2026-11-30.md), [fixture evidence](docs/release/evidence/publication-freeze-fixture-2026-11-30.md), and [release readiness](docs/release/release-readiness.md) for the full configuration and remaining gates.
 
+## Native Engine and device-mutation authority
+
+One in-process Rust Engine owns invocation state. The operator can review a retained operation and respond without holding the mutation lock. Admission acquires the per-account lock, checks outstanding obligations and legacy markers, and revalidates the retained operation. It then synchronizes an immutable obligation, consumes consent once, and dispatches the retained effect. A restart never restores review or consent authority.
+
+The Engine derives its fixed account locations from the OS rather than invocation environment variables. Linux uses the account anchor to bind the applicable XDG state root. First use refuses existing safety state in either known candidate root when initialization intent is absent. An established binding can only be restored to the witnessed directory. Missing, malformed, and unresolved state blocks admission.
+
+Only an Engine transition that verified the exact operation can create a settlement receipt. The serialized record carries the result of that verification and cannot serve as live settlement authority. Receipts written by the earlier, unverified format are preserved and block admission. The next invocation validates and synchronizes each visible receipt under exclusion. Local process exit alone cannot prove remote quiescence.
+
+The first supported CLI termination event requests Engine cancellation. An additional event exits the owner. The shared process runner owns a private process group on Unix or a Job Object on Windows. It drains bounded output asynchronously and keeps commit-critical protocol settlement separate from the cancelable process path. Unproven cleanup or remote quiescence leaves the obligation unresolved. Optional qualification export occurs after the established outcome and cannot revise it.
+
+Real mutation is disabled at the CLI and sidecar boundary. Planning, validation, dry runs, authored catalog edits, and recovery evidence remain available. The native foundation tests execute private controlled effects. The operator workflow still needs to connect device discovery and dispatch, and verified device reconciliation, to that boundary.
+
 ## Language
 
 **EmuChef proper**:
@@ -249,6 +261,11 @@ adapter cannot establish a guarded ordinary route.
 Physical acceptance is `NOT RUN` pending separate authorization and a physical
 run. Success under the restricted path qualifies only the tested unprivileged
 workflow. OEM-assisted execution requires separate on-runner evidence.
+
+Qualification sidecar provenance binds the source identity, backend feature set,
+exact producer command, build host and target, Rust compiler version, Android
+NDK revision, helper compiler and linker versions, both helper targets and
+their digests. These build tools are not runtime prerequisites.
 
 Native Device Profile resolution retains one opaque resolution handle and one selected-profile handle per current setup session. Every authored profile participates independently of Device Plans, including profiles with no plans. Known conflicts exclude a profile; missing declared evidence leaves it incomplete. A plausible incomplete non-generic competitor blocks model resolution even when another profile is eligible. Multiple eligible non-generics require an affirmative user choice regardless of rank or confidence. Generics require complete independent evidence and their explicit limitations acknowledgment. Profile auto-resolution does not select arbitrarily among multiple plans.
 

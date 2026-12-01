@@ -652,15 +652,12 @@ fn load_record(path: &Path) -> (Option<RecoveryRecord>, Option<&'static str>) {
         return (None, None);
     };
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        let _ = fs::remove_file(path);
         return (None, Some("privacy_invalid"));
     }
     if metadata.len() > MAX_RECOVERY_BYTES {
-        let _ = fs::remove_file(path);
         return (None, Some("oversized"));
     }
     let Ok(bytes) = fs::read(path) else {
-        let _ = fs::remove_file(path);
         return (None, Some("invalid"));
     };
     if serde_json::from_slice::<Value>(&bytes)
@@ -668,16 +665,12 @@ fn load_record(path: &Path) -> (Option<RecoveryRecord>, Option<&'static str>) {
         .and_then(|value| value.get("schemaVersion").and_then(Value::as_u64))
         .is_some_and(|version| version != RECOVERY_SCHEMA_VERSION)
     {
-        let _ = fs::remove_file(path);
         return (None, Some("unsupported_version"));
     }
     let result = serde_json::from_slice::<RecoveryRecord>(&bytes).ok();
     match result {
         Some(record) if validate_record(&record).is_ok() => (Some(record), None),
-        _ => {
-            let _ = fs::remove_file(path);
-            (None, Some("invalid"))
-        }
+        _ => (None, Some("invalid")),
     }
 }
 
@@ -1331,15 +1324,37 @@ mod tests {
             RecoveryStore::load(path.clone(), temp.path().join("m")).load_notice,
             Some("invalid")
         );
+        assert_eq!(fs::read(&path).unwrap(), b"not json");
         fs::write(&path, vec![b'x'; MAX_RECOVERY_BYTES as usize + 1]).unwrap();
         assert_eq!(
             RecoveryStore::load(path.clone(), temp.path().join("m")).load_notice,
             Some("oversized")
         );
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_RECOVERY_BYTES + 1);
         fs::write(&path, br#"{"schemaVersion":99}"#).unwrap();
-        let unsupported = RecoveryStore::load(path, temp.path().join("m"));
+        let unsupported = RecoveryStore::load(path.clone(), temp.path().join("m"));
         assert!(unsupported.record.is_none());
         assert_eq!(unsupported.load_notice, Some("unsupported_version"));
+        assert_eq!(fs::read(&path).unwrap(), br#"{"schemaVersion":99}"#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_recovery_draft_is_retained_without_reading_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("private-target.json");
+        let path = temp.path().join("recovery.json");
+        fs::write(&target, b"private target").unwrap();
+        symlink(&target, &path).unwrap();
+
+        let loaded = RecoveryStore::load(path.clone(), temp.path().join("m"));
+
+        assert!(loaded.record.is_none());
+        assert_eq!(loaded.load_notice, Some("privacy_invalid"));
+        assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(target).unwrap(), b"private target");
     }
 
     #[cfg(unix)]

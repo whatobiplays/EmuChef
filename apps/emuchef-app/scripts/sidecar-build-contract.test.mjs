@@ -28,6 +28,7 @@ import {
   sidecarBuildLockPath,
   sidecarCargoBuildArgs,
   validateQualificationSidecarManifest,
+  validateQualificationSidecarProvenance,
   withReleasePackageLock,
 } from "./sidecar-build-contract.mjs";
 
@@ -51,9 +52,18 @@ function fixture() {
     materialBuildDigest: digest("a"),
   };
   const provenance = {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    provenanceCommand: ["emuchef", "--qualification-build-provenance"],
     backendFeatures: [...QUALIFICATION_BACKEND_FEATURES],
+    buildHost: "fixture-build-host",
+    buildTarget: "fixture-build-target",
+    rustcVersion: "fixture-rustc-version",
+    androidNdkRevision: "fixture-ndk-revision",
+    helperCompilerVersion: "fixture-helper-compiler-version",
+    helperLinkerVersion: "fixture-helper-linker-version",
+    helperTargets: ["aarch64-linux-android24", "x86_64-linux-android24"],
     arm64HelperSha256: digest("b"),
+    x86_64HelperSha256: digest("7"),
     gitCommit: sourceIdentity.gitCommit,
     materialBuildDigest: sourceIdentity.materialBuildDigest,
     materialInputsDigest: digest("c"),
@@ -65,6 +75,7 @@ function fixture() {
     materialBuildDigest: sourceIdentity.materialBuildDigest,
     materialInputsDigest: digest("c"),
     qualificationTargetId: "konkr-pocket-advance-retroarch-config-create",
+    provenance: structuredClone(provenance),
     backendFeatures: [...provenance.backendFeatures],
     arm64HelperSha256: provenance.arm64HelperSha256,
     sidecarSha256: digest("d"),
@@ -187,6 +198,32 @@ test("qualification sidecar manifest binds source, target, features, helper, and
   );
 });
 
+test("qualification sidecar provenance requires schema v2 and complete producer metadata", () => {
+  const invalid = [
+    (provenance) => {
+      provenance.schemaVersion = 1;
+    },
+    (provenance) => {
+      provenance.provenanceCommand[1] = "--version";
+    },
+    (provenance) => {
+      provenance.helperTargets.pop();
+    },
+    (provenance) => {
+      provenance.helperCompilerVersion = " ";
+    },
+    (provenance) => {
+      provenance.x86_64HelperSha256 = "sha256:invalid";
+    },
+  ];
+
+  for (const mutate of invalid) {
+    const provenance = structuredClone(fixture().expected.provenance);
+    mutate(provenance);
+    assert.throws(() => validateQualificationSidecarProvenance(provenance));
+  }
+});
+
 test("qualification sidecar manifest rejects changed source, target, helper, or external binary", () => {
   const checks = [
     [
@@ -218,6 +255,12 @@ test("qualification sidecar manifest rejects changed source, target, helper, or 
         expected.provenance.backendFeatures = ["real-execution"];
       },
       /required backend features/,
+    ],
+    [
+      (manifest) => {
+        manifest.provenance.x86_64HelperSha256 = digest("f");
+      },
+      /recorded build provenance/,
     ],
   ];
 

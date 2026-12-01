@@ -1126,15 +1126,11 @@ fn reviewed_plan_operation(args: &[String]) -> ProcessOperation {
     restricted_execution_copy_commit_helper
 ))]
 fn stage_android_copy_commit_helper(abi: &str) -> Result<tempfile::NamedTempFile, AdbCommandError> {
-    let payload: &[u8] = match abi {
-        "arm64-v8a" => include_bytes!(env!("EMU_CHEF_COPY_COMMIT_HELPER_AARCH64")),
-        "x86_64" => include_bytes!(env!("EMU_CHEF_COPY_COMMIT_HELPER_X86_64")),
-        other => {
-            return Err(AdbCommandError::Resolution(format!(
-                "selected-root helper does not include Android binary device ABI {other:?} (supported: arm64-v8a, x86_64)"
-            )));
-        }
-    };
+    let payload = crate::qualification_build::verified_android_helper(abi).ok_or_else(|| {
+        AdbCommandError::Resolution(
+            "selected-root helper ABI or artifact identity could not be verified".into(),
+        )
+    })?;
     let mut staged = tempfile::NamedTempFile::new().map_err(|_| {
         AdbCommandError::Resolution("selected-root helper payload could not be staged".into())
     })?;

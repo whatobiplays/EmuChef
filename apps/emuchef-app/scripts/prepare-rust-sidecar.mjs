@@ -249,6 +249,7 @@ function publishQualificationArtifacts({
     materialBuildDigest: identity.materialBuildDigest,
     materialInputsDigest: materialInputs.digest,
     sourceWorktreeClean: sourceState.stdout.length === 0,
+    provenance: backendProvenance,
     backendFeatures: backendProvenance.backendFeatures,
     arm64HelperSha256: backendProvenance.arm64HelperSha256,
     sidecarSha256,

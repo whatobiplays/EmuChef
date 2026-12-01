@@ -1,0 +1,609 @@
+use tempfile::TempDir;
+
+use super::safety_state::{
+    OperationObligation, SafetyState, SafetyStateError, SettledOutcome, SettlementEvidence,
+};
+
+fn new_obligation(id: &str) -> OperationObligation {
+    OperationObligation::new(id, "a".repeat(64), "b".repeat(64))
+        .expect("valid operation obligation")
+}
+
+fn quiescence_evidence() -> SettlementEvidence {
+    SettlementEvidence::RemoteQuiescent {
+        outcome: SettledOutcome::Applied,
+        source: "helper_terminal_ack".to_owned(),
+        evidence_digest: "c".repeat(64),
+        host_cleanup_complete: true,
+    }
+}
+
+#[test]
+fn structurally_valid_old_receipts_cannot_clear_an_obligation() {
+    for evidence in [
+        SettlementEvidence::NotDispatched {
+            reason: "claimed no dispatch".into(),
+        },
+        quiescence_evidence(),
+    ] {
+        let root = TempDir::new().unwrap();
+        let store = SafetyState::initialize(root.path()).unwrap();
+        store.admit(new_obligation("operation-a")).unwrap();
+        // Recreate a structurally valid receipt from the old writer, which
+        // accepted arbitrary claims through its public settlement method.
+        store.settle("operation-a", evidence).unwrap();
+        let path = root.path().join("receipts/operation-a.json");
+        let previous =
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .replacen("\"version\":2", "\"version\":1", 1);
+        std::fs::write(path, previous).unwrap();
+        assert!(matches!(
+            store.admit(new_obligation("operation-b")),
+            Err(SafetyStateError::InvalidState(reason)) if reason.contains("receipt version")
+        ));
+        assert!(!root.path().join("obligations/operation-b.json").exists());
+    }
+}
+
+#[test]
+fn an_unsettled_obligation_blocks_new_admission() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::UnresolvedOperation(id)) if id == "operation-a"
+    ));
+}
+
+#[test]
+fn an_oversized_obligation_blocks_admission() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let record = root.path().join("obligations/operation-a.json");
+    std::fs::write(&record, vec![b' '; 65 * 1024]).expect("write oversized obligation");
+
+    assert!(matches!(
+        store.admit(new_obligation("operation-b")),
+        Err(SafetyStateError::InvalidState(message)) if message.contains("exceeds the size limit")
+    ));
+    assert!(!root.path().join("obligations/operation-b.json").exists());
+}
+
+#[test]
+fn initialization_reopens_existing_state_without_clearing_unresolved_work() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+    drop(store);
+
+    let reopened = SafetyState::initialize(root.path()).expect("reopen existing safety state");
+    assert!(matches!(
+        reopened.ensure_admission_clear(),
+        Err(SafetyStateError::UnresolvedOperation(id)) if id == "operation-a"
+    ));
+}
+
+#[test]
+fn initialization_resumes_when_safety_record_directories_already_exist() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    std::fs::create_dir(root.path().join("obligations")).expect("precreate obligations");
+    std::fs::create_dir(root.path().join("receipts")).expect("precreate receipts");
+
+    let store = SafetyState::initialize(root.path()).expect("resume partial initialization");
+
+    assert!(root.path().join("state-format.json").is_file());
+    store
+        .ensure_admission_clear()
+        .expect("resumed state starts clear");
+}
+
+#[test]
+fn initialization_preserves_a_non_directory_safety_record_path() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let obligations = root.path().join("obligations");
+    std::fs::write(&obligations, b"keep existing data").expect("create conflicting path");
+
+    assert!(matches!(
+        SafetyState::initialize(root.path()),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+    assert_eq!(
+        std::fs::read(obligations).expect("read preserved conflicting path"),
+        b"keep existing data"
+    );
+}
+
+#[test]
+fn an_ambiguous_initial_persistence_failure_prevents_dispatch_admission() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store.fail_next_obligation_directory_sync();
+
+    assert!(matches!(
+        store.admit(new_obligation("operation-a")),
+        Err(SafetyStateError::Io(_))
+    ));
+    assert!(root.path().join("obligations/operation-a.json").is_file());
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::UnresolvedOperation(id)) if id == "operation-a"
+    ));
+}
+
+#[test]
+fn a_reviewed_admission_rechecks_state_after_another_operation_becomes_unresolved() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+
+    store
+        .ensure_admission_clear()
+        .expect("first review sees a clear state");
+    store
+        .admit(new_obligation("operation-b"))
+        .expect("another operation publishes its obligation");
+
+    assert!(matches!(
+        store.admit(new_obligation("operation-a")),
+        Err(SafetyStateError::UnresolvedOperation(id)) if id == "operation-b"
+    ));
+    assert!(!root.path().join("obligations/operation-a.json").exists());
+}
+
+#[test]
+fn a_settlement_receipt_is_immutable_for_its_obligation() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+
+    store
+        .settle("operation-a", quiescence_evidence())
+        .expect("publish settlement receipt");
+    assert!(matches!(
+        store.settle("operation-a", quiescence_evidence()),
+        Err(SafetyStateError::AlreadySettled(id)) if id == "operation-a"
+    ));
+    store
+        .ensure_admission_clear()
+        .expect("valid immutable receipt clears admission");
+}
+
+#[test]
+fn a_corrupt_settlement_receipt_cannot_clear_an_unresolved_obligation() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+    store
+        .settle("operation-a", quiescence_evidence())
+        .expect("publish settlement receipt");
+    std::fs::write(
+        root.path().join("receipts/operation-a.json"),
+        b"not a canonical receipt",
+    )
+    .expect("corrupt persisted receipt");
+
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_settlement_receipt_cannot_clear_an_unresolved_obligation() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+    store
+        .settle("operation-a", quiescence_evidence())
+        .expect("publish settlement receipt");
+    let receipt = root.path().join("receipts/operation-a.json");
+    let preserved_copy = root.path().join("receipt-evidence-copy.json");
+    std::fs::copy(&receipt, &preserved_copy).expect("preserve receipt evidence");
+    std::fs::remove_file(&receipt).expect("remove receipt directory entry");
+    symlink(&preserved_copy, &receipt).expect("replace receipt with a symlink");
+
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+    assert!(
+        preserved_copy.is_file(),
+        "original receipt evidence remains"
+    );
+}
+
+#[test]
+fn admission_rejects_reuse_of_an_operation_identifier_after_settlement() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+    store
+        .settle("operation-a", quiescence_evidence())
+        .expect("publish settlement receipt");
+
+    assert!(matches!(
+        store.admit(new_obligation("operation-a")),
+        Err(SafetyStateError::InvalidState(message)) if message.contains("already has an obligation")
+    ));
+    store
+        .ensure_admission_clear()
+        .expect("rejected reuse leaves valid settlement evidence intact");
+}
+
+#[test]
+fn a_receipt_for_changed_obligation_evidence_fails_closed() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+    store
+        .settle("operation-a", quiescence_evidence())
+        .expect("publish settlement receipt");
+
+    let obligation_path = root.path().join("obligations/operation-a.json");
+    let original = std::fs::read_to_string(&obligation_path).expect("read obligation");
+    let changed = original.replace(&"b".repeat(64), &"d".repeat(64));
+    assert_ne!(original, changed, "test must change bound target identity");
+    std::fs::write(obligation_path, changed).expect("alter persisted obligation");
+
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn a_visible_receipt_is_resynchronized_by_a_fresh_store_after_ambiguous_sync_failure() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+    store.fail_next_receipt_directory_sync();
+
+    assert!(matches!(
+        store.settle("operation-a", quiescence_evidence()),
+        Err(SafetyStateError::Io(_))
+    ));
+
+    drop(store);
+    let fresh_process = SafetyState::open_existing(root.path()).expect("reopen safety state");
+    fresh_process
+        .ensure_admission_clear()
+        .expect("fresh store validates and synchronizes the visible receipt");
+}
+
+#[test]
+fn a_local_process_exit_cannot_be_used_as_remote_quiescence_evidence() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+
+    assert!(matches!(
+        store.settle(
+            "operation-a",
+            SettlementEvidence::RemoteQuiescent {
+                outcome: SettledOutcome::Applied,
+                source: "local_process_exit".to_owned(),
+                evidence_digest: "d".repeat(64),
+                host_cleanup_complete: true,
+            },
+        ),
+        Err(SafetyStateError::InvalidEvidence(_))
+    ));
+}
+
+#[test]
+fn remote_quiescence_requires_cleanup_and_a_valid_evidence_digest() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+
+    assert!(matches!(
+        store.settle(
+            "operation-a",
+            SettlementEvidence::RemoteQuiescent {
+                outcome: SettledOutcome::Applied,
+                source: "helper_terminal_ack".to_owned(),
+                evidence_digest: "e".repeat(64),
+                host_cleanup_complete: false,
+            },
+        ),
+        Err(SafetyStateError::InvalidEvidence(message)) if message.contains("cleanup")
+    ));
+
+    assert!(matches!(
+        store.settle(
+            "operation-a",
+            SettlementEvidence::RemoteQuiescent {
+                outcome: SettledOutcome::Applied,
+                source: "helper_terminal_ack".to_owned(),
+                evidence_digest: "invalid".to_owned(),
+                host_cleanup_complete: true,
+            },
+        ),
+        Err(SafetyStateError::InvalidEvidence(message)) if message.contains("digest")
+    ));
+}
+
+#[test]
+fn safety_state_errors_format_their_context_and_preserve_io_sources() {
+    let errors = [
+        SafetyStateError::AlreadySettled("operation-a".to_owned()),
+        SafetyStateError::InvalidEvidence("evidence is incomplete".to_owned()),
+        SafetyStateError::InvalidState("state is malformed".to_owned()),
+        SafetyStateError::from(std::io::Error::other("disk is unavailable")),
+        SafetyStateError::UnresolvedOperation("operation-a".to_owned()),
+    ];
+    for error in &errors {
+        assert!(!error.to_string().is_empty());
+    }
+
+    assert!(std::error::Error::source(&errors[3]).is_some());
+    assert!(std::error::Error::source(&errors[2]).is_none());
+}
+
+#[test]
+fn an_existing_store_with_an_unknown_format_version_fails_closed() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    drop(SafetyState::initialize(root.path()).expect("initialize safety state"));
+    let format_path = root.path().join("state-format.json");
+    let format = std::fs::read_to_string(&format_path).expect("read state format");
+    let unsupported = format.replace("\"version\":1", "\"version\":2");
+    assert_ne!(format, unsupported);
+    std::fs::write(&format_path, unsupported).expect("write unsupported state format");
+
+    assert!(matches!(
+        SafetyState::open_existing(root.path()),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn initializing_a_missing_state_tree_creates_and_syncs_each_directory() {
+    let root = TempDir::new().expect("temporary safety-state parent");
+    let state_root = root.path().join("account/state/Engine");
+
+    let store = SafetyState::initialize(&state_root).expect("initialize missing state tree");
+
+    assert!(state_root.join("state-format.json").is_file());
+    store
+        .ensure_admission_clear()
+        .expect("newly initialized state admits no unresolved work");
+}
+
+#[test]
+fn settlement_rejects_an_operation_identifier_that_escapes_its_directory() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+
+    assert!(matches!(
+        store.settle(
+            "../outside",
+            SettlementEvidence::NotDispatched {
+                reason: "operation was not dispatched".to_owned(),
+            },
+        ),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn a_stored_obligation_cannot_change_its_operation_identifier() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+    drop(store);
+
+    let path = std::fs::read_dir(root.path().join("obligations"))
+        .expect("read obligations")
+        .next()
+        .expect("one obligation")
+        .expect("read obligation entry")
+        .path();
+    let bytes = std::fs::read(&path).expect("read obligation");
+    let record = String::from_utf8(bytes).expect("obligation is utf-8");
+    let tampered = record.replace(
+        "\"operationId\":\"operation-a\"",
+        "\"operationId\":\"operation-b\"",
+    );
+    assert_ne!(record, tampered);
+    std::fs::write(path, tampered).expect("change stored operation identifier");
+
+    let fresh_store = SafetyState::open_existing(root.path()).expect("open bound safety state");
+    assert!(matches!(
+        fresh_store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn a_stored_receipt_cannot_change_its_operation_identifier() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+    store
+        .settle("operation-a", quiescence_evidence())
+        .expect("publish terminal receipt");
+    drop(store);
+
+    let path = std::fs::read_dir(root.path().join("receipts"))
+        .expect("read receipts")
+        .next()
+        .expect("one receipt")
+        .expect("read receipt entry")
+        .path();
+    let bytes = std::fs::read(&path).expect("read receipt");
+    let record = String::from_utf8(bytes).expect("receipt is utf-8");
+    let tampered = record.replace(
+        "\"operationId\":\"operation-a\"",
+        "\"operationId\":\"operation-b\"",
+    );
+    assert_ne!(record, tampered);
+    std::fs::write(path, tampered).expect("change stored operation identifier");
+
+    let fresh_store = SafetyState::open_existing(root.path()).expect("open bound safety state");
+    assert!(matches!(
+        fresh_store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_obligation_filename_must_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let invalid_name = std::ffi::OsStr::from_bytes(b"\xff");
+    std::fs::write(
+        root.path().join("obligations").join(invalid_name),
+        b"unrecognized record",
+    )
+    .expect("create non-UTF-8 obligation filename");
+
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(message)) if message.contains("UTF-8")
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_state_format_is_not_read_as_engine_state() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new().expect("temporary safety-state root");
+    drop(SafetyState::initialize(root.path()).expect("initialize safety state"));
+    let format_path = root.path().join("state-format.json");
+    let external_format = root.path().join("external-format.json");
+    let original = std::fs::read(&format_path).expect("read state format");
+    std::fs::write(&external_format, &original).expect("write external state format");
+    std::fs::remove_file(&format_path).expect("remove original state format");
+    symlink(&external_format, &format_path).expect("replace format with symlink");
+
+    assert!(matches!(
+        SafetyState::open_existing(root.path()),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+    assert_eq!(
+        std::fs::read(external_format).expect("external state format is preserved"),
+        original
+    );
+}
+
+#[test]
+fn a_bound_store_missing_its_obligation_directory_fails_closed() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    drop(store);
+    std::fs::remove_dir(root.path().join("obligations")).expect("remove obligations directory");
+
+    assert!(matches!(
+        SafetyState::open_existing(root.path()),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn malformed_obligations_fail_closed() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    std::fs::write(
+        root.path().join("obligations/operation-a.json"),
+        br#"{"version":1,"operationId":"operation-a","reviewedInputDigest":"bad","targetIdentityDigest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+    )
+    .expect("write malformed obligation");
+
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn an_orphan_receipt_is_not_ignored() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    std::fs::write(root.path().join("receipts/orphan.json"), br#"{}"#)
+        .expect("write orphan receipt");
+
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn a_confirmed_pre_dispatch_abort_can_settle_without_remote_evidence() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+
+    store
+        .settle(
+            "operation-a",
+            SettlementEvidence::NotDispatched {
+                reason: "validation failed before dispatch".to_owned(),
+            },
+        )
+        .expect("record known pre-dispatch result");
+    store
+        .ensure_admission_clear()
+        .expect("pre-dispatch receipt clears admission");
+}
+
+#[test]
+fn an_empty_pre_dispatch_reason_cannot_settle_an_obligation() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("operation-a"))
+        .expect("publish pre-dispatch obligation");
+
+    assert!(matches!(
+        store.settle(
+            "operation-a",
+            SettlementEvidence::NotDispatched {
+                reason: "  ".to_owned(),
+            },
+        ),
+        Err(SafetyStateError::InvalidEvidence(_))
+    ));
+}
+
+#[test]
+fn operation_identifiers_cannot_escape_the_obligation_directory() {
+    let invalid = OperationObligation::new("../outside", "a".repeat(64), "b".repeat(64));
+    assert!(matches!(invalid, Err(SafetyStateError::InvalidState(_))));
+}

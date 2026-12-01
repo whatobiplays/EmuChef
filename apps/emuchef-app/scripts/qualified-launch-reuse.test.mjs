@@ -66,6 +66,23 @@ test("prepare then Tauri launch verifies and reuses the pinned sidecar", (t) => 
     gitCommit: "a".repeat(40),
     materialBuildDigest: "sha256:" + "c".repeat(64),
     materialInputsDigest: "sha256:" + "d".repeat(64),
+    provenance: {
+      schemaVersion: 2,
+      provenanceCommand: ["emuchef", "--qualification-build-provenance"],
+      backendFeatures: ["real-execution", "android-copy-commit-helper"],
+      buildHost: "fixture-build-host",
+      buildTarget: "aarch64-apple-darwin",
+      rustcVersion: "fixture-rustc-version",
+      androidNdkRevision: "fixture-ndk-revision",
+      helperCompilerVersion: "fixture-helper-compiler-version",
+      helperLinkerVersion: "fixture-helper-linker-version",
+      helperTargets: ["aarch64-linux-android24", "x86_64-linux-android24"],
+      arm64HelperSha256: "sha256:" + "b".repeat(64),
+      x86_64HelperSha256: "sha256:" + "f".repeat(64),
+      gitCommit: "a".repeat(40),
+      materialBuildDigest: "sha256:" + "c".repeat(64),
+      materialInputsDigest: "sha256:" + "d".repeat(64),
+    },
     backendFeatures: ["real-execution", "android-copy-commit-helper"],
     arm64HelperSha256: "sha256:" + "b".repeat(64),
     sidecarSha256: pinnedDigest,
@@ -89,6 +106,11 @@ test("prepare then Tauri launch verifies and reuses the pinned sidecar", (t) => 
       "real-execution",
       "android-copy-commit-helper",
     ]);
+  assert.equal(manifest.provenance.schemaVersion, 2);
+  assert.deepEqual(manifest.provenance.helperTargets, [
+    "aarch64-linux-android24",
+    "x86_64-linux-android24",
+  ]);
     assert.match(manifest.arm64HelperSha256, /^sha256:[0-9a-f]{64}$/);
     assert.equal(manifest.sidecarSha256, manifest.runtimeSidecarSha256);
     return { manifest, sidecarPath: "/host-fixture/pinned-sidecar" };

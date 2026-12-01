@@ -351,6 +351,7 @@ export function markQualifiedLaunchVerified({
       gitCommit: manifest.gitCommit,
       materialBuildDigest: manifest.materialBuildDigest,
       materialInputsDigest: manifest.materialInputsDigest,
+      provenance: manifest.provenance,
       backendFeatures: manifest.backendFeatures,
       arm64HelperSha256: manifest.arm64HelperSha256,
       sidecarSha256: manifest.sidecarSha256,

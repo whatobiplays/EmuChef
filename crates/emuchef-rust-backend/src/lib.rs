@@ -32,6 +32,7 @@ pub(crate) mod device_storage;
 pub mod document;
 pub mod dto;
 mod end_user_runtime;
+pub mod engine;
 pub mod envelope;
 pub mod errors;
 pub mod execution_session;
@@ -40,7 +41,7 @@ mod executor;
 mod executor_real_adb_tests;
 #[cfg(test)]
 mod executor_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod generated_pair_publication_tests;
 pub(crate) mod generation;
 pub mod jsonl;

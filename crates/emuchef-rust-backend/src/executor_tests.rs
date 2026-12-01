@@ -1960,6 +1960,7 @@ fn app_target_simulation_uses_the_reviewed_destination_baseline() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn app_target_simulation_fails_the_run_after_a_partial_copy_commit() {
     use std::os::unix::fs::PermissionsExt;

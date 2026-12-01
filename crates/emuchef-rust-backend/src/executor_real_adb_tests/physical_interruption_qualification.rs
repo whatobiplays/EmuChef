@@ -8766,6 +8766,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn physical_style_executor_observer_path_captures_exact_device_copy_lifecycle() {
         use std::os::unix::fs::PermissionsExt;

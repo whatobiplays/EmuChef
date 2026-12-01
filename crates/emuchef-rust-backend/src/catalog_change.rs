@@ -2535,6 +2535,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn journal_and_lock_symlinks_are_rejected() {
         use std::os::unix::fs::symlink;

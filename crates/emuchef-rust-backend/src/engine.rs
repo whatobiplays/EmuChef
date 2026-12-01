@@ -1,0 +1,303 @@
+//! Invocation-scoped native execution authority.
+
+pub use adb_identity::AdbIdentity;
+pub use cancellation::CancellationToken;
+use root::{resolve_engine_root, ResolvedRoot, RootError};
+/// Invocation state for review, consent, and cancellation. Inspection and
+/// admission acquire mutation exclusion only while touching durable state.
+///
+/// A caller cannot clear an obligation by supplying a reason, digest, or cleanup flag.
+///
+/// ```compile_fail
+/// use emuchef_rust_backend::engine::{Engine, SettlementEvidence};
+/// let mut engine = Engine::open().unwrap();
+/// engine.settle_operation("operation-a", SettlementEvidence::NotDispatched {
+///     reason: "claimed terminal evidence".into(),
+/// }).unwrap();
+/// ```
+///
+/// ```compile_fail
+/// use emuchef_rust_backend::engine::{Engine, SettledOutcome, SettlementEvidence};
+/// let mut engine = Engine::open().unwrap();
+/// engine.settle_operation("operation-a", SettlementEvidence::RemoteQuiescent {
+///     outcome: SettledOutcome::Applied,
+///     source: "helper_terminal_ack".into(),
+///     evidence_digest: "a".repeat(64),
+///     host_cleanup_complete: true,
+/// }).unwrap();
+/// ```
+pub struct Engine {
+    cancellation: CancellationToken,
+    _signal_registration: Option<cancellation::SignalRegistration>,
+    #[allow(dead_code)]
+    reviews: reviewed::ReviewSession,
+}
+
+impl Engine {
+    /// Starts an Engine invocation and connects CLI signals to its cancellation token.
+    pub fn open() -> Result<Self, EngineError> {
+        let mut engine = Self::new();
+        engine._signal_registration = Some(
+            cancellation::register_cli_signals(&engine.cancellation)
+                .map_err(EngineError::signal_handler)?,
+        );
+        Ok(engine)
+    }
+
+    fn new() -> Self {
+        Self {
+            cancellation: CancellationToken::new(),
+            _signal_registration: None,
+            reviews: reviewed::ReviewSession::default(),
+        }
+    }
+
+    fn lock_state(&self) -> Result<LockedState, EngineError> {
+        let root = resolve_engine_root().map_err(EngineError::root)?;
+        LockedState::open(root)
+    }
+
+    /// Inspects current safety state under mutation exclusion and releases it on return.
+    pub fn ensure_admission_clear(&self) -> Result<(), EngineError> {
+        self.lock_state()?.ensure_admission_clear()
+    }
+
+    /// Observes one device through an operator-supplied ADB client and existing local server.
+    pub fn observe_adb_identity(
+        &self,
+        explicit_path: Option<&std::path::Path>,
+        serial: &str,
+    ) -> Result<AdbIdentity, EngineError> {
+        AdbIdentity::observe(explicit_path, serial).map_err(EngineError::device_identity)
+    }
+
+    /// Checks that the selected executable and transport still match the reviewed observation.
+    pub fn revalidate_adb_identity(
+        &self,
+        explicit_path: Option<&std::path::Path>,
+        identity: &AdbIdentity,
+    ) -> Result<(), EngineError> {
+        identity
+            .revalidate(explicit_path)
+            .map_err(EngineError::device_identity)
+    }
+
+    /// Returns a token that execution code can poll while Engine-owned work is active.
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+
+    /// Records graceful cancellation for this invocation.
+    pub fn request_cancellation(&self) {
+        self.cancellation.request();
+    }
+}
+
+struct LockedState {
+    // Drop the safety store before releasing exclusion.
+    safety: safety_state::SafetyState,
+    _root: ResolvedRoot,
+}
+
+impl LockedState {
+    fn open(mut root: ResolvedRoot) -> Result<Self, EngineError> {
+        let safety = if root.needs_initialization() {
+            let safety = safety_state::SafetyState::initialize(root.state_root())
+                .map_err(EngineError::safety_state)?;
+            root.mark_initialized().map_err(EngineError::root)?;
+            safety
+        } else {
+            safety_state::SafetyState::open_existing(root.state_root())
+                .map_err(EngineError::safety_state)?
+        };
+        Ok(Self {
+            safety,
+            _root: root,
+        })
+    }
+
+    fn ensure_admission_clear(&self) -> Result<(), EngineError> {
+        legacy_state::check_known_legacy_obligations().map_err(EngineError::legacy_state)?;
+        self.safety
+            .ensure_admission_clear()
+            .map_err(EngineError::safety_state)
+    }
+}
+
+/// Failure to establish a trusted Engine root or inspect its durable safety state.
+pub struct EngineError {
+    context: &'static str,
+    source: Box<dyn std::error::Error>,
+}
+
+impl EngineError {
+    fn device_identity(error: std::io::Error) -> Self {
+        Self {
+            context: "Engine device identity is unavailable",
+            source: Box::new(error),
+        }
+    }
+
+    fn root(error: RootError) -> Self {
+        Self {
+            context: "Engine root is unavailable",
+            source: Box::new(error),
+        }
+    }
+
+    fn safety_state(error: safety_state::SafetyStateError) -> Self {
+        Self {
+            context: "Engine admission is blocked",
+            source: Box::new(error),
+        }
+    }
+
+    fn legacy_state(error: legacy_state::LegacyStateError) -> Self {
+        Self {
+            context: "legacy execution state is unresolved",
+            source: Box::new(error),
+        }
+    }
+
+    fn signal_handler(error: String) -> Self {
+        Self {
+            context: "CLI signal handling is unavailable",
+            source: Box::new(std::io::Error::other(error)),
+        }
+    }
+}
+
+impl std::fmt::Debug for EngineError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EngineError")
+            .field("context", &self.context)
+            .field("source", &self.source.to_string())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.context, self.source)
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temporary_state_root() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "emuchef-engine-test-{}-{}",
+            std::process::id(),
+            NEXT_ROOT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("create temporary Engine root");
+        path
+    }
+
+    #[test]
+    fn opens_new_and_existing_durable_state() {
+        let state_root = temporary_state_root();
+        let locked = LockedState::open(root::ResolvedRoot::for_test(state_root.clone(), true))
+            .expect("initialize Engine state");
+        assert!(state_root.join("root.witness").is_file());
+        locked._root.release_fixture_lock();
+
+        let locked = LockedState::open(root::ResolvedRoot::for_test(state_root.clone(), false))
+            .expect("open existing Engine state");
+        drop(locked);
+        fs::remove_dir_all(state_root).expect("remove temporary Engine root");
+    }
+
+    #[test]
+    fn engine_errors_keep_context_and_source_details() {
+        let errors = [
+            (
+                EngineError::root(RootError::Integrity {
+                    path: PathBuf::from("engine-state"),
+                    reason: "root changed".to_owned(),
+                }),
+                "Engine root is unavailable",
+            ),
+            (
+                EngineError::safety_state(safety_state::SafetyStateError::InvalidState(
+                    "invalid receipt".to_owned(),
+                )),
+                "Engine admission is blocked",
+            ),
+            (
+                EngineError::legacy_state(legacy_state::LegacyStateError::Unresolved(
+                    PathBuf::from("active-operation.marker"),
+                )),
+                "legacy execution state is unresolved",
+            ),
+            (
+                EngineError::signal_handler("signal registration failed".to_owned()),
+                "CLI signal handling is unavailable",
+            ),
+        ];
+
+        for (error, expected_context) in errors {
+            assert_eq!(error.context, expected_context);
+            assert!(error.to_string().contains(expected_context));
+            assert!(format!("{error:?}").contains(expected_context));
+            assert!(std::error::Error::source(&error).is_some());
+        }
+
+        let root_errors = [
+            RootError::Busy {
+                path: PathBuf::from("engine-state/mutation.lock"),
+            },
+            RootError::Io {
+                operation: "flush",
+                path: PathBuf::from("engine-state"),
+                source: std::io::Error::other("flush failed"),
+            },
+            RootError::Configuration {
+                reason: "state path is not absolute".to_owned(),
+            },
+        ];
+        for error in &root_errors {
+            assert!(!error.to_string().is_empty());
+        }
+        assert!(std::error::Error::source(&root_errors[1]).is_some());
+        assert!(std::error::Error::source(&root_errors[0]).is_none());
+    }
+}
+
+mod account;
+mod adb_identity;
+mod cancellation;
+mod legacy_state;
+#[cfg(windows)]
+mod platform_sync;
+mod reviewed;
+mod root;
+mod safety_state;
+
+#[cfg(test)]
+#[path = "engine/safety_state_tests.rs"]
+mod safety_state_tests;
+
+#[cfg(test)]
+#[path = "engine/cancellation_tests.rs"]
+mod cancellation_tests;
+
+#[cfg(test)]
+mod admission_tests;
+
+#[cfg(test)]
+mod test_support;

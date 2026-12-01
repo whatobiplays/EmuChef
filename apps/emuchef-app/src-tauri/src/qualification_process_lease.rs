@@ -275,6 +275,7 @@ fn validate_verified_record(record: &Value, config: &LaunchConfig) -> Result<(),
     let artifact = record.get("verifiedArtifact").ok_or_else(|| {
         "configuration-create launch lease has no verified artifact identity".to_owned()
     })?;
+    let provenance = artifact.get("provenance");
     let required_digest = |key: &str| {
         artifact
             .get(key)
@@ -292,7 +293,8 @@ fn validate_verified_record(record: &Value, config: &LaunchConfig) -> Result<(),
         });
     let sidecar = artifact.get("sidecarSha256").and_then(Value::as_str);
     let runtime = artifact.get("runtimeSidecarSha256").and_then(Value::as_str);
-    if !required_digest("manifestSha256")
+    if provenance.is_none_or(|provenance| !validate_qualification_provenance(provenance))
+        || !required_digest("manifestSha256")
         || !required_digest("materialBuildDigest")
         || !required_digest("materialInputsDigest")
         || !required_digest("arm64HelperSha256")
@@ -305,6 +307,13 @@ fn validate_verified_record(record: &Value, config: &LaunchConfig) -> Result<(),
                 commit.len() != 40 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
         || features != Some(vec!["real-execution", "android-copy-commit-helper"])
+        || provenance.is_some_and(|provenance| {
+            provenance.get("gitCommit") != artifact.get("gitCommit")
+                || provenance.get("materialBuildDigest") != artifact.get("materialBuildDigest")
+                || provenance.get("materialInputsDigest") != artifact.get("materialInputsDigest")
+                || provenance.get("backendFeatures") != artifact.get("backendFeatures")
+                || provenance.get("arm64HelperSha256") != artifact.get("arm64HelperSha256")
+        })
     {
         return Err(
             "configuration-create launch artifact identity is incomplete or inconsistent"
@@ -312,6 +321,75 @@ fn validate_verified_record(record: &Value, config: &LaunchConfig) -> Result<(),
         );
     }
     Ok(())
+}
+
+/// Checks that a persisted lease carries complete schema v2 producer provenance.
+fn validate_qualification_provenance(provenance: &Value) -> bool {
+    let required_text = [
+        "buildHost",
+        "buildTarget",
+        "rustcVersion",
+        "androidNdkRevision",
+        "helperCompilerVersion",
+        "helperLinkerVersion",
+    ];
+    provenance.get("schemaVersion").and_then(Value::as_u64) == Some(2)
+        && string_array_matches(
+            provenance,
+            "provenanceCommand",
+            &["emuchef", "--qualification-build-provenance"],
+        )
+        && string_array_matches(
+            provenance,
+            "backendFeatures",
+            &["real-execution", "android-copy-commit-helper"],
+        )
+        && string_array_matches(
+            provenance,
+            "helperTargets",
+            &["aarch64-linux-android24", "x86_64-linux-android24"],
+        )
+        && required_text.iter().all(|key| {
+            provenance
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+        && provenance
+            .get("arm64HelperSha256")
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256)
+        && provenance
+            .get("x86_64HelperSha256")
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256)
+        && provenance
+            .get("gitCommit")
+            .and_then(Value::as_str)
+            .is_some_and(|commit| {
+                commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        && ["materialBuildDigest", "materialInputsDigest"]
+            .iter()
+            .all(|key| {
+                provenance
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(is_sha256)
+            })
+}
+
+fn string_array_matches(value: &Value, key: &str, expected: &[&str]) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|actual| {
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| actual.as_str() == Some(*expected))
+        })
 }
 
 fn is_sha256(value: &str) -> bool {

@@ -498,6 +498,7 @@ fn sync_directory(_path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn sample_record() -> OperationFenceRecord {
@@ -533,6 +534,7 @@ mod tests {
 
         assert_eq!(updated.phase, OperationFencePhase::CommitPending);
         assert_eq!(read(&path).unwrap(), updated);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600

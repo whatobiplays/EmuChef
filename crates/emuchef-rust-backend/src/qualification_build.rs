@@ -9,6 +9,38 @@ const RESTRICT_PRIVILEGED_EXECUTION_ARGUMENT: &str = "--restrict-privileged-exec
 const QUALIFICATION_SOURCE_IDENTITY_ARGUMENT: &str = "--qualification-source-identity";
 const RUNTIME_GENERATION_ARGUMENT: &str = "--runtime-generation";
 
+#[cfg(any(
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
+pub(crate) fn verified_android_helper(abi: &str) -> Option<&'static [u8]> {
+    let (bytes, machine, expected): (&[u8], u16, &str) = match abi {
+        "arm64-v8a" => (
+            include_bytes!(env!("EMU_CHEF_COPY_COMMIT_HELPER_AARCH64")),
+            183,
+            env!("EMU_CHEF_COPY_COMMIT_HELPER_AARCH64_SHA256"),
+        ),
+        "x86_64" => (
+            include_bytes!(env!("EMU_CHEF_COPY_COMMIT_HELPER_X86_64")),
+            62,
+            env!("EMU_CHEF_COPY_COMMIT_HELPER_X86_64_SHA256"),
+        ),
+        _ => return None,
+    };
+    helper_matches(bytes, machine, expected).then_some(bytes)
+}
+
+#[cfg(any(
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
+fn helper_matches(bytes: &[u8], machine: u16, expected: &str) -> bool {
+    // ELF64, little endian, current ELF version, and the intended machine.
+    bytes.starts_with(b"\x7fELF\x02\x01\x01")
+        && bytes.get(18..20) == Some(machine.to_le_bytes().as_slice())
+        && crate::runtime_configuration::sha256_hex(bytes) == expected
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct QualificationSourceIdentity {
@@ -81,6 +113,36 @@ pub fn embedded_restricted_execution_build_identity() -> Option<&'static str> {
         .filter(|identity| !identity.is_empty())
 }
 
+/// Reports the running restricted Engine CLI and the artifacts it can verify.
+pub fn restricted_engine_artifact_identity() -> Option<Value> {
+    #[cfg(restricted_execution_copy_commit_helper)]
+    {
+        let source: Value =
+            serde_json::from_str(embedded_restricted_execution_build_identity()?).ok()?;
+        let executable = std::fs::read(std::env::current_exe().ok()?).ok()?;
+        let digest = |bytes: &[u8]| crate::runtime_configuration::sha256_hex(bytes);
+        Some(serde_json::json!({
+            "schemaVersion": 1,
+            "source": source,
+            "cargoLockSha256": digest(include_bytes!("../Cargo.lock")),
+            "features": ["real-execution"],
+            "host": env!("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_BUILD_HOST"),
+            "target": env!("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_BUILD_TARGET"),
+            "rustc": env!("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_RUSTC_VERSION"),
+            "androidNdk": env!("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_ANDROID_NDK_REVISION"),
+            "helperCompiler": env!("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_HELPER_COMPILER_VERSION"),
+            "helperLinker": env!("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_HELPER_LINKER_VERSION"),
+            "cliSha256": digest(&executable),
+            "verifiedHelpers": {
+                "aarch64-linux-android24": digest(verified_android_helper("arm64-v8a")?),
+                "x86_64-linux-android24": digest(verified_android_helper("x86_64")?),
+            },
+        }))
+    }
+    #[cfg(not(restricted_execution_copy_commit_helper))]
+    None
+}
+
 /// Reads the positive runtime generation trusted from the native process launcher.
 pub fn restricted_execution_runtime_generation(
     arguments: &[String],
@@ -140,7 +202,13 @@ fn source_identity<'a>(
     Some((git_commit?, material_build_digest?, material_inputs_digest?))
 }
 
-/// Reports the compiled backend features and the helper bytes linked into this binary.
+#[cfg(all(feature = "real-execution", feature = "android-copy-commit-helper"))]
+fn required_build_metadata(value: Option<&'static str>) -> Option<&'static str> {
+    let value = value?;
+    (!value.trim().is_empty()).then_some(value)
+}
+
+/// Reports the source, toolchain, target, and helper identity embedded in a qualification build.
 pub fn sidecar_provenance() -> Option<Value> {
     #[cfg(all(feature = "real-execution", feature = "android-copy-commit-helper"))]
     {
@@ -149,15 +217,47 @@ pub fn sidecar_provenance() -> Option<Value> {
             option_env!("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_MATERIAL_DIGEST"),
             option_env!("EMU_CHEF_CONFIG_CREATE_QUALIFICATION_MATERIAL_INPUTS_DIGEST"),
         )?;
-        let helper = include_bytes!(env!("EMU_CHEF_COPY_COMMIT_HELPER_AARCH64"));
-        let digest = format!(
+        let build_host = required_build_metadata(option_env!(
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_BUILD_HOST"
+        ))?;
+        let build_target = required_build_metadata(option_env!(
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_BUILD_TARGET"
+        ))?;
+        let rustc_version = required_build_metadata(option_env!(
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_RUSTC_VERSION"
+        ))?;
+        let android_ndk_revision = required_build_metadata(option_env!(
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_ANDROID_NDK_REVISION"
+        ))?;
+        let helper_compiler_version = required_build_metadata(option_env!(
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_HELPER_COMPILER_VERSION"
+        ))?;
+        let helper_linker_version = required_build_metadata(option_env!(
+            "EMU_CHEF_CONFIG_CREATE_QUALIFICATION_HELPER_LINKER_VERSION"
+        ))?;
+        let arm64_helper = verified_android_helper("arm64-v8a")?;
+        let x86_64_helper = verified_android_helper("x86_64")?;
+        let arm64_helper_digest = format!(
             "sha256:{}",
-            crate::runtime_configuration::sha256_hex(helper)
+            crate::runtime_configuration::sha256_hex(arm64_helper)
+        );
+        let x86_64_helper_digest = format!(
+            "sha256:{}",
+            crate::runtime_configuration::sha256_hex(x86_64_helper)
         );
         Some(json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
+            "provenanceCommand": ["emuchef", "--qualification-build-provenance"],
             "backendFeatures": ["real-execution", "android-copy-commit-helper"],
-            "arm64HelperSha256": digest,
+            "buildHost": build_host,
+            "buildTarget": build_target,
+            "rustcVersion": rustc_version,
+            "androidNdkRevision": android_ndk_revision,
+            "helperCompilerVersion": helper_compiler_version,
+            "helperLinkerVersion": helper_linker_version,
+            "helperTargets": ["aarch64-linux-android24", "x86_64-linux-android24"],
+            "arm64HelperSha256": arm64_helper_digest,
+            "x86_64HelperSha256": x86_64_helper_digest,
             "gitCommit": git_commit,
             "materialBuildDigest": material_build_digest,
             "materialInputsDigest": material_inputs_digest,
@@ -172,6 +272,22 @@ pub fn sidecar_provenance() -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
+    #[test]
+    fn embedded_android_helpers_require_the_build_digest_and_intended_abi() {
+        let arm = super::verified_android_helper("arm64-v8a").unwrap();
+        let x86 = super::verified_android_helper("x86_64").unwrap();
+        let expected = env!("EMU_CHEF_COPY_COMMIT_HELPER_AARCH64_SHA256");
+        assert!(!super::helper_matches(x86, 183, expected));
+        assert!(!super::helper_matches(arm, 62, expected));
+        let mut changed = arm.to_vec();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(!super::helper_matches(&changed, 183, expected));
+        assert!(super::verified_android_helper("unsupported-abi").is_none());
+    }
     use super::{restricted_execution_policy, source_identity};
     use serde_json::json;
 

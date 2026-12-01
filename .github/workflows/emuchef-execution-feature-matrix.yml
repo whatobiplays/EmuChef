@@ -6,6 +6,11 @@ on:
       - ".github/workflows/emuchef-execution-feature-matrix.yml"
       - "apps/emuchef-app/**"
       - "crates/emuchef-rust-backend/**"
+      - "crates/emuchef-rust-backend/src/engine.rs"
+      - "crates/emuchef-rust-backend/src/engine/**"
+      - "crates/emuchef-rust-backend/src/owned_process.rs"
+      - "crates/emuchef-rust-backend/src/owned_process_windows.rs"
+      - "tools/run-native-engine-tests.mjs"
       - "docs/manual/phase-6c-1-non-root-executor-qualification.md"
       - "docs/qualification/phase-6c2-root-executor.md"
       - "docs/qualification/phase-6c2-root-executor-evidence-template.md"
@@ -29,6 +34,11 @@ on:
       - ".github/workflows/emuchef-execution-feature-matrix.yml"
       - "apps/emuchef-app/**"
       - "crates/emuchef-rust-backend/**"
+      - "crates/emuchef-rust-backend/src/engine.rs"
+      - "crates/emuchef-rust-backend/src/engine/**"
+      - "crates/emuchef-rust-backend/src/owned_process.rs"
+      - "crates/emuchef-rust-backend/src/owned_process_windows.rs"
+      - "tools/run-native-engine-tests.mjs"
       - "docs/manual/phase-6c-1-non-root-executor-qualification.md"
       - "docs/qualification/phase-6c2-root-executor.md"
       - "docs/qualification/phase-6c2-root-executor-evidence-template.md"
@@ -87,6 +97,95 @@ jobs:
         run: npm --prefix apps/emuchef-app run lint
       - name: Test frontend logic and DOM behavior
         run: npm --prefix apps/emuchef-app run test
+
+  native-engine-matrix:
+    name: Native Engine (${{ matrix.os }}, ${{ matrix.configuration }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025, ubuntu-24.04]
+        configuration:
+          - default
+          - real-execution
+          - android-copy-commit-helper
+          - combined
+          - restricted-candidate
+    env:
+      ANDROID_NDK_VERSION: 30.0.16248370
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify native runner architecture
+        shell: bash
+        run: |
+          case "$RUNNER_OS:$RUNNER_ARCH" in
+            macOS:ARM64|Windows:X64|Linux:X64) ;;
+            *) echo "unexpected native runner: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+      - name: Verify Windows safety state test filesystem
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tempFile = [IO.Path]::GetTempFileName()
+          try {
+            $fileSystem = (Get-Volume -FilePath $tempFile -ErrorAction Stop).FileSystem
+            if ($fileSystem -ne 'NTFS') {
+              throw "Engine safety state tests require an NTFS temporary directory. Found: $fileSystem"
+            }
+            Write-Output 'Engine safety state tests use an NTFS temporary directory.'
+          } finally {
+            Remove-Item -LiteralPath $tempFile
+          }
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/emuchef-rust-backend
+      - uses: actions/setup-java@v5
+        if: contains(fromJSON('["android-copy-commit-helper", "combined", "restricted-candidate"]'), matrix.configuration)
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v4
+        if: contains(fromJSON('["android-copy-commit-helper", "combined", "restricted-candidate"]'), matrix.configuration)
+        with:
+          packages: ""
+      - name: Install pinned Android NDK (macOS and Linux)
+        if: runner.os != 'Windows' && contains(fromJSON('["android-copy-commit-helper", "combined", "restricted-candidate"]'), matrix.configuration)
+        shell: bash
+        run: |
+          sdkmanager --install "ndk;$ANDROID_NDK_VERSION"
+          ndk_home="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          test -d "$ndk_home/toolchains/llvm/prebuilt"
+          printf 'ANDROID_NDK_HOME=%s\nANDROID_NDK_ROOT=%s\n' "$ndk_home" "$ndk_home" >> "$GITHUB_ENV"
+      - name: Install pinned Android NDK (Windows)
+        if: runner.os == 'Windows' && contains(fromJSON('["android-copy-commit-helper", "combined", "restricted-candidate"]'), matrix.configuration)
+        shell: pwsh
+        run: |
+          sdkmanager --install "ndk;$env:ANDROID_NDK_VERSION"
+          $ndkHome = Join-Path $env:ANDROID_SDK_ROOT "ndk/$env:ANDROID_NDK_VERSION"
+          $toolchain = Join-Path $ndkHome "toolchains/llvm/prebuilt/windows-x86_64"
+          if (-not (Test-Path $toolchain -PathType Container)) {
+            throw "Pinned Android NDK toolchain is missing: $toolchain"
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "ANDROID_NDK_HOME=$ndkHome" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "ANDROID_NDK_ROOT=$ndkHome" -Encoding utf8
+      - name: Run native Engine behavioral suite
+        env:
+          CONFIGURATION: ${{ matrix.configuration }}
+        shell: bash
+        run: node tools/run-native-engine-tests.mjs "$CONFIGURATION"
+      - name: Report Unix-only helper harness coverage on Windows
+        if: runner.os == 'Windows' && contains(fromJSON('["android-copy-commit-helper", "combined", "restricted-candidate"]'), matrix.configuration)
+        shell: pwsh
+        run: |
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "The POSIX host-helper harness is compiled and tested on Unix. Its contract cases run in the macOS and Linux matrix entries."
 
   android-qualification-fixture:
     name: Phase 6C.1 Android fixture contract
