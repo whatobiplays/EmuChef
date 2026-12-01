@@ -50,11 +50,12 @@
 
 | Stage | Status |
 | --- | --- |
-| Implementation | The evaluator reports independent denial predicates, always returns denied, keeps production security authority unconfigured, and cannot publish. Its synthetic policy mode tests the same evaluator without fetching or uploading candidate evidence. |
-| Activation | No EmuChef rulesets, branch checks, credentials, collaborator permissions, or integrations were changed. The current task inventory reports zero tags, zero Releases, and no returned rulesets. |
-| Verified enforcement | The disposable fixture blocked a Release that needed a new tag but allowed a Release against an existing tag. This confirms the tag-rule limitation only; enforcement on EmuChef remains unverified. |
+| Implementation | The canonical evaluator reports independent denial predicates, always denies publication, leaves the production security authority unconfigured, and has no publishing capability. Its synthetic policy mode exercises the same evaluator without retrieving or uploading candidate evidence. |
+| Activation | Read-only inspection on 2026-11-30 verified active tag ruleset `28427619` and main branch ruleset `28427950`. The tag ruleset covers all tags and restricts creation, updates, and deletion with no bypass actors. The branch ruleset requires a pull request and the `Publication policy tests` check from GitHub Actions app `15368`; it requires no human approval and has no bypass actors. The repository had zero tags and zero Releases in that snapshot. |
+| Hosted candidate evaluation | On integrated `main` at `e6a83ff7099f456f5dd5b3ef81100853a018b2e1`, read-only `candidate_evaluation` runs denied the frozen EmuChef GUI, frozen Config Editor, and an unqualified Engine. These runs used no qualification artifact and no release authorization. The results show evaluator denials; they are not publication attempts. See [hosted admission evidence](evidence/publication-admission-hosted-2026-11-30.md). |
+| Fixture enforcement | The disposable fixture blocked a Release that needed a new tag and allowed a Release against an existing tag. This establishes the tag-rule limitation in the fixture only. No Release was attempted against EmuChef. See [fixture evidence](evidence/publication-freeze-fixture-2026-11-30.md). |
 
-The proposed tag and branch rulesets, plus the remaining read-only inventory, are recorded in [publication-freeze-proposal.md](publication-freeze-proposal.md). The existing Engine feature-matrix workflow does not produce `publication-candidate.json`; current authenticated run and job metadata do not establish Engine or Operator CLI qualification evidence. A separate producer and its qualification contract remain future work.
+The active settings and repository-controlled route inventory are recorded in [publication-freeze-proposal.md](publication-freeze-proposal.md). The existing Engine feature-matrix workflow does not produce `publication-candidate.json`, and current authenticated run and job metadata do not establish Engine or Operator CLI qualification. A qualification producer and its evidence contract remain future work.
 
 ## Exact Engine release gate
 
@@ -98,10 +99,13 @@ GUI distribution or support on other architectures.
   fixtures test the evaluator and do not qualify a candidate. The
   [disposable tag-ruleset fixture](evidence/publication-freeze-fixture-2026-11-30.md)
   showed that the ruleset blocked a Release requiring a new tag but allowed one
-  using an existing tag. Tag protection alone does not satisfy this requirement;
-  the owner's current read-only inventory reported zero EmuChef tags, zero
-  Releases, and no returned rulesets. No EmuChef settings were changed, and
-  verified enforcement on EmuChef has not been established.
+  using an existing tag. Tag protection alone does not satisfy this requirement.
+  Read-only settings inspection verified active tag ruleset `28427619` and
+  branch ruleset `28427950`; the same snapshot had zero EmuChef tags and zero
+  Releases. No Release was attempted against EmuChef, so publication
+  enforcement on an actual EmuChef candidate remains unverified. No settings
+  were changed during this acceptance work; see the current
+  [ruleset and route inventory](publication-freeze-proposal.md).
 - Before exact-release acceptance, enumerate each user-facing Client included
   in the candidate and bind its exact artifact identity to the supported host
   scope. The Operator CLI remains an internal development and qualification
