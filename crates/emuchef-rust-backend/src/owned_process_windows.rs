@@ -779,15 +779,19 @@ mod tests {
             std::fs::File::open(input.path()).expect("stdin fixture should reopen"),
         )
         .expect("the native process should run under the owned job");
-        let output = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.contains("job_member=true"),
-            "unexpected output: {output}"
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let diagnostics = format!(
+            "child status: {:?}\nchild stdout:\n{stdout}\nchild stderr:\n{stderr}",
+            output.status_code
         );
+        assert_eq!(output.status_code, Some(0), "{diagnostics}");
+        assert!(stdout.contains("job_member=true"), "{diagnostics}");
         assert!(
-            output.contains("unrelated_handle_inherited=false"),
-            "unexpected output: {output}"
+            stdout.contains("unrelated_handle_inherited=false"),
+            "{diagnostics}"
         );
+        println!("{diagnostics}");
     }
 
     #[test]
