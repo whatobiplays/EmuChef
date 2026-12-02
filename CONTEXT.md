@@ -1870,19 +1870,43 @@ slot. React receives only the location ID, name, volume category, relative
 path, readiness, and fixed detail text. Volume roots, serials, UUIDs, and
 identity or continuity tokens remain in Rust/Tauri.
 
-Rust obtains the root from the current `VolumeInfo.path` and validates it
-against classification evidence: internal shared storage requires positive
-system-user association and exact `/storage/emulated/0`; removable SD requires
-the exact visible `/storage/<safe-volume-id>` path, mounted read-write state,
-and corroborating public-volume, disk, UUID, and `sm list-volumes all`
-evidence. `internalPath` is never a destination root. The executor separately
-checks actual path access. A public physical-primary volume keeps its T04
-classification but binds as a removable-SD Setup Location. Refresh preserves
+Rust derives destination roots from current visible-mount evidence. Internal
+shared storage requires positive system-user association, mounted read-write
+state, and the exact `/storage/emulated/0` root. When an otherwise eligible
+system-user volume reports only `/storage/emulated`, the same fresh observation
+also requires a bounded, read-only ADB probe. The probe requires matching
+`dumpsys mount` and `sm list-volumes all` evidence for the uniquely identified
+mounted read-write `emulated;0` volume, confirms that `/storage/self/primary`
+canonically resolves to `/storage/emulated/0`, and checks that the user-specific
+directory is accessible to the probe process. The result is not cached outside
+that observation. Missing, malformed, conflicting, or inaccessible evidence
+leaves the parent-path volume ineligible. These directory permission checks do
+not prove that an application write will succeed. Neither `/storage/emulated`
+nor `internalPath` is a destination root. Removable SD requires the exact
+visible `/storage/<safe-volume-id>` path, mounted read-write state, and
+corroborating public-volume, disk, UUID, and `sm list-volumes all` evidence. A
+public physical-primary volume keeps its T04 classification but binds as a
+removable-SD Setup Location. Refresh preserves
 readiness only when the same volume kind, root, identity, continuity, device
 session, runtime generation, and Platform-Tools revision are still evidenced.
 Changed, unavailable, read-only, stale, or failed observations make the location
 unresolved; session or device-authority invalidation clears its authority.
 Recipe input description is independent of the named-location list request.
+
+Trusted Setup Location bindings resolve validated relative components to
+forward-slash Android device paths. Android lexical paths, canonical identities,
+and device arguments stay in that path domain and use component-based validation
+and containment. ADB path bindings used for Android review projection are
+validated as POSIX device paths independently of the host OS; host paths keep
+native filesystem canonicalization. Host filesystem paths remain native
+`PathBuf` values; the fake
+device maps Android components beneath its host filesystem root. Shared host
+path canonicalization remains available for genuine host paths. Generic
+writer-scope admission still uses that host canonicalizer and fails closed when
+it cannot classify a device path as a native absolute path. Native Windows
+checks exercise the Android observation and precondition handoff, but do not
+establish real-device mutation eligibility. Windows real-device copy mutation
+still fails closed where native no-follow filesystem support is unavailable.
 Inputs load that list separately and distinguish loading, unavailable, and
 successfully empty results, so a storage-list failure does not block describing
 the selected Recipes or appear as an empty list.

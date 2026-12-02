@@ -61,6 +61,17 @@ const OBSERVATION_DOMAIN: &str = "emuchef.device.volume.observation.v1";
 /// Domain separator for the sidecar-only volume continuity digest.
 const CONTINUITY_DOMAIN: &str = "emuchef.device.volume.continuity.v1";
 
+const SYSTEM_USER_STORAGE_PARENT: &str = "/storage/emulated";
+const SYSTEM_USER_STORAGE_ROOT: &str = "/storage/emulated/0";
+const SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT: &str = concat!(
+    "primary=$(readlink -f /storage/self/primary 2>/dev/null) || exit 1; ",
+    "[ \"$primary\" = \"/storage/emulated/0\" ] || exit 1; ",
+    "selected_root=\"/storage/emulated/0\"; ",
+    "[ -d \"$selected_root\" ] && [ -r \"$selected_root\" ] ",
+    "&& [ -w \"$selected_root\" ] && [ -x \"$selected_root\" ] || exit 1; ",
+    "printf '%s\\n' \"$selected_root\""
+);
+
 /// Storage classes EmuChef can distinguish from passive storage-manager
 /// reports. Only `InternalShared` and `RemovableSd` are candidate
 /// destinations; the remaining classes exist so unsupported storage is shown
@@ -234,7 +245,28 @@ pub(crate) fn list_device_volumes_with_runner(
 
     let mount = parse_mount_dump(&mount)?;
     let shell_volumes = parse_shell_volumes(&list_volumes)?;
-    let volumes = classify_volumes(&mount, &shell_volumes);
+    let mut volumes = classify_volumes(&mount, &shell_volumes);
+    if let Some((projected_index, mount_index)) =
+        parent_system_user_root_probe_target(&mount, &shell_volumes, &volumes)
+    {
+        let root = run_report(
+            runner,
+            &serial_shell_script_command(adb_path, &serial, SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT),
+        )
+        .ok()
+        .and_then(|stdout| parse_system_user_root_probe(&stdout));
+        if let Some(root) = root {
+            let projected = &mut volumes[projected_index];
+            let (kind, mount_root) = setup_location_root(
+                &mount.volumes[mount_index],
+                projected.mount_state,
+                &projected.reasons,
+                Some(root),
+            );
+            projected.setup_location_kind = kind;
+            projected.mount_root = mount_root;
+        }
+    }
     let observation_token = observation_token(&volumes);
     Ok(json!({
         "state": "observed",
@@ -262,6 +294,11 @@ fn serial_shell_command(adb_path: &str, serial: &str, command: &[&str]) -> Vec<S
     argv
 }
 
+fn serial_shell_script_command(adb_path: &str, serial: &str, script: &str) -> Vec<String> {
+    let quoted_script = crate::executor::adb::shell_quote(script);
+    serial_shell_command(adb_path, serial, &["sh", "-c", &quoted_script])
+}
+
 fn run_report(runner: &impl CommandRunner, argv: &[String]) -> Result<String, ApiError> {
     let output = runner
         .run_for(argv, ProcessOperation::Probe)
@@ -270,6 +307,78 @@ fn run_report(runner: &impl CommandRunner, argv: &[String]) -> Result<String, Ap
         return Err(storage_failure(DeviceStorageFailure::CommandFailed));
     }
     Ok(output.stdout)
+}
+
+fn parent_system_user_root_probe_target(
+    dump: &MountDump,
+    shell: &ShellVolumeList,
+    projected: &[DeviceVolume],
+) -> Option<(usize, usize)> {
+    let mut targets = Vec::new();
+    for (mount_index, volume) in dump.volumes.iter().enumerate() {
+        let mount_state = volume.mount_state();
+        if corroborate(mount_state, shell.state(&volume.id)) != Corroboration::AgreeMounted {
+            continue;
+        }
+
+        let identity = identity_token(
+            VolumeKind::InternalShared,
+            volume.normalized_fs_uuid().as_deref(),
+        );
+        let matching = projected
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                candidate.identity_token == identity
+                    && candidate.kind == VolumeKind::InternalShared
+                    && candidate.status == VolumeStatus::Available
+                    && candidate.mount_state == VolumeMountState::MountedRw
+                    && is_eligible_system_user_parent_path(volume, mount_state, &candidate.reasons)
+            })
+            .map(|(projected_index, _)| projected_index)
+            .collect::<Vec<_>>();
+        if matching.len() == 1 {
+            targets.push((matching[0], mount_index));
+        }
+    }
+    if targets.len() == 1 {
+        targets.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn is_eligible_system_user_parent_path(
+    volume: &MountVolume,
+    mount_state: VolumeMountState,
+    reasons: &[String],
+) -> bool {
+    !volume.contradictory
+        && volume.volume_type == MountVolumeType::Emulated
+        && volume.id == "emulated;0"
+        && volume.path.as_deref() == Some(SYSTEM_USER_STORAGE_PARENT)
+        && volume.emulated_id_user() == Some(0)
+        && volume.mount_user_id == Some(0)
+        && volume.emulated_user_evidence() == EmulatedUserEvidence::Associated(0)
+        && mount_state == VolumeMountState::MountedRw
+        && reasons
+            .iter()
+            .any(|reason| reason == "primary_storage_emulated")
+        && reasons
+            .iter()
+            .any(|reason| reason == "emulated_user_associated")
+        && !reasons
+            .iter()
+            .any(|reason| reason == "primary_storage_adopted")
+}
+
+fn parse_system_user_root_probe(stdout: &str) -> Option<&'static str> {
+    let lines = bounded_lines(stdout).ok()?;
+    if lines.len() == 1 && lines[0] == SYSTEM_USER_STORAGE_ROOT {
+        Some(SYSTEM_USER_STORAGE_ROOT)
+    } else {
+        None
+    }
 }
 
 fn storage_failure(failure: DeviceStorageFailure) -> ApiError {
@@ -1309,7 +1418,8 @@ fn internal_volume(volume: &MountVolume, reasons: &[&str]) -> DeviceVolume {
         .map(|value| (*value).to_string())
         .collect::<Vec<_>>();
     reasons.push(mount_reason(mount_state));
-    let (setup_location_kind, mount_root) = setup_location_root(volume, mount_state, &reasons);
+    let (setup_location_kind, mount_root) =
+        setup_location_root(volume, mount_state, &reasons, None);
     DeviceVolume {
         identity_token: identity_token(
             VolumeKind::InternalShared,
@@ -1618,6 +1728,7 @@ fn setup_location_root(
     volume: &MountVolume,
     mount_state: VolumeMountState,
     reasons: &[String],
+    corroborated_system_user_root: Option<&str>,
 ) -> (Option<VolumeKind>, Option<String>) {
     if mount_state != VolumeMountState::MountedRw {
         return (None, None);
@@ -1643,13 +1754,20 @@ fn setup_location_root(
     let adopted_primary = reasons
         .iter()
         .any(|reason| reason == "primary_storage_adopted");
-    if associated_system_user
-        && !adopted_primary
-        && volume.path.as_deref() == Some("/storage/emulated/0")
+    if associated_system_user && !adopted_primary {
+        if volume.path.as_deref() == Some(SYSTEM_USER_STORAGE_ROOT) {
+            return (
+                Some(VolumeKind::InternalShared),
+                Some(SYSTEM_USER_STORAGE_ROOT.to_string()),
+            );
+        }
+    }
+    if is_eligible_system_user_parent_path(volume, mount_state, reasons)
+        && corroborated_system_user_root == Some(SYSTEM_USER_STORAGE_ROOT)
     {
         return (
             Some(VolumeKind::InternalShared),
-            Some("/storage/emulated/0".to_string()),
+            Some(SYSTEM_USER_STORAGE_ROOT.to_string()),
         );
     }
     (None, None)
@@ -2085,15 +2203,302 @@ public:1A2B-3C4D mounted
 
     #[test]
     fn legacy_storage_manager_sections_still_parse() {
-        let observation =
-            list_device_volumes_with_runner("adb", SERIAL, &runner_with(LEGACY_DUMP, LEGACY_LIST))
-                .expect("legacy report should parse");
+        let runner = ScriptedRunner::new(vec![
+            one_available_device(),
+            completed(0, LEGACY_DUMP, ""),
+            completed(0, LEGACY_LIST, ""),
+            completed(0, "/storage/emulated/0\n", ""),
+        ]);
+        let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("legacy report should parse");
         assert_eq!(
             volume(&observation, "internalShared")["status"],
             "available"
         );
+        assert_eq!(
+            volume(&observation, "internalShared")["mountRoot"],
+            SYSTEM_USER_STORAGE_ROOT
+        );
         assert_eq!(volume(&observation, "removableSd")["status"], "available");
         assert_eq!(observation["volumes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn corroborated_parent_path_resolves_to_the_system_user_root() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let runner = ScriptedRunner::new(vec![
+            one_available_device(),
+            completed(0, &parent_path_dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(0, "/storage/emulated/0\n", ""),
+        ]);
+
+        let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("corroborated parent-path observation should succeed");
+        let internal = volume(&observation, "internalShared");
+
+        assert_eq!(internal["setupLocationKind"], "internalShared");
+        assert_eq!(internal["mountRoot"], "/storage/emulated/0");
+        assert_eq!(runner.calls().len(), 4);
+        assert!(runner
+            .operations
+            .borrow()
+            .iter()
+            .all(|operation| *operation == ProcessOperation::Probe));
+    }
+
+    #[test]
+    fn a_failed_fresh_root_probe_removes_prior_setup_location_eligibility() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let runner = ScriptedRunner::new(vec![
+            one_available_device(),
+            completed(0, &parent_path_dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(0, "/storage/emulated/0\n", ""),
+            one_available_device(),
+            completed(0, &parent_path_dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(1, "", ""),
+        ]);
+
+        let first = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("the first corroborated observation should succeed");
+        let second = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("a failed optional probe should leave the fresh observation available");
+
+        let first_internal = volume(&first, "internalShared");
+        let second_internal = volume(&second, "internalShared");
+        assert_eq!(first_internal["mountRoot"], SYSTEM_USER_STORAGE_ROOT);
+        assert_eq!(first_internal["setupLocationKind"], "internalShared");
+        assert!(second_internal["mountRoot"].is_null());
+        assert!(second_internal["setupLocationKind"].is_null());
+        assert_ne!(first["observationToken"], second["observationToken"]);
+        assert_eq!(runner.calls().len(), 8);
+    }
+
+    #[test]
+    fn failed_or_unexpected_root_probe_results_leave_the_parent_ineligible() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        for (status, stdout) in [
+            (0, ""),
+            (0, "/storage/emulated/1\n"),
+            (0, "/storage/emulated/0\nunexpected\n"),
+            (1, "/storage/emulated/0\n"),
+        ] {
+            let runner = ScriptedRunner::new(vec![
+                one_available_device(),
+                completed(0, &parent_path_dump, ""),
+                completed(0, API34_LIST, ""),
+                completed(status, stdout, ""),
+            ]);
+
+            let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                .expect("the optional probe must not discard storage inventory");
+            let internal = volume(&observation, "internalShared");
+
+            assert!(
+                internal["setupLocationKind"].is_null(),
+                "{status} {stdout:?}"
+            );
+            assert!(internal["mountRoot"].is_null(), "{status} {stdout:?}");
+            assert_eq!(runner.calls().len(), 4);
+        }
+    }
+
+    #[test]
+    fn parent_path_probe_requires_unambiguous_system_user_and_mounted_rw_evidence() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let missing_user = parent_path_dump.replace(" mountUserId=0", "");
+        let conflicting_user = parent_path_dump.replace("mountUserId=0", "mountUserId=10");
+        let read_only_dump = parent_path_dump.replace("state=MOUNTED", "state=MOUNTED_RO");
+        let read_only_list =
+            API34_LIST.replace("emulated;0 mounted null", "emulated;0 mounted_ro null");
+        let missing_shell_volume = API34_LIST.replace("emulated;0 mounted null\n", "");
+        let conflicting_shell_volume = format!(
+            "emulated;0 mounted null\nemulated;0 unmounted null\n{}",
+            API34_LIST.lines().skip(1).collect::<Vec<_>>().join("\n")
+        );
+
+        for (dump, list) in [
+            (missing_user.as_str(), API34_LIST),
+            (conflicting_user.as_str(), API34_LIST),
+            (parent_path_dump.as_str(), read_only_list.as_str()),
+            (parent_path_dump.as_str(), missing_shell_volume.as_str()),
+            (conflicting_shell_volume.as_str(), API34_LIST),
+            (read_only_dump.as_str(), read_only_list.as_str()),
+        ] {
+            let runner = runner_with(dump, list);
+            let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                .expect("incomplete evidence should preserve the inventory result");
+
+            let internal = volume(&observation, "internalShared");
+            assert!(internal["mountRoot"].is_null(), "{dump}\n{list}");
+            assert_eq!(runner.calls().len(), 3);
+        }
+    }
+
+    #[test]
+    fn adopted_primary_storage_never_uses_the_parent_path_probe() {
+        let dump = API33_DUMP
+            .replace(
+                "Primary storage UUID: null",
+                "Primary storage UUID: ADOPTED-UUID",
+            )
+            .replace(
+                " VolumeInfo{emulated;0}:",
+                " VolumeInfo{private:179,64}:\n  type=PRIVATE diskId=disk:179,64 partGuid=null mountFlags=0 mountUserId=-1 state=MOUNTED\n  fsType=f2fs fsUuid=ADOPTED-UUID fsLabel=Adopted\n  path=/mnt/expand/ADOPTED-UUID internalPath=null\n VolumeInfo{emulated:179,64;10}:\n  type=EMULATED diskId=disk:179,64 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=10 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/ADOPTED-UUID internalPath=/mnt/expand/ADOPTED-UUID/media\n VolumeInfo{emulated;0}:",
+            )
+            .replace(
+                "path=/storage/emulated/0 internalPath=/data/media/0",
+                "path=/storage/emulated internalPath=/data/media/0",
+            );
+        let runner = runner_with(&dump, API33_LIST);
+
+        let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("adopted-storage inventory should remain observable");
+        let internal = volume(&observation, "internalShared");
+
+        assert!(internal["mountRoot"].is_null());
+        assert!(internal["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "primary_storage_adopted"));
+        assert_eq!(runner.calls().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_remote_shell_preserves_the_complete_root_probe_script() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::process::Command;
+
+        let temporary = tempfile::tempdir().expect("temporary directory should be created");
+        let root = temporary.path().join("system user's root");
+        fs::create_dir(&root).expect("test storage root should be created");
+        let canonical_root = fs::canonicalize(&root).expect("test root should be canonicalized");
+        let primary = temporary.path().join("primary");
+        symlink(&root, &primary).expect("test primary alias should be linked");
+
+        let binary_directory = temporary.path().join("bin");
+        fs::create_dir(&binary_directory).expect("test binary directory should be created");
+        let readlink = binary_directory.join("readlink");
+        fs::write(
+            &readlink,
+            "#!/bin/sh\n[ \"$1\" = \"-f\" ] || exit 10\n[ \"$2\" = \"$EMUCHEF_TEST_PRIMARY\" ] || exit 11\nprintf '%s\\n' \"$EMUCHEF_TEST_ROOT\"\n",
+        )
+        .expect("readlink test command should be written");
+        let mut permissions = fs::metadata(&readlink)
+            .expect("readlink test command should be available")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&readlink, permissions)
+            .expect("readlink test command should be executable");
+
+        let script = SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT
+            .replace(
+                "/storage/self/primary",
+                primary.to_str().expect("test alias path should be UTF-8"),
+            )
+            .replace(
+                SYSTEM_USER_STORAGE_ROOT,
+                canonical_root
+                    .to_str()
+                    .expect("test root path should be UTF-8"),
+            );
+        let argv = serial_shell_script_command("adb", SERIAL, &script);
+        assert_eq!(argv.len(), 7, "the probe must use a fixed remote command");
+        assert_eq!(&argv[4], "sh");
+        assert_eq!(&argv[5], "-c");
+        assert_eq!(
+            argv[6],
+            crate::executor::adb::shell_quote(&script),
+            "the complete script must be quoted as one remote argument"
+        );
+        let remote_command = argv[4..].join(" ");
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&remote_command)
+            .env(
+                "PATH",
+                format!("{}:/bin:/usr/bin", binary_directory.display()),
+            )
+            .env("EMUCHEF_TEST_PRIMARY", &primary)
+            .env("EMUCHEF_TEST_ROOT", &canonical_root)
+            .output()
+            .expect("remote shell command should run");
+
+        assert!(
+            output.status.success(),
+            "remote shell rejected the probe: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{}\n", canonical_root.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_remote_shell_rejects_a_missing_system_user_directory() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::process::Command;
+
+        let temporary = tempfile::tempdir().expect("temporary directory should be created");
+        let alias_target = temporary.path().join("existing primary target");
+        fs::create_dir(&alias_target).expect("primary alias target should be created");
+        let primary = temporary.path().join("primary");
+        symlink(&alias_target, &primary).expect("primary alias should be linked");
+        let missing_user_root = temporary.path().join("missing user root");
+        let binary_directory = temporary.path().join("bin");
+        fs::create_dir(&binary_directory).expect("test binary directory should be created");
+        let readlink = binary_directory.join("readlink");
+        fs::write(
+        &readlink,
+        "#!/bin/sh\n[ \"$1\" = \"-f\" ] || exit 10\n[ \"$2\" = \"$EMUCHEF_TEST_PRIMARY\" ] || exit 11\nprintf '%s\\n' \"$EMUCHEF_TEST_ROOT\"\n",
+    )
+    .expect("readlink test command should be written");
+        let mut permissions = fs::metadata(&readlink)
+            .expect("readlink test command should be available")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&readlink, permissions)
+            .expect("readlink test command should be executable");
+        let script = SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT
+            .replace(
+                "/storage/self/primary",
+                primary.to_str().expect("test alias path should be UTF-8"),
+            )
+            .replace(
+                SYSTEM_USER_STORAGE_ROOT,
+                missing_user_root
+                    .to_str()
+                    .expect("test selected path should be UTF-8"),
+            );
+        let argv = serial_shell_script_command("adb", SERIAL, &script);
+        let remote_command = argv[4..].join(" ");
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&remote_command)
+            .env(
+                "PATH",
+                format!("{}:/bin:/usr/bin", binary_directory.display()),
+            )
+            .env("EMUCHEF_TEST_PRIMARY", &primary)
+            .env("EMUCHEF_TEST_ROOT", &missing_user_root)
+            .output()
+            .expect("remote shell command should run");
+        assert!(
+            !output.status.success(),
+            "probe accepted an absent selected user directory"
+        );
     }
 
     #[test]

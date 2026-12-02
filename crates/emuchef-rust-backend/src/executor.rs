@@ -5749,6 +5749,24 @@ struct CopyCommitPathBinding {
 }
 
 pub(crate) fn canonical_path_from_binding(value: &str) -> Result<PathBuf, String> {
+    let canonical = canonical_path_binding_text(value)?;
+    canonical_path_from_scope(&canonical)
+}
+
+pub(crate) fn canonical_android_path_from_binding(value: &str) -> Result<String, String> {
+    let canonical = canonical_path_binding_text(value)?;
+    copy_commit::validate_android_destination(&canonical)
+        .map_err(|_| "selected Android path canonical identity is invalid".to_string())?;
+    Ok(canonical)
+}
+
+/// Joins validated Android device components without host path semantics.
+pub(crate) fn android_path_child(root: &str, relative: &str) -> Result<String, String> {
+    copy_commit::android_child(root, relative)
+        .map_err(|_| "Android path components are invalid".to_string())
+}
+
+fn canonical_path_binding_text(value: &str) -> Result<String, String> {
     let canonical = match serde_json::from_str::<CopyCommitPathBinding>(value) {
         Ok(binding) => {
             if binding.parent_identity.is_empty() || binding.selected_identity.is_empty() {
@@ -5758,7 +5776,7 @@ pub(crate) fn canonical_path_from_binding(value: &str) -> Result<PathBuf, String
         }
         Err(_) => legacy_canonical_path(value)?,
     };
-    canonical_path_from_scope(&canonical)
+    Ok(canonical)
 }
 
 fn legacy_canonical_path(value: &str) -> Result<String, String> {
@@ -5802,8 +5820,9 @@ pub(crate) fn path_binding_private_values(value: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod canonical_path_from_binding_tests {
-    use super::canonical_path_from_binding;
-    use std::path::PathBuf;
+    use super::{
+        canonical_android_path_from_binding, canonical_path_from_binding, canonical_path_from_scope,
+    };
 
     #[test]
     fn canonical_path_binding_preserves_pipe_characters_in_the_path() {
@@ -5816,9 +5835,68 @@ mod canonical_path_from_binding_tests {
         .to_string();
 
         assert_eq!(
-            canonical_path_from_binding(&binding).unwrap(),
-            PathBuf::from(canonical_path),
+            canonical_android_path_from_binding(&binding).unwrap(),
+            canonical_path,
         );
+    }
+
+    #[test]
+    fn canonical_host_path_binding_keeps_native_filesystem_paths() {
+        let host_path = tempfile::tempdir().unwrap();
+        let binding = serde_json::json!({
+            "canonicalPath": host_path.path().to_string_lossy(),
+            "parentIdentity": "host-parent",
+            "selectedIdentity": "host-selected",
+        })
+        .to_string();
+
+        assert_eq!(
+            canonical_path_from_binding(&binding).unwrap(),
+            host_path.path(),
+        );
+    }
+
+    #[test]
+    fn canonical_scope_keeps_native_host_path_rules() {
+        let android_scope = "/storage/emulated/0/ROM Library";
+        #[cfg(windows)]
+        assert!(canonical_path_from_scope(android_scope).is_err());
+        #[cfg(not(windows))]
+        assert_eq!(
+            canonical_path_from_scope(android_scope).unwrap(),
+            std::path::PathBuf::from(android_scope),
+        );
+    }
+
+    #[test]
+    fn android_canonical_path_is_validated_as_a_posix_path() {
+        let binding = serde_json::json!({
+            "canonicalPath": "/storage/emulated/0/ROM Library/Handheld Games",
+            "parentIdentity": "android-parent",
+            "selectedIdentity": "android-selected",
+        })
+        .to_string();
+
+        assert_eq!(
+            canonical_android_path_from_binding(&binding).unwrap(),
+            "/storage/emulated/0/ROM Library/Handheld Games",
+        );
+        for invalid in [
+            "/storage/emulated/../0",
+            "C:/storage/emulated/0",
+            "/storage/emulated/0\\Games",
+        ] {
+            let binding = serde_json::json!({
+                "canonicalPath": invalid,
+                "parentIdentity": "android-parent",
+                "selectedIdentity": "android-selected",
+            })
+            .to_string();
+            assert!(
+                canonical_android_path_from_binding(&binding).is_err(),
+                "{invalid:?}"
+            );
+        }
     }
 }
 
@@ -5844,14 +5922,13 @@ fn verify_setup_destination_precondition_with_device<D: ExecutorDevice>(
             "Setup Location missing components do not match the reviewed destination".to_string(),
         );
     }
-    let expected_anchor = components[..existing_count].iter().fold(
-        PathBuf::from(&binding.mount_root),
-        |mut path, component| {
-            path.push(component);
-            path
-        },
-    );
-    if expected_anchor.to_string_lossy() != precondition.existing_anchor_path
+    let expected_anchor = if existing_count == 0 {
+        binding.mount_root.clone()
+    } else {
+        copy_commit::android_child(&binding.mount_root, &components[..existing_count].join("/"))
+            .map_err(|_| "Setup Location creation precondition is inconsistent".to_string())?
+    };
+    if expected_anchor != precondition.existing_anchor_path
         || !device
             .path_is_dir(&precondition.existing_anchor_path)
             .map_err(|error| error.message)?
@@ -5872,27 +5949,25 @@ fn verify_setup_destination_precondition_with_device<D: ExecutorDevice>(
     {
         return Err("Setup Location creation anchor identity changed after review".to_string());
     }
-    let canonical_root = canonical_path_from_binding(
+    let canonical_root = canonical_android_path_from_binding(
         &device
             .copy_commit_path_binding(&binding.mount_root)
             .map_err(|error| error.message)?,
     )?;
-    let canonical_scope = components
-        .iter()
-        .fold(canonical_root, |mut path, component| {
-            path.push(component);
-            path
-        });
-    if canonical_scope.to_string_lossy() != precondition.canonical_scope {
+    let canonical_scope = copy_commit::android_child(&canonical_root, &binding.relative_path)
+        .map_err(|_| "Setup Location canonical destination changed after review".to_string())?;
+    if canonical_scope != precondition.canonical_scope {
         return Err("Setup Location canonical destination changed after review".to_string());
     }
-    let mut missing_path = PathBuf::from(&precondition.existing_anchor_path);
+    let mut missing_path = precondition.existing_anchor_path.clone();
     for component in &precondition.missing_components {
-        missing_path.push(component);
-        let path = missing_path.to_string_lossy();
-        if device.path_exists(&path).map_err(|error| error.message)?
+        missing_path = copy_commit::android_child(&missing_path, component)
+            .map_err(|_| "Setup Location creation precondition changed after review".to_string())?;
+        if device
+            .path_exists(&missing_path)
+            .map_err(|error| error.message)?
             || device
-                .copy_commit_path_is_symlink(&path)
+                .copy_commit_path_is_symlink(&missing_path)
                 .map_err(|error| error.message)?
         {
             return Err("Setup Location creation precondition changed after review".to_string());
@@ -5912,7 +5987,7 @@ fn inspect_android_setup_destination<D: ExecutorDevice>(
     let root_binding = device
         .copy_commit_path_binding(&binding.mount_root)
         .map_err(|error| error.message)?;
-    let canonical_root = canonical_path_from_binding(&root_binding)?;
+    let canonical_root = canonical_android_path_from_binding(&root_binding)?;
     if !device
         .path_is_dir(&binding.mount_root)
         .map_err(|error| error.message)?
@@ -5921,20 +5996,22 @@ fn inspect_android_setup_destination<D: ExecutorDevice>(
     }
 
     let components = binding.relative_path.split('/').collect::<Vec<_>>();
-    let mut lexical_path = PathBuf::from(&binding.mount_root);
+    let mut lexical_path = binding.mount_root.clone();
     let mut canonical_path = canonical_root;
     let mut existing_anchor_path = binding.mount_root.clone();
     let mut existing_anchor_binding = root_binding;
     let mut missing_components = Vec::new();
     let mut found_missing = false;
     for (index, component) in components.iter().enumerate() {
-        lexical_path.push(component);
-        canonical_path.push(component);
-        let path = lexical_path.to_string_lossy();
+        lexical_path = copy_commit::android_child(&lexical_path, component)
+            .map_err(|_| "Setup Location destination path is invalid".to_string())?;
+        canonical_path = copy_commit::android_child(&canonical_path, component)
+            .map_err(|_| "Setup Location canonical destination is invalid".to_string())?;
+        let path = lexical_path.as_str();
         let is_symlink = device
-            .copy_commit_path_is_symlink(&path)
+            .copy_commit_path_is_symlink(path)
             .map_err(|error| error.message)?;
-        let exists = device.path_exists(&path).map_err(|error| error.message)?;
+        let exists = device.path_exists(path).map_err(|error| error.message)?;
         if is_symlink {
             return Err("Setup Location destination contains a symbolic link".to_string());
         }
@@ -5946,25 +6023,25 @@ fn inspect_android_setup_destination<D: ExecutorDevice>(
             missing_components.push((*component).to_string());
             continue;
         }
-        if !device.path_is_dir(&path).map_err(|error| error.message)? {
+        if !device.path_is_dir(path).map_err(|error| error.message)? {
             return Err(
                 "Setup Location destination contains a non-directory component".to_string(),
             );
         }
         let path_binding = device
-            .copy_commit_path_binding(&path)
+            .copy_commit_path_binding(path)
             .map_err(|error| error.message)?;
-        if canonical_path_from_binding(&path_binding)? != canonical_path {
+        if canonical_android_path_from_binding(&path_binding)? != canonical_path {
             return Err("Setup Location destination escaped its reviewed volume".to_string());
         }
-        existing_anchor_path = path.into_owned();
+        existing_anchor_path = lexical_path.clone();
         existing_anchor_binding = path_binding;
         if index + 1 == components.len() {
             found_missing = false;
         }
     }
     let precondition = SetupDestinationPrecondition {
-        canonical_scope: canonical_path.to_string_lossy().into_owned(),
+        canonical_scope: canonical_path,
         existing_anchor_path,
         existing_anchor_binding,
         missing_components,
@@ -5975,12 +6052,258 @@ fn inspect_android_setup_destination<D: ExecutorDevice>(
             .destination_path()
             .map_err(|_| "Setup Location destination path is invalid".to_string())?;
         device
-            .copy_commit_tree_manifest(&destination.to_string_lossy())
+            .copy_commit_tree_manifest(&destination)
             .map_err(|error| error.message)?
     } else {
         Vec::new()
     };
     Ok((precondition, destination_manifest))
+}
+
+#[cfg(test)]
+mod android_setup_destination_path_tests {
+    use super::copy_commit::CopyManifestEntry;
+    use super::{
+        copy_commit, inspect_android_setup_destination, DeviceOperationError, ExecutorDevice,
+        PermissionOperation, StorageTargetBinding, StorageTargetVolumeKind,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+
+    #[derive(Debug, Default)]
+    struct AndroidPathDevice {
+        existing_paths: HashSet<String>,
+        directories: HashSet<String>,
+        symlinks: HashSet<String>,
+        canonical_paths: HashMap<String, String>,
+        inspected_paths: Vec<String>,
+    }
+
+    impl AndroidPathDevice {
+        fn binding(&self, path: &str) -> Result<String, DeviceOperationError> {
+            let canonical_path = self
+                .canonical_paths
+                .get(path)
+                .map(String::as_str)
+                .unwrap_or(path);
+            Ok(serde_json::json!({
+                "canonicalPath": canonical_path,
+                "parentIdentity": format!("parent:{path}"),
+                "selectedIdentity": format!("selected:{path}"),
+            })
+            .to_string())
+        }
+
+        fn record(&mut self, path: &str) {
+            self.inspected_paths.push(path.to_string());
+        }
+
+        fn unsupported() -> DeviceOperationError {
+            DeviceOperationError::other("unexpected operation in Android path test")
+        }
+    }
+
+    impl ExecutorDevice for AndroidPathDevice {
+        fn install_apk(&mut self, _: &Path, _: bool) -> Result<(), DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn push(&mut self, _: &Path, _: &str, _: bool) -> Result<(), DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn mkdir_p(&mut self, _: &str) -> Result<(), DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn remove_file(&mut self, _: &str) -> Result<(), DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn remove_tree(&mut self, _: &str) -> Result<(), DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn copy_on_device(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: bool,
+        ) -> Result<(), DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn package_installed(&mut self, _: &str) -> Result<bool, DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn path_exists(&mut self, path: &str) -> Result<bool, DeviceOperationError> {
+            self.record(path);
+            Ok(self.existing_paths.contains(path) || self.directories.contains(path))
+        }
+
+        fn path_is_dir(&mut self, path: &str) -> Result<bool, DeviceOperationError> {
+            self.record(path);
+            Ok(self.directories.contains(path))
+        }
+
+        fn apply_permission_operation(
+            &mut self,
+            _: PermissionOperation,
+        ) -> Result<(), DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn launch_app(&mut self, _: &str, _: Option<&str>) -> Result<(), DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn force_stop_app(&mut self, _: &str) -> Result<(), DeviceOperationError> {
+            Err(Self::unsupported())
+        }
+
+        fn copy_commit_tree_manifest(
+            &mut self,
+            path: &str,
+        ) -> Result<Vec<CopyManifestEntry>, DeviceOperationError> {
+            self.record(path);
+            Ok(Vec::new())
+        }
+
+        fn copy_commit_path_binding(&mut self, path: &str) -> Result<String, DeviceOperationError> {
+            self.record(path);
+            self.binding(path)
+        }
+
+        fn copy_commit_path_is_symlink(
+            &mut self,
+            path: &str,
+        ) -> Result<bool, DeviceOperationError> {
+            self.record(path);
+            Ok(self.symlinks.contains(path))
+        }
+
+        fn copy_commit_verify_setup_location(
+            &mut self,
+            _: &StorageTargetBinding,
+        ) -> Result<(), DeviceOperationError> {
+            Ok(())
+        }
+    }
+
+    fn binding(relative_path: &str) -> StorageTargetBinding {
+        StorageTargetBinding {
+            id: "rom-library".to_string(),
+            device_plan: "konkr-pocket-advance".to_string(),
+            session_epoch: 7,
+            name: "ROM Library".to_string(),
+            relative_path: relative_path.to_string(),
+            volume_handle: "1".repeat(32),
+            volume_kind: StorageTargetVolumeKind::InternalShared,
+            mount_root: "/storage/emulated/0".to_string(),
+            volume_identity: "2".repeat(32),
+            volume_continuity: "3".repeat(32),
+            observation_token: "4".repeat(32),
+        }
+    }
+
+    fn device_with_directories(paths: &[&str]) -> AndroidPathDevice {
+        let mut device = AndroidPathDevice::default();
+        for path in paths {
+            device.directories.insert((*path).to_string());
+        }
+        device
+    }
+
+    #[test]
+    fn nested_android_destination_resolves_with_posix_components_and_spaces() {
+        let binding = binding("ROM Library/Handheld Games/Set A/Disc 1");
+        let destination = binding.destination_path().unwrap();
+        let mut device = device_with_directories(&[
+            "/storage/emulated/0",
+            "/storage/emulated/0/ROM Library",
+            "/storage/emulated/0/ROM Library/Handheld Games",
+            "/storage/emulated/0/ROM Library/Handheld Games/Set A",
+            "/storage/emulated/0/ROM Library/Handheld Games/Set A/Disc 1",
+        ]);
+
+        let (precondition, _) = inspect_android_setup_destination(&mut device, &binding).unwrap();
+
+        assert_eq!(
+            destination,
+            "/storage/emulated/0/ROM Library/Handheld Games/Set A/Disc 1"
+        );
+        assert_eq!(precondition.canonical_scope, destination);
+        assert_eq!(precondition.existing_anchor_path, destination);
+        assert!(precondition.missing_components.is_empty());
+        assert!(device
+            .inspected_paths
+            .iter()
+            .all(|path| !path.contains('\\')));
+    }
+
+    #[test]
+    fn missing_android_components_keep_the_existing_anchor_and_fail_when_created_early() {
+        let binding = binding("ROM Library/Handheld Games/Set A/Disc 1");
+        let mut device = device_with_directories(&[
+            "/storage/emulated/0",
+            "/storage/emulated/0/ROM Library",
+            "/storage/emulated/0/ROM Library/Handheld Games",
+        ]);
+
+        let (precondition, _) = inspect_android_setup_destination(&mut device, &binding).unwrap();
+
+        assert_eq!(
+            precondition.canonical_scope,
+            "/storage/emulated/0/ROM Library/Handheld Games/Set A/Disc 1"
+        );
+        assert_eq!(
+            precondition.existing_anchor_path,
+            "/storage/emulated/0/ROM Library/Handheld Games"
+        );
+        assert_eq!(precondition.missing_components, ["Set A", "Disc 1"]);
+        copy_commit::AndroidCopyCommitDevice::verify_setup_destination_precondition(
+            &mut device,
+            &binding,
+            &precondition,
+        )
+        .expect("the Android adapter should accept the reviewed absent components");
+
+        device
+            .existing_paths
+            .insert("/storage/emulated/0/ROM Library/Handheld Games/Set A".to_string());
+        assert!(
+            copy_commit::AndroidCopyCommitDevice::verify_setup_destination_precondition(
+                &mut device,
+                &binding,
+                &precondition,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn android_destination_rejects_host_syntax_and_canonical_escape() {
+        for relative_path in ["../outside", "C:/host", "ROM Library\\Games"] {
+            let binding = binding(relative_path);
+            let mut device = AndroidPathDevice::default();
+            assert!(
+                inspect_android_setup_destination(&mut device, &binding).is_err(),
+                "{relative_path:?}"
+            );
+        }
+
+        let binding = binding("ROM Library/Handheld Games");
+        let mut device =
+            device_with_directories(&["/storage/emulated/0", "/storage/emulated/0/ROM Library"]);
+        device.canonical_paths.insert(
+            "/storage/emulated/0/ROM Library".to_string(),
+            "/storage/emulated/0-escaped/ROM Library".to_string(),
+        );
+        let error = inspect_android_setup_destination(&mut device, &binding).unwrap_err();
+        assert!(error.contains("escaped its reviewed volume"), "{error}");
+    }
 }
 
 fn writer_effects_change_reviewed_scope(
@@ -7332,9 +7655,6 @@ fn validate_setup_location_snapshot_writer(
         .ok_or_else(|| "Setup Location copy snapshot is missing its trusted binding".to_string())?;
     binding.validate()?;
     let destination = binding.destination_path()?;
-    let destination = destination
-        .to_str()
-        .ok_or_else(|| "Setup Location destination is not valid UTF-8".to_string())?;
     if snapshot.destination_identity != destination {
         return Err(format!(
             "Setup Location copy step {} destination no longer matches its trusted binding",
@@ -7342,7 +7662,7 @@ fn validate_setup_location_snapshot_writer(
         ));
     }
 
-    validate_generic_device_writer_destination(plan, &snapshot.step_id, destination)
+    validate_generic_device_writer_destination(plan, &snapshot.step_id, &destination)
 }
 
 pub(crate) fn reviewed_plan_requires_root(plan: &ExecutionPlan) -> bool {

@@ -4341,6 +4341,73 @@ public:179,65 {shell_state} {fs_uuid}
         assert!(store.sequences.contains_key("device-b"));
     }
     #[test]
+    fn corroborated_system_user_root_reaches_the_trusted_setup_location_binding() {
+        let now = Instant::now();
+        let mut payload = observed_payload(&[(
+            INTERNAL_IDENTITY,
+            "internalShared",
+            "available",
+            "mountedRw",
+        )]);
+        let volume = &mut payload["volumes"][0];
+        volume["setupLocationKind"] = json!("internalShared");
+        volume["mountRoot"] = json!("/storage/emulated/0");
+        volume["reasons"] = json!([
+            "primary_storage_emulated",
+            "emulated_user_associated",
+            "volume_mounted_rw"
+        ]);
+        let decoded = decode_observation(&payload).expect("corroborated observation is valid");
+        let observed_volume = decoded.volumes[0].clone();
+        let token = decoded.observation_token.clone();
+        let volume_handle = volume_handle_for(DEVICE, 1, &observed_volume);
+        let mut store = DeviceStorageState::default();
+        store.observations.insert(
+            DEVICE.to_string(),
+            VolumeObservation {
+                session_epoch: 1,
+                runtime_generation: 2,
+                platform_tools_revision: 3,
+                discovery_status: decoded.discovery_status,
+                observation_token: token.clone(),
+                volumes: decoded.volumes,
+                fetched_at: now,
+            },
+        );
+
+        store
+            .save_setup_location(
+                DEVICE,
+                "konkr-pocket-advance",
+                1,
+                2,
+                3,
+                &token,
+                &volume_handle,
+                None,
+                "ROM Library",
+                "Handheld Games/Set A",
+                now,
+            )
+            .expect("fresh corroborated storage evidence should form a trusted binding");
+
+        let binding = &store
+            .setup_locations
+            .values()
+            .next()
+            .expect("Setup Location record")
+            .first()
+            .expect("created Setup Location")
+            .binding;
+        assert_eq!(binding.volume_kind, StorageTargetVolumeKind::InternalShared);
+        assert_eq!(binding.mount_root, "/storage/emulated/0");
+        assert_eq!(
+            binding.destination_path().unwrap(),
+            "/storage/emulated/0/Handheld Games/Set A"
+        );
+    }
+
+    #[test]
     fn setup_locations_keep_independent_volumes_and_invalidate_only_changed_continuity() {
         let now = Instant::now();
         let internal = ObservedVolume {

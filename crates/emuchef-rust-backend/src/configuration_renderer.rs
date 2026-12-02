@@ -510,13 +510,7 @@ pub fn render_recipe_configuration(
                     format!("config.variables[{variable_id}]"),
                 )
             })?;
-            let path = path.to_str().ok_or_else(|| {
-                ConfigurationRenderError::new(
-                    "render_setup_location_invalid",
-                    format!("config.variables[{variable_id}]"),
-                )
-            })?;
-            if !authored_models::is_valid_device_path(path) {
+            if !authored_models::is_valid_device_path(&path) {
                 return Err(ConfigurationRenderError::new(
                     "render_device_path_invalid",
                     format!("config.variables[{variable_id}]"),

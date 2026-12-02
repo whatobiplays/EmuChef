@@ -710,7 +710,7 @@ fn sanitize_copy_destination_review(
                     let destination = binding
                         .destination_path()
                         .map_err(|_| setup_location_review_projection_error())?;
-                    if snapshot.destination_identity != destination.to_string_lossy() {
+                    if snapshot.destination_identity != destination.as_str() {
                         return Err(setup_location_review_projection_error());
                     }
                     sanitize_setup_location_copy_action(action, binding, precondition)?;
@@ -828,14 +828,16 @@ fn sanitize_setup_location_copy_action(
         return Err(setup_location_review_projection_error());
     }
     let existing_count = components.len() - precondition.missing_components.len();
-    let expected_anchor = components[..existing_count].iter().fold(
-        std::path::PathBuf::from(&binding.mount_root),
-        |mut path, component| {
-            path.push(component);
-            path
-        },
-    );
-    if expected_anchor.to_string_lossy() != precondition.existing_anchor_path
+    let expected_anchor = if existing_count == 0 {
+        binding.mount_root.clone()
+    } else {
+        crate::executor::android_path_child(
+            &binding.mount_root,
+            &components[..existing_count].join("/"),
+        )
+        .map_err(|_| setup_location_review_projection_error())?
+    };
+    if expected_anchor != precondition.existing_anchor_path
         || components[existing_count..]
             != precondition
                 .missing_components
@@ -853,7 +855,7 @@ fn sanitize_setup_location_copy_action(
         .pointer("/copyChanges/selectedBoundary")
         .and_then(Value::as_str)
         .ok_or_else(setup_location_review_projection_error)?;
-    if selected_boundary != destination.to_string_lossy() {
+    if selected_boundary != destination.as_str() {
         return Err(setup_location_review_projection_error());
     }
 
@@ -929,12 +931,13 @@ fn sanitize_shared_device_copy_action(
     let (public_boundary, mut scope_private_roots) =
         sanitized_shared_destination_boundary(destination_identity);
     let canonical_scope = match destination_binding {
-        Some(binding) => crate::executor::canonical_path_from_binding(binding)
+        Some(binding) => crate::executor::canonical_android_path_from_binding(binding)
             .map_err(|_| setup_location_review_projection_error())?,
         None => crate::executor::canonical_shared_destination(destination_identity)
+            .map(|path| path.to_string_lossy().into_owned())
             .map_err(|_| setup_location_review_projection_error())?,
     };
-    let canonical_scope_text = canonical_scope.to_string_lossy().into_owned();
+    let canonical_scope_text = canonical_scope;
     scope_private_roots.extend(sanitized_shared_destination_boundary(&canonical_scope_text).1);
     let object = action
         .as_object_mut()

@@ -80,12 +80,13 @@ impl StorageTargetBinding {
         Ok(())
     }
 
-    /// Resolve the validated relative path below its trusted physical root.
-    pub fn destination_path(&self) -> Result<PathBuf, String> {
+    /// Resolve the validated relative path as an Android device path.
+    pub fn destination_path(&self) -> Result<String, String> {
         self.validate()?;
-        let mut destination = PathBuf::from(&self.mount_root);
+        let mut destination = self.mount_root.clone();
         for component in self.relative_path.split('/') {
-            destination.push(component);
+            destination.push('/');
+            destination.push_str(component);
         }
         Ok(destination)
     }
@@ -464,5 +465,42 @@ mod setup_location_mutation_lease_tests {
         assert!(lease.acquire().is_err());
         assert!(lease.revoke().is_err());
         assert!(lease.wait_for_idle().is_err());
+    }
+}
+
+#[cfg(test)]
+mod storage_target_path_tests {
+    use super::{StorageTargetBinding, StorageTargetVolumeKind};
+
+    fn binding() -> StorageTargetBinding {
+        StorageTargetBinding {
+            id: "roms".to_string(),
+            device_plan: "konkr-pocket-advance".to_string(),
+            session_epoch: 1,
+            name: "ROMs".to_string(),
+            relative_path: "ROMs/Handheld Games".to_string(),
+            volume_handle: "1".repeat(32),
+            volume_kind: StorageTargetVolumeKind::InternalShared,
+            mount_root: "/storage/emulated/0".to_string(),
+            volume_identity: "2".repeat(32),
+            volume_continuity: "3".repeat(32),
+            observation_token: "4".repeat(32),
+        }
+    }
+
+    #[test]
+    fn destination_path_is_a_nested_android_string_with_spaces() {
+        let destination = binding()
+            .destination_path()
+            .expect("the trusted destination should resolve");
+
+        assert_eq!(
+            std::any::type_name_of_val(&destination),
+            std::any::type_name::<String>()
+        );
+        assert_eq!(
+            format!("{destination:?}"),
+            "\"/storage/emulated/0/ROMs/Handheld Games\""
+        );
     }
 }

@@ -316,9 +316,7 @@ impl CopyCommitRequest {
             .map_err(|error| CopyCommitError::Rejected(format!("resolve fake root: {error}")))?;
         let destination_identity = binding
             .destination_path()
-            .map_err(CopyCommitError::Rejected)?
-            .to_string_lossy()
-            .into_owned();
+            .map_err(CopyCommitError::Rejected)?;
         let selected_root = selected_path(&fake_device_root, &destination_identity)?;
         let source_manifest = scan_tree(&source_root)?;
         validate_manifest(&destination_manifest)?;
@@ -366,9 +364,7 @@ impl CopyCommitRequest {
         ensure_fake_directory_under_root(&fake_root, &mount_root)?;
         let destination_identity = binding
             .destination_path()
-            .map_err(CopyCommitError::Rejected)?
-            .to_string_lossy()
-            .into_owned();
+            .map_err(CopyCommitError::Rejected)?;
         let selected_root = selected_path(&fake_root, &destination_identity)?;
         let canonical_root = fs::canonicalize(&mount_root).map_err(|error| {
             CopyCommitError::Rejected(format!("resolve fake volume root: {error}"))
@@ -977,14 +973,20 @@ pub(crate) trait AndroidCopyCommitDevice {
                 "Setup Location missing components do not match the reviewed destination",
             ));
         }
-        let expected_anchor = relative_components[..existing_count].iter().fold(
-            PathBuf::from(&binding.mount_root),
-            |mut path, component| {
-                path.push(component);
-                path
-            },
-        );
-        if expected_anchor.to_string_lossy() != precondition.existing_anchor_path {
+        let expected_anchor = if existing_count == 0 {
+            binding.mount_root.clone()
+        } else {
+            android_child(
+                &binding.mount_root,
+                &relative_components[..existing_count].join("/"),
+            )
+            .map_err(|_| {
+                super::DeviceOperationError::other(
+                    "Setup Location creation precondition is inconsistent",
+                )
+            })?
+        };
+        if expected_anchor != precondition.existing_anchor_path {
             return Err(super::DeviceOperationError::other(
                 "Setup Location creation anchor changed after review",
             ));
@@ -1009,32 +1011,31 @@ pub(crate) trait AndroidCopyCommitDevice {
             ));
         }
         let root_binding = self.path_binding(&binding.mount_root)?;
-        let canonical_root = super::canonical_path_from_binding(&root_binding)
-            .map_err(|_| {
+        let canonical_root =
+            super::canonical_android_path_from_binding(&root_binding).map_err(|_| {
                 super::DeviceOperationError::other(
                     "Setup Location volume root identity is unavailable",
                 )
-            })?
-            .to_string_lossy()
-            .into_owned();
-        let canonical_scope = relative_components.iter().fold(
-            PathBuf::from(canonical_root),
-            |mut path, component| {
-                path.push(component);
-                path
-            },
-        );
-        if canonical_scope.to_string_lossy() != precondition.canonical_scope {
+            })?;
+        let canonical_scope =
+            android_child(&canonical_root, &binding.relative_path).map_err(|_| {
+                super::DeviceOperationError::other(
+                    "Setup Location canonical destination changed after review",
+                )
+            })?;
+        if canonical_scope != precondition.canonical_scope {
             return Err(super::DeviceOperationError::other(
                 "Setup Location canonical destination changed after review",
             ));
         }
-        let mut missing_path = PathBuf::from(&precondition.existing_anchor_path);
+        let mut missing_path = precondition.existing_anchor_path.clone();
         for component in &precondition.missing_components {
-            missing_path.push(component);
-            if self.path_exists(&missing_path.to_string_lossy())?
-                || self.path_is_symlink(&missing_path.to_string_lossy())?
-            {
+            missing_path = android_child(&missing_path, component).map_err(|_| {
+                super::DeviceOperationError::other(
+                    "Setup Location destination creation precondition changed after review",
+                )
+            })?;
+            if self.path_exists(&missing_path)? || self.path_is_symlink(&missing_path)? {
                 return Err(super::DeviceOperationError::other(
                     "Setup Location destination creation precondition changed after review",
                 ));
@@ -1640,9 +1641,7 @@ impl<'a, D: AndroidCopyCommitDevice> AndroidCopyCommitAdapter<'a, D> {
                 })?;
         let expected_destination = binding
             .destination_path()
-            .map_err(CopyCommitError::Rejected)?
-            .to_string_lossy()
-            .into_owned();
+            .map_err(CopyCommitError::Rejected)?;
         if expected_destination != request.destination_identity {
             return Err(CopyCommitError::Rejected(
                 "Setup Location binding does not match the reviewed destination".to_string(),
@@ -1894,12 +1893,41 @@ impl<'a, D: AndroidCopyCommitDevice> AndroidCopyCommitAdapter<'a, D> {
                     return Ok(report);
                 }
                 mutation_permit.confirm_terminal();
-                let created_anchor = Path::new(&anchor).join(&component);
-                let created_anchor_string = created_anchor.to_string_lossy().into_owned();
-                let root = Path::new(&binding.mount_root);
-                if let Ok(relative) = created_anchor.strip_prefix(root) {
-                    created_directories.push(relative.to_string_lossy().replace('\\', "/"));
-                }
+                let created_anchor_string = match android_child(&anchor, &component) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        let mut report = self.setup_failure_after_destination_mutation(
+                            request,
+                            None,
+                            &created_directories,
+                            true,
+                            CopyCommitAttemptFailure::message(format!(
+                                "Setup Location created directory path could not be resolved: {error}"
+                            )),
+                        );
+                        report.staged_paths = manifest_paths(&staged_manifest);
+                        report.staging_verified = true;
+                        return Ok(report);
+                    }
+                };
+                let Some(created_directory) = setup_location_created_directory_prefix(
+                    &binding.relative_path,
+                    &current_precondition.missing_components,
+                ) else {
+                    let mut report = self.setup_failure_after_destination_mutation(
+                        request,
+                        None,
+                        &created_directories,
+                        true,
+                        CopyCommitAttemptFailure::message(
+                            "Setup Location created directory does not match the reviewed destination",
+                        ),
+                    );
+                    report.staged_paths = manifest_paths(&staged_manifest);
+                    report.staging_verified = true;
+                    return Ok(report);
+                };
+                created_directories.push(created_directory);
                 let created_binding = match self.device.path_binding(&created_anchor_string) {
                     Ok(binding) => binding,
                     Err(error) => {
@@ -2901,6 +2929,25 @@ fn unique_stage_root() -> String {
     )
 }
 
+fn setup_location_created_directory_prefix(
+    relative_path: &str,
+    missing_components: &[String],
+) -> Option<String> {
+    if missing_components.is_empty() || !is_portable_copy_path(relative_path) {
+        return None;
+    }
+    let components = relative_path.split('/').collect::<Vec<_>>();
+    let first_missing = components.len().checked_sub(missing_components.len())?;
+    if components[first_missing..]
+        .iter()
+        .copied()
+        .ne(missing_components.iter().map(String::as_str))
+    {
+        return None;
+    }
+    Some(components.get(..=first_missing)?.join("/"))
+}
+
 fn android_destination_components(
     path: &str,
 ) -> Result<impl Iterator<Item = &str>, CopyCommitError> {
@@ -2923,11 +2970,11 @@ fn is_portable_copy_path(relative: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn validate_android_destination(path: &str) -> Result<(), CopyCommitError> {
+pub(crate) fn validate_android_destination(path: &str) -> Result<(), CopyCommitError> {
     android_destination_components(path).map(|_| ())
 }
 
-fn android_child(root: &str, relative: &str) -> Result<String, CopyCommitError> {
+pub(crate) fn android_child(root: &str, relative: &str) -> Result<String, CopyCommitError> {
     validate_android_destination(root)?;
     if !is_portable_copy_path(relative) {
         return Err(CopyCommitError::Rejected(
@@ -3191,8 +3238,11 @@ fn fake_observed_setup_location_created_directories(
     let mut created = Vec::new();
     let mut verified = true;
     for relative in setup_location_created_directories(request) {
-        let device_path = Path::new(&binding.mount_root).join(&relative);
-        let Ok(fake_path) = selected_path(&fake_root, &device_path.to_string_lossy()) else {
+        let Ok(device_path) = android_child(&binding.mount_root, &relative) else {
+            verified = false;
+            continue;
+        };
+        let Ok(fake_path) = selected_path(&fake_root, &device_path) else {
             verified = false;
             continue;
         };
@@ -3536,7 +3586,6 @@ fn validate_fake_setup_precondition(request: &CopyCommitRequest) -> Result<(), C
     if binding
         .destination_path()
         .map_err(CopyCommitError::Rejected)?
-        .to_string_lossy()
         != request.destination_identity
     {
         return Err(CopyCommitError::Rejected(
@@ -5085,6 +5134,32 @@ mod tests {
     }
 
     #[test]
+    fn setup_location_created_directory_prefix_requires_matching_missing_suffix() {
+        let missing = vec!["EmuChef".to_string(), "Games".to_string()];
+        assert_eq!(
+            setup_location_created_directory_prefix("EmuChef/Games", &missing).as_deref(),
+            Some("EmuChef")
+        );
+        assert_eq!(
+            setup_location_created_directory_prefix("EmuChef/Games", &missing[1..]).as_deref(),
+            Some("EmuChef/Games")
+        );
+        assert!(setup_location_created_directory_prefix(
+            "EmuChef/Games",
+            &[
+                "EmuChef".to_string(),
+                "Games".to_string(),
+                "Extra".to_string()
+            ]
+        )
+        .is_none());
+        assert!(
+            setup_location_created_directory_prefix("EmuChef/Games", &["Other".to_string()])
+                .is_none()
+        );
+    }
+
+    #[test]
     fn android_destination_validation_accepts_generic_absolute_shared_paths() {
         for path in [
             "/sdcard/ROMs",
@@ -5118,6 +5193,26 @@ mod tests {
         }
         assert!(android_child("/sdcard/EmuChef", "../outside").is_err());
         assert!(android_child("/sdcard/EmuChef", "/outside").is_err());
+    }
+
+    #[test]
+    fn fake_setup_location_directory_reporting_maps_android_paths_under_the_host_root() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        let fake_root = temporary.path().join("device");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&fake_root).unwrap();
+        let request =
+            setup_location_copy_request(&source, &fake_root, active_setup_location_lease());
+        let binding = request.setup_location_binding.as_ref().unwrap();
+        let canonical_fake_root = fs::canonicalize(&fake_root).unwrap();
+        let mount_root = selected_path(&canonical_fake_root, &binding.mount_root).unwrap();
+        fs::create_dir_all(mount_root.join("EmuChef/Games")).unwrap();
+
+        let (created, verified) = fake_observed_setup_location_created_directories(&request);
+
+        assert!(verified);
+        assert_eq!(created, ["EmuChef", "EmuChef/Games"]);
     }
 
     #[test]

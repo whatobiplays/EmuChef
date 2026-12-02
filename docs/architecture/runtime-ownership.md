@@ -222,9 +222,20 @@ agreement with sm list-volumes. Each volume also carries a sidecar continuity
 digest over its disk, mount and backing paths, mount flags, mount state, and
 filesystem UUID.
 
-Tauri runs the two storage commands off the main thread. It re-reads the device
-session after the device command finishes, discards superseded probe responses,
-and caches one observation for ten seconds keyed by device handle, session
+Tauri starts storage observations off the main thread. The sidecar verifies
+the selected-device inventory before it runs `dumpsys mount` and
+`sm list-volumes all` as bounded argument arrays. If the unique `emulated;0`
+volume reports only `/storage/emulated`, the same observation runs one bounded,
+read-only root probe, and only when system-user association, mounted read-write
+state, and both storage reports agree without adopted-storage authority or
+conflicting evidence. The probe accepts only a canonical
+`/storage/self/primary` result of `/storage/emulated/0` and requires that
+directory to pass directory, read, write-permission, and search checks. The
+result is not cached separately from its storage observation. These checks
+describe access by the ADB probe process; they do not prove that an application
+write will succeed. After the sidecar responds, Tauri re-reads the device
+session, discards superseded probe responses, and caches one observation for
+ten seconds keyed by device handle, session
 epoch, runtime generation, and Platform-Tools revision. Cache lookup uses the
 request-start time. A successful probe records its fetched_at at probe
 completion, and projection and admission apply the ten-second limit at their
@@ -278,12 +289,29 @@ and setup plan. Each location resolves independently from fresh
 write T04's single selected-volume slot. The sidecar's setup root and eligible
 volume kind are private inputs to Tauri's trusted resolver; the public T04
 projection and Setup Location interface omit the physical root. Rust derives
-the actual root from the reported visible mount path and accepts only the positively associated system
-emulated root `/storage/emulated/0` or a corroborated removable-SD root at
-`/storage/<safe-volume-id>`. It never derives a destination from `internalPath`.
-The volume must be mounted read-write and accessible to the executor. This also
-preserves the existing T04 classification for a physical-primary volume while
-binding its setup destination as removable SD.
+the actual root from current visible-mount evidence. Internal shared storage
+normally requires a positively associated system-user volume whose reported
+path is exactly `/storage/emulated/0`. If firmware reports the parent
+`/storage/emulated`, the sidecar accepts the user-specific root only after the
+fresh root probe described above. The parent path and `internalPath` are never
+destination roots. Missing or conflicting corroboration leaves the volume
+ineligible. Removable SD uses the corroborated visible path
+`/storage/<safe-volume-id>`. This preserves the existing T04 classification for
+a physical-primary volume while binding its Setup Location as removable SD.
+
+The trusted binding resolves validated relative components to an Android
+absolute path string with forward slashes. Android lexical paths, canonical
+identities, and device arguments stay in that path domain and use
+component-based validation and containment. Host filesystem paths retain native
+`PathBuf` semantics. ADB path bindings used for Android review projection are
+validated as POSIX device paths independently of the host OS. The fake-device
+adapter maps Android path components beneath its host filesystem root. Generic
+writer-scope admission still uses the
+shared host-path canonicalizer and rejects device paths it cannot classify as
+native absolute paths. Windows path tests cover the Android observation and
+precondition handoff; they do not establish Windows real-device mutation
+eligibility. Real-device copy mutation continues to fail closed on hosts without
+the required no-follow filesystem primitive.
 
 A refresh keeps a location resolved only when its volume kind, root, identity,
 continuity evidence, session, runtime generation, and Platform-Tools revision
