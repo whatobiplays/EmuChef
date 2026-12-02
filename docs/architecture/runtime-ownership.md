@@ -295,9 +295,14 @@ path is exactly `/storage/emulated/0`. If firmware reports the parent
 `/storage/emulated`, the sidecar accepts the user-specific root only after the
 fresh root probe described above. The parent path and `internalPath` are never
 destination roots. Missing or conflicting corroboration leaves the volume
-ineligible. Removable SD uses the corroborated visible path
-`/storage/<safe-volume-id>`. This preserves the existing T04 classification for
-a physical-primary volume while binding its Setup Location as removable SD.
+ineligible. Built-in or unreported primary selection rejects duplicate
+positive user-zero reports and conflicting user-zero evidence. Adopted-primary
+resolution also fails closed when an emulated report conflicts with user-zero
+evidence, or its selected user-zero backing is one of multiple positive
+user-zero reports.
+Removable SD uses the corroborated visible path
+`/storage/<safe-volume-id>`. A public volume selected as physical primary
+retains that classification and binds as a removable-SD Setup Location.
 
 The trusted binding resolves validated relative components to an Android
 absolute path string with forward slashes. Android lexical paths, canonical

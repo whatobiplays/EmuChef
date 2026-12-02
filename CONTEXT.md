@@ -1747,6 +1747,13 @@ emulated volume by disk identity: a private volume with ID private:<major>,<mino
 corresponds to an emulated volume with ID emulated:<major>,<minor>;<user>. The
 private volume reports no mount user association, so its mountUserId is not used.
 Multiple matching stacked emulated volumes make the internal storage ambiguous.
+Duplicate mount records for the selected primary source are ambiguous too.
+For built-in or unreported primary storage, multiple emulated mount records
+positively associated with user 0 also make internal storage ambiguous.
+Separate public or adopted-private volumes and emulated volumes associated
+with other users do not compete for system-user authority.
+Repeated declarations that spell the `emulated;` or `public:` prefix with
+different casing conflict because the spelling changes source classification.
 
 Removable SD candidates are only public volumes in mounted or mounted_ro state
 with a non-empty filesystem UUID, corroborated by the current VolumeInfo entry
@@ -1880,15 +1887,23 @@ mounted read-write `emulated;0` volume, confirms that `/storage/self/primary`
 canonically resolves to `/storage/emulated/0`, and checks that the user-specific
 directory is accessible to the probe process. The result is not cached outside
 that observation. Missing, malformed, conflicting, or inaccessible evidence
-leaves the parent-path volume ineligible. These directory permission checks do
+leaves the parent-path volume ineligible. The classified projection remains
+paired with its exact raw mount record, and its continuity evidence must match
+before the root probe runs. These directory permission checks do
 not prove that an application write will succeed. Neither `/storage/emulated`
 nor `internalPath` is a destination root. Removable SD requires the exact
 visible `/storage/<safe-volume-id>` path, mounted read-write state, and
-corroborating public-volume, disk, UUID, and `sm list-volumes all` evidence. A
-public physical-primary volume keeps its T04 classification but binds as a
-removable-SD Setup Location. Refresh preserves
-readiness only when the same volume kind, root, identity, continuity, device
-session, runtime generation, and Platform-Tools revision are still evidenced.
+corroborating public-volume, disk, UUID, and `sm list-volumes all` evidence.
+Built-in or unreported primary resolution rejects duplicate positive user-zero
+reports and conflicting user-zero evidence. Adopted-primary resolution also
+fails closed when an emulated report conflicts with user-zero evidence, or its
+selected user-zero backing is one of multiple positive user-zero reports.
+Separate removable or adopted inventory does not invalidate an otherwise
+unambiguous built-in source.
+A public volume identified as physical primary keeps that classification and
+binds as a removable-SD Setup Location. Refresh preserves readiness only when
+the same volume kind, root, identity, continuity, device session, runtime
+generation, and Platform-Tools revision remain evidenced.
 Changed, unavailable, read-only, stale, or failed observations make the location
 unresolved; session or device-authority invalidation clears its authority.
 Recipe input description is independent of the named-location list request.
