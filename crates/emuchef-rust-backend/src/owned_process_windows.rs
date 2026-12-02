@@ -791,7 +791,29 @@ mod tests {
             stdout.contains("unrelated_handle_inherited=false"),
             "{diagnostics}"
         );
-        println!("{diagnostics}");
+    }
+
+    #[test]
+    fn marker_event_comparison_distinguishes_object_identity_from_slot_reuse() -> io::Result<()> {
+        let new_event = || own_handle(unsafe { CreateEventW(null_mut(), FALSE, FALSE, null()) });
+        let reopened = new_event()?;
+        let same_event = duplicate_handle(reopened.as_raw_handle() as Handle)?;
+        let other_event = new_event()?;
+
+        assert!(child_had_marker_event(
+            same_event.as_raw_handle() as Handle,
+            &reopened
+        )?);
+        assert!(!child_had_marker_event(
+            other_event.as_raw_handle() as Handle,
+            &reopened
+        )?);
+        assert!(!child_had_marker_event(null_mut(), &reopened)?);
+        assert!(!child_had_marker_event(
+            reopened.as_raw_handle() as Handle,
+            &reopened
+        )?);
+        Ok(())
     }
 
     #[test]
@@ -891,18 +913,11 @@ mod tests {
             FALSE,
             "the child should belong to the job at its first instruction"
         );
-        // Capture the candidate before opening the named event. Opening it may
-        // allocate the same number as an unused handle in this child process.
-        let candidate = match duplicate_handle(marker) {
-            Ok(handle) => Some(handle),
-            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_HANDLE) => None,
-            Err(error) => panic!("could not inspect the candidate handle: {error}"),
-        };
         let wide_name = event_name.encode_utf16().chain([0]).collect::<Vec<_>>();
         let expected = own_handle(unsafe { OpenEventW(SYNCHRONIZE, FALSE, wide_name.as_ptr()) })
             .expect("the parent marker event should be available by name");
-        let marker_inherited =
-            candidate.is_some_and(|candidate| same_kernel_object(&candidate, &expected));
+        let marker_inherited = child_had_marker_event(marker, &expected)
+            .expect("the child marker slot should be comparable to the named event");
         println!(
             "job_member={}; unrelated_handle_inherited={marker_inherited}",
             in_job != FALSE
@@ -972,7 +987,13 @@ unsafe extern "system" {
 }
 
 #[cfg(test)]
-fn same_kernel_object(first: &OwnedHandle, second: &OwnedHandle) -> bool {
+fn child_had_marker_event(marker: Handle, reopened: &OwnedHandle) -> io::Result<bool> {
+    let reference = reopened.as_raw_handle() as Handle;
+    // If OpenEventW just allocated the parent's slot number, that slot was free.
+    // Any other occupant may be a handle type the child cannot duplicate.
+    if marker == reference {
+        return Ok(false);
+    }
     let name = "KernelBase.dll"
         .encode_utf16()
         .chain([0])
@@ -984,11 +1005,13 @@ fn same_kernel_object(first: &OwnedHandle, second: &OwnedHandle) -> bool {
     // GetProcAddress returns a generic pointer. Use the documented signature.
     let compare: unsafe extern "system" fn(Handle, Handle) -> Bool =
         unsafe { std::mem::transmute(function) };
-    unsafe {
-        compare(
-            first.as_raw_handle() as Handle,
-            second.as_raw_handle() as Handle,
-        ) != FALSE
+    if unsafe { compare(marker, reference) } != FALSE {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(ERROR_INVALID_HANDLE) | Some(ERROR_NOT_SAME_OBJECT) => Ok(false),
+        _ => Err(error),
     }
 }
 
@@ -996,6 +1019,8 @@ fn same_kernel_object(first: &OwnedHandle, second: &OwnedHandle) -> bool {
 const SYNCHRONIZE: Dword = 0x0010_0000;
 #[cfg(test)]
 const ERROR_INVALID_HANDLE: i32 = 6;
+#[cfg(test)]
+const ERROR_NOT_SAME_OBJECT: i32 = 1656;
 
 #[cfg(test)]
 fn duplicate_handle(source: Handle) -> io::Result<OwnedHandle> {
