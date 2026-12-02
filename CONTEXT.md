@@ -1916,12 +1916,15 @@ validated as POSIX device paths independently of the host OS; host paths keep
 native filesystem canonicalization. Host filesystem paths remain native
 `PathBuf` values; the fake
 device maps Android components beneath its host filesystem root. Shared host
-path canonicalization remains available for genuine host paths. Generic
-writer-scope admission still uses that host canonicalizer and fails closed when
-it cannot classify a device path as a native absolute path. Native Windows
-checks exercise the Android observation and precondition handoff, but do not
-establish real-device mutation eligibility. Windows real-device copy mutation
-still fails closed where native no-follow filesystem support is unavailable.
+path canonicalization remains available for genuine host paths. Setup Location
+writer-scope admission validates its canonical scope as an Android path and
+uses `PathBuf` only for lexical component comparisons; it never opens that path
+through the host filesystem. Other device-path writer scopes fail closed when
+host canonicalization cannot classify them as native absolute paths. Native
+Windows checks exercise the Android observation and precondition handoff, but
+do not establish real-device mutation eligibility. Windows real-device copy
+mutation still fails closed where native no-follow filesystem support is
+unavailable.
 Inputs load that list separately and distinguish loading, unavailable, and
 successfully empty results, so a storage-list failure does not block describing
 the selected Recipes or appear as an empty list.

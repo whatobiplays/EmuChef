@@ -6964,7 +6964,12 @@ fn active_copy_writer_scope(snapshot: &ExecutionCopyCommitSnapshot) -> Result<Pa
                 .ok_or_else(|| {
                     "Setup Location snapshot is missing its destination precondition".to_string()
                 })?;
-            canonical_path_from_scope(&precondition.canonical_scope)
+            copy_commit::validate_android_destination(&precondition.canonical_scope).map_err(
+                |_| "Setup Location snapshot scope is not a valid Android path".to_string(),
+            )?;
+            // This PathBuf is used only for lexical component comparisons. The
+            // Android path is never opened through the host filesystem.
+            Ok(PathBuf::from(&precondition.canonical_scope))
         }
     }
 }
@@ -10535,7 +10540,8 @@ mod setup_location_writer_tests {
         validate_ordered_copy_snapshot_links, validate_ordered_writer_preconditions,
     };
     use super::{
-        check_unreviewed_writer_effects, validate_copy_commit_snapshot_coverage,
+        active_copy_writer_scope, check_unreviewed_writer_effects,
+        setup_destination_precondition_missing_paths, validate_copy_commit_snapshot_coverage,
         validate_supported_copy_plan, validate_unreviewed_legacy_shared_copy_writers,
         ExecutionState, ProgressPhase, ProgressStatus, StepRuntimeState, StepRuntimeStatus,
     };
@@ -11193,6 +11199,43 @@ mod setup_location_writer_tests {
 
         assert!(error.contains("extract-private"), "{error}");
         assert!(error.contains("copy-legacy"), "{error}");
+    }
+
+    #[test]
+    fn setup_location_writer_scope_uses_android_path_domain_and_rebuilds_missing_suffix() {
+        let scope = "/storage/ABCD-1234/ROM Library/Nested Games";
+        let mut reviewed = snapshot(
+            "copy-setup",
+            "setup-location",
+            "ROM Library/Nested Games",
+            scope,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        reviewed
+            .setup_destination_precondition
+            .as_mut()
+            .expect("Setup Location precondition should exist")
+            .missing_components = vec!["ROM Library".to_string(), "Nested Games".to_string()];
+
+        let canonical_scope = active_copy_writer_scope(&reviewed)
+            .expect("Android scope should not use host absolute-path rules");
+        assert_eq!(canonical_scope, PathBuf::from(scope));
+        #[cfg(windows)]
+        assert!(
+            !canonical_scope.is_absolute(),
+            "Android paths remain distinct from Windows host absolute paths"
+        );
+
+        assert_eq!(
+            setup_destination_precondition_missing_paths(&reviewed, &canonical_scope)
+                .expect("reviewed missing suffix should be rebuilt from its anchor"),
+            vec![
+                PathBuf::from("/storage/ABCD-1234/ROM Library"),
+                PathBuf::from("/storage/ABCD-1234/ROM Library/Nested Games"),
+            ]
+        );
     }
 
     #[test]

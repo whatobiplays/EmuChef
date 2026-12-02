@@ -45,6 +45,7 @@ const testFilters = [
   "adopted_primary_with_conflicting_system_user_reports_fails_closed_in_any_order",
   "adopted_primary_rejects_conflicting_user_association_in_any_order",
   "named_system_user_authority_rejects_conflicting_user_association_in_any_order",
+  "setup_location_writer_scope_uses_android_path_domain_and_rebuilds_missing_suffix",
   "duplicate_selected_mount_ids_make_internal_source_ambiguous",
   "unrelated_removable_and_adopted_volumes_do_not_block_system_user_root",
   "adopted_primary_storage_never_uses_the_parent_path_probe",

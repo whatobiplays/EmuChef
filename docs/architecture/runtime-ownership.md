@@ -311,9 +311,11 @@ component-based validation and containment. Host filesystem paths retain native
 `PathBuf` semantics. ADB path bindings used for Android review projection are
 validated as POSIX device paths independently of the host OS. The fake-device
 adapter maps Android path components beneath its host filesystem root. Generic
-writer-scope admission still uses the
-shared host-path canonicalizer and rejects device paths it cannot classify as
-native absolute paths. Windows path tests cover the Android observation and
+Setup Location writer-scope admission validates its canonical scope as an
+Android path and uses `PathBuf` only for lexical component comparisons; it
+never opens that path through the host filesystem. Other device-path writer
+scopes fail closed when host canonicalization cannot classify them as native
+absolute paths. Windows path tests cover the Android observation and
 precondition handoff; they do not establish Windows real-device mutation
 eligibility. Real-device copy mutation continues to fail closed on hosts without
 the required no-follow filesystem primitive.
