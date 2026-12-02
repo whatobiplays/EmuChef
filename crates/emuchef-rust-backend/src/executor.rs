@@ -5760,6 +5760,31 @@ pub(crate) fn canonical_android_path_from_binding(value: &str) -> Result<String,
     Ok(canonical)
 }
 
+pub(crate) fn canonical_android_destination_path(value: &str) -> Result<String, String> {
+    let canonical = canonical_shared_destination_alias(value);
+    copy_commit::validate_android_destination(&canonical)
+        .map_err(|_| "Android destination path is invalid".to_string())?;
+    Ok(canonical)
+}
+
+fn canonical_shared_destination_alias(destination: &str) -> String {
+    for (alias, target) in [
+        ("/sdcard", "/storage/emulated/0"),
+        ("/storage/self/primary", "/storage/emulated/0"),
+    ] {
+        if destination == alias {
+            return target.to_string();
+        }
+        if let Some(suffix) = destination
+            .strip_prefix(alias)
+            .filter(|suffix| suffix.starts_with('/'))
+        {
+            return format!("{target}{suffix}");
+        }
+    }
+    destination.to_string()
+}
+
 /// Joins validated Android device components without host path semantics.
 pub(crate) fn android_path_child(root: &str, relative: &str) -> Result<String, String> {
     copy_commit::android_child(root, relative)
@@ -7028,24 +7053,7 @@ fn canonical_active_writer_effects(
 }
 
 pub(crate) fn canonical_shared_destination(destination: &str) -> Result<PathBuf, String> {
-    let mut canonical = destination.to_string();
-    for (alias, target) in [
-        ("/sdcard", "/storage/emulated/0"),
-        ("/storage/self/primary", "/storage/emulated/0"),
-    ] {
-        if canonical == alias {
-            canonical = target.to_string();
-            break;
-        }
-        if let Some(suffix) = canonical
-            .strip_prefix(alias)
-            .filter(|suffix| suffix.starts_with('/'))
-        {
-            canonical = format!("{target}{suffix}");
-            break;
-        }
-    }
-    let path = PathBuf::from(canonical);
+    let path = PathBuf::from(canonical_shared_destination_alias(destination));
     if !path.is_absolute() {
         return Err("shared destination has no safe canonical scope".to_string());
     }

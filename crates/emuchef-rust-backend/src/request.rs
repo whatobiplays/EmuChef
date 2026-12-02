@@ -933,8 +933,7 @@ fn sanitize_shared_device_copy_action(
     let canonical_scope = match destination_binding {
         Some(binding) => crate::executor::canonical_android_path_from_binding(binding)
             .map_err(|_| setup_location_review_projection_error())?,
-        None => crate::executor::canonical_shared_destination(destination_identity)
-            .map(|path| path.to_string_lossy().into_owned())
+        None => crate::executor::canonical_android_destination_path(destination_identity)
             .map_err(|_| setup_location_review_projection_error())?,
     };
     let canonical_scope_text = canonical_scope;
@@ -3679,6 +3678,20 @@ steps:
                 "directory creation is part of the immutable reviewed effect"
             );
         }
+    }
+
+    #[test]
+    fn legacy_shared_alias_review_rejects_canonical_path_leaks() {
+        let destination = "/sdcard/roms/Legacy Games/settings.cfg";
+        let mut action = json!({
+            "deviceLocation": destination,
+            "copyChanges": { "selectedBoundary": destination },
+            "metadata": {
+                "canonicalDestination": "/storage/emulated/0/roms/Legacy Games/settings.cfg"
+            }
+        });
+
+        assert!(sanitize_shared_device_copy_action(&mut action, destination, None, true).is_err());
     }
 
     #[test]
