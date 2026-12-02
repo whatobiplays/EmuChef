@@ -1,0 +1,58 @@
+name: Windows process diagnostics
+on:
+  push:
+    branches: [codex/windows-process-diagnostics-99-c552399]
+    paths: [.github/workflows/windows-process-diagnostics.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: Controlled Windows process comparison
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+    steps:
+      - name: Read diagnostic driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: control
+          sparse-checkout: .github/diagnostics/windows-process
+          persist-credentials: false
+      - name: Check out candidate and baseline history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c552399edf9e9f2736f18f3c1d9cc4541f8fcdb5
+          path: source
+          fetch-depth: 8
+          lfs: true
+          persist-credentials: false
+      - name: Select the qualification Node version
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+      - name: Install the qualification Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:RUNNER_ARCH -ne 'X64') { throw "Expected an x86-64 runner" }
+          $tempFile = [IO.Path]::GetTempFileName()
+          try {
+            if ((Get-Volume -FilePath $tempFile).FileSystem -ne 'NTFS') { throw "Expected an NTFS temp volume" }
+          } finally {
+            Remove-Item -LiteralPath $tempFile
+          }
+      - name: Compare on the same worker
+        run: node control/.github/diagnostics/windows-process/compare.mjs
+      - name: Retain commands, identities, and both output streams
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-process-observations
+          path: observations/
+          if-no-files-found: warn
+          retention-days: 30
