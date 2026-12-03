@@ -1702,14 +1702,27 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         })
     }
 
+    /// Checks existence for a reviewed Setup Location. Only a silent status 1 means absence.
+    pub(crate) fn copy_commit_path_exists(&mut self, path: &str) -> Result<bool, AdbCommandError> {
+        self.copy_commit_path_predicate("-e", path)
+    }
+
     /// Checks a path for a symbolic link without following it.
     pub(crate) fn copy_commit_path_is_symlink(
         &mut self,
         path: &str,
     ) -> Result<bool, AdbCommandError> {
+        self.copy_commit_path_predicate("-L", path)
+    }
+
+    fn copy_commit_path_predicate(
+        &mut self,
+        operator: &str,
+        path: &str,
+    ) -> Result<bool, AdbCommandError> {
         self.guarded_typed(DeviceCommandEffect::ReadOnly, |device| {
             let result = device.run_shell_unchecked(
-                vec!["test".to_string(), "-L".to_string(), path.to_string()],
+                vec!["test".to_string(), operator.to_string(), path.to_string()],
                 false,
                 ProcessOperation::Predicate,
             )?;
@@ -3927,6 +3940,9 @@ fn parse_resolved_launcher_component(stdout: &str) -> Option<String> {
         .find(|line| !line.is_empty() && line.contains('/') && !line.contains(' '))
         .map(ToString::to_string)
 }
+
+#[cfg(test)]
+mod setup_destination_predicate_tests;
 
 #[cfg(test)]
 mod tests {

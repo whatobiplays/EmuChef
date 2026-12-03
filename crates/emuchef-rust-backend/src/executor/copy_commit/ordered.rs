@@ -53,8 +53,21 @@ pub(in crate::executor) fn current_copy_destination_manifest<D: ExecutorDevice>(
                     snapshot.operation,
                 )
                 .map_err(|error| error.to_string())?;
-                if request.setup_destination_precondition != snapshot.setup_destination_precondition
-                {
+                let (mut observed, reviewed) = request
+                    .setup_destination_precondition
+                    .zip(snapshot.setup_destination_precondition.as_ref())
+                    .ok_or_else(|| {
+                        "Setup Location snapshot is missing its precondition".to_string()
+                    })?;
+                if observed.canonical_scope != reviewed.canonical_scope {
+                    // Older fake reviews recorded the native scope. Rebuild it
+                    // from the fresh observation before comparing every field.
+                    let host_scope =
+                        super::selected_path(&request.fake_device_root, &observed.canonical_scope)
+                            .map_err(|error| error.to_string())?;
+                    observed.canonical_scope = host_scope.to_string_lossy().into_owned();
+                }
+                if &observed != reviewed {
                     return Err(
                         "Setup Location destination precondition changed after review".to_string(),
                     );

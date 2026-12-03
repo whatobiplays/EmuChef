@@ -369,15 +369,14 @@ impl CopyCommitRequest {
         let canonical_root = fs::canonicalize(&mount_root).map_err(|error| {
             CopyCommitError::Rejected(format!("resolve fake volume root: {error}"))
         })?;
+        let canonical_scope = fake_setup_device_scope(&fake_root, &canonical_root, &binding)?;
         let mut fake_path = mount_root.clone();
-        let mut canonical_scope = canonical_root;
         let mut existing_anchor_path = mount_root.to_string_lossy().into_owned();
         let mut existing_anchor_binding = fake_setup_path_binding(&mount_root)?;
         let mut missing_components = Vec::new();
         let mut found_missing = false;
         for component in binding.relative_path.split('/') {
             fake_path.push(component);
-            canonical_scope.push(component);
             match fs::symlink_metadata(&fake_path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(CopyCommitError::Rejected(
@@ -406,7 +405,7 @@ impl CopyCommitRequest {
             }
         }
         let precondition = SetupDestinationPrecondition {
-            canonical_scope: canonical_scope.to_string_lossy().into_owned(),
+            canonical_scope,
             existing_anchor_path,
             existing_anchor_binding,
             missing_components,
@@ -1146,7 +1145,7 @@ impl<D: super::ExecutorDevice> AndroidCopyCommitDevice for D {
     }
 
     fn path_exists(&mut self, path: &str) -> Result<bool, super::DeviceOperationError> {
-        super::ExecutorDevice::path_exists(self, path)
+        self.copy_commit_path_exists(path)
     }
 
     fn path_is_dir(&mut self, path: &str) -> Result<bool, super::DeviceOperationError> {
@@ -3572,6 +3571,20 @@ impl CopyCommitAdapter for FakeFilesystemCopyCommitAdapter {
     }
 }
 
+/// Ordered copies use the volume's path inside the simulated device. The
+/// fake adapter retains the native anchor path and identity for revalidation.
+fn fake_setup_device_scope(
+    fake_root: &Path,
+    canonical_mount: &Path,
+    binding: &StorageTargetBinding,
+) -> Result<String, CopyCommitError> {
+    let mount = canonical_mount.strip_prefix(fake_root).map_err(|_| {
+        CopyCommitError::Rejected("fake Setup Location volume escaped its sandbox root".to_string())
+    })?;
+    let device_mount = format!("/{}", checked_relative(mount)?);
+    android_child(&device_mount, &binding.relative_path)
+}
+
 fn validate_fake_setup_precondition(request: &CopyCommitRequest) -> Result<(), CopyCommitError> {
     let binding = request.setup_location_binding.as_ref().ok_or_else(|| {
         CopyCommitError::Rejected("fake Setup Location binding is missing".to_string())
@@ -3592,7 +3605,35 @@ fn validate_fake_setup_precondition(request: &CopyCommitRequest) -> Result<(), C
             "fake Setup Location destination no longer matches its binding".to_string(),
         ));
     }
-    let fake_root = fs::canonicalize(&request.fake_device_root)
+    validate_fake_setup_paths(
+        &request.fake_device_root,
+        &request.selected_root,
+        binding,
+        precondition,
+    )
+}
+
+/// Rechecks a public dry-run review against the destination beneath the manager's sandbox.
+pub(crate) fn validate_fake_setup_review(
+    fake_root: &Path,
+    binding: &StorageTargetBinding,
+    precondition: &SetupDestinationPrecondition,
+) -> Result<(), CopyCommitError> {
+    let destination = binding
+        .destination_path()
+        .map_err(CopyCommitError::Rejected)?;
+    let selected_root = selected_path(fake_root, &destination)?;
+    validate_path_binding(fake_root, &selected_root)?;
+    validate_fake_setup_paths(fake_root, &selected_root, binding, precondition)
+}
+
+fn validate_fake_setup_paths(
+    fake_root: &Path,
+    selected_root: &Path,
+    binding: &StorageTargetBinding,
+    precondition: &SetupDestinationPrecondition,
+) -> Result<(), CopyCommitError> {
+    let fake_root = fs::canonicalize(fake_root)
         .map_err(|error| CopyCommitError::Io(format!("resolve fake device root: {error}")))?;
     let mount_root = selected_path(&fake_root, &binding.mount_root)?;
     let canonical_root = fs::canonicalize(&mount_root)
@@ -3629,13 +3670,9 @@ fn validate_fake_setup_precondition(request: &CopyCommitRequest) -> Result<(), C
             "fake Setup Location anchor changed after review".to_string(),
         ));
     }
-    let expected_scope = components
-        .iter()
-        .fold(canonical_root, |mut path, component| {
-            path.push(component);
-            path
-        });
-    if expected_scope.to_string_lossy() != precondition.canonical_scope {
+    if fake_setup_device_scope(&fake_root, &canonical_root, binding)?
+        != precondition.canonical_scope
+    {
         return Err(CopyCommitError::Stale(
             "fake Setup Location canonical scope changed after review".to_string(),
         ));
@@ -3658,7 +3695,7 @@ fn validate_fake_setup_precondition(request: &CopyCommitRequest) -> Result<(), C
         }
     }
     if precondition.missing_components.is_empty() {
-        let metadata = fs::symlink_metadata(&request.selected_root).map_err(|error| {
+        let metadata = fs::symlink_metadata(selected_root).map_err(|error| {
             CopyCommitError::Stale(format!("fake Setup Location destination changed: {error}"))
         })?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -3667,7 +3704,7 @@ fn validate_fake_setup_precondition(request: &CopyCommitRequest) -> Result<(), C
             ));
         }
     } else {
-        match fs::symlink_metadata(&request.selected_root) {
+        match fs::symlink_metadata(selected_root) {
             Ok(_) => {
                 return Err(CopyCommitError::Stale(
                     "fake Setup Location destination unexpectedly exists".to_string(),

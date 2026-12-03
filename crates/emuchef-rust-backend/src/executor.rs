@@ -746,6 +746,12 @@ pub trait ExecutorDevice: std::fmt::Debug {
         ))
     }
 
+    /// Check whether a Setup Location component exists. Return an error if
+    /// the probe cannot establish its state.
+    fn copy_commit_path_exists(&mut self, path: &str) -> Result<bool, DeviceOperationError> {
+        self.path_exists(path)
+    }
+
     /// Check a path for a symbolic link without following it.
     fn copy_commit_path_is_symlink(&mut self, _path: &str) -> Result<bool, DeviceOperationError> {
         Err(DeviceOperationError::other(
@@ -5894,6 +5900,37 @@ mod canonical_path_from_binding_tests {
     }
 
     #[test]
+    fn shared_writer_scope_keeps_native_path_admission() {
+        use super::copy_commit::{
+            CopyCommitOperation, CopyCommitRequest, ExecutionCopyCommitSnapshot,
+        };
+
+        let source = tempfile::tempdir().unwrap();
+        let fake_root = tempfile::tempdir().unwrap();
+        let request = CopyCommitRequest::reviewed_shared_directory(
+            source.path(),
+            fake_root.path(),
+            "/sdcard/ROM Library",
+            CopyCommitOperation::AddUpdate,
+        )
+        .unwrap();
+        let snapshot = ExecutionCopyCommitSnapshot::from_request("copy", source.path(), &request);
+        let shared_scope = super::active_copy_writer_scope(&snapshot);
+        let native_root = fake_root.path().canonicalize().unwrap();
+        let local_scope = super::canonical_shared_destination(native_root.to_str().unwrap());
+        if cfg!(windows) {
+            assert!(shared_scope.is_err());
+            assert!(local_scope.is_err());
+        } else {
+            assert_eq!(
+                shared_scope.unwrap(),
+                std::path::Path::new("/storage/emulated/0/ROM Library")
+            );
+            assert_eq!(local_scope.unwrap(), native_root);
+        }
+    }
+
+    #[test]
     fn android_canonical_path_is_validated_as_a_posix_path() {
         let binding = serde_json::json!({
             "canonicalPath": "/storage/emulated/0/ROM Library/Handheld Games",
@@ -5989,7 +6026,7 @@ fn verify_setup_destination_precondition_with_device<D: ExecutorDevice>(
         missing_path = copy_commit::android_child(&missing_path, component)
             .map_err(|_| "Setup Location creation precondition changed after review".to_string())?;
         if device
-            .path_exists(&missing_path)
+            .copy_commit_path_exists(&missing_path)
             .map_err(|error| error.message)?
             || device
                 .copy_commit_path_is_symlink(&missing_path)
@@ -6036,7 +6073,9 @@ fn inspect_android_setup_destination<D: ExecutorDevice>(
         let is_symlink = device
             .copy_commit_path_is_symlink(path)
             .map_err(|error| error.message)?;
-        let exists = device.path_exists(path).map_err(|error| error.message)?;
+        let exists = device
+            .copy_commit_path_exists(path)
+            .map_err(|error| error.message)?;
         if is_symlink {
             return Err("Setup Location destination contains a symbolic link".to_string());
         }
@@ -6309,6 +6348,63 @@ mod android_setup_destination_path_tests {
     }
 
     #[test]
+    fn android_setup_directory_preserves_device_scope_in_ordered_review() {
+        use super::copy_commit::{
+            prepare_ordered_copy_projections, CopyCommitOperation, CopyCommitRequest,
+            ExecutionCopyCommitSnapshot,
+        };
+        use super::setup_location_writer_tests::recipe_steps_for_snapshots;
+
+        let binding = binding("ROM Library/Disc 1");
+        let mut device = device_with_directories(&["/storage/emulated/0"]);
+        device.canonical_paths.insert(
+            binding.mount_root.clone(),
+            "/mnt/user/0/primary".to_string(),
+        );
+        let (precondition, manifest) =
+            inspect_android_setup_destination(&mut device, &binding).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let fake_root = tempfile::tempdir().unwrap();
+        let request = CopyCommitRequest::reviewed_setup_directory(
+            source.path(),
+            fake_root.path(),
+            binding,
+            precondition,
+            CopyCommitOperation::AddUpdate,
+            manifest,
+        )
+        .unwrap();
+        let mut snapshots = [ExecutionCopyCommitSnapshot::from_request(
+            "copy-roms",
+            source.path(),
+            &request,
+        )];
+        let steps = recipe_steps_for_snapshots(&snapshots, &["recipe.roms"]);
+        prepare_ordered_copy_projections(&steps, &mut snapshots).unwrap();
+        let scope = super::active_copy_writer_scope(&snapshots[0]).unwrap();
+        assert_eq!(scope, Path::new("/mnt/user/0/primary/ROM Library/Disc 1"));
+        assert_eq!(
+            super::setup_destination_precondition_missing_paths(&snapshots[0], &scope).unwrap(),
+            [
+                Path::new("/mnt/user/0/primary/ROM Library"),
+                scope.as_path()
+            ]
+        );
+
+        for invalid in [
+            r"C:\outside\ROM Library\Disc 1",
+            "/outside/../ROM Library/Disc 1",
+        ] {
+            snapshots[0]
+                .setup_destination_precondition
+                .as_mut()
+                .unwrap()
+                .canonical_scope = invalid.to_string();
+            assert!(prepare_ordered_copy_projections(&steps, &mut snapshots).is_err());
+        }
+    }
+
+    #[test]
     fn android_destination_rejects_host_syntax_and_canonical_escape() {
         for relative_path in ["../outside", "C:/host", "ROM Library\\Games"] {
             let binding = binding(relative_path);
@@ -6399,6 +6495,14 @@ fn validate_unreviewed_legacy_shared_copy_writers<D: ExecutorDevice>(
             active_copy_writer_scope(snapshot)?,
             &removable_volume_roots,
         )?;
+        // Fake legacy writers report native paths under the configured sandbox.
+        let scope = if snapshot.destination_kind == CopyCommitDestinationKind::SetupLocation
+            && device.uses_fake_copy_commit_adapter()
+        {
+            canonical_fake_device_path(fake_device_root, &scope)?.0
+        } else {
+            scope
+        };
         let (effects, creations) = copy_writer_effects(snapshot, &scope)?;
         let missing_precondition_paths =
             setup_destination_precondition_missing_paths(snapshot, &scope)?;
@@ -8781,6 +8885,10 @@ impl<E: adb::AdbCommandExecutor> ExecutorDevice for adb::RealAdbDevice<E> {
         adb::RealAdbDevice::copy_commit_path_binding(self, path).map_err(map_adb_error)
     }
 
+    fn copy_commit_path_exists(&mut self, path: &str) -> Result<bool, DeviceOperationError> {
+        adb::RealAdbDevice::copy_commit_path_exists(self, path).map_err(map_adb_error)
+    }
+
     fn copy_commit_path_is_symlink(&mut self, path: &str) -> Result<bool, DeviceOperationError> {
         adb::RealAdbDevice::copy_commit_path_is_symlink(self, path).map_err(map_adb_error)
     }
@@ -10711,7 +10819,7 @@ mod setup_location_writer_tests {
         }
     }
 
-    fn recipe_steps_for_snapshots(
+    pub(super) fn recipe_steps_for_snapshots(
         snapshots: &[ExecutionCopyCommitSnapshot],
         recipe_refs: &[&str],
     ) -> Vec<ExecutionStep> {
@@ -11342,6 +11450,91 @@ mod setup_location_writer_tests {
 
         validate_ordered_writer_preconditions(&[first, second])
             .expect("a reviewed predecessor projection keeps later writes valid");
+    }
+
+    #[test]
+    fn fake_setup_directory_preserves_host_scope_in_ordered_review() {
+        // Unix permits a colon in a directory name. Windows supplies one in the drive prefix.
+        let prefix = if cfg!(windows) {
+            "review-"
+        } else {
+            "review:host-"
+        };
+        let temporary = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let first_source = temporary.path().join("first");
+        let second_source = temporary.path().join("second");
+        std::fs::create_dir_all(first_source.join("covers")).unwrap();
+        std::fs::create_dir(&second_source).unwrap();
+
+        let (plan, _, destination) =
+            prepared_two_step_setup_plan(&temporary, &first_source, &second_source, None);
+        let [first, second] = plan.copy_commit_snapshots.as_slice() else {
+            panic!("expected both Setup Location copies to be reviewed");
+        };
+        let host_destination = destination.canonicalize().unwrap();
+        assert_eq!(first.selected_root, host_destination);
+        let precondition = first.setup_destination_precondition.as_ref().unwrap();
+        assert_eq!(precondition.canonical_scope, "/storage/ABCD-1234/Games");
+        assert_eq!(
+            Path::new(&precondition.existing_anchor_path),
+            host_destination
+        );
+        assert_eq!(
+            second.ordered_predecessor_step_ids,
+            [first.step_id.as_str()]
+        );
+        assert!(second.destination_before_manifest.iter().any(|entry| {
+            entry.relative_path == "covers" && entry.kind == CopyEntryKind::Directory
+        }));
+        validate_ordered_copy_snapshot_links(&plan).unwrap();
+        assert!(!destination.join("covers").exists());
+    }
+
+    #[test]
+    fn fake_setup_recheck_requires_the_reviewed_host_scope() {
+        use super::copy_commit::{current_copy_destination_manifest, CopyCommitRequest};
+
+        let source = tempfile::tempdir().unwrap();
+        let fake_root = tempfile::tempdir().unwrap();
+        let request = CopyCommitRequest::reviewed_fake_setup_directory(
+            source.path(),
+            fake_root.path(),
+            binding("location", "Games/Nested"),
+            CopyCommitOperation::AddUpdate,
+        )
+        .unwrap();
+        let sandbox = super::SandboxRoots {
+            runtime_root: source.path().to_path_buf(),
+            cache_root: source.path().to_path_buf(),
+            fake_device_root: fake_root.path().to_path_buf(),
+            read_only_roots: Vec::new(),
+        };
+        let mut snapshot =
+            ExecutionCopyCommitSnapshot::from_request("copy", source.path(), &request);
+        let mut previous = snapshot.setup_destination_precondition.take().unwrap();
+        let mut recheck = |reviewed| {
+            snapshot.setup_destination_precondition = Some(reviewed);
+            current_copy_destination_manifest(
+                &mut super::FakeDryRunDevice::default(),
+                &snapshot,
+                source.path(),
+                &sandbox,
+            )
+        };
+        let device_suffix = "storage/ABCD-1234/Games/Nested";
+        let host_scope = fake_root.path().canonicalize().unwrap().join(device_suffix);
+        previous.canonical_scope = host_scope.to_str().unwrap().to_string();
+        assert!(recheck(previous.clone()).unwrap().is_empty());
+
+        let mut different_scope = previous.clone();
+        let other_root = source.path().canonicalize().unwrap();
+        different_scope.canonical_scope = other_root
+            .join(device_suffix)
+            .to_string_lossy()
+            .into_owned();
+        assert!(recheck(different_scope).is_err());
+        previous.existing_anchor_binding.clear();
+        assert!(recheck(previous).is_err());
     }
 
     #[test]

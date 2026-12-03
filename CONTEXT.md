@@ -1894,12 +1894,21 @@ not prove that an application write will succeed. Neither `/storage/emulated`
 nor `internalPath` is a destination root. Removable SD requires the exact
 visible `/storage/<safe-volume-id>` path, mounted read-write state, and
 corroborating public-volume, disk, UUID, and `sm list-volumes all` evidence.
+Fields under one current `VolumeInfo` header describe one source. Repeating
+the selected volume ID or its private backing ID makes primary authority
+ambiguous, including across legacy and AOSP sections. Repeated nonprimary
+card records can still describe one available card. Binding a card root
+requires a single current record. A top-level primary declaration ends the
+current record. Conflicting disk flags invalidate the report. Path comparisons
+use the whole reported path, including embedded whitespace.
 Built-in or unreported primary resolution rejects duplicate positive user-zero
-reports and conflicting user-zero evidence. Adopted-primary resolution also
-fails closed when an emulated report conflicts with user-zero evidence, or its
+reports and conflicting user-zero evidence. A second system-user shell entry
+must report an unmounted state for parent-path corroboration to proceed.
+Adopted-primary resolution fails closed when an emulated report conflicts
+with user-zero evidence, or its
 selected user-zero backing is one of multiple positive user-zero reports.
-Separate removable or adopted inventory does not invalidate an otherwise
-unambiguous built-in source.
+Separate removable or adopted inventory can coexist with an unambiguous
+built-in source.
 A public volume identified as physical primary keeps that classification and
 binds as a removable-SD Setup Location. Refresh preserves readiness only when
 the same volume kind, root, identity, continuity, device session, runtime
@@ -1915,7 +1924,9 @@ and containment. ADB path bindings used for Android review projection are
 validated as POSIX device paths independently of the host OS; host paths keep
 native filesystem canonicalization. Host filesystem paths remain native
 `PathBuf` values; the fake
-device maps Android components beneath its host filesystem root. Shared host
+device maps Android components beneath its host filesystem root. Public
+dry-run review checks the observed anchor under the prepared fake-device
+root and displays the logical Setup Location. Shared host
 path canonicalization remains available for genuine host paths. Setup Location
 writer-scope admission validates its canonical scope as an Android path and
 uses `PathBuf` only for lexical component comparisons; it never opens that path

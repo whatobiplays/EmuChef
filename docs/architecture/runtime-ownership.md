@@ -295,8 +295,12 @@ path is exactly `/storage/emulated/0`. If firmware reports the parent
 `/storage/emulated`, the sidecar accepts the user-specific root only after the
 fresh root probe described above. The parent path and `internalPath` are never
 destination roots. Missing or conflicting corroboration leaves the volume
-ineligible. Built-in or unreported primary selection rejects duplicate
-positive user-zero reports and conflicting user-zero evidence. Adopted-primary
+ineligible. Each current mount header identifies a distinct source. Repeated
+headers for the selected volume or its private backing make primary authority
+ambiguous. The shell report must also agree that the parent-path source is
+the only mounted emulated volume for user zero. Built-in or unreported primary
+selection rejects duplicate positive user-zero reports and conflicting
+user-zero evidence. Adopted-primary
 resolution also fails closed when an emulated report conflicts with user-zero
 evidence, or its selected user-zero backing is one of multiple positive
 user-zero reports.
@@ -310,7 +314,12 @@ identities, and device arguments stay in that path domain and use
 component-based validation and containment. Host filesystem paths retain native
 `PathBuf` semantics. ADB path bindings used for Android review projection are
 validated as POSIX device paths independently of the host OS. The fake-device
-adapter maps Android path components beneath its host filesystem root. Generic
+adapter maps Android path components beneath its host filesystem root. Ordered
+review uses the simulated device path and keeps the native sandbox anchor for
+filesystem revalidation. Before publishing the dry-run review, Rust checks
+that anchor under the configured fake-device root. The public copy action
+shows the location name and relative path. A missing destination component requires a clean
+negative result from the Android existence and symlink checks. Generic
 Setup Location writer-scope admission validates its canonical scope as an
 Android path and uses `PathBuf` only for lexical component comparisons; it
 never opens that path through the host filesystem. Other device-path writer
