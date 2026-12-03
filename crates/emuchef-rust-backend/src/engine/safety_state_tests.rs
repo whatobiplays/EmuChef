@@ -19,15 +19,18 @@ fn quiescence_evidence() -> SettlementEvidence {
     }
 }
 
-fn rom_obligation(id: &str) -> OperationObligation {
-    let source_root = std::env::temp_dir()
+fn rom_source_root() -> String {
+    std::env::temp_dir()
         .join("EmuChef-Roms")
         .to_string_lossy()
-        .into_owned();
+        .into_owned()
+}
+
+fn rom_obligation(id: &str) -> OperationObligation {
     let descriptor = RomOperationDescriptor::new(
         "update",
         "profile-main",
-        source_root,
+        rom_source_root(),
         "a".repeat(64),
         "/sdcard/EmuChef",
         "b".repeat(64),
@@ -44,7 +47,7 @@ fn reconciliation_identity_survives_destination_precondition_changes() {
         RomOperationDescriptor::new(
             "update",
             "profile-main",
-            "/home/user/roms",
+            rom_source_root(),
             "a".repeat(64),
             "/sdcard/EmuChef",
             device_digest.to_owned(),
