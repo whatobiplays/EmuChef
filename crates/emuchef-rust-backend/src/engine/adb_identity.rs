@@ -13,14 +13,14 @@ use crate::end_user_runtime::list_adb_devices_with_runner;
 
 const LOOPBACK_ARGS: [&str; 4] = ["-H", "127.0.0.1", "-P", "5037"];
 
-#[derive(Debug, Eq, PartialEq)]
-struct ExecutableIdentity {
-    path: PathBuf,
-    sha256: [u8; 32],
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ExecutableIdentity {
+    pub(super) path: PathBuf,
+    pub(super) sha256: [u8; 32],
 }
 
 impl ExecutableIdentity {
-    fn resolve(explicit: Option<&Path>, search: Option<&OsStr>) -> io::Result<Self> {
+    pub(super) fn resolve(explicit: Option<&Path>, search: Option<&OsStr>) -> io::Result<Self> {
         if let Some(path) = explicit {
             if !path.is_absolute() {
                 return Err(invalid("explicit ADB executable path must be absolute"));
@@ -41,7 +41,7 @@ impl ExecutableIdentity {
         ))
     }
 
-    fn read(path: &Path) -> io::Result<Self> {
+    pub(super) fn read(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
         if !path.metadata()?.is_file() {
             return Err(invalid("ADB executable must be a regular file"));

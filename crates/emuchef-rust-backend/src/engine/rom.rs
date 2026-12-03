@@ -1,0 +1,1959 @@
+use std::{
+    io::{BufRead, Cursor, IsTerminal, Write},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::{
+    adb_protocol::SelectedTransport,
+    adb_server::DirectAdbServer,
+    reviewed::{CompletionEvidence, ExecutionResult, VerifiedRomTerminal},
+    safety_state::{
+        OperationObligation, RemoteArtifactCleanup, RomOperationDescriptor, RomPhase, SafetyState,
+        SettledOutcome,
+    },
+    CancellationToken, Engine, EngineError,
+};
+use crate::executor::copy_commit::{CopyEntryKind, ReviewedSourceTree};
+use crate::{catalog_source::CatalogSnapshot, device_probe::DetectedDeviceFacts};
+
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+const DEVICE_PROPERTY_COMMAND: &str = "printf 'SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\nABIS=%s\\nRELEASE=%s\\nSDK=%s\\n' \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\" \"$(getprop ro.product.cpu.abilist)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.build.version.sdk)\"";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RomOperation {
+    Add,
+    Update,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RomRequest {
+    schema_version: u8,
+    operation: RomOperation,
+    source: PathBuf,
+    serial: String,
+    profile_id: String,
+    setup_location: SetupLocationRequest,
+    adb_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetupLocationRequest {
+    id: String,
+    name: String,
+    volume_kind: VolumeKind,
+    relative_path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum VolumeKind {
+    InternalShared,
+    Removable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct ReviewedSourceEntry {
+    relative_path: String,
+    kind: CopyEntryKind,
+    sha256: Option<String>,
+    length: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+enum DestinationEntryState {
+    Absent,
+    Directory {
+        identity: String,
+    },
+    File {
+        identity: String,
+        length: u64,
+        sha256: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct ReviewedDestinationEntry {
+    relative_path: String,
+    kind: CopyEntryKind,
+    state: DestinationEntryState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct ReviewSnapshot {
+    operation_id: String,
+    operation: RomOperation,
+    source_root: String,
+    source_manifest_digest: String,
+    source_entries: Vec<ReviewedSourceEntry>,
+    source_bytes: u64,
+    profile_id: String,
+    profile_name: String,
+    serial: String,
+    transport_id: u64,
+    device_facts: DetectedDeviceFacts,
+    server_identity_digest: String,
+    selected_root: String,
+    selected_root_identity: String,
+    setup_location: SetupLocationRequest,
+    destination: String,
+    destination_entries: Vec<ReviewedDestinationEntry>,
+}
+
+/// Retains the read-only identities needed to recheck one ROM review.
+pub(super) struct RomEffect {
+    request: RomRequest,
+    source: ReviewedSourceTree,
+    server: DirectAdbServer,
+    snapshot: ReviewSnapshot,
+}
+
+#[derive(Debug, Default)]
+struct RomCliOptions {
+    request: Option<PathBuf>,
+    operation_id: Option<String>,
+    review_only: bool,
+    approved_review: Option<String>,
+    evidence_path: Option<PathBuf>,
+}
+
+pub(super) fn run_cli(args: &[String]) -> crate::ProcessOutput {
+    let error = |message: String, exit_code| crate::ProcessOutput {
+        exit_code,
+        stdout: String::new(),
+        stderr: format!("{message}\n"),
+    };
+    if args.first().map(String::as_str) != Some("rom") {
+        return error(engine_usage().to_owned(), 2);
+    }
+    let Some(command) = args.get(1).map(String::as_str) else {
+        return error(rom_usage().to_owned(), 2);
+    };
+    if command == "inspect" {
+        return run_inspect(&args[2..]);
+    }
+    if command == "reconcile" {
+        return run_reconcile(&args[2..]);
+    }
+    let operation = match command {
+        "add" => RomOperation::Add,
+        "update" => RomOperation::Update,
+        _ => return error(rom_usage().to_owned(), 2),
+    };
+    let options = match parse_cli_options(&args[2..]) {
+        Ok(options) => options,
+        Err(message) => return error(message, 2),
+    };
+    if options.operation_id.is_some() {
+        return error(
+            "--operation-id is only valid with inspect or reconcile".to_owned(),
+            2,
+        );
+    }
+    let Some(request_path) = options.request else {
+        return error("emuchef engine rom: --request is required".to_owned(), 2);
+    };
+    let request = match read_request(&request_path, operation) {
+        Ok(request) => request,
+        Err(message) => {
+            return error(
+                format!("emuchef engine rom {command}: invalid request: {message}"),
+                2,
+            );
+        }
+    };
+    let source = match crate::executor::copy_commit::ReviewedSourceTree::open(&request.source) {
+        Ok(source) => source,
+        Err(message) => {
+            return error(
+                format!("emuchef engine rom {command}: invalid source: {message}"),
+                2,
+            );
+        }
+    };
+    let effect = match RomEffect::prepare(request, source) {
+        Ok(effect) => effect,
+        Err(message) => {
+            return error(format!("emuchef engine rom {command}: {message}"), 2);
+        }
+    };
+    let mut engine = match Engine::open() {
+        Ok(engine) => engine,
+        Err(engine_error) => {
+            return error(
+                format!("cannot start Engine invocation: {engine_error:?}"),
+                2,
+            )
+        }
+    };
+    let review = match engine.review_effect(super::reviewed::Effect::Rom(effect)) {
+        Ok(review) => review,
+        Err(review_error) => return error(format!("ROM review failed: {review_error:?}"), 2),
+    };
+    let review_document = review.document().clone();
+    let review_digest = review.digest().to_owned();
+    let review_json = match serde_json::to_string_pretty(&review_document) {
+        Ok(json) => format!("{json}\n"),
+        Err(format_error) => return error(format!("cannot format ROM review: {format_error}"), 2),
+    };
+    if options.review_only {
+        return crate::ProcessOutput {
+            exit_code: 0,
+            stdout: review_json,
+            stderr: String::new(),
+        };
+    }
+    if review_document
+        .get("mutationEligible")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        let reason = review_document
+            .get("mutationIneligibilityReason")
+            .and_then(Value::as_str)
+            .unwrap_or("ROM mutation is not eligible on this host")
+            .to_owned();
+        return crate::ProcessOutput {
+            exit_code: 1,
+            stdout: review_json,
+            stderr: format!("{reason}\n"),
+        };
+    }
+    if let Err(message) = confirm_review(&review, options.approved_review.as_deref()) {
+        return error(message, 2);
+    }
+    let mut consent = match engine.consent_to(review) {
+        Ok(consent) => consent,
+        Err(consent_error) => return error(format!("ROM consent failed: {consent_error:?}"), 2),
+    };
+    let finished = match engine.admit_reviewed(&mut consent) {
+        Ok(finished) => finished,
+        Err(admission_error) => {
+            return error(
+                format!("ROM operation could not be admitted or settled: {admission_error:?}"),
+                1,
+            )
+        }
+    };
+    let export_error = options
+        .evidence_path
+        .as_deref()
+        .and_then(|path| engine.export_qualification_evidence(&finished, path).err());
+    let result = serde_json::json!({
+        "schemaVersion": 1,
+        "reviewDigest": review_digest,
+        "outcome": finished.outcome(),
+        "operation": finished.operation(),
+        "evidenceExported": options.evidence_path.is_some() && export_error.is_none(),
+    });
+    let stdout = serde_json::to_string_pretty(&result)
+        .map(|json| format!("{json}\n"))
+        .unwrap_or_else(|_| "{\"outcome\":\"unresolved\"}\n".to_owned());
+    if let Some(export_error) = export_error {
+        return crate::ProcessOutput {
+            exit_code: 1,
+            stdout,
+            stderr: format!("operation settled, but evidence export failed: {export_error}\n"),
+        };
+    }
+    crate::ProcessOutput {
+        exit_code: if finished.outcome() == super::reviewed::ExecutionResult::Settled {
+            0
+        } else {
+            1
+        },
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+fn run_inspect(args: &[String]) -> crate::ProcessOutput {
+    let error = |message: String, exit_code| crate::ProcessOutput {
+        exit_code,
+        stdout: String::new(),
+        stderr: format!("{message}\n"),
+    };
+    let options = match parse_cli_options(args) {
+        Ok(options) => options,
+        Err(message) => return error(message, 2),
+    };
+    if options.request.is_some()
+        || options.approved_review.is_some()
+        || options.evidence_path.is_some()
+        || options.review_only
+    {
+        return error("inspect accepts only --operation-id".to_owned(), 2);
+    }
+    let Some(operation_id) = options.operation_id else {
+        return error("inspect requires --operation-id".to_owned(), 2);
+    };
+    let engine = match Engine::open() {
+        Ok(engine) => engine,
+        Err(engine_error) => {
+            return error(
+                format!("cannot start Engine invocation: {engine_error:?}"),
+                2,
+            )
+        }
+    };
+    let inspection = match engine.inspect_rom_operation(&operation_id) {
+        Ok(inspection) => inspection,
+        Err(engine_error) => {
+            return error(format!("cannot inspect ROM operation: {engine_error:?}"), 1)
+        }
+    };
+    json_output(inspection, 0)
+}
+
+fn run_reconcile(args: &[String]) -> crate::ProcessOutput {
+    let error = |message: String, exit_code| crate::ProcessOutput {
+        exit_code,
+        stdout: String::new(),
+        stderr: format!("{message}\n"),
+    };
+    let options = match parse_cli_options(args) {
+        Ok(options) => options,
+        Err(message) => return error(message, 2),
+    };
+    if options.approved_review.is_some() || options.evidence_path.is_some() || options.review_only {
+        return error(
+            "reconcile is read-only and does not accept mutation options".to_owned(),
+            2,
+        );
+    }
+    let Some(operation_id) = options.operation_id else {
+        return error("reconcile requires --operation-id".to_owned(), 2);
+    };
+    let Some(request_path) = options.request else {
+        return error("reconcile requires --request".to_owned(), 2);
+    };
+    let request = match read_request_for_reconcile(&request_path) {
+        Ok(request) => request,
+        Err(message) => return error(format!("invalid reconciliation request: {message}"), 2),
+    };
+    let source = match ReviewedSourceTree::open(&request.source) {
+        Ok(source) => source,
+        Err(message) => return error(format!("invalid reconciliation source: {message}"), 2),
+    };
+    let engine = match Engine::open() {
+        Ok(engine) => engine,
+        Err(engine_error) => {
+            return error(
+                format!("cannot start Engine invocation: {engine_error:?}"),
+                2,
+            )
+        }
+    };
+    let local_inspection = match engine.inspect_rom_operation(&operation_id) {
+        Ok(inspection) => inspection,
+        Err(engine_error) => {
+            return error(format!("cannot inspect ROM operation: {engine_error:?}"), 1)
+        }
+    };
+    let stored_obligation =
+        match serde_json::from_value::<OperationObligation>(local_inspection["obligation"].clone())
+        {
+            Ok(obligation) => obligation,
+            Err(parse_error) => {
+                return error(
+                    format!("stored ROM obligation is malformed: {parse_error}"),
+                    1,
+                )
+            }
+        };
+    let effect = match RomEffect::prepare_for_operation(request, source, operation_id) {
+        Ok(effect) => effect,
+        Err(message) => return error(format!("cannot inspect current ROM target: {message}"), 1),
+    };
+    let report = match effect.reconcile(&stored_obligation, local_inspection) {
+        Ok(report) => report,
+        Err(message) => {
+            return error(
+                format!("ROM reconciliation could not be completed: {message}"),
+                1,
+            )
+        }
+    };
+    let exit_code = if report["reconciliationIdentityMatches"] == true {
+        0
+    } else {
+        1
+    };
+    json_output(report, exit_code)
+}
+
+fn json_output(value: Value, exit_code: i32) -> crate::ProcessOutput {
+    match serde_json::to_string_pretty(&value) {
+        Ok(json) => crate::ProcessOutput {
+            exit_code,
+            stdout: format!("{json}\n"),
+            stderr: String::new(),
+        },
+        Err(error) => crate::ProcessOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("cannot format ROM result: {error}\n"),
+        },
+    }
+}
+
+fn confirm_review(
+    review: &super::reviewed::Review,
+    approved_digest: Option<&str>,
+) -> Result<(), String> {
+    if let Some(approved_digest) = approved_digest {
+        if !is_sha256(approved_digest) || approved_digest != review.digest() {
+            return Err("--approve-review must exactly match the current review digest".to_owned());
+        }
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("noninteractive ROM mutation requires --approve-review DIGEST".to_owned());
+    }
+    let mut stderr = std::io::stderr().lock();
+    let document = serde_json::to_vec_pretty(review.document())
+        .map_err(|error| format!("cannot format ROM review: {error}"))?;
+    stderr
+        .write_all(&document)
+        .and_then(|_| stderr.write_all(b"\nType this exact review digest to consent: "))
+        .and_then(|_| stderr.flush())
+        .map_err(|error| format!("cannot display ROM review before consent: {error}"))?;
+    let mut response = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut response)
+        .map_err(|error| format!("cannot read ROM consent: {error}"))?;
+    while response.ends_with(['\r', '\n']) {
+        response.pop();
+    }
+    if response != review.digest() {
+        return Err("typed ROM consent did not match the current review digest".to_owned());
+    }
+    Ok(())
+}
+
+impl RomEffect {
+    fn prepare(request: RomRequest, source: ReviewedSourceTree) -> Result<Self, String> {
+        Self::prepare_for_operation(request, source, next_operation_id()?)
+    }
+
+    fn prepare_for_operation(
+        request: RomRequest,
+        source: ReviewedSourceTree,
+        operation_id: String,
+    ) -> Result<Self, String> {
+        let server = DirectAdbServer::connect(request.adb_path.as_deref())
+            .map_err(|error| format!("cannot use pinned ADB server: {error}"))?;
+        let transport = server
+            .select_transport_for_serial(&request.serial)
+            .map_err(|error| format!("selected transport is unavailable: {error}"))?;
+        let device_facts = inspect_device(&server, &transport)?;
+        let profile_name = require_profile_match(&request.profile_id, &device_facts)?;
+        let destination = resolve_destination(&request.setup_location)?;
+        let selected_root = "/storage/emulated/0".to_owned();
+        let selected_root_identity = inspect_selected_root(&server, &transport)?;
+        let source_entries = collect_source_entries(&source)?;
+        let source_bytes = total_source_bytes(&source_entries)?;
+        let source_manifest_digest = digest_json(&source_entries)?;
+        let destination_entries = inspect_destination_entries(
+            &server,
+            &transport,
+            &selected_root,
+            &request.setup_location,
+            &source_entries,
+        )?;
+        let snapshot = ReviewSnapshot {
+            operation_id,
+            operation: request.operation,
+            source_root: source.root().to_string_lossy().into_owned(),
+            source_manifest_digest,
+            source_entries,
+            source_bytes,
+            profile_id: request.profile_id.clone(),
+            profile_name,
+            serial: transport.serial,
+            transport_id: transport.transport_id,
+            device_facts,
+            server_identity_digest: server.identity_digest(),
+            selected_root,
+            selected_root_identity,
+            setup_location: request.setup_location.clone(),
+            destination,
+            destination_entries,
+        };
+        source.revalidate()?;
+        Ok(Self {
+            request,
+            source,
+            server,
+            snapshot,
+        })
+    }
+
+    pub(super) fn review_document(
+        &self,
+        _obligation: &OperationObligation,
+    ) -> Result<Value, String> {
+        let digest = digest_json(&self.snapshot)?;
+        let mutation_ineligibility_reason = self.mutation_ineligibility_reason();
+        Ok(serde_json::json!({
+            "schemaVersion": 1,
+            "reviewSnapshotSha256": digest,
+            "operationId": self.snapshot.operation_id,
+            "operation": operation_name(self.snapshot.operation),
+            "semantics": "A = B union S; source files win and destination-only entries remain",
+            "profile": {
+                "id": self.snapshot.profile_id,
+                "name": self.snapshot.profile_name,
+            },
+            "source": {
+                "root": self.snapshot.source_root,
+                "manifestSha256": self.snapshot.source_manifest_digest,
+                "entryCount": self.snapshot.source_entries.len(),
+                "fileCount": self.snapshot.source_entries.iter().filter(|entry| entry.kind == CopyEntryKind::File).count(),
+                "bytes": self.snapshot.source_bytes,
+                "entries": self.snapshot.source_entries,
+            },
+            "setupLocation": self.snapshot.setup_location,
+            "destination": {
+                "path": self.snapshot.destination,
+                "reviewedEntries": self.snapshot.destination_entries,
+                "destinationOnlyEntries": "retained",
+            },
+            "device": {
+                "serial": self.snapshot.serial,
+                "transportId": self.snapshot.transport_id,
+                "facts": self.snapshot.device_facts,
+                "adbServerIdentitySha256": self.snapshot.server_identity_digest,
+                "selectedRootIdentity": self.snapshot.selected_root_identity,
+            },
+            "mutationEligible": mutation_ineligibility_reason.is_none(),
+            "mutationIneligibilityReason": mutation_ineligibility_reason,
+        }))
+    }
+
+    pub(super) fn observe_identity(&self) -> Result<OperationObligation, EngineError> {
+        self.revalidate().map_err(EngineError::review)?;
+        let stable_device_identity_digest = digest_json(&serde_json::json!({
+            "adbServerIdentitySha256": self.snapshot.server_identity_digest,
+            "deviceFacts": self.snapshot.device_facts,
+            "transportId": self.snapshot.transport_id,
+            "selectedRoot": self.snapshot.selected_root,
+            "selectedRootIdentity": self.snapshot.selected_root_identity,
+            "profileId": self.snapshot.profile_id,
+            "setupLocation": self.snapshot.setup_location,
+        }))
+        .map_err(EngineError::review)?;
+        let target_identity_digest = digest_json(&serde_json::json!({
+            "adbServerIdentitySha256": self.snapshot.server_identity_digest,
+            "deviceFacts": self.snapshot.device_facts,
+            "transportId": self.snapshot.transport_id,
+            "selectedRoot": self.snapshot.selected_root,
+            "selectedRootIdentity": self.snapshot.selected_root_identity,
+            "profileId": self.snapshot.profile_id,
+            "setupLocation": self.snapshot.setup_location,
+            "destinationEntries": self.snapshot.destination_entries,
+        }))
+        .map_err(EngineError::review)?;
+        let descriptor = RomOperationDescriptor::new(
+            operation_name(self.snapshot.operation),
+            self.snapshot.profile_id.clone(),
+            self.snapshot.source_root.clone(),
+            self.snapshot.source_manifest_digest.clone(),
+            self.snapshot.destination.clone(),
+            target_identity_digest,
+            stable_device_identity_digest,
+            self.snapshot.transport_id,
+        )
+        .map_err(|error| EngineError::review(format!("invalid ROM obligation: {error:?}")))?;
+        OperationObligation::new_rom(self.snapshot.operation_id.clone(), descriptor)
+            .map_err(|error| EngineError::review(format!("invalid ROM obligation: {error:?}")))
+    }
+
+    pub(super) fn mutation_ineligibility_reason(&self) -> Option<String> {
+        if cfg!(target_os = "windows") {
+            return Some(
+                "Windows ROM mutation remains disabled until native qualification passes"
+                    .to_owned(),
+            );
+        }
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return Some(
+                "ROM mutation is enabled only for native macOS and Linux builds".to_owned(),
+            );
+        }
+        if !self
+            .snapshot
+            .source_entries
+            .iter()
+            .any(|entry| entry.kind == CopyEntryKind::File)
+        {
+            return Some("the reviewed ROM source contains no regular files".to_owned());
+        }
+        let Some(abi) = self.snapshot.device_facts.abis.first() else {
+            return Some("the connected device did not report supported ABI".to_owned());
+        };
+        #[cfg(all(feature = "real-execution", feature = "android-copy-commit-helper"))]
+        if crate::qualification_build::verified_android_helper(abi).is_none() {
+            return Some(
+                "this build has no verified Android mutation helper for the selected ABI"
+                    .to_owned(),
+            );
+        }
+        #[cfg(not(all(feature = "real-execution", feature = "android-copy-commit-helper")))]
+        {
+            let _ = abi;
+            return Some("this build does not embed a verified Android mutation helper".to_owned());
+        }
+        None
+    }
+
+    pub(super) fn execute(
+        self,
+        obligation: &OperationObligation,
+        cancellation: &CancellationToken,
+        safety: &SafetyState,
+    ) -> (ExecutionResult, Option<CompletionEvidence>) {
+        if cancellation.is_requested() {
+            return self.not_dispatched(obligation);
+        }
+        if self.mutation_ineligibility_reason().is_some() {
+            return (ExecutionResult::Unresolved, None);
+        }
+        match self.execute_rom(obligation, safety) {
+            Ok(proof) => (
+                ExecutionResult::Settled,
+                Some(CompletionEvidence::Rom(proof)),
+            ),
+            Err(_failure) => (ExecutionResult::Unresolved, None),
+        }
+    }
+
+    /// Applies the reviewed tree after durable admission and settles only verified completion.
+    fn execute_rom(
+        &self,
+        obligation: &OperationObligation,
+        safety: &SafetyState,
+    ) -> Result<VerifiedRomTerminal, String> {
+        if cfg!(target_os = "windows") {
+            return Err("Windows ROM mutation is disabled pending native qualification".to_owned());
+        }
+        self.revalidate()?;
+        let abi = self
+            .snapshot
+            .device_facts
+            .abis
+            .first()
+            .ok_or_else(|| "the selected device did not report an ABI".to_owned())?;
+        let helper = embedded_android_helper(abi)?;
+        let helper_digest = hex::encode(Sha256::digest(helper));
+        let operation_id = &self.snapshot.operation_id;
+        let bootstrap_id = format!("{operation_id}-bootstrap");
+        let remote_root = format!("/data/local/tmp/emuchef-rom-{operation_id}");
+        let helper_path = format!("{remote_root}/copy-commit");
+        let stage_root = format!("{remote_root}/journal");
+
+        append_rom_phase(
+            safety,
+            obligation,
+            RomPhase::BootstrapStarted,
+            &serde_json::json!({
+                "helperSha256": &helper_digest,
+                "remoteRoot": &remote_root,
+                "transportId": self.snapshot.transport_id,
+            }),
+        )?;
+        let bootstrap_command =
+            bootstrap_command(&remote_root, &helper_path, &stage_root, &bootstrap_id);
+        let mut helper_payload = Cursor::new(helper);
+        let bootstrap = self
+            .server
+            .shell_v2_authorized_with_payload(
+                self.snapshot.transport_id,
+                &bootstrap_command,
+                &bootstrap_id,
+                1024,
+                1024,
+                &mut helper_payload,
+                helper.len() as u64,
+            )
+            .map_err(|error| format!("Android helper bootstrap failed: {error}"))?;
+        if bootstrap.exit_code != 0 || !bootstrap.stderr.is_empty() {
+            return Err("Android helper bootstrap failed".to_owned());
+        }
+        let remote_root_identity = parse_bootstrap_ack(&bootstrap.stdout, &bootstrap_id)?;
+        append_rom_phase(
+            safety,
+            obligation,
+            RomPhase::HelperReady,
+            &serde_json::json!({
+                "helperSha256": &helper_digest,
+                "remoteRootIdentity": &remote_root_identity,
+                "stdoutSha256": hex::encode(Sha256::digest(&bootstrap.stdout)),
+            }),
+        )?;
+
+        self.revalidate()?;
+        append_rom_phase(
+            safety,
+            obligation,
+            RomPhase::TransactionStarted,
+            &serde_json::json!({
+                "operationId": operation_id,
+                "sourceManifestSha256": self.snapshot.source_manifest_digest,
+            }),
+        )?;
+
+        let mut helper_terminals = Vec::new();
+        for (index, (source, destination)) in self
+            .snapshot
+            .source_entries
+            .iter()
+            .zip(&self.snapshot.destination_entries)
+            .enumerate()
+        {
+            if source.kind != CopyEntryKind::File {
+                continue;
+            }
+            let expected_digest = source
+                .sha256
+                .as_deref()
+                .ok_or_else(|| "reviewed ROM file has no content digest".to_owned())?;
+            let expected_length = source
+                .length
+                .ok_or_else(|| "reviewed ROM file has no content length".to_owned())?;
+            let expected_precondition = destination_precondition(&destination.state)?;
+            let helper_operation_id = format!("{operation_id}-f{index:06}");
+            let command = helper_publish_stream_command(
+                &helper_path,
+                &self.snapshot.selected_root,
+                &self.snapshot.selected_root_identity,
+                &stage_root,
+                &destination.relative_path,
+                &expected_precondition,
+                expected_digest,
+                &helper_operation_id,
+                expected_length,
+            );
+            let mut source_file = self.source.open_file(&source.relative_path)?;
+            let output = self
+                .server
+                .shell_v2_authorized_with_payload(
+                    self.snapshot.transport_id,
+                    &command,
+                    &helper_operation_id,
+                    2048,
+                    1024,
+                    &mut source_file,
+                    expected_length,
+                )
+                .map_err(|error| format!("ROM file helper failed: {error}"))?;
+            let expected_output = format!(
+                "READY {helper_operation_id}\nAPPLIED {expected_digest} {expected_length}\n"
+            );
+            if output.exit_code != 0
+                || !output.stderr.is_empty()
+                || output.stdout != expected_output.as_bytes()
+            {
+                return Err(format!(
+                    "ROM helper did not acknowledge the reviewed file {}",
+                    source.relative_path
+                ));
+            }
+            helper_terminals.push(serde_json::json!({
+                "operationId": helper_operation_id,
+                "path": destination.relative_path,
+                "sha256": expected_digest,
+                "length": expected_length,
+                "stdoutSha256": hex::encode(Sha256::digest(&output.stdout)),
+            }));
+        }
+
+        let mut directories = self
+            .snapshot
+            .source_entries
+            .iter()
+            .zip(&self.snapshot.destination_entries)
+            .filter(|(source, _)| source.kind == CopyEntryKind::Directory)
+            .collect::<Vec<_>>();
+        directories.sort_by_key(|(_, destination)| {
+            (
+                destination.relative_path.matches('/').count(),
+                destination.relative_path.clone(),
+            )
+        });
+        let transport = SelectedTransport {
+            serial: self.snapshot.serial.clone(),
+            transport_id: self.snapshot.transport_id,
+        };
+        for (index, (source, destination)) in directories.into_iter().enumerate() {
+            let file_descendant = self.snapshot.destination_entries.iter().any(|entry| {
+                entry.kind == CopyEntryKind::File
+                    && entry
+                        .relative_path
+                        .strip_prefix(&destination.relative_path)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            });
+            let current = inspect_destination_entry(
+                &self.server,
+                &transport,
+                &self.snapshot.selected_root,
+                &destination.relative_path,
+            )?;
+            match (&destination.state, current, file_descendant) {
+                (
+                    DestinationEntryState::Directory { identity },
+                    DestinationEntryState::Directory { identity: current },
+                    _,
+                ) if identity == &current => continue,
+                (DestinationEntryState::Absent, DestinationEntryState::Directory { .. }, true) => {
+                    continue;
+                }
+                (DestinationEntryState::Absent, DestinationEntryState::Absent, false) => {}
+                _ => {
+                    return Err(format!(
+                        "reviewed ROM directory changed: {}",
+                        source.relative_path
+                    ));
+                }
+            }
+            let helper_operation_id = format!("{operation_id}-d{index:06}");
+            let command = helper_publish_directory_command(
+                &helper_path,
+                &self.snapshot.selected_root,
+                &self.snapshot.selected_root_identity,
+                &stage_root,
+                &destination.relative_path,
+                &helper_operation_id,
+            );
+            let output = self
+                .server
+                .shell_v2_authorized(
+                    self.snapshot.transport_id,
+                    &command,
+                    &helper_operation_id,
+                    1024,
+                    1024,
+                )
+                .map_err(|error| format!("ROM directory helper failed: {error}"))?;
+            let expected_output =
+                format!("READY {helper_operation_id}\nDIRECTORY_CREATED {helper_operation_id}\n");
+            if output.exit_code != 0
+                || !output.stderr.is_empty()
+                || output.stdout != expected_output.as_bytes()
+            {
+                return Err(format!(
+                    "ROM helper did not acknowledge directory {}",
+                    source.relative_path
+                ));
+            }
+            helper_terminals.push(serde_json::json!({
+                "operationId": helper_operation_id,
+                "path": destination.relative_path,
+                "kind": "directory",
+                "stdoutSha256": hex::encode(Sha256::digest(&output.stdout)),
+            }));
+        }
+
+        let payload_evidence = serde_json::json!({
+            "helperTerminals": &helper_terminals,
+            "sourceManifestSha256": self.snapshot.source_manifest_digest,
+        });
+        append_rom_phase(
+            safety,
+            obligation,
+            RomPhase::PayloadApplied,
+            &payload_evidence,
+        )?;
+        let readback = inspect_destination_entries(
+            &self.server,
+            &transport,
+            &self.snapshot.selected_root,
+            &self.snapshot.setup_location,
+            &self.snapshot.source_entries,
+        )?;
+        verify_destination_readback(&self.snapshot.source_entries, &readback)?;
+        append_rom_phase(safety, obligation, RomPhase::DestinationVerified, &readback)?;
+        let quiescence_evidence = serde_json::json!({
+            "operationId": operation_id,
+            "transportId": self.snapshot.transport_id,
+            "serverIdentitySha256": self.snapshot.server_identity_digest,
+            "helperTerminals": &helper_terminals,
+        });
+        append_rom_phase(
+            safety,
+            obligation,
+            RomPhase::RemoteQuiescent,
+            &quiescence_evidence,
+        )?;
+
+        let cleanup = run_verified_shell(
+            &self.server,
+            self.snapshot.transport_id,
+            &cleanup_command(&remote_root, &remote_root_identity, operation_id),
+            1024,
+        )?;
+        let cleanup_expected = format!("CLEANED {operation_id}\n");
+        if cleanup != cleanup_expected.as_bytes() {
+            return Err("remote ROM helper artifacts were not fully removed".to_owned());
+        }
+        append_rom_phase(
+            safety,
+            obligation,
+            RomPhase::RemoteArtifactsRemoved,
+            &serde_json::json!({
+                "cleanupStdoutSha256": hex::encode(Sha256::digest(&cleanup)),
+                "remoteRoot": &remote_root,
+            }),
+        )?;
+        let evidence_digest = digest_json(&serde_json::json!({
+            "helperSha256": helper_digest,
+            "helperTerminals": helper_terminals,
+            "destinationReadback": readback,
+            "cleanupStdout": String::from_utf8_lossy(&cleanup),
+            "reviewSnapshotSha256": digest_json(&self.snapshot)?,
+        }))?;
+        Ok(VerifiedRomTerminal::remote_quiescent(
+            obligation.clone(),
+            SettledOutcome::Applied,
+            evidence_digest,
+            RemoteArtifactCleanup::Cleaned,
+        ))
+    }
+
+    /// Compares a stored operation with current state without changing its authority.
+    pub(super) fn reconcile(
+        self,
+        stored_obligation: &OperationObligation,
+        local_inspection: Value,
+    ) -> Result<Value, String> {
+        let observed_obligation = self
+            .observe_identity()
+            .map_err(|error| format!("cannot revalidate the supplied ROM identity: {error:?}"))?;
+        let stored_descriptor = stored_obligation
+            .rom_descriptor()
+            .ok_or_else(|| "stored operation is not a ROM obligation".to_owned())?;
+        let observed_descriptor = observed_obligation
+            .rom_descriptor()
+            .ok_or_else(|| "current request did not produce a ROM identity".to_owned())?;
+        let identity_matches =
+            stored_descriptor.matches_reconciliation_identity(observed_descriptor);
+        let destination_matches_source = verify_destination_readback(
+            &self.snapshot.source_entries,
+            &self.snapshot.destination_entries,
+        )
+        .is_ok();
+        let remote_artifacts = self.inspect_remote_artifact_state()?;
+        Ok(serde_json::json!({
+            "schemaVersion": 1,
+            "operationId": self.snapshot.operation_id,
+            "readOnly": true,
+            "localSafetyState": local_inspection,
+            "reconciliationIdentityMatches": identity_matches,
+            "sourceManifestSha256": self.snapshot.source_manifest_digest,
+            "destinationMatchesSource": destination_matches_source,
+            "currentDestination": self.snapshot.destination_entries,
+            "remoteArtifacts": remote_artifacts,
+            "authorityChanged": false,
+            "operationResumed": false,
+            "rollbackAttempted": false,
+        }))
+    }
+
+    /// Reads the operation-specific helper directory without changing it.
+    fn inspect_remote_artifact_state(&self) -> Result<String, String> {
+        let operation_id = &self.snapshot.operation_id;
+        let remote_root = format!("/data/local/tmp/emuchef-rom-{operation_id}");
+        let helper_path = format!("{remote_root}/copy-commit");
+        let stage_root = format!("{remote_root}/journal");
+        let root = shell_quote(&remote_root);
+        let helper = shell_quote(&helper_path);
+        let stage = shell_quote(&stage_root);
+        let command = format!(
+            "if [ -L {root} ]; then printf 'SYMLINK\\n'; \
+             elif [ -d {root} ]; then \
+               identity=$(toybox stat -c '%d:%i' {root}) || exit 51; \
+               if [ -f {helper} ] && [ -x {helper} ] && [ ! -L {helper} ] && [ -d {stage} ] && [ ! -L {stage} ]; then \
+                 printf 'PRESENT %s\\n' \"$identity\"; \
+               else printf 'INCOMPLETE %s\\n' \"$identity\"; fi; \
+             elif [ -e {root} ]; then printf 'OTHER\\n'; else printf 'ABSENT\\n'; fi"
+        );
+        let output = run_read_only_shell(
+            &self.server,
+            &SelectedTransport {
+                serial: self.snapshot.serial.clone(),
+                transport_id: self.snapshot.transport_id,
+            },
+            &command,
+            1024,
+        )?;
+        let value = output.trim_end_matches(['\r', '\n']);
+        if matches!(value, "ABSENT" | "OTHER" | "SYMLINK")
+            || value
+                .strip_prefix("PRESENT ")
+                .or_else(|| value.strip_prefix("INCOMPLETE "))
+                .is_some_and(valid_filesystem_identity)
+        {
+            Ok(value.to_owned())
+        } else {
+            Err("remote ROM artifact inspection returned malformed data".to_owned())
+        }
+    }
+
+    pub(super) fn not_dispatched(
+        self,
+        obligation: &OperationObligation,
+    ) -> (ExecutionResult, Option<CompletionEvidence>) {
+        (
+            ExecutionResult::NotDispatched,
+            Some(CompletionEvidence::Rom(
+                VerifiedRomTerminal::not_dispatched(
+                    obligation.clone(),
+                    "Engine cancellation before ROM dispatch",
+                ),
+            )),
+        )
+    }
+
+    fn revalidate(&self) -> Result<(), String> {
+        self.source.revalidate()?;
+        let transport = self
+            .server
+            .select_transport_for_serial(&self.request.serial)
+            .map_err(|error| format!("selected transport could not be revalidated: {error}"))?;
+        if transport.transport_id != self.snapshot.transport_id {
+            return Err("selected ADB transport changed after review".to_owned());
+        }
+        let device_facts = inspect_device(&self.server, &transport)?;
+        let profile_name = require_profile_match(&self.request.profile_id, &device_facts)?;
+        let destination = resolve_destination(&self.request.setup_location)?;
+        let selected_root_identity = inspect_selected_root(&self.server, &transport)?;
+        let source_entries = collect_source_entries(&self.source)?;
+        let source_bytes = total_source_bytes(&source_entries)?;
+        let source_manifest_digest = digest_json(&source_entries)?;
+        let destination_entries = inspect_destination_entries(
+            &self.server,
+            &transport,
+            &self.snapshot.selected_root,
+            &self.request.setup_location,
+            &source_entries,
+        )?;
+        let current = ReviewSnapshot {
+            operation_id: self.snapshot.operation_id.clone(),
+            operation: self.request.operation,
+            source_root: self.source.root().to_string_lossy().into_owned(),
+            source_manifest_digest,
+            source_entries,
+            source_bytes,
+            profile_id: self.request.profile_id.clone(),
+            profile_name,
+            serial: transport.serial,
+            transport_id: transport.transport_id,
+            device_facts,
+            server_identity_digest: self.server.identity_digest(),
+            selected_root: self.snapshot.selected_root.clone(),
+            selected_root_identity,
+            setup_location: self.request.setup_location.clone(),
+            destination,
+            destination_entries,
+        };
+        if current != self.snapshot {
+            return Err(
+                "reviewed ROM source, destination, Profile, device, or ADB server changed"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "real-execution", feature = "android-copy-commit-helper"))]
+fn embedded_android_helper(abi: &str) -> Result<&'static [u8], String> {
+    crate::qualification_build::verified_android_helper(abi)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(|| "the build has no verified Android helper for the selected ABI".to_owned())
+}
+
+#[cfg(not(all(feature = "real-execution", feature = "android-copy-commit-helper")))]
+fn embedded_android_helper(_abi: &str) -> Result<&'static [u8], String> {
+    Err("the build does not embed a verified Android mutation helper".to_owned())
+}
+
+fn bootstrap_command(
+    remote_root: &str,
+    helper_path: &str,
+    stage_root: &str,
+    operation_id: &str,
+) -> String {
+    let remote_root = shell_quote(remote_root);
+    let helper_path = shell_quote(helper_path);
+    let stage_root = shell_quote(stage_root);
+    format!(
+        "printf 'READY {operation_id}\\n'; \
+         IFS= read -r commit || exit 71; \
+         [ \"$commit\" = 'COMMIT {operation_id}' ] || exit 72; \
+         umask 077; \
+         toybox mkdir {remote_root} || exit 73; \
+         toybox mkdir {stage_root} || exit 74; \
+         toybox cat > {helper_path} || exit 75; \
+         toybox chmod 700 {helper_path} || exit 76; \
+         identity=$(toybox stat -c '%d:%i' {remote_root}) || exit 77; \
+         printf 'BOOTSTRAP_OK {operation_id} %s\\n' \"$identity\""
+    )
+}
+
+fn parse_bootstrap_ack(stdout: &[u8], operation_id: &str) -> Result<String, String> {
+    let stdout = std::str::from_utf8(stdout)
+        .map_err(|_| "Android helper bootstrap returned non-UTF-8 output".to_owned())?;
+    let prefix = format!("READY {operation_id}\nBOOTSTRAP_OK {operation_id} ");
+    let identity = stdout
+        .strip_prefix(&prefix)
+        .and_then(|value| value.strip_suffix('\n'))
+        .ok_or_else(|| {
+            "Android helper bootstrap returned a malformed acknowledgement".to_owned()
+        })?;
+    if !valid_filesystem_identity(identity) {
+        return Err("Android helper bootstrap returned an invalid artifact identity".to_owned());
+    }
+    Ok(identity.to_owned())
+}
+
+fn helper_publish_stream_command(
+    helper_path: &str,
+    selected_root: &str,
+    selected_identity: &str,
+    stage_root: &str,
+    relative_path: &str,
+    precondition: &str,
+    source_digest: &str,
+    operation_id: &str,
+    source_length: u64,
+) -> String {
+    format!(
+        "{} {} {} {} {} publish-stream {} {} {} {} {}",
+        shell_quote(helper_path),
+        shell_quote(selected_root),
+        shell_quote(selected_root),
+        shell_quote(selected_identity),
+        shell_quote(stage_root),
+        shell_quote(relative_path),
+        shell_quote(precondition),
+        source_digest,
+        operation_id,
+        source_length,
+    )
+}
+
+fn helper_publish_directory_command(
+    helper_path: &str,
+    selected_root: &str,
+    selected_identity: &str,
+    stage_root: &str,
+    relative_path: &str,
+    operation_id: &str,
+) -> String {
+    format!(
+        "{} {} {} {} {} publish-directory {} absent {}",
+        shell_quote(helper_path),
+        shell_quote(selected_root),
+        shell_quote(selected_root),
+        shell_quote(selected_identity),
+        shell_quote(stage_root),
+        shell_quote(relative_path),
+        operation_id,
+    )
+}
+
+fn cleanup_command(remote_root: &str, expected_identity: &str, operation_id: &str) -> String {
+    let remote_root = shell_quote(remote_root);
+    format!(
+        "set -e; test -d {remote_root}; test ! -L {remote_root}; \
+         identity=$(toybox stat -c '%d:%i' {remote_root}); \
+         test \"$identity\" = '{}'; \
+         toybox rm -r {remote_root}; \
+         test ! -e {remote_root}; test ! -L {remote_root}; \
+         printf 'CLEANED {operation_id}\\n'",
+        expected_identity,
+    )
+}
+
+fn run_verified_shell(
+    server: &DirectAdbServer,
+    transport_id: u64,
+    command: &str,
+    output_limit: usize,
+) -> Result<Vec<u8>, String> {
+    let output = server
+        .shell_v2(transport_id, command, output_limit, 1024)
+        .map_err(|error| format!("direct ADB terminal command failed: {error}"))?;
+    if output.exit_code != 0 || !output.stderr.is_empty() {
+        return Err("direct ADB terminal command did not complete cleanly".to_owned());
+    }
+    Ok(output.stdout)
+}
+
+fn append_rom_phase(
+    safety: &SafetyState,
+    obligation: &OperationObligation,
+    phase: RomPhase,
+    evidence: &impl Serialize,
+) -> Result<(), String> {
+    let digest = digest_json(evidence)?;
+    safety
+        .append_rom_phase(obligation, phase, digest)
+        .map_err(|error| format!("cannot persist ROM transaction phase: {error:?}"))
+}
+
+fn destination_precondition(state: &DestinationEntryState) -> Result<String, String> {
+    match state {
+        DestinationEntryState::Absent => Ok("absent".to_owned()),
+        DestinationEntryState::Directory { identity } => Ok(format!("directory|{identity}")),
+        DestinationEntryState::File {
+            identity, sha256, ..
+        } => Ok(format!("file|{identity}|{sha256}")),
+    }
+}
+
+fn verify_destination_readback(
+    source_entries: &[ReviewedSourceEntry],
+    destination_entries: &[ReviewedDestinationEntry],
+) -> Result<(), String> {
+    if source_entries.len() != destination_entries.len() {
+        return Err("ROM destination readback returned a different entry count".to_owned());
+    }
+    for (source, destination) in source_entries.iter().zip(destination_entries) {
+        if source.kind != destination.kind {
+            return Err("ROM destination readback changed an entry type".to_owned());
+        }
+        match source.kind {
+            CopyEntryKind::Directory
+                if matches!(destination.state, DestinationEntryState::Directory { .. }) => {}
+            CopyEntryKind::File => {
+                let Some(expected_digest) = source.sha256.as_deref() else {
+                    return Err("reviewed ROM file has no content digest".to_owned());
+                };
+                let Some(expected_length) = source.length else {
+                    return Err("reviewed ROM file has no content length".to_owned());
+                };
+                match &destination.state {
+                    DestinationEntryState::File { length, sha256, .. }
+                        if *length == expected_length && sha256 == expected_digest => {}
+                    _ => {
+                        return Err("ROM destination content failed independent readback".to_owned())
+                    }
+                }
+            }
+            _ => return Err("ROM destination directory failed independent readback".to_owned()),
+        }
+    }
+    Ok(())
+}
+
+fn total_source_bytes(entries: &[ReviewedSourceEntry]) -> Result<u64, String> {
+    entries
+        .iter()
+        .try_fold(0_u64, |total, entry| {
+            total.checked_add(entry.length.unwrap_or_default())
+        })
+        .ok_or_else(|| "ROM source size exceeds the supported integer range".to_owned())
+}
+
+fn collect_source_entries(source: &ReviewedSourceTree) -> Result<Vec<ReviewedSourceEntry>, String> {
+    let mut reviewed = Vec::with_capacity(source.entries().len());
+    for entry in source.entries() {
+        validate_relative_source_path(&entry.relative_path)?;
+        let (sha256, length) = if entry.kind == CopyEntryKind::File {
+            let sha256 = entry
+                .sha256
+                .as_ref()
+                .filter(|digest| is_sha256(digest))
+                .ok_or_else(|| "reviewed ROM file has no valid content digest".to_owned())?;
+            let file = source.open_file(&entry.relative_path)?;
+            (
+                Some(sha256.clone()),
+                Some(file.metadata().map_err(|error| error.to_string())?.len()),
+            )
+        } else {
+            (None, None)
+        };
+        reviewed.push(ReviewedSourceEntry {
+            relative_path: entry.relative_path.clone(),
+            kind: entry.kind,
+            sha256,
+            length,
+        });
+    }
+    Ok(reviewed)
+}
+
+fn validate_relative_source_path(relative: &str) -> Result<(), String> {
+    if relative.is_empty()
+        || relative.len() >= 256
+        || relative.starts_with('/')
+        || relative.contains('\\')
+        || relative.chars().any(char::is_control)
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("ROM source path is outside the helper's reviewed path bounds".to_owned());
+    }
+    Ok(())
+}
+
+fn inspect_selected_root(
+    server: &DirectAdbServer,
+    transport: &SelectedTransport,
+) -> Result<String, String> {
+    const ROOT: &str = "/storage/emulated/0";
+    let command =
+        format!("if [ -d '{ROOT}' ]; then toybox stat -c '%d:%i' '{ROOT}'; else exit 41; fi");
+    let output = run_read_only_shell(server, transport, &command, 1024)?;
+    parse_filesystem_identity(&output)
+}
+
+fn inspect_destination_entries(
+    server: &DirectAdbServer,
+    transport: &SelectedTransport,
+    selected_root: &str,
+    location: &SetupLocationRequest,
+    source_entries: &[ReviewedSourceEntry],
+) -> Result<Vec<ReviewedDestinationEntry>, String> {
+    let location_relative = location
+        .relative_path
+        .to_str()
+        .ok_or_else(|| "setupLocation.relativePath is not valid UTF-8".to_owned())?;
+    let mut reviewed = Vec::with_capacity(source_entries.len());
+    for source in source_entries {
+        let relative_path = format!("{location_relative}/{}", source.relative_path);
+        if relative_path.len() >= 256 {
+            return Err("ROM destination path exceeds the helper's 255-byte limit".to_owned());
+        }
+        let state = inspect_destination_entry(server, transport, selected_root, &relative_path)?;
+        match (&source.kind, &state) {
+            (
+                CopyEntryKind::Directory,
+                DestinationEntryState::Absent | DestinationEntryState::Directory { .. },
+            )
+            | (
+                CopyEntryKind::File,
+                DestinationEntryState::Absent | DestinationEntryState::File { .. },
+            ) => {}
+            _ => {
+                return Err(format!(
+                    "ROM destination entry has an incompatible type: {relative_path}"
+                ));
+            }
+        }
+        reviewed.push(ReviewedDestinationEntry {
+            relative_path,
+            kind: source.kind,
+            state,
+        });
+    }
+    Ok(reviewed)
+}
+
+fn inspect_destination_entry(
+    server: &DirectAdbServer,
+    transport: &SelectedTransport,
+    selected_root: &str,
+    relative_path: &str,
+) -> Result<DestinationEntryState, String> {
+    validate_relative_source_path(relative_path)?;
+    let mut command = String::from("set -e; ");
+    let mut prefix = selected_root.to_owned();
+    for component in relative_path.split('/') {
+        prefix.push('/');
+        prefix.push_str(component);
+        command.push_str(&format!(
+            "if [ -L {} ]; then printf 'SYMLINK\\n'; exit 0; fi; ",
+            shell_quote(&prefix)
+        ));
+    }
+    let target = format!("{selected_root}/{relative_path}");
+    let quoted_target = shell_quote(&target);
+    command.push_str(&format!(
+        "p={quoted_target}; \
+         if [ -d \"$p\" ]; then \
+           identity=$(toybox stat -c '%d:%i' \"$p\") || exit 42; \
+           printf 'DIRECTORY %s\\n' \"$identity\"; \
+         elif [ -f \"$p\" ]; then \
+           identity=$(toybox stat -c '%d:%i' \"$p\") || exit 43; \
+           length=$(toybox stat -c '%s' \"$p\") || exit 44; \
+           checksum=$(toybox sha256sum \"$p\") || exit 45; \
+           digest=${{checksum%% *}}; \
+           printf 'FILE %s %s %s\\n' \"$identity\" \"$length\" \"$digest\"; \
+         elif [ -e \"$p\" ]; then printf 'OTHER\\n'; \
+         else printf 'ABSENT\\n'; fi"
+    ));
+    let output = run_read_only_shell(server, transport, &command, 1024)?;
+    parse_destination_state(&output)
+}
+
+fn run_read_only_shell(
+    server: &DirectAdbServer,
+    transport: &SelectedTransport,
+    command: &str,
+    output_limit: usize,
+) -> Result<String, String> {
+    let output = server
+        .shell_v2(transport.transport_id, command, output_limit, 1024)
+        .map_err(|error| format!("direct ADB read-only command failed: {error}"))?;
+    if output.exit_code != 0 || !output.stderr.is_empty() {
+        return Err("Android read-only inspection failed".to_owned());
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| "Android read-only inspection returned non-UTF-8 data".to_owned())
+}
+
+fn parse_destination_state(output: &str) -> Result<DestinationEntryState, String> {
+    let fields = output.split_ascii_whitespace().collect::<Vec<_>>();
+    match fields.as_slice() {
+        ["ABSENT"] => Ok(DestinationEntryState::Absent),
+        ["DIRECTORY", identity] if valid_filesystem_identity(identity) => {
+            Ok(DestinationEntryState::Directory {
+                identity: (*identity).to_owned(),
+            })
+        }
+        ["FILE", identity, length, digest]
+            if valid_filesystem_identity(identity)
+                && length.parse::<u64>().is_ok()
+                && is_sha256(digest) =>
+        {
+            Ok(DestinationEntryState::File {
+                identity: (*identity).to_owned(),
+                length: length
+                    .parse()
+                    .map_err(|_| "invalid file length".to_owned())?,
+                sha256: (*digest).to_owned(),
+            })
+        }
+        ["SYMLINK"] => Err("ROM destination contains a symlink or reparse-like path".to_owned()),
+        ["OTHER"] => Err("ROM destination contains an unsupported filesystem object".to_owned()),
+        _ => Err("Android destination inspection returned malformed data".to_owned()),
+    }
+}
+
+fn parse_filesystem_identity(output: &str) -> Result<String, String> {
+    let identity = output.trim();
+    if valid_filesystem_identity(identity) {
+        Ok(identity.to_owned())
+    } else {
+        Err("Android selected-root identity was malformed".to_owned())
+    }
+}
+
+fn valid_filesystem_identity(identity: &str) -> bool {
+    let Some((device, inode)) = identity.split_once(':') else {
+        return false;
+    };
+    !device.is_empty()
+        && !inode.is_empty()
+        && device.bytes().all(|byte| byte.is_ascii_digit())
+        && inode.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_sha256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn operation_name(operation: RomOperation) -> &'static str {
+    match operation {
+        RomOperation::Add => "add",
+        RomOperation::Update => "update",
+    }
+}
+
+fn next_operation_id() -> Result<String, String> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock is before the Unix epoch".to_owned())?
+        .as_nanos();
+    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    Ok(format!("rom-{}-{nanos}-{sequence}", std::process::id()))
+}
+
+fn digest_json(value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_vec(value)
+        .map(|bytes| hex::encode(Sha256::digest(bytes)))
+        .map_err(|error| format!("cannot bind the reviewed ROM data: {error}"))
+}
+
+fn inspect_device(
+    server: &DirectAdbServer,
+    transport: &SelectedTransport,
+) -> Result<DetectedDeviceFacts, String> {
+    let uid = server
+        .shell_v2(transport.transport_id, "id -u", 64, 1024)
+        .map_err(|error| format!("cannot inspect Android shell identity: {error}"))?;
+    if uid.exit_code != 0 || !uid.stderr.is_empty() || trim_line(&uid.stdout)? != "2000" {
+        return Err("ROM mutation requires the ordinary Android shell UID 2000".to_owned());
+    }
+    let output = server
+        .shell_v2(transport.transport_id, DEVICE_PROPERTY_COMMAND, 4096, 1024)
+        .map_err(|error| format!("cannot inspect Android device identity: {error}"))?;
+    if output.exit_code != 0 || !output.stderr.is_empty() {
+        return Err("Android device identity could not be read without a shell error".to_owned());
+    }
+    let values = parse_device_properties(&output.stdout)?;
+    device_facts_from_properties(values, &transport.serial)
+}
+
+fn trim_line(bytes: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(bytes)
+        .map(|value| value.trim_end_matches(['\r', '\n']))
+        .map_err(|_| "Android shell returned non-UTF-8 identity output".to_owned())
+}
+
+fn parse_device_properties(
+    bytes: &[u8],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let output = std::str::from_utf8(bytes)
+        .map_err(|_| "Android device properties were not UTF-8".to_owned())?;
+    let mut values = std::collections::BTreeMap::new();
+    for line in output.lines() {
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| "Android device properties were malformed".to_owned())?;
+        if value.len() > 1024 || value.chars().any(char::is_control) {
+            return Err("Android device property exceeds its review bound".to_owned());
+        }
+        if values.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err("Android device properties contained a duplicate key".to_owned());
+        }
+    }
+    const REQUIRED_KEYS: [&str; 12] = [
+        "SERIAL",
+        "FINGERPRINT",
+        "MANUFACTURER",
+        "BRAND",
+        "MODEL",
+        "PRODUCT",
+        "DEVICE",
+        "BOARD",
+        "HARDWARE",
+        "ABIS",
+        "RELEASE",
+        "SDK",
+    ];
+    if values.len() != REQUIRED_KEYS.len()
+        || REQUIRED_KEYS.iter().any(|key| !values.contains_key(*key))
+    {
+        return Err(
+            "Android device properties did not include the complete identity set".to_owned(),
+        );
+    }
+    Ok(values)
+}
+
+/// Converts the bounded direct-device property response into profile facts.
+///
+/// The selected transport serial and Android's own serial must agree before
+/// the properties can identify the reviewed target.
+fn device_facts_from_properties(
+    values: std::collections::BTreeMap<String, String>,
+    expected_serial: &str,
+) -> Result<DetectedDeviceFacts, String> {
+    let serial = values.get("SERIAL").filter(|value| !value.is_empty());
+    if serial.map(String::as_str) != Some(expected_serial) {
+        return Err("Android serial does not match the selected ADB transport".to_owned());
+    }
+    let firmware_build = values
+        .get("FINGERPRINT")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Android build fingerprint must be available".to_owned())?;
+    let release = values
+        .get("RELEASE")
+        .and_then(|value| {
+            let digits = value.chars().take_while(char::is_ascii_digit).count();
+            (digits > 0)
+                .then(|| value[..digits].parse::<i64>().ok())
+                .flatten()
+        })
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "Android release version is unavailable or malformed".to_owned())?;
+    let api_level = values
+        .get("SDK")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "Android API level is unavailable or malformed".to_owned())?;
+    let mut abis = Vec::new();
+    if let Some(value) = values.get("ABIS") {
+        for abi in value
+            .split(',')
+            .map(str::trim)
+            .filter(|abi| !abi.is_empty())
+        {
+            if !abis.iter().any(|known| known == abi) {
+                abis.push(abi.to_owned());
+            }
+        }
+    }
+    Ok(DetectedDeviceFacts {
+        serial: Some(expected_serial.to_owned()),
+        manufacturer: values
+            .get("MANUFACTURER")
+            .cloned()
+            .filter(|value| !value.is_empty()),
+        brand: values
+            .get("BRAND")
+            .cloned()
+            .filter(|value| !value.is_empty()),
+        model: values
+            .get("MODEL")
+            .cloned()
+            .filter(|value| !value.is_empty()),
+        product: values
+            .get("PRODUCT")
+            .cloned()
+            .filter(|value| !value.is_empty()),
+        device: values
+            .get("DEVICE")
+            .cloned()
+            .filter(|value| !value.is_empty()),
+        board: values
+            .get("BOARD")
+            .cloned()
+            .filter(|value| !value.is_empty()),
+        hardware: values
+            .get("HARDWARE")
+            .cloned()
+            .filter(|value| !value.is_empty()),
+        abis,
+        android_version: Some(release),
+        android_api_level: Some(api_level),
+        firmware_build: Some(firmware_build.clone()),
+        device_tags: Vec::new(),
+    })
+}
+
+fn require_profile_match(profile_id: &str, facts: &DetectedDeviceFacts) -> Result<String, String> {
+    let authored_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../authored");
+    let snapshot = CatalogSnapshot::legacy_local(&authored_root)
+        .map_err(|error| format!("authored profile catalog is unavailable: {error}"))?;
+    let matches = crate::device_profile_resolution::match_device(&snapshot, facts)
+        .map_err(|error| format!("device profile matching failed: {error:?}"))?;
+    let profile = matches
+        .get("profiles")
+        .and_then(Value::as_array)
+        .and_then(|profiles| {
+            profiles.iter().find(|profile| {
+                profile.get("profileId").and_then(Value::as_str) == Some(profile_id)
+            })
+        })
+        .ok_or_else(|| format!("Profile {profile_id} is not present in the authored catalog"))?;
+    if profile.get("generic").and_then(Value::as_bool) != Some(false)
+        || profile.get("eligibility").and_then(Value::as_str) != Some("eligible")
+    {
+        return Err(format!(
+            "Profile {profile_id} is not an eligible match for the connected device"
+        ));
+    }
+    let profile_path = ["yaml", "yml"]
+        .into_iter()
+        .map(|extension| {
+            snapshot
+                .root()
+                .join("device_profiles")
+                .join(format!("{profile_id}.{extension}"))
+        })
+        .find(|path| path.is_file())
+        .ok_or_else(|| format!("Profile {profile_id} is missing its authored definition"))?;
+    let profile_bytes = std::fs::read(profile_path)
+        .map_err(|error| format!("cannot read selected Profile definition: {error}"))?;
+    let definition: crate::authored_models::DeviceProfileV1 =
+        serde_yaml::from_slice(&profile_bytes)
+            .map_err(|error| format!("selected Profile definition is invalid: {error}"))?;
+    if definition.id != profile_id {
+        return Err("selected Profile identifier does not match its authored file".to_owned());
+    }
+    if !definition.capability_defaults.adb_available
+        || !definition.capability_defaults.shell_command
+    {
+        return Err(format!(
+            "Profile {profile_id} does not enable the required ADB shell capability"
+        ));
+    }
+    if !definition.capability_defaults.shared_storage_write {
+        return Err(format!(
+            "Profile {profile_id} disables shared storage write capability"
+        ));
+    }
+    profile
+        .get("profileName")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "matched profile has no display name".to_owned())
+}
+
+fn resolve_destination(location: &SetupLocationRequest) -> Result<String, String> {
+    let root = match location.volume_kind {
+        VolumeKind::InternalShared => "/storage/emulated/0",
+        VolumeKind::Removable => {
+            return Err(
+                "removable Setup Locations are not supported by the direct Engine CLI".to_owned(),
+            );
+        }
+    };
+    let relative = location
+        .relative_path
+        .to_str()
+        .ok_or_else(|| "setupLocation.relativePath is not valid UTF-8".to_owned())?;
+    if relative
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == ".." || part.contains('\\'))
+        || relative.chars().any(char::is_control)
+    {
+        return Err("setupLocation.relativePath contains an unsafe component".to_owned());
+    }
+    Ok(format!("{root}/{relative}"))
+}
+
+fn parse_cli_options(args: &[String]) -> Result<RomCliOptions, String> {
+    let mut options = RomCliOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--request" | "--operation-id" | "--approve-review" | "--export-evidence" => {
+                let option = args[index].as_str();
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| format!("{option} requires one argument"))?;
+                match option {
+                    "--request" if options.request.is_none() => {
+                        options.request = Some(PathBuf::from(value));
+                    }
+                    "--operation-id" if options.operation_id.is_none() => {
+                        if !valid_operation_id(value) {
+                            return Err(
+                                "--operation-id must be a safe operation identifier".to_owned()
+                            );
+                        }
+                        options.operation_id = Some(value.clone());
+                    }
+                    "--approve-review" if options.approved_review.is_none() => {
+                        options.approved_review = Some(value.clone());
+                    }
+                    "--export-evidence" if options.evidence_path.is_none() => {
+                        options.evidence_path = Some(PathBuf::from(value));
+                    }
+                    _ => return Err(format!("{option} may be supplied only once")),
+                }
+            }
+            "--review-only" if !options.review_only => options.review_only = true,
+            value => return Err(format!("unexpected argument {value}")),
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn read_request(path: &Path, command_operation: RomOperation) -> Result<RomRequest, String> {
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if metadata.len() > MAX_REQUEST_BYTES {
+        return Err("request exceeds the 64 KiB limit".to_owned());
+    }
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let request: RomRequest = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    validate_request(&request, command_operation)?;
+    Ok(request)
+}
+
+fn read_request_for_reconcile(path: &Path) -> Result<RomRequest, String> {
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if metadata.len() > MAX_REQUEST_BYTES {
+        return Err("request exceeds the 64 KiB limit".to_owned());
+    }
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let request: RomRequest = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    validate_request(&request, request.operation)?;
+    Ok(request)
+}
+
+fn validate_request(request: &RomRequest, command_operation: RomOperation) -> Result<(), String> {
+    if request.schema_version != 1 {
+        return Err(format!(
+            "unsupported schemaVersion {}; expected 1",
+            request.schema_version
+        ));
+    }
+    if request.operation != command_operation {
+        return Err("request operation does not match the CLI command".to_owned());
+    }
+    if !request.source.is_absolute() {
+        return Err("source must be an absolute directory path".to_owned());
+    }
+    if request.serial.is_empty()
+        || request.serial.len() > 512
+        || request.serial.chars().any(char::is_control)
+    {
+        return Err("serial must contain 1 to 512 non-control characters".to_owned());
+    }
+    if !valid_profile_id(&request.profile_id) {
+        return Err("profileId is invalid".to_owned());
+    }
+    validate_setup_location(&request.setup_location)?;
+    if request
+        .adb_path
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
+    {
+        return Err("adbPath must be an absolute path when supplied".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_setup_location(location: &SetupLocationRequest) -> Result<(), String> {
+    if location.id.is_empty()
+        || location.id.len() > 128
+        || location.name.is_empty()
+        || location.name.len() > 256
+        || location.id.chars().any(char::is_control)
+        || location.name.chars().any(char::is_control)
+    {
+        return Err("setupLocation id and name must be bounded and nonempty".to_owned());
+    }
+    if location.relative_path.as_os_str().is_empty()
+        || location.relative_path.is_absolute()
+        || location
+            .relative_path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(
+            "setupLocation.relativePath must contain only normal path components".to_owned(),
+        );
+    }
+    let _volume_kind = location.volume_kind;
+    Ok(())
+}
+
+fn valid_profile_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_operation_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn engine_usage() -> &'static str {
+    "usage: emuchef engine rom {add,update,inspect,reconcile} ..."
+}
+
+fn rom_usage() -> &'static str {
+    "usage: emuchef engine rom add|update --request PATH [--review-only] [--approve-review DIGEST] [--export-evidence PATH]; inspect --operation-id ID; reconcile --operation-id ID --request PATH"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_inspection_options_accept_only_safe_ids() {
+        let options = parse_cli_options(&["--operation-id".to_owned(), "rom-op_1".to_owned()])
+            .expect("valid operation id");
+        assert_eq!(options.operation_id.as_deref(), Some("rom-op_1"));
+        assert!(parse_cli_options(&["--operation-id".to_owned(), "../rom".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn helper_bootstrap_waits_for_the_exact_commit_before_device_writes() {
+        let command = bootstrap_command(
+            "/data/local/tmp/emuchef-rom-op",
+            "/data/local/tmp/emuchef-rom-op/copy-commit",
+            "/data/local/tmp/emuchef-rom-op/journal",
+            "op-bootstrap",
+        );
+        let ready = command.find("READY op-bootstrap").unwrap();
+        let read = command.find("IFS= read -r commit").unwrap();
+        let check = command.find("COMMIT op-bootstrap").unwrap();
+        let create = command.find("toybox mkdir").unwrap();
+        let write = command.find("toybox cat >").unwrap();
+
+        assert!(ready < read && read < check && check < create && create < write);
+    }
+
+    #[test]
+    fn helper_bootstrap_ack_requires_a_valid_root_identity() {
+        assert_eq!(
+            parse_bootstrap_ack(
+                b"READY op-bootstrap\nBOOTSTRAP_OK op-bootstrap 8:91\n",
+                "op-bootstrap"
+            )
+            .unwrap(),
+            "8:91"
+        );
+        assert!(parse_bootstrap_ack(
+            b"READY op-bootstrap\nBOOTSTRAP_OK op-bootstrap ../91\n",
+            "op-bootstrap"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn device_properties_separate_android_release_from_api_level() {
+        let values = parse_device_properties(
+            b"SERIAL=device-1\nFINGERPRINT=vendor/device/build\nMANUFACTURER=Vendor\nBRAND=Vendor\nMODEL=Handheld\nPRODUCT=handheld\nDEVICE=handheld\nBOARD=board\nHARDWARE=hardware\nABIS=arm64-v8a\nRELEASE=13.0\nSDK=33\n",
+        )
+        .unwrap();
+
+        let facts = device_facts_from_properties(values, "device-1").unwrap();
+
+        assert_eq!(facts.android_version, Some(13));
+        assert_eq!(facts.android_api_level, Some(33));
+    }
+
+    #[test]
+    fn device_properties_must_match_selected_transport_serial() {
+        let values = parse_device_properties(
+            b"SERIAL=other-device\nFINGERPRINT=vendor/device/build\nMANUFACTURER=Vendor\nBRAND=Vendor\nMODEL=Handheld\nPRODUCT=handheld\nDEVICE=handheld\nBOARD=board\nHARDWARE=hardware\nABIS=arm64-v8a\nRELEASE=13\nSDK=33\n",
+        )
+        .unwrap();
+
+        let error = device_facts_from_properties(values, "device-1").unwrap_err();
+
+        assert!(error.contains("serial"), "{error}");
+    }
+
+    #[test]
+    fn profile_match_does_not_override_disabled_shared_storage_write_capability() {
+        let facts = DetectedDeviceFacts {
+            serial: Some("device-1".to_owned()),
+            manufacturer: Some("ARBOR".to_owned()),
+            model: Some("GT78-VN".to_owned()),
+            android_version: Some(34),
+            ..DetectedDeviceFacts::default()
+        };
+
+        let error = require_profile_match("konkr.pocket_advance", &facts).unwrap_err();
+
+        assert!(error.contains("shared storage write"), "{error}");
+    }
+}

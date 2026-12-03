@@ -1,0 +1,435 @@
+//! Direct ADB server protocol support for Engine-owned ROM operations.
+
+use std::io::{self, Read, Write};
+
+const MAX_ADB_SERVICE_BYTES: usize = 4096;
+const MAX_SHELL_PACKET_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug)]
+pub(super) enum AdbProtocolError {
+    InvalidService,
+    InvalidTransport,
+    TransportUnavailable,
+    AmbiguousTransport,
+    ShellV2Unavailable,
+    ServerIdentityUnavailable,
+    ServiceRejected,
+    MalformedProtocol,
+    OutputLimitExceeded,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for AdbProtocolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::InvalidService => "ADB service request is invalid",
+            Self::InvalidTransport => "ADB transport listing is malformed",
+            Self::TransportUnavailable => "the reviewed ADB transport is unavailable",
+            Self::AmbiguousTransport => "the ADB transport identity is ambiguous",
+            Self::ShellV2Unavailable => "the selected Android transport lacks shell-v2",
+            Self::ServerIdentityUnavailable => {
+                "the connected ADB server process identity could not be established"
+            }
+            Self::ServiceRejected => "the ADB server rejected the requested service",
+            Self::MalformedProtocol => "the ADB server returned malformed protocol data",
+            Self::OutputLimitExceeded => "the ADB service exceeded its output limit",
+            Self::Io(_) => "the ADB server connection failed",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for AdbProtocolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for AdbProtocolError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub(super) struct SelectedTransport {
+    pub(super) serial: String,
+    pub(super) transport_id: u64,
+}
+
+pub(super) struct ShellV2Output {
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) exit_code: i32,
+}
+
+/// Encode one ADB host service request without invoking the ADB client.
+pub(super) fn host_service_frame(service: &str) -> Result<Vec<u8>, AdbProtocolError> {
+    let bytes = service.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_ADB_SERVICE_BYTES
+        || !service.is_ascii()
+        || bytes.iter().any(|byte| matches!(byte, 0 | b'\r' | b'\n'))
+    {
+        return Err(AdbProtocolError::InvalidService);
+    }
+    let mut frame = format!("{:04x}", bytes.len()).into_bytes();
+    frame.extend_from_slice(bytes);
+    Ok(frame)
+}
+
+/// Select one exact online transport from an ADB `devices -l` response.
+pub(super) fn select_transport(
+    response: &[u8],
+    expected_serial: &str,
+    expected_transport_id: u64,
+) -> Result<SelectedTransport, AdbProtocolError> {
+    if expected_serial.is_empty()
+        || expected_serial
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || expected_transport_id == 0
+    {
+        return Err(AdbProtocolError::InvalidTransport);
+    }
+
+    let response = std::str::from_utf8(response).map_err(|_| AdbProtocolError::InvalidTransport)?;
+    let mut serials = std::collections::HashSet::new();
+    let mut transport_ids = std::collections::HashSet::new();
+    let mut selected = None;
+
+    for line in response.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line == "List of devices attached" {
+            continue;
+        }
+        let mut fields = line.split_ascii_whitespace();
+        let serial = fields.next().ok_or(AdbProtocolError::InvalidTransport)?;
+        let state = fields.next().ok_or(AdbProtocolError::InvalidTransport)?;
+        if !serials.insert(serial.to_owned()) {
+            return Err(AdbProtocolError::AmbiguousTransport);
+        }
+
+        let mut transport_id = None;
+        for field in fields {
+            if let Some(value) = field.strip_prefix("transport_id:") {
+                if transport_id.is_some() {
+                    return Err(AdbProtocolError::InvalidTransport);
+                }
+                let parsed = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or(AdbProtocolError::InvalidTransport)?;
+                transport_id = Some(parsed);
+            }
+        }
+        let transport_id = transport_id.ok_or(AdbProtocolError::InvalidTransport)?;
+        if !transport_ids.insert(transport_id) {
+            return Err(AdbProtocolError::AmbiguousTransport);
+        }
+
+        if serial == expected_serial || transport_id == expected_transport_id {
+            if serial != expected_serial
+                || transport_id != expected_transport_id
+                || state != "device"
+                || selected.is_some()
+            {
+                return Err(AdbProtocolError::AmbiguousTransport);
+            }
+            selected = Some(SelectedTransport {
+                serial: serial.to_owned(),
+                transport_id,
+            });
+        }
+    }
+
+    selected.ok_or(AdbProtocolError::TransportUnavailable)
+}
+
+/// Resolves the current transport ID for one exact online serial.
+pub(super) fn select_transport_for_serial(
+    response: &[u8],
+    expected_serial: &str,
+) -> Result<SelectedTransport, AdbProtocolError> {
+    if expected_serial.is_empty()
+        || expected_serial
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(AdbProtocolError::InvalidTransport);
+    }
+    let listing = std::str::from_utf8(response).map_err(|_| AdbProtocolError::InvalidTransport)?;
+    let mut selected_id = None;
+    for line in listing.lines() {
+        let mut fields = line.trim_end_matches('\r').split_ascii_whitespace();
+        let Some(serial) = fields.next() else {
+            continue;
+        };
+        if serial == "List" {
+            continue;
+        }
+        let state = fields.next().ok_or(AdbProtocolError::InvalidTransport)?;
+        if serial != expected_serial {
+            continue;
+        }
+        if selected_id.is_some() {
+            return Err(AdbProtocolError::AmbiguousTransport);
+        }
+        if state != "device" {
+            return Err(AdbProtocolError::TransportUnavailable);
+        }
+        let mut transport_id = None;
+        for field in fields {
+            if let Some(value) = field.strip_prefix("transport_id:") {
+                if transport_id.is_some() {
+                    return Err(AdbProtocolError::InvalidTransport);
+                }
+                transport_id = Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|value| *value > 0)
+                        .ok_or(AdbProtocolError::InvalidTransport)?,
+                );
+            }
+        }
+        selected_id = Some(transport_id.ok_or(AdbProtocolError::InvalidTransport)?);
+    }
+    select_transport(
+        response,
+        expected_serial,
+        selected_id.ok_or(AdbProtocolError::TransportUnavailable)?,
+    )
+}
+
+/// Require exact shell-v2 support from the selected device feature set.
+pub(super) fn require_shell_v2(features: &[u8]) -> Result<(), AdbProtocolError> {
+    let features =
+        std::str::from_utf8(features).map_err(|_| AdbProtocolError::MalformedProtocol)?;
+    let mut found = false;
+    for feature in features.split(',') {
+        if feature.is_empty()
+            || feature
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return Err(AdbProtocolError::MalformedProtocol);
+        }
+        found |= feature == "shell_v2";
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(AdbProtocolError::ShellV2Unavailable)
+    }
+}
+
+/// Decode bounded raw shell-v2 stdout, stderr, and terminal exit packets.
+pub(super) fn decode_shell_v2_output(
+    reader: &mut impl Read,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<ShellV2Output, AdbProtocolError> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code = None;
+
+    loop {
+        let mut id = [0_u8; 1];
+        match reader.read(&mut id) {
+            Ok(0) if exit_code.is_some() => break,
+            Ok(0) => return Err(AdbProtocolError::MalformedProtocol),
+            Ok(_) => {}
+            Err(error) => return Err(error.into()),
+        }
+        if exit_code.is_some() {
+            return Err(AdbProtocolError::MalformedProtocol);
+        }
+
+        let mut length_bytes = [0_u8; 4];
+        reader.read_exact(&mut length_bytes)?;
+        let length = u32::from_le_bytes(length_bytes) as usize;
+        if length > MAX_SHELL_PACKET_BYTES {
+            return Err(AdbProtocolError::OutputLimitExceeded);
+        }
+        let mut payload = vec![0_u8; length];
+        reader.read_exact(&mut payload)?;
+
+        match id[0] {
+            1 => {
+                if stdout.len().saturating_add(length) > stdout_limit {
+                    return Err(AdbProtocolError::OutputLimitExceeded);
+                }
+                stdout.extend_from_slice(&payload);
+            }
+            2 => {
+                if stderr.len().saturating_add(length) > stderr_limit {
+                    return Err(AdbProtocolError::OutputLimitExceeded);
+                }
+                stderr.extend_from_slice(&payload);
+            }
+            3 if length == 4 => {
+                exit_code = Some(i32::from_le_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| AdbProtocolError::MalformedProtocol)?,
+                ));
+            }
+            _ => return Err(AdbProtocolError::MalformedProtocol),
+        }
+    }
+
+    Ok(ShellV2Output {
+        stdout,
+        stderr,
+        exit_code: exit_code.ok_or(AdbProtocolError::MalformedProtocol)?,
+    })
+}
+
+/// Encode bounded binary input for one raw shell-v2 service.
+/// Commits a retained helper operation only after its exact bounded READY frame.
+pub(super) fn authorize_shell_v2_after_ready(
+    stream: &mut (impl Read + Write),
+    operation_id: &str,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<ShellV2Output, AdbProtocolError> {
+    let mut empty = io::empty();
+    authorize_shell_v2_after_ready_with_payload(
+        stream,
+        operation_id,
+        stdout_limit,
+        stderr_limit,
+        &mut empty,
+        0,
+    )
+}
+
+pub(super) fn authorize_shell_v2_after_ready_with_payload(
+    stream: &mut (impl Read + Write),
+    operation_id: &str,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    payload: &mut impl Read,
+    payload_limit: u64,
+) -> Result<ShellV2Output, AdbProtocolError> {
+    if operation_id.is_empty()
+        || operation_id.len() > 128
+        || !operation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(AdbProtocolError::InvalidService);
+    }
+    let expected = format!("READY {operation_id}\n").into_bytes();
+    if expected.len() > stdout_limit {
+        return Err(AdbProtocolError::OutputLimitExceeded);
+    }
+
+    let mut ready = Vec::new();
+    let mut stderr = Vec::new();
+    loop {
+        let (id, frame_payload) =
+            read_shell_v2_frame(stream)?.ok_or(AdbProtocolError::MalformedProtocol)?;
+        match id {
+            1 => {
+                if ready.len().saturating_add(frame_payload.len()) > expected.len() {
+                    return Err(AdbProtocolError::MalformedProtocol);
+                }
+                ready.extend_from_slice(&frame_payload);
+                if !expected.starts_with(&ready) {
+                    return Err(AdbProtocolError::MalformedProtocol);
+                }
+                if ready == expected {
+                    let commit = format!("COMMIT {operation_id}\n");
+                    stream.write_all(&stdin_frame(commit.as_bytes())?)?;
+                    let mut sent = 0_u64;
+                    let mut buffer = [0_u8; 64 * 1024];
+                    loop {
+                        let count = match payload.read(&mut buffer) {
+                            Ok(count) => count,
+                            Err(error) => {
+                                let _ = stream.write_all(&close_stdin_frame());
+                                let _ = decode_shell_v2_output(stream, stdout_limit, stderr_limit);
+                                return Err(error.into());
+                            }
+                        };
+                        if count == 0 {
+                            break;
+                        }
+                        sent = sent.saturating_add(count as u64);
+                        if sent > payload_limit {
+                            let _ = stream.write_all(&close_stdin_frame());
+                            let _ = decode_shell_v2_output(stream, stdout_limit, stderr_limit);
+                            return Err(AdbProtocolError::OutputLimitExceeded);
+                        }
+                        stream.write_all(&stdin_frame(&buffer[..count])?)?;
+                    }
+                    stream.write_all(&close_stdin_frame())?;
+                    break;
+                }
+            }
+            2 => {
+                if stderr.len().saturating_add(frame_payload.len()) > stderr_limit {
+                    return Err(AdbProtocolError::OutputLimitExceeded);
+                }
+                stderr.extend_from_slice(&frame_payload);
+            }
+            _ => return Err(AdbProtocolError::MalformedProtocol),
+        }
+    }
+
+    let terminal = decode_shell_v2_output(stream, stdout_limit, stderr_limit)?;
+    if ready.len().saturating_add(terminal.stdout.len()) > stdout_limit
+        || stderr.len().saturating_add(terminal.stderr.len()) > stderr_limit
+    {
+        return Err(AdbProtocolError::OutputLimitExceeded);
+    }
+    ready.extend_from_slice(&terminal.stdout);
+    stderr.extend_from_slice(&terminal.stderr);
+    Ok(ShellV2Output {
+        stdout: ready,
+        stderr,
+        exit_code: terminal.exit_code,
+    })
+}
+
+fn read_shell_v2_frame(reader: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>, AdbProtocolError> {
+    let mut id = [0_u8; 1];
+    match reader.read(&mut id) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut length_bytes = [0_u8; 4];
+    reader.read_exact(&mut length_bytes)?;
+    let length = u32::from_le_bytes(length_bytes) as usize;
+    if length > MAX_SHELL_PACKET_BYTES {
+        return Err(AdbProtocolError::OutputLimitExceeded);
+    }
+    let mut payload = vec![0_u8; length];
+    reader.read_exact(&mut payload)?;
+    Ok(Some((id[0], payload)))
+}
+
+pub(super) fn stdin_frame(bytes: &[u8]) -> Result<Vec<u8>, AdbProtocolError> {
+    if bytes.len() > MAX_SHELL_PACKET_BYTES {
+        return Err(AdbProtocolError::OutputLimitExceeded);
+    }
+    let mut frame = Vec::with_capacity(5 + bytes.len());
+    frame.push(0);
+    frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(bytes);
+    Ok(frame)
+}
+
+pub(super) fn close_stdin_frame() -> [u8; 5] {
+    [4, 0, 0, 0, 0]
+}
+
+#[cfg(test)]
+#[path = "adb_protocol_tests.rs"]
+mod tests;

@@ -1,7 +1,8 @@
 use tempfile::TempDir;
 
 use super::safety_state::{
-    OperationObligation, SafetyState, SafetyStateError, SettledOutcome, SettlementEvidence,
+    OperationObligation, RemoteArtifactCleanup, RomOperationDescriptor, RomPhase, SafetyState,
+    SafetyStateError, SettledOutcome, SettlementEvidence,
 };
 
 fn new_obligation(id: &str) -> OperationObligation {
@@ -16,6 +17,152 @@ fn quiescence_evidence() -> SettlementEvidence {
         evidence_digest: "c".repeat(64),
         host_cleanup_complete: true,
     }
+}
+
+fn rom_obligation(id: &str) -> OperationObligation {
+    let descriptor = RomOperationDescriptor::new(
+        "update",
+        "profile-main",
+        "/home/user/roms",
+        "a".repeat(64),
+        "/sdcard/EmuChef",
+        "b".repeat(64),
+        "c".repeat(64),
+        11,
+    )
+    .expect("valid reviewed ROM operation");
+    OperationObligation::new_rom(id, descriptor).expect("valid ROM obligation")
+}
+
+#[test]
+fn reconciliation_identity_survives_destination_precondition_changes() {
+    let descriptor = |device_digest: &str, stable_digest: &str| {
+        RomOperationDescriptor::new(
+            "update",
+            "profile-main",
+            "/home/user/roms",
+            "a".repeat(64),
+            "/sdcard/EmuChef",
+            device_digest.to_owned(),
+            stable_digest.to_owned(),
+            11,
+        )
+        .expect("valid ROM operation identity")
+    };
+    let reviewed = descriptor(&"b".repeat(64), &"c".repeat(64));
+    let after_copy = descriptor(&"d".repeat(64), &"c".repeat(64));
+    let another_device = descriptor(&"d".repeat(64), &"e".repeat(64));
+
+    assert!(reviewed.matches_reconciliation_identity(&after_copy));
+    assert!(!reviewed.matches_reconciliation_identity(&another_device));
+}
+
+#[test]
+fn rom_inspection_reports_unresolved_phases_without_settling_the_obligation() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-inspection-a");
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    store
+        .append_rom_phase(&obligation, RomPhase::BootstrapStarted, "c".repeat(64))
+        .expect("append bootstrap phase");
+
+    let inspection = store
+        .inspect_rom_operation("rom-inspection-a")
+        .expect("inspect unresolved ROM operation");
+
+    assert_eq!(inspection["status"], "unresolved");
+    assert_eq!(inspection["phases"].as_array().unwrap().len(), 1);
+    assert!(inspection["receipt"].is_null());
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::UnresolvedOperation(id)) if id == "rom-inspection-a"
+    ));
+}
+
+#[test]
+fn rom_phases_are_append_only_and_receipt_v3_binds_the_phase_chain() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-operation-a");
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    for phase in [
+        RomPhase::BootstrapStarted,
+        RomPhase::HelperReady,
+        RomPhase::TransactionStarted,
+        RomPhase::PayloadApplied,
+        RomPhase::DestinationVerified,
+        RomPhase::RemoteQuiescent,
+    ] {
+        store
+            .append_rom_phase(&obligation, phase, "c".repeat(64))
+            .expect("append phase");
+    }
+    let proof = super::reviewed::VerifiedRomTerminal::for_test(
+        obligation,
+        quiescence_evidence(),
+        RemoteArtifactCleanup::Pending,
+    );
+    store
+        .settle_rom_verified(proof)
+        .expect("publish ROM receipt");
+    let receipt = std::fs::read_to_string(root.path().join("receipts/rom-operation-a.json"))
+        .expect("read ROM receipt");
+    assert!(receipt.contains("\"version\":3"));
+    assert!(receipt.contains("\"remoteArtifactCleanup\":\"pending\""));
+    store
+        .ensure_admission_clear()
+        .expect("verified ROM receipt clears state");
+    assert!(matches!(
+    store.append_rom_phase(&rom_obligation("rom-operation-a"), RomPhase::RemoteArtifactsRemoved, "d".repeat(64)),
+    Err(SafetyStateError::AlreadySettled(id)) if id == "rom-operation-a"
+    ));
+}
+
+#[test]
+fn corrupt_rom_phase_chain_blocks_admission_even_with_a_receipt() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-operation-a");
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    for phase in [
+        RomPhase::BootstrapStarted,
+        RomPhase::HelperReady,
+        RomPhase::TransactionStarted,
+        RomPhase::RemoteQuiescent,
+    ] {
+        store
+            .append_rom_phase(&obligation, phase, "c".repeat(64))
+            .expect("append phase");
+    }
+    let proof = super::reviewed::VerifiedRomTerminal::for_test(
+        obligation,
+        SettlementEvidence::RemoteQuiescent {
+            outcome: SettledOutcome::Failed,
+            source: "helper_terminal_ack".into(),
+            evidence_digest: "e".repeat(64),
+            host_cleanup_complete: true,
+        },
+        RemoteArtifactCleanup::Pending,
+    );
+    store
+        .settle_rom_verified(proof)
+        .expect("publish ROM receipt");
+    std::fs::write(
+        root.path().join("phases/rom-operation-a/000001.json"),
+        b"truncated phase record",
+    )
+    .expect("corrupt phase record");
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(_))
+    ));
 }
 
 #[test]
