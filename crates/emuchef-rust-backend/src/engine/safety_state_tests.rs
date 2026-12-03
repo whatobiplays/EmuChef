@@ -20,10 +20,14 @@ fn quiescence_evidence() -> SettlementEvidence {
 }
 
 fn rom_obligation(id: &str) -> OperationObligation {
+    let source_root = std::env::temp_dir()
+        .join("EmuChef-Roms")
+        .to_string_lossy()
+        .into_owned();
     let descriptor = RomOperationDescriptor::new(
         "update",
         "profile-main",
-        "/home/user/roms",
+        source_root,
         "a".repeat(64),
         "/sdcard/EmuChef",
         "b".repeat(64),
