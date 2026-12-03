@@ -1702,14 +1702,27 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         })
     }
 
+    /// Checks existence for a reviewed Setup Location. Only a silent status 1 means absence.
+    pub(crate) fn copy_commit_path_exists(&mut self, path: &str) -> Result<bool, AdbCommandError> {
+        self.copy_commit_path_predicate("-e", path)
+    }
+
     /// Checks a path for a symbolic link without following it.
     pub(crate) fn copy_commit_path_is_symlink(
         &mut self,
         path: &str,
     ) -> Result<bool, AdbCommandError> {
+        self.copy_commit_path_predicate("-L", path)
+    }
+
+    fn copy_commit_path_predicate(
+        &mut self,
+        operator: &str,
+        path: &str,
+    ) -> Result<bool, AdbCommandError> {
         self.guarded_typed(DeviceCommandEffect::ReadOnly, |device| {
             let result = device.run_shell_unchecked(
-                vec!["test".to_string(), "-L".to_string(), path.to_string()],
+                vec!["test".to_string(), operator.to_string(), path.to_string()],
                 false,
                 ProcessOperation::Predicate,
             )?;
@@ -1984,30 +1997,22 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         &mut self,
         path: &str,
     ) -> Result<String, AdbCommandError> {
-        let selected = Path::new(path);
-        if !selected.is_absolute()
-            || selected.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::CurDir
-                        | std::path::Component::ParentDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            return Err(AdbCommandError::Resolution(
-                "copy commit destination must be absolute and traversal-free".to_string(),
-            ));
-        }
-        let parent = selected
-            .parent()
-            .filter(|parent| *parent != Path::new("/"))
+        super::copy_commit::validate_android_destination(path).map_err(|_| {
+            AdbCommandError::Resolution(
+                "copy commit destination must be an absolute Android path without traversal"
+                    .to_string(),
+            )
+        })?;
+        let parent = path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .filter(|parent| !parent.is_empty() && *parent != "/")
             .ok_or_else(|| {
                 AdbCommandError::Resolution(
                     "copy commit destination has no bindable parent".to_string(),
                 )
             })?;
-        let parent = parent.to_string_lossy().into_owned();
+        let parent = parent.to_string();
         let privileged = super::root_requirements::is_app_private_path(path);
         self.guarded_typed(DeviceCommandEffect::ReadOnly, |device| {
             if !privileged {
@@ -3915,7 +3920,7 @@ fn shell_join(args: &[String]) -> String {
         .join(" ")
 }
 
-fn shell_quote(arg: &str) -> String {
+pub(crate) fn shell_quote(arg: &str) -> String {
     if !arg.is_empty()
         && arg
             .chars()
@@ -3935,6 +3940,9 @@ fn parse_resolved_launcher_component(stdout: &str) -> Option<String> {
         .find(|line| !line.is_empty() && line.contains('/') && !line.contains(' '))
         .map(ToString::to_string)
 }
+
+#[cfg(test)]
+mod setup_destination_predicate_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4671,8 +4679,8 @@ Internal storage (/storage/emulated/0) total size: 32000000000 (30517 MiB)\n";
         assert_eq!(serialized["parentIdentity"], "253:102");
         assert_eq!(serialized["selectedIdentity"], "253:103");
         assert_eq!(
-            super::super::canonical_path_from_binding(&binding).unwrap(),
-            std::path::PathBuf::from("/storage/emulated/0/ROMs|Retro"),
+            super::super::canonical_android_path_from_binding(&binding).unwrap(),
+            "/storage/emulated/0/ROMs|Retro",
         );
         let calls = device.command_executor().calls();
         assert_eq!(
@@ -4690,6 +4698,31 @@ Internal storage (/storage/emulated/0) total size: 32000000000 (30517 MiB)\n";
         assert!(calls
             .iter()
             .all(|call| !call.iter().any(|argument| argument == "su")));
+    }
+
+    #[test]
+    fn copy_commit_path_binding_validates_android_components_in_posix_domain() {
+        for invalid in [
+            "storage/emulated/0/ROMs",
+            "/storage/emulated/../0/ROMs",
+            "C:/storage/emulated/0/ROMs",
+            "/storage/emulated/0\\ROMs",
+            "/storage//emulated/0/ROMs",
+        ] {
+            let mut device = RealAdbDevice::with_executor(
+                "adb",
+                Some("emulator-5554"),
+                FakeAdbCommandExecutor::default(),
+            );
+            assert!(
+                device.copy_commit_path_binding(invalid).is_err(),
+                "invalid Android path was accepted: {invalid:?}"
+            );
+            assert!(
+                device.command_executor().calls().is_empty(),
+                "invalid Android path reached ADB: {invalid:?}"
+            );
+        }
     }
 
     #[test]

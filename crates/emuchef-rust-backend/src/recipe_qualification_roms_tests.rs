@@ -662,9 +662,7 @@ fn rom_copy_resolves_internal_and_removable_setup_locations() {
             rom_setup_location_binding(&plan, location_id, volume_kind, mount_root, "ROMs", name);
         let expected_identity = binding
             .destination_path()
-            .expect("synthetic Setup Location binding should validate")
-            .to_string_lossy()
-            .into_owned();
+            .expect("synthetic Setup Location binding should validate");
         let mut runner = ExecutorRunner::new(normal_rom_adapters(&workspace));
         runner
             .prepare_copy_commit_snapshots_with_storage_targets(&mut plan, &[binding])

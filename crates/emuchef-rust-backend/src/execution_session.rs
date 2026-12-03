@@ -32,6 +32,12 @@ use crate::storage_targets::{
     SetupLocationExecutionLease, SetupLocationMutationLease, StorageTargetBinding,
 };
 
+/// Identifies the adapter that observed Setup Location anchors during this review.
+pub(crate) enum SetupLocationReviewSource {
+    Android,
+    FakeDevice(PathBuf),
+}
+
 /// Filesystem and executable policy fixed when the sidecar starts.
 #[derive(Clone, Debug)]
 pub struct SidecarRuntimeConfig {
@@ -1170,7 +1176,7 @@ impl ExecutionSessionManager {
             crate::executor::adb::RealAdbDevice::new,
             false,
         )
-        .map(|(plan, _)| plan)
+        .map(|(plan, ..)| plan)
     }
 
     /// Prepare a copy review and retain its one-shot dry-run sandbox binding.
@@ -1180,7 +1186,14 @@ impl ExecutionSessionManager {
         mode: ExecutionMode,
         supplied_target: Option<TargetDeviceBinding>,
         storage_targets: Vec<StorageTargetBinding>,
-    ) -> Result<(ExecutionPlan, Option<String>), ApiError> {
+    ) -> Result<
+        (
+            ExecutionPlan,
+            Option<String>,
+            Option<SetupLocationReviewSource>,
+        ),
+        ApiError,
+    > {
         self.prepare_review_plan_with_device_factory(
             plan,
             mode,
@@ -1203,7 +1216,14 @@ impl ExecutionSessionManager {
         storage_targets: &[StorageTargetBinding],
         real_device_factory: F,
         retain_dry_run_authority: bool,
-    ) -> Result<(ExecutionPlan, Option<String>), ApiError>
+    ) -> Result<
+        (
+            ExecutionPlan,
+            Option<String>,
+            Option<SetupLocationReviewSource>,
+        ),
+        ApiError,
+    >
     where
         F: FnOnce(String, Option<String>) -> crate::executor::adb::RealAdbDevice,
     {
@@ -1220,7 +1240,7 @@ impl ExecutionSessionManager {
             })?;
         }
         if !requires_copy_preparation && !restricted {
-            return Ok((plan, None));
+            return Ok((plan, None, None));
         }
 
         if requires_copy_preparation {
@@ -1246,6 +1266,7 @@ impl ExecutionSessionManager {
         }
 
         let mut sandbox_root = None;
+        let mut setup_review_source = None;
         if requires_copy_preparation {
             let requires_retroarch_config_create =
                 crate::executor::plan_requires_retroarch_config_write(&plan);
@@ -1329,6 +1350,23 @@ impl ExecutionSessionManager {
                     json!({ "field": "plan" }),
                 )
             })?;
+            if plan.copy_commit_snapshots.iter().any(|snapshot| {
+                snapshot.destination_kind
+                    == crate::executor::copy_commit::CopyCommitDestinationKind::SetupLocation
+            }) {
+                setup_review_source = Some(match mode {
+                    ExecutionMode::DryRun => SetupLocationReviewSource::FakeDevice(
+                        std::fs::canonicalize(&fake_device_root).map_err(|_| {
+                            ApiError::new(
+                                ApiErrorCode::InvalidExecutionPlan,
+                                "The dry-run review sandbox could not be resolved.",
+                                json!({ "field": "review" }),
+                            )
+                        })?,
+                    ),
+                    ExecutionMode::Real => SetupLocationReviewSource::Android,
+                });
+            }
             if retain_dry_run_authority && mode == ExecutionMode::DryRun {
                 sandbox_root = Some(review_root);
             }
@@ -1383,7 +1421,7 @@ impl ExecutionSessionManager {
         } else {
             None
         };
-        Ok((plan, review_authority_id))
+        Ok((plan, review_authority_id, setup_review_source))
     }
 
     /// Launch the single app proven eligible by a retained successful real execution.

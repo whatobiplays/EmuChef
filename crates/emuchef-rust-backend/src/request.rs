@@ -8,6 +8,7 @@ use crate::catalog_refactor::CatalogChangeIntent;
 use crate::catalog_source::{CatalogIdentity, CatalogSnapshot, CatalogSource, LocalCatalogSource};
 use crate::envelope;
 use crate::errors::ApiError;
+use crate::execution_session::SetupLocationReviewSource;
 use crate::planner::TargetDeviceBinding;
 use crate::protocol;
 use crate::runtime_configuration::{self, ConfigurationContextRequest, UserConfigurationSource};
@@ -591,7 +592,7 @@ fn handle_prepare_execution_review(
         })?,
         None => Vec::new(),
     };
-    let (plan, review_authority_id) = sessions
+    let (plan, review_authority_id, setup_review_source) = sessions
         .executions()
         .prepare_review_plan_with_storage_targets_and_authority(
             plan,
@@ -611,7 +612,7 @@ fn handle_prepare_execution_review(
     let review = crate::review_projection::project_review(&plan, &[]);
     let review =
         serde_json::to_value(review).map_err(|_| setup_location_review_projection_error())?;
-    let review = sanitize_copy_destination_review(&plan, review)?;
+    let review = sanitize_copy_destination_review(&plan, review, setup_review_source.as_ref())?;
     let plan = serde_json::to_value(plan).map_err(|error| {
         ApiError::new(
             crate::errors::ApiErrorCode::InternalError,
@@ -635,6 +636,7 @@ fn handle_prepare_execution_review(
 fn sanitize_copy_destination_review(
     plan: &crate::planner::ExecutionPlan,
     mut review: Value,
+    setup_source: Option<&SetupLocationReviewSource>,
 ) -> Result<Value, ApiError> {
     use crate::executor::copy_commit::CopyCommitDestinationKind;
 
@@ -662,6 +664,7 @@ fn sanitize_copy_destination_review(
     }
 
     let mut sanitized_count = 0;
+    let mut reviewed_locations = Vec::new();
     for (recipe_id, feature) in plan.source.expanded_recipe_refs.iter().zip(features) {
         let snapshots = plan
             .steps
@@ -710,10 +713,18 @@ fn sanitize_copy_destination_review(
                     let destination = binding
                         .destination_path()
                         .map_err(|_| setup_location_review_projection_error())?;
-                    if snapshot.destination_identity != destination.to_string_lossy() {
+                    if snapshot.destination_identity != destination.as_str() {
                         return Err(setup_location_review_projection_error());
                     }
-                    sanitize_setup_location_copy_action(action, binding, precondition)?;
+                    let source = setup_source.ok_or_else(setup_location_review_projection_error)?;
+                    if matches!(
+                        source,
+                        SetupLocationReviewSource::FakeDevice(root) if root != &snapshot.fake_device_root
+                    ) {
+                        return Err(setup_location_review_projection_error());
+                    }
+                    sanitize_setup_location_copy_action(action, binding, precondition, source)?;
+                    reviewed_locations.push((binding, precondition));
                     sanitized_count += 1;
                 }
                 CopyCommitDestinationKind::SharedDevicePath => {
@@ -733,7 +744,17 @@ fn sanitize_copy_destination_review(
     if sanitized_count != protected_snapshot_count {
         return Err(setup_location_review_projection_error());
     }
-    sanitize_unprotected_shared_copy_actions(review)
+    let review = sanitize_unprotected_shared_copy_actions(review)?;
+    for (binding, precondition) in reviewed_locations {
+        check_setup_location_review_privacy(&review, binding, precondition)?;
+    }
+    if let Some(SetupLocationReviewSource::FakeDevice(root)) = setup_source {
+        let root = root.to_string_lossy();
+        if review_contains_text(&review, &|text| text.contains(root.as_ref())) {
+            return Err(setup_location_review_projection_error());
+        }
+    }
+    Ok(review)
 }
 
 /// Replaces physical storage paths in legacy copy actions that have no trusted snapshot.
@@ -813,47 +834,50 @@ fn is_shared_device_destination(destination: &str) -> bool {
         })
 }
 
-fn sanitize_setup_location_copy_action(
+/// Projects a prepared copy action after checking its anchor in the observing adapter's namespace.
+pub(crate) fn sanitize_setup_location_copy_action(
     action: &mut Value,
     binding: &crate::storage_targets::StorageTargetBinding,
     precondition: &crate::storage_targets::SetupDestinationPrecondition,
+    source: &SetupLocationReviewSource,
 ) -> Result<(), ApiError> {
     use crate::storage_targets::StorageTargetVolumeKind;
-
-    binding
-        .validate()
-        .map_err(|_| setup_location_review_projection_error())?;
-    let components = binding.relative_path.split('/').collect::<Vec<_>>();
-    if precondition.missing_components.len() > components.len() {
-        return Err(setup_location_review_projection_error());
-    }
-    let existing_count = components.len() - precondition.missing_components.len();
-    let expected_anchor = components[..existing_count].iter().fold(
-        std::path::PathBuf::from(&binding.mount_root),
-        |mut path, component| {
-            path.push(component);
-            path
-        },
-    );
-    if expected_anchor.to_string_lossy() != precondition.existing_anchor_path
-        || components[existing_count..]
-            != precondition
-                .missing_components
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-    {
-        return Err(setup_location_review_projection_error());
-    }
 
     let destination = binding
         .destination_path()
         .map_err(|_| setup_location_review_projection_error())?;
+    match source {
+        SetupLocationReviewSource::FakeDevice(root) => {
+            crate::executor::copy_commit::validate_fake_setup_review(root, binding, precondition)
+                .map_err(|_| setup_location_review_projection_error())?;
+        }
+        SetupLocationReviewSource::Android => {
+            let components = binding.relative_path.split('/').collect::<Vec<_>>();
+            let existing_count = components
+                .len()
+                .checked_sub(precondition.missing_components.len())
+                .ok_or_else(setup_location_review_projection_error)?;
+            let expected_anchor = if existing_count == 0 {
+                binding.mount_root.clone()
+            } else {
+                crate::executor::android_path_child(
+                    &binding.mount_root,
+                    &components[..existing_count].join("/"),
+                )
+                .map_err(|_| setup_location_review_projection_error())?
+            };
+            if expected_anchor != precondition.existing_anchor_path
+                || components[existing_count..] != precondition.missing_components[..]
+            {
+                return Err(setup_location_review_projection_error());
+            }
+        }
+    }
     let selected_boundary = action
         .pointer("/copyChanges/selectedBoundary")
         .and_then(Value::as_str)
         .ok_or_else(setup_location_review_projection_error)?;
-    if selected_boundary != destination.to_string_lossy() {
+    if selected_boundary != destination.as_str() {
         return Err(setup_location_review_projection_error());
     }
 
@@ -885,8 +909,17 @@ fn sanitize_setup_location_copy_action(
         object.remove("deviceLocation");
     }
 
-    let serialized =
-        serde_json::to_string(action).map_err(|_| setup_location_review_projection_error())?;
+    check_setup_location_review_privacy(action, binding, precondition)
+}
+
+/// Checks public text against one validated binding and its observed destination.
+fn check_setup_location_review_privacy(
+    public: &Value,
+    binding: &crate::storage_targets::StorageTargetBinding,
+    precondition: &crate::storage_targets::SetupDestinationPrecondition,
+) -> Result<(), ApiError> {
+    use crate::storage_targets::StorageTargetVolumeKind;
+
     let private_values = [
         binding.id.as_str(),
         binding.device_plan.as_str(),
@@ -899,13 +932,43 @@ fn sanitize_setup_location_copy_action(
         precondition.existing_anchor_path.as_str(),
         precondition.existing_anchor_binding.as_str(),
     ];
-    if private_values
-        .iter()
-        .any(|value| !value.is_empty() && serialized.contains(value))
-    {
+    // A removable root ends in its filesystem ID. An internal root ends in the Android user ID.
+    let removable_id = match binding.volume_kind {
+        StorageTargetVolumeKind::InternalShared => None,
+        StorageTargetVolumeKind::RemovableSd => Some(
+            binding
+                .mount_root
+                .strip_prefix("/storage/")
+                .filter(|id| safe_shared_path_component(id))
+                .ok_or_else(setup_location_review_projection_error)?,
+        ),
+    };
+    if review_contains_text(public, &|text| {
+        private_values
+            .iter()
+            .any(|&value| !value.is_empty() && text.contains(value))
+            || removable_id.is_some_and(|id| {
+                text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')
+                    .any(|token| token.eq_ignore_ascii_case(id))
+            })
+    }) {
         return Err(setup_location_review_projection_error());
     }
     Ok(())
+}
+
+/// Searches the review's decoded string values. The typed projection defines its field names.
+fn review_contains_text(value: &Value, matches: &impl Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(text) => matches(text),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| review_contains_text(value, matches)),
+        Value::Object(fields) => fields
+            .values()
+            .any(|value| review_contains_text(value, matches)),
+        _ => false,
+    }
 }
 
 fn sanitize_shared_device_copy_action(
@@ -929,12 +992,12 @@ fn sanitize_shared_device_copy_action(
     let (public_boundary, mut scope_private_roots) =
         sanitized_shared_destination_boundary(destination_identity);
     let canonical_scope = match destination_binding {
-        Some(binding) => crate::executor::canonical_path_from_binding(binding)
+        Some(binding) => crate::executor::canonical_android_path_from_binding(binding)
             .map_err(|_| setup_location_review_projection_error())?,
-        None => crate::executor::canonical_shared_destination(destination_identity)
+        None => crate::executor::canonical_android_destination_path(destination_identity)
             .map_err(|_| setup_location_review_projection_error())?,
     };
-    let canonical_scope_text = canonical_scope.to_string_lossy().into_owned();
+    let canonical_scope_text = canonical_scope;
     scope_private_roots.extend(sanitized_shared_destination_boundary(&canonical_scope_text).1);
     let object = action
         .as_object_mut()
@@ -2954,6 +3017,8 @@ mod tests {
     use super::*;
     use crate::model::ParamValue;
 
+    mod setup_location_public_review;
+
     fn collision_app() -> Value {
         json!({
             "schema_version": 1,
@@ -3318,7 +3383,13 @@ steps:
             }
         });
 
-        sanitize_setup_location_copy_action(&mut action, &binding, &precondition).unwrap();
+        sanitize_setup_location_copy_action(
+            &mut action,
+            &binding,
+            &precondition,
+            &SetupLocationReviewSource::Android,
+        )
+        .unwrap();
 
         assert_eq!(
             action
@@ -3369,7 +3440,13 @@ steps:
             "copyChanges": { "selectedBoundary": "/storage/other/roms" }
         });
 
-        assert!(sanitize_setup_location_copy_action(&mut action, &binding, &precondition).is_err());
+        assert!(sanitize_setup_location_copy_action(
+            &mut action,
+            &binding,
+            &precondition,
+            &SetupLocationReviewSource::Android
+        )
+        .is_err());
         assert_eq!(
             action
                 .pointer("/copyChanges/selectedBoundary")
@@ -3378,11 +3455,12 @@ steps:
         );
     }
 
-    #[test]
-    fn shared_recipe_setup_location_refs_bind_distinct_volumes_into_reviewed_effects() {
-        use crate::execution_session::{
-            ExecutionMode, ExecutionSessionManager, SidecarRuntimeConfig,
-        };
+    fn setup_location_plan_and_targets(
+        temporary: &tempfile::TempDir,
+    ) -> (
+        crate::planner::ExecutionPlan,
+        Vec<crate::storage_targets::StorageTargetBinding>,
+    ) {
         use crate::model::OrderedMap;
         use crate::planner::{
             DeviceContext, ExecutionDevicePlanSnapshot, PlannerInput, RuntimeCapabilities,
@@ -3426,7 +3504,6 @@ steps:
     verify: []
 "#;
 
-        let temporary = tempfile::tempdir().expect("temporary review root");
         let rom_source = temporary.path().join("rom-source");
         let save_source = temporary.path().join("save-source");
         std::fs::create_dir_all(&rom_source).expect("ROM source directory");
@@ -3568,6 +3645,18 @@ steps:
             ),
         ];
 
+        (plan, storage_targets)
+    }
+
+    #[test]
+    fn shared_recipe_setup_location_refs_bind_distinct_volumes_into_reviewed_effects() {
+        use crate::execution_session::{
+            ExecutionMode, ExecutionSessionManager, SidecarRuntimeConfig,
+        };
+        use crate::storage_targets::StorageTargetVolumeKind;
+
+        let temporary = tempfile::tempdir().expect("temporary review root");
+        let (plan, storage_targets) = setup_location_plan_and_targets(&temporary);
         let manager = ExecutionSessionManager::new(SidecarRuntimeConfig {
             runtime_root: temporary.path().join("runtime"),
             cache_root: temporary.path().join("cache"),
@@ -3676,6 +3765,20 @@ steps:
                 "directory creation is part of the immutable reviewed effect"
             );
         }
+    }
+
+    #[test]
+    fn legacy_shared_alias_review_rejects_canonical_path_leaks() {
+        let destination = "/sdcard/roms/Legacy Games/settings.cfg";
+        let mut action = json!({
+            "deviceLocation": destination,
+            "copyChanges": { "selectedBoundary": destination },
+            "metadata": {
+                "canonicalDestination": "/storage/emulated/0/roms/Legacy Games/settings.cfg"
+            }
+        });
+
+        assert!(sanitize_shared_device_copy_action(&mut action, destination, None, true).is_err());
     }
 
     #[test]
@@ -3816,7 +3919,9 @@ steps:
         assert_eq!(projected_actions[1]["deviceLocation"], legacy_destination);
         assert!(projected_actions[1].get("copyChanges").is_none());
 
-        let sanitized_mixed = sanitize_copy_destination_review(&plan, mixed_projection).unwrap();
+        let android = Some(&SetupLocationReviewSource::Android);
+        let sanitized_mixed =
+            sanitize_copy_destination_review(&plan, mixed_projection, android).unwrap();
         let mixed_actions = &sanitized_mixed["features"][0]["sections"][0]["actions"];
         assert_eq!(
             mixed_actions[1]["deviceLocation"],
@@ -3844,7 +3949,7 @@ steps:
             }]
         });
 
-        let sanitized = sanitize_copy_destination_review(&plan, review).unwrap();
+        let sanitized = sanitize_copy_destination_review(&plan, review, android).unwrap();
 
         let action = &sanitized["features"][0]["sections"][0]["actions"][0];
         assert_eq!(
@@ -3891,9 +3996,10 @@ steps:
         let mut leaking_legacy_review = legacy_review.clone();
         leaking_legacy_review["features"][0]["sections"][0]["actions"][0]["privateIdentity"] =
             Value::String("selected:2".to_string());
-        assert!(sanitize_copy_destination_review(&plan, leaking_legacy_review).is_err());
+        assert!(sanitize_copy_destination_review(&plan, leaking_legacy_review, None).is_err());
 
-        let sanitized_legacy = sanitize_copy_destination_review(&plan, legacy_review).unwrap();
+        let sanitized_legacy =
+            sanitize_copy_destination_review(&plan, legacy_review, None).unwrap();
         let legacy_action = &sanitized_legacy["features"][0]["sections"][0]["actions"][0];
         assert_eq!(
             legacy_action
@@ -3947,7 +4053,7 @@ steps:
             }]
         });
         let sanitized_unsnapshotted =
-            sanitize_copy_destination_review(&plan, unsnapshotted_legacy_review).unwrap();
+            sanitize_copy_destination_review(&plan, unsnapshotted_legacy_review, None).unwrap();
         let unsnapshotted_action =
             &sanitized_unsnapshotted["features"][0]["sections"][0]["actions"][0];
         assert_eq!(
@@ -3997,9 +4103,12 @@ steps:
         .unwrap();
         mismatched_projection["features"][0]["sections"][0]["actions"][0]["copyChanges"] =
             json!({"selectedBoundary": "/storage/EF56-789A/roms/other/settings.cfg"});
-        assert!(
-            sanitize_copy_destination_review(&actual_request_plan, mismatched_projection).is_err()
-        );
+        assert!(sanitize_copy_destination_review(
+            &actual_request_plan,
+            mismatched_projection,
+            None
+        )
+        .is_err());
 
         let mut mixed_request_plan = plan.clone();
         mixed_request_plan.copy_commit_snapshots.clear();
@@ -4094,7 +4203,7 @@ steps:
             }]
         });
         let app_target_projection =
-            sanitize_copy_destination_review(&plan, app_target_review).unwrap();
+            sanitize_copy_destination_review(&plan, app_target_review, None).unwrap();
         assert_eq!(
             app_target_projection["features"][0]["sections"][0]["actions"][0]
                 .pointer("/copyChanges/selectedBoundary")

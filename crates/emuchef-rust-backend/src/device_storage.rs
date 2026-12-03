@@ -6,7 +6,7 @@
 //! only. It never mounts, unmounts, formats, remounts, or otherwise changes
 //! device storage state.
 //!
-//! Three bounded ADB commands make up one observation:
+//! Storage discovery uses these bounded ADB commands.
 //!
 //! 1. `adb devices -l` confirms that exactly one connected device matches the
 //!    requested serial before any device-specific command runs.
@@ -16,6 +16,9 @@
 //! 3. `adb -s <serial> shell sm list-volumes all` reports the storage manager's
 //!    current volume list, which corroborates the state reported by
 //!    `dumpsys mount`.
+//! 4. When the sole eligible system-user volume reports the parent path, a
+//!    serial-pinned shell probe resolves the primary alias and checks access
+//!    to the user directory within the same observation.
 //!
 //! Both device reports are untrusted text. Parsing is deterministic and
 //! defensive: reports larger than a fixed bound fail closed, unknown or
@@ -60,6 +63,17 @@ const OBSERVATION_DOMAIN: &str = "emuchef.device.volume.observation.v1";
 
 /// Domain separator for the sidecar-only volume continuity digest.
 const CONTINUITY_DOMAIN: &str = "emuchef.device.volume.continuity.v1";
+
+const SYSTEM_USER_STORAGE_PARENT: &str = "/storage/emulated";
+const SYSTEM_USER_STORAGE_ROOT: &str = "/storage/emulated/0";
+const SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT: &str = concat!(
+    "primary=$(readlink -f /storage/self/primary 2>/dev/null) || exit 1; ",
+    "[ \"$primary\" = \"/storage/emulated/0\" ] || exit 1; ",
+    "selected_root=\"/storage/emulated/0\"; ",
+    "[ -d \"$selected_root\" ] && [ -r \"$selected_root\" ] ",
+    "&& [ -w \"$selected_root\" ] && [ -x \"$selected_root\" ] || exit 1; ",
+    "printf '%s\\n' \"$selected_root\""
+);
 
 /// Storage classes EmuChef can distinguish from passive storage-manager
 /// reports. Only `InternalShared` and `RemovableSd` are candidate
@@ -234,7 +248,31 @@ pub(crate) fn list_device_volumes_with_runner(
 
     let mount = parse_mount_dump(&mount)?;
     let shell_volumes = parse_shell_volumes(&list_volumes)?;
-    let volumes = classify_volumes(&mount, &shell_volumes);
+    let (mut volumes, classified_source_index) = classify_volumes(&mount, &shell_volumes);
+    if let Some((projected_index, mount_index)) = parent_system_user_root_probe_target(
+        &mount,
+        &shell_volumes,
+        &volumes,
+        classified_source_index,
+    ) {
+        let root = run_report(
+            runner,
+            &serial_shell_script_command(adb_path, &serial, SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT),
+        )
+        .ok()
+        .and_then(|stdout| parse_system_user_root_probe(&stdout));
+        if let Some(root) = root {
+            let projected = &mut volumes[projected_index];
+            let (kind, mount_root) = setup_location_root(
+                &mount.volumes[mount_index],
+                projected.mount_state,
+                &projected.reasons,
+                Some(root),
+            );
+            projected.setup_location_kind = kind;
+            projected.mount_root = mount_root;
+        }
+    }
     let observation_token = observation_token(&volumes);
     Ok(json!({
         "state": "observed",
@@ -262,6 +300,11 @@ fn serial_shell_command(adb_path: &str, serial: &str, command: &[&str]) -> Vec<S
     argv
 }
 
+fn serial_shell_script_command(adb_path: &str, serial: &str, script: &str) -> Vec<String> {
+    let quoted_script = crate::executor::adb::shell_quote(script);
+    serial_shell_command(adb_path, serial, &["sh", "-c", &quoted_script])
+}
+
 fn run_report(runner: &impl CommandRunner, argv: &[String]) -> Result<String, ApiError> {
     let output = runner
         .run_for(argv, ProcessOperation::Probe)
@@ -270,6 +313,86 @@ fn run_report(runner: &impl CommandRunner, argv: &[String]) -> Result<String, Ap
         return Err(storage_failure(DeviceStorageFailure::CommandFailed));
     }
     Ok(output.stdout)
+}
+
+fn parent_system_user_root_probe_target(
+    dump: &MountDump,
+    shell: &ShellVolumeList,
+    projected: &[DeviceVolume],
+    classified_source_index: Option<usize>,
+) -> Option<(usize, usize)> {
+    let classified_source_index = classified_source_index?;
+    let mut targets = Vec::new();
+    for (mount_index, volume) in dump.volumes.iter().enumerate() {
+        if mount_index != classified_source_index {
+            continue;
+        }
+        let mount_state = volume.mount_state();
+        if corroborate(mount_state, shell.state(&volume.id)) != Corroboration::AgreeMounted
+            || shell.has_competing_system_user_mount(&volume.id)
+        {
+            continue;
+        }
+
+        let identity = identity_token(
+            VolumeKind::InternalShared,
+            volume.normalized_fs_uuid().as_deref(),
+        );
+        let matching = projected
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                candidate.identity_token == identity
+                    && candidate.continuity_token == continuity_token(volume)
+                    && candidate.kind == VolumeKind::InternalShared
+                    && candidate.status == VolumeStatus::Available
+                    && candidate.mount_state == VolumeMountState::MountedRw
+                    && is_eligible_system_user_parent_path(volume, mount_state, &candidate.reasons)
+            })
+            .map(|(projected_index, _)| projected_index)
+            .collect::<Vec<_>>();
+        if matching.len() == 1 {
+            targets.push((matching[0], mount_index));
+        }
+    }
+    if targets.len() == 1 {
+        targets.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn is_eligible_system_user_parent_path(
+    volume: &MountVolume,
+    mount_state: VolumeMountState,
+    reasons: &[String],
+) -> bool {
+    !volume.contradictory
+        && volume.volume_type == MountVolumeType::Emulated
+        && volume.id == "emulated;0"
+        && volume.path.as_deref() == Some(SYSTEM_USER_STORAGE_PARENT)
+        && volume.emulated_id_user() == Some(0)
+        && volume.mount_user_id == Some(0)
+        && volume.emulated_user_evidence() == EmulatedUserEvidence::Associated(0)
+        && mount_state == VolumeMountState::MountedRw
+        && reasons
+            .iter()
+            .any(|reason| reason == "primary_storage_emulated")
+        && reasons
+            .iter()
+            .any(|reason| reason == "emulated_user_associated")
+        && !reasons
+            .iter()
+            .any(|reason| reason == "primary_storage_adopted")
+}
+
+fn parse_system_user_root_probe(stdout: &str) -> Option<&'static str> {
+    let lines = bounded_lines(stdout).ok()?;
+    if lines.len() == 1 && lines[0] == SYSTEM_USER_STORAGE_ROOT {
+        Some(SYSTEM_USER_STORAGE_ROOT)
+    } else {
+        None
+    }
 }
 
 fn storage_failure(failure: DeviceStorageFailure) -> ApiError {
@@ -352,13 +475,7 @@ impl MountVolume {
     /// Android prints built-in emulated volumes as `emulated;<user>` and
     /// stacked adopted volumes as `emulated:<major>,<minor>;<user>`.
     fn emulated_id_user(&self) -> Option<i64> {
-        if let Some(value) = self.id.strip_prefix("emulated;") {
-            return value.trim().parse::<i64>().ok();
-        }
-        self.id
-            .strip_prefix("emulated:")
-            .and_then(|rest| rest.rsplit_once(';'))
-            .and_then(|(_, user)| user.trim().parse::<i64>().ok())
+        emulated_id_user(&self.id)
     }
 
     fn normalized_fs_uuid(&self) -> Option<String> {
@@ -401,14 +518,80 @@ struct MountDump {
     primary_storage_uuid: Option<String>,
     primary_storage_conflict: bool,
     volumes: Vec<MountVolume>,
+    repeated_volumes: BTreeMap<String, RepeatedVolumeEvidence>,
     disks: Vec<MountDisk>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RepeatedVolumeEvidence {
+    Matching,
+    Differing,
+}
+
+/// One raw header. Only a repeated ID needs a second view to detect conflicts
+/// with earlier fields while keeping this header's evidence independent.
+struct CurrentVolume {
+    record: MountVolume,
+    accumulated: Option<(usize, MountVolume)>,
+}
+
+impl CurrentVolume {
+    fn new(id: &str, dump: &MountDump) -> Self {
+        let accumulated = dump
+            .volumes
+            .iter()
+            .enumerate()
+            .find(|(_, volume)| volume.id == id)
+            .map(|(index, volume)| (index, volume.clone()));
+        Self {
+            record: MountVolume::new(id.to_string()),
+            accumulated,
+        }
+    }
+
+    fn read_fields(&mut self, line: &str) -> Result<(), ApiError> {
+        let mut remaining = line.trim_start();
+        while let Some((field, value)) = next_volume_field(&mut remaining, &self.record.id)? {
+            apply_volume_field(&mut self.record, field, value);
+            if let Some((_, combined)) = &mut self.accumulated {
+                apply_volume_field(combined, field, value);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl MountDump {
+    /// Compare complete headers before coalescing inventory. Matching copies
+    /// can describe one ordinary card, but binding requires a single source.
+    fn finish_volume(&mut self, pending: Option<CurrentVolume>) {
+        let Some(CurrentVolume {
+            record,
+            accumulated,
+        }) = pending
+        else {
+            return;
+        };
+        let Some((index, combined)) = accumulated else {
+            self.volumes.push(record);
+            return;
+        };
+        let evidence = self
+            .repeated_volumes
+            .entry(record.id.clone())
+            .or_insert(RepeatedVolumeEvidence::Matching);
+        if self.volumes[index] != record {
+            *evidence = RepeatedVolumeEvidence::Differing;
+        }
+        self.volumes[index] = combined;
+    }
 }
 
 fn parse_mount_dump(stdout: &str) -> Result<MountDump, ApiError> {
     let lines = bounded_lines(stdout)?;
     let mut dump = MountDump::default();
     let mut section = DumpSection::Other;
-    let mut current_volume: Option<usize> = None;
+    let mut current_volume: Option<CurrentVolume> = None;
     let mut current_disk: Option<usize> = None;
 
     for line in lines {
@@ -416,62 +599,37 @@ fn parse_mount_dump(stdout: &str) -> Result<MountDump, ApiError> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(value) = aosp_primary_storage_uuid(trimmed) {
+        if let Some(value) = reported_primary_storage_uuid(trimmed) {
             section = DumpSection::Other;
-            current_volume = None;
+            dump.finish_volume(current_volume.take());
             current_disk = None;
             record_primary_storage_uuid(&mut dump, value);
             continue;
         }
-        if section == DumpSection::Records {
-            if !starts_storage_section(trimmed) {
-                continue;
-            }
-            section = DumpSection::Other;
-        }
-        if trimmed == "Disks:" {
-            section = DumpSection::Disks;
-            current_volume = None;
+        let next_section = if matches!(trimmed, "Disks:" | "mDisks:" | "mDisks") {
+            Some(DumpSection::Disks)
+        } else if matches!(trimmed, "Volumes:" | "mVolumes:" | "mVolumes") {
+            Some(DumpSection::Volumes)
+        } else if is_records_header(trimmed) {
+            Some(DumpSection::Records)
+        } else if trimmed.starts_with("System build date:") || trimmed == "mPrimaryStorageUuid" {
+            Some(DumpSection::Other)
+        } else {
+            None
+        };
+        if let Some(next) = next_section {
+            dump.finish_volume(current_volume.take());
+            section = next;
             current_disk = None;
             continue;
         }
-        if trimmed == "Volumes:" {
-            section = DumpSection::Volumes;
-            current_volume = None;
-            current_disk = None;
-            continue;
-        }
-        if is_records_header(trimmed) {
-            section = DumpSection::Records;
-            current_volume = None;
-            current_disk = None;
-            continue;
-        }
-        if trimmed.starts_with("mVolumes") {
-            section = DumpSection::Volumes;
-            current_volume = None;
-            current_disk = None;
-            continue;
-        }
-        if trimmed.starts_with("mDisks") {
-            section = DumpSection::Disks;
-            current_volume = None;
-            current_disk = None;
-            continue;
-        }
-        if let Some(value) = trimmed.strip_prefix("mPrimaryStorageUuid") {
-            if let Some(value) = value.trim_start().strip_prefix('=') {
-                record_primary_storage_uuid(&mut dump, value);
-                continue;
-            }
-        }
+        // Legacy record headings may have a leading dash. Labels and paths
+        // containing the spelling of a header are ordinary field text.
+        let heading = trimmed.strip_prefix('-').unwrap_or(trimmed).trim_start();
         match section {
             DumpSection::Volumes => {
-                if trimmed.contains("VolumeInfo{") {
-                    let Some((id, _)) = trimmed
-                        .split_once("VolumeInfo{")
-                        .and_then(|(_, rest)| rest.split_once('}'))
-                    else {
+                if let Some(rest) = heading.strip_prefix("VolumeInfo{") {
+                    let Some((id, _)) = rest.split_once('}') else {
                         return Err(storage_failure(DeviceStorageFailure::Malformed));
                     };
                     let id = id.trim();
@@ -479,23 +637,20 @@ fn parse_mount_dump(stdout: &str) -> Result<MountDump, ApiError> {
                         return Err(storage_failure(DeviceStorageFailure::Malformed));
                     }
                     current_disk = None;
-                    current_volume = Some(upsert_volume(&mut dump.volumes, id));
+                    dump.finish_volume(current_volume.take());
+                    current_volume = Some(CurrentVolume::new(id, &dump));
                     continue;
                 }
-                if let Some(index) = current_volume {
-                    apply_volume_tokens(&mut dump.volumes[index], trimmed);
+                if let Some(volume) = &mut current_volume {
+                    volume.read_fields(trimmed)?;
                 }
             }
             DumpSection::Disks => {
-                if trimmed.contains("DiskInfo{") {
-                    let Some((inner, _)) = trimmed
-                        .split_once("DiskInfo{")
-                        .and_then(|(_, rest)| rest.split_once('}'))
-                    else {
+                if let Some(rest) = heading.strip_prefix("DiskInfo{") {
+                    let Some((inner, _)) = rest.split_once('}') else {
                         return Err(storage_failure(DeviceStorageFailure::Malformed));
                     };
                     let disk_id = normalize_disk_id(inner);
-                    current_volume = None;
                     current_disk = Some(upsert_disk(&mut dump.disks, disk_id));
                     continue;
                 }
@@ -506,6 +661,7 @@ fn parse_mount_dump(stdout: &str) -> Result<MountDump, ApiError> {
             DumpSection::Other | DumpSection::Records => {}
         }
     }
+    dump.finish_volume(current_volume);
     if dump.primary_storage_conflict
         || dump.volumes.iter().any(|volume| volume.contradictory)
         || dump.disks.iter().any(|disk| disk.contradictory)
@@ -515,22 +671,37 @@ fn parse_mount_dump(stdout: &str) -> Result<MountDump, ApiError> {
     Ok(dump)
 }
 
-/// Record one primary-storage declaration, failing closed when two
-/// declarations name different identifiers. Repeated identical declarations
-/// are consistent. Empty and null values carry no identifier and do not
-/// conflict with a named value.
+/// Record a primary-storage declaration. Case-sensitive `emulated;` and
+/// `public:` prefixes conflict when repeated with different casing because
+/// that spelling can change how the primary source is classified.
 fn record_primary_storage_uuid(dump: &mut MountDump, raw: &str) {
     let value = raw.trim();
     if value.is_empty() || value.eq_ignore_ascii_case("null") {
         return;
     }
     match dump.primary_storage_uuid.as_deref() {
-        Some(existing) if !existing.eq_ignore_ascii_case(value) => {
+        Some(existing)
+            if !existing.eq_ignore_ascii_case(value)
+                || primary_storage_prefix_case_differs(existing, value) =>
+        {
             dump.primary_storage_conflict = true;
         }
         Some(_) => {}
         None => dump.primary_storage_uuid = Some(value.to_string()),
     }
+}
+
+fn primary_storage_prefix_case_differs(left: &str, right: &str) -> bool {
+    ["emulated;", "public:"].iter().any(|prefix| {
+        let (Some(left_prefix), Some(right_prefix)) =
+            (left.get(..prefix.len()), right.get(..prefix.len()))
+        else {
+            return false;
+        };
+        left_prefix.eq_ignore_ascii_case(prefix)
+            && right_prefix.eq_ignore_ascii_case(prefix)
+            && left_prefix != right_prefix
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -549,21 +720,15 @@ fn is_records_header(trimmed: &str) -> bool {
         || lower.starts_with("mrecords:")
 }
 
-/// Extract the top-level primary-storage UUID fact printed after the
-/// historical records section by current AOSP storage-manager dumps.
-fn aosp_primary_storage_uuid(trimmed: &str) -> Option<&str> {
-    trimmed.strip_prefix("Primary storage UUID:").map(str::trim)
-}
-
-fn starts_storage_section(trimmed: &str) -> bool {
-    trimmed == "Disks:"
-        || trimmed == "Volumes:"
-        || is_records_header(trimmed)
-        || aosp_primary_storage_uuid(trimmed).is_some()
-        || trimmed.starts_with("mVolumes")
-        || trimmed.starts_with("mDisks")
-        || trimmed.starts_with("mPrimaryStorageUuid")
-        || trimmed.starts_with("System build date")
+/// Both header formats start a top-level declaration outside the current record.
+fn reported_primary_storage_uuid(line: &str) -> Option<&str> {
+    line.strip_prefix("Primary storage UUID:")
+        .or_else(|| {
+            line.strip_prefix("mPrimaryStorageUuid")?
+                .trim_start()
+                .strip_prefix('=')
+        })
+        .map(str::trim)
 }
 
 /// Normalize a storage-manager disk identifier to its bare value.
@@ -592,14 +757,6 @@ fn normalize_disk_id(raw: &str) -> Option<String> {
     Some(stripped.to_string())
 }
 
-fn upsert_volume(volumes: &mut Vec<MountVolume>, id: &str) -> usize {
-    if let Some(index) = volumes.iter().position(|volume| volume.id == id) {
-        return index;
-    }
-    volumes.push(MountVolume::new(id.to_string()));
-    volumes.len() - 1
-}
-
 fn upsert_disk(disks: &mut Vec<MountDisk>, disk_id: Option<String>) -> usize {
     if let Some(index) = disks
         .iter()
@@ -616,9 +773,9 @@ fn upsert_disk(disks: &mut Vec<MountDisk>, disk_id: Option<String>) -> usize {
     disks.len() - 1
 }
 
-fn apply_volume_tokens(volume: &mut MountVolume, line: &str) {
-    for_each_key_value(line, |key, value| match key {
-        "type" => {
+fn apply_volume_field(volume: &mut MountVolume, field: VolumeField, value: &str) {
+    match field {
+        VolumeField::Type => {
             let next = match value.to_ascii_uppercase().as_str() {
                 "PRIVATE" => MountVolumeType::Private,
                 "EMULATED" => MountVolumeType::Emulated,
@@ -631,22 +788,24 @@ fn apply_volume_tokens(volume: &mut MountVolume, line: &str) {
                 volume.contradictory = true;
             }
         }
-        "diskid" => merge_volume_disk_id(volume, value),
-        "mountuserid" => merge_volume_mount_user(volume, value),
-        "mountflags" => merge_volume_mount_flags(volume, value),
-        "state" => merge_volume_state(volume, value),
-        "fsuuid" => {
+        VolumeField::DiskId => merge_volume_disk_id(volume, value),
+        VolumeField::MountUserId => merge_volume_mount_user(volume, value),
+        VolumeField::MountFlags => merge_volume_mount_flags(volume, value),
+        VolumeField::State => merge_volume_state(volume, value),
+        VolumeField::FsUuid => {
             merge_volume_option(&mut volume.fs_uuid, value, &mut volume.contradictory, true)
         }
-        "path" => merge_volume_option(&mut volume.path, value, &mut volume.contradictory, false),
-        "internalpath" => merge_volume_option(
+        VolumeField::Path => {
+            merge_volume_option(&mut volume.path, value, &mut volume.contradictory, false)
+        }
+        VolumeField::InternalPath => merge_volume_option(
             &mut volume.internal_path,
             value,
             &mut volume.contradictory,
             false,
         ),
-        _ => {}
-    });
+        VolumeField::Id | VolumeField::FsLabel | VolumeField::Metadata => {}
+    }
 }
 
 fn merge_volume_state(volume: &mut MountVolume, value: &str) {
@@ -722,42 +881,124 @@ fn merge_volume_option(
 }
 
 fn apply_disk_tokens(disk: &mut MountDisk, line: &str) {
-    let mut observed = None;
-    for_each_key_value(line, |key, value| {
-        if key == "flags" {
-            observed = Some(parse_disk_flags(value));
-        }
-    });
-    let flags = observed.or_else(|| {
+    if !line.contains(['=', ':']) {
         let flags = parse_disk_flags(line);
-        (flags.sd || flags.usb || flags.adoptable || flags.default_primary).then_some(flags)
-    });
-    let Some(flags) = flags else {
-        return;
-    };
-    if disk.flags_observed {
-        if disk.flags != flags {
-            disk.contradictory = true;
+        if flags != DiskFlags::default() {
+            record_disk_flags(disk, flags);
         }
+        return;
+    }
+    for word in line.split_whitespace() {
+        let Some((name, value)) = word.split_once(['=', ':']) else {
+            continue;
+        };
+        // The free-form label is the last field on the AOSP disk metadata row.
+        if name.eq_ignore_ascii_case("label") {
+            break;
+        }
+        if name.eq_ignore_ascii_case("flags") {
+            record_disk_flags(disk, parse_disk_flags(value));
+        }
+    }
+}
+
+fn record_disk_flags(disk: &mut MountDisk, flags: DiskFlags) {
+    if disk.flags_observed {
+        disk.contradictory |= disk.flags != flags;
     } else {
         disk.flags = flags;
         disk.flags_observed = true;
     }
 }
 
-fn for_each_key_value(line: &str, mut visit: impl FnMut(&str, &str)) {
-    for token in line.split_whitespace() {
-        let Some(index) = token.find(['=', ':']) else {
+/// Field names shared by volume classification and inline field boundaries.
+#[derive(Clone, Copy)]
+enum VolumeField {
+    Type,
+    DiskId,
+    MountUserId,
+    MountFlags,
+    State,
+    FsUuid,
+    Path,
+    InternalPath,
+    Id,
+    FsLabel,
+    Metadata,
+}
+
+impl VolumeField {
+    fn from_word(word: &str) -> Option<(Self, u8, &str)> {
+        let (key, value) = word.split_once(['=', ':'])?;
+        let field = match key.to_ascii_lowercase().as_str() {
+            "type" => Self::Type,
+            "diskid" => Self::DiskId,
+            "mountuserid" => Self::MountUserId,
+            "mountflags" => Self::MountFlags,
+            "state" => Self::State,
+            "fsuuid" => Self::FsUuid,
+            "path" => Self::Path,
+            "internalpath" => Self::InternalPath,
+            "id" => Self::Id,
+            "fslabel" => Self::FsLabel,
+            "partguid" | "fstype" => Self::Metadata,
+            _ => return None,
+        };
+        Some((field, word.as_bytes()[key.len()], value))
+    }
+}
+
+fn next_volume_field<'a>(
+    remaining: &mut &'a str,
+    id: &str,
+) -> Result<Option<(VolumeField, &'a str)>, ApiError> {
+    while !remaining.is_empty() {
+        let field_start = *remaining;
+        let (word, tail) = next_dump_word(field_start);
+        *remaining = tail;
+        let Some((field, _, value)) = VolumeField::from_word(word) else {
             continue;
         };
-        let key = &token[..index];
-        let value = &token[index + 1..];
-        if key.is_empty() {
-            continue;
+        if matches!(field, VolumeField::FsLabel) {
+            // The label is the final, free-form value on the filesystem row.
+            *remaining = "";
+            return Ok(None);
         }
-        let normalized = key.to_ascii_lowercase();
-        visit(&normalized, value);
+        if !matches!(field, VolumeField::Path | VolumeField::InternalPath) {
+            return Ok(Some((field, value)));
+        }
+        // AOSP prints internalPath after path. Legacy rows may end with the
+        // header's id. Other words can be literal pathname characters, even
+        // when they look like metadata from a different line.
+        while !remaining.is_empty() {
+            let (next_word, next_tail) = next_dump_word(remaining);
+            let boundary = match (field, VolumeField::from_word(next_word)) {
+                (VolumeField::Path, Some((VolumeField::InternalPath, b'=', value))) => {
+                    value.starts_with('/') || value.eq_ignore_ascii_case("null")
+                }
+                (_, Some((VolumeField::Id, b'=', value))) => value == id && next_tail.is_empty(),
+                // Repeating a path on one row makes its field boundary ambiguous.
+                (_, Some((VolumeField::Path, b'=', _)))
+                | (VolumeField::InternalPath, Some((VolumeField::InternalPath, b'=', _))) => {
+                    return Err(storage_failure(DeviceStorageFailure::Malformed));
+                }
+                _ => false,
+            };
+            if boundary {
+                break;
+            }
+            *remaining = next_tail;
+        }
+        let start = word.len() - value.len();
+        let end = field_start.len() - remaining.len();
+        return Ok(Some((field, field_start[start..end].trim_end())));
     }
+    Ok(None)
+}
+
+fn next_dump_word(text: &str) -> (&str, &str) {
+    let (word, tail) = text.split_at(text.find(char::is_whitespace).unwrap_or(text.len()));
+    (word, tail.trim_start())
 }
 
 fn parse_disk_flags(value: &str) -> DiskFlags {
@@ -819,6 +1060,14 @@ struct ShellVolumeList {
 }
 
 impl ShellVolumeList {
+    fn has_competing_system_user_mount(&self, selected_id: &str) -> bool {
+        self.entries.iter().any(|(id, state)| {
+            id != selected_id
+                && emulated_id_user(id) == Some(0)
+                && *state != Some(ShellVolumeState::NotMounted)
+        })
+    }
+
     fn state(&self, id: &str) -> ShellStateLookup {
         match self.entries.get(id) {
             None => ShellStateLookup::Missing,
@@ -826,6 +1075,15 @@ impl ShellVolumeList {
             Some(Some(state)) => ShellStateLookup::Known(*state),
         }
     }
+}
+
+fn emulated_id_user(id: &str) -> Option<i64> {
+    let user = id.strip_prefix("emulated;").or_else(|| {
+        id.strip_prefix("emulated:")?
+            .rsplit_once(';')
+            .map(|(_, user)| user)
+    })?;
+    user.trim().parse().ok()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -939,42 +1197,55 @@ fn primary_storage(dump: &MountDump) -> PrimaryStorage {
     PrimaryStorage::AdoptedBacking(value.to_string())
 }
 
-fn classify_volumes(dump: &MountDump, shell: &ShellVolumeList) -> Vec<DeviceVolume> {
+fn classify_volumes(
+    dump: &MountDump,
+    shell: &ShellVolumeList,
+) -> (Vec<DeviceVolume>, Option<usize>) {
     let mut volumes = Vec::new();
     let primary = primary_storage(dump);
-    let internal_source = internal_source(dump, shell, &primary, &mut volumes);
-    for volume in &dump.volumes {
-        if Some(volume.id.as_str()) == internal_source.as_deref() {
+    let selected_source_index = internal_source(dump, shell, &primary, &mut volumes);
+    let duplicate_selected_source = selected_source_index
+        .filter(|&index| dump.repeated_volumes.contains_key(&dump.volumes[index].id));
+    let selected_source_index = if duplicate_selected_source.is_some() {
+        volumes.retain(|volume| volume.kind != VolumeKind::InternalShared);
+        volumes.push(ambiguous_internal("primary_storage_ambiguous"));
+        None
+    } else {
+        selected_source_index
+    };
+    for (mount_index, volume) in dump.volumes.iter().enumerate() {
+        if selected_source_index == Some(mount_index) {
             continue;
         }
-        match volume.volume_type {
-            MountVolumeType::Public => {
-                volumes.push(classify_public_volume(dump, shell, volume));
+        let mut observed = match volume.volume_type {
+            MountVolumeType::Public if duplicate_selected_source == Some(mount_index) => {
+                ambiguous_volume(VolumeKind::RemovableSd, "primary_storage_ambiguous")
             }
-            MountVolumeType::Private => {
-                // A private volume that is not backing primary storage is
-                // only meaningful adopted media once it has mounted or
-                // carries a filesystem UUID. The always-present removed
-                // placeholder must not be shown as an unavailable
-                // destination.
-                if volume.mount_state().is_mounted() || volume.normalized_fs_uuid().is_some() {
-                    volumes.push(unsupported_volume(
-                        volume,
-                        VolumeKind::AdoptedPrivate,
-                        "volume_type_private",
-                    ));
-                }
+            MountVolumeType::Public => classify_public_volume(dump, shell, volume),
+            // Removed private placeholders carry no usable inventory evidence.
+            MountVolumeType::Private
+                if volume.mount_state().is_mounted() || volume.normalized_fs_uuid().is_some() =>
+            {
+                unsupported_volume(volume, VolumeKind::AdoptedPrivate, "volume_type_private")
             }
-            MountVolumeType::Unknown => {
-                // An unrecognized volume type is reported as unknown rather
-                // than dropped, so unexpected OEM storage is visible without
-                // being mistaken for a supported destination.
-                if !volume.state.is_empty() && !volume.state.eq_ignore_ascii_case("REMOVED") {
-                    volumes.push(unknown_volume(volume));
-                }
+            MountVolumeType::Unknown
+                if !volume.state.is_empty() && !volume.state.eq_ignore_ascii_case("REMOVED") =>
+            {
+                unknown_volume(volume)
             }
-            MountVolumeType::Emulated => {}
+            _ => continue,
+        };
+        if let Some(evidence) = dump.repeated_volumes.get(&volume.id) {
+            // Inventory can retain a repeated card, but binding a destination
+            // requires a single source. Differing records have no shared
+            // continuity evidence, including when the volume is unsupported.
+            observed.mount_root = None;
+            observed.setup_location_kind = None;
+            if *evidence == RepeatedVolumeEvidence::Differing {
+                observed.continuity_token = placeholder_continuity_token();
+            }
         }
+        volumes.push(observed);
     }
 
     remove_ambiguous_duplicate_identities(&mut volumes);
@@ -984,7 +1255,7 @@ fn classify_volumes(dump: &MountDump, shell: &ShellVolumeList) -> Vec<DeviceVolu
             .cmp(&right.kind.sort_rank())
             .then_with(|| left.identity_token.cmp(&right.identity_token))
     });
-    volumes
+    (volumes, selected_source_index)
 }
 
 /// Select the internal-shared volume, pushing its classified entry.
@@ -993,7 +1264,7 @@ fn internal_source(
     shell: &ShellVolumeList,
     primary: &PrimaryStorage,
     volumes: &mut Vec<DeviceVolume>,
-) -> Option<String> {
+) -> Option<usize> {
     match primary {
         PrimaryStorage::BuiltInInternal | PrimaryStorage::Unreported => {
             resolve_emulated_primary(dump, volumes)
@@ -1013,45 +1284,48 @@ fn internal_source(
     }
 }
 
-/// Resolve built-in primary storage to its per-user emulated volume. The
-/// system user is preferred when several emulated volumes are present. A sole
-/// volume with no positive user evidence keeps the assumed-user compatibility
-/// fallback; positive evidence for another user is ambiguous.
-fn resolve_emulated_primary(dump: &MountDump, volumes: &mut Vec<DeviceVolume>) -> Option<String> {
+/// Resolve built-in primary storage to an unambiguous system-user volume.
+/// Multiple positively associated system-user reports and conflicting
+/// system-user evidence fail closed. A unique system-user report remains
+/// selectable when volumes for other users are also present. A sole volume
+/// with no positive user evidence keeps the existing compatibility fallback.
+fn resolve_emulated_primary(dump: &MountDump, volumes: &mut Vec<DeviceVolume>) -> Option<usize> {
     let emulated = dump
         .volumes
         .iter()
-        .filter(|volume| volume.volume_type == MountVolumeType::Emulated)
+        .enumerate()
+        .filter(|(_, volume)| volume.volume_type == MountVolumeType::Emulated)
         .collect::<Vec<_>>();
     if emulated.is_empty() {
         volumes.push(unavailable_internal("primary_storage_unresolved"));
         return None;
     }
-    let system_user_conflict = emulated.iter().any(|volume| {
-        volume.emulated_user_evidence() == EmulatedUserEvidence::Conflict
-            && (volume.emulated_id_user() == Some(0) || volume.mount_user_id == Some(0))
-    });
+    let system_user_conflict = has_conflicting_system_user_emulated_volume(dump);
     if system_user_conflict
         || (emulated.len() == 1
-            && emulated[0].emulated_user_evidence() == EmulatedUserEvidence::Conflict)
+            && emulated[0].1.emulated_user_evidence() == EmulatedUserEvidence::Conflict)
     {
         volumes.push(ambiguous_internal("emulated_user_conflict"));
+        return None;
+    }
+    if has_multiple_system_user_emulated_volumes(dump) {
+        volumes.push(ambiguous_internal("emulated_users_ambiguous"));
         return None;
     }
     let system_user = emulated
         .iter()
         .copied()
-        .find(|volume| volume.emulated_user_evidence() == EmulatedUserEvidence::Associated(0));
+        .find(|(_, volume)| volume.emulated_user_evidence() == EmulatedUserEvidence::Associated(0));
     match (system_user, emulated.len()) {
-        (Some(volume), _) => {
+        (Some((source_index, volume)), _) => {
             volumes.push(internal_volume(
                 volume,
                 &["primary_storage_emulated", "emulated_user_associated"],
             ));
-            Some(volume.id.clone())
+            Some(source_index)
         }
         (None, 1) => {
-            let volume = emulated[0];
+            let (source_index, volume) = emulated[0];
             let reasons = match volume.emulated_user_evidence() {
                 // Older reports may omit both the user suffix and mountUserId.
                 // Preserve their existing single-device-user compatibility
@@ -1065,7 +1339,7 @@ fn resolve_emulated_primary(dump: &MountDump, volumes: &mut Vec<DeviceVolume>) -
                 }
             };
             volumes.push(internal_volume(volume, &reasons));
-            Some(volume.id.clone())
+            Some(source_index)
         }
         (None, _) => {
             volumes.push(ambiguous_internal("emulated_users_ambiguous"));
@@ -1074,11 +1348,31 @@ fn resolve_emulated_primary(dump: &MountDump, volumes: &mut Vec<DeviceVolume>) -
     }
 }
 
+fn has_multiple_system_user_emulated_volumes(dump: &MountDump) -> bool {
+    dump.volumes
+        .iter()
+        .filter(|volume| {
+            volume.volume_type == MountVolumeType::Emulated
+                && volume.emulated_user_evidence() == EmulatedUserEvidence::Associated(0)
+        })
+        .take(2)
+        .count()
+        > 1
+}
+
+fn has_conflicting_system_user_emulated_volume(dump: &MountDump) -> bool {
+    dump.volumes.iter().any(|volume| {
+        volume.volume_type == MountVolumeType::Emulated
+            && volume.emulated_user_evidence() == EmulatedUserEvidence::Conflict
+            && (volume.emulated_id_user() == Some(0) || volume.mount_user_id == Some(0))
+    })
+}
+
 fn resolve_named_emulated(
     dump: &MountDump,
     user: i64,
     volumes: &mut Vec<DeviceVolume>,
-) -> Option<String> {
+) -> Option<usize> {
     resolve_emulated_for_user(
         dump,
         user,
@@ -1092,7 +1386,7 @@ fn resolve_emulated_for_user(
     user: i64,
     reasons: &[&str],
     volumes: &mut Vec<DeviceVolume>,
-) -> Option<String> {
+) -> Option<usize> {
     if dump.volumes.iter().any(|volume| {
         volume.volume_type == MountVolumeType::Emulated
             && volume.emulated_user_evidence() == EmulatedUserEvidence::Conflict
@@ -1104,15 +1398,16 @@ fn resolve_emulated_for_user(
     let matches = dump
         .volumes
         .iter()
-        .filter(|volume| {
+        .enumerate()
+        .filter(|(_, volume)| {
             volume.volume_type == MountVolumeType::Emulated
                 && volume.emulated_user_evidence() == EmulatedUserEvidence::Associated(user)
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [volume] => {
+        [(source_index, volume)] => {
             volumes.push(internal_volume(volume, reasons));
-            Some(volume.id.clone())
+            Some(*source_index)
         }
         [] => {
             volumes.push(unavailable_internal("primary_storage_missing"));
@@ -1135,11 +1430,12 @@ fn resolve_adopted_backing(
     shell: &ShellVolumeList,
     fs_uuid: &str,
     volumes: &mut Vec<DeviceVolume>,
-) -> Option<String> {
+) -> Option<usize> {
     let private_matches = dump
         .volumes
         .iter()
-        .filter(|volume| {
+        .enumerate()
+        .filter(|(_, volume)| {
             volume.volume_type == MountVolumeType::Private
                 && volume
                     .normalized_fs_uuid()
@@ -1147,13 +1443,30 @@ fn resolve_adopted_backing(
         })
         .collect::<Vec<_>>();
     match private_matches.as_slice() {
-        [private] => match emulated_stacked_volumes(dump, private).as_slice() {
-            [emulated] => {
+        [(_, private)] if dump.repeated_volumes.contains_key(&private.id) => {
+            volumes.push(ambiguous_internal("primary_storage_ambiguous"));
+            None
+        }
+        [(_, private)] => match emulated_stacked_volumes(dump, private).as_slice() {
+            [(source_index, emulated)] => {
+                let ambiguity_reason = if has_conflicting_system_user_emulated_volume(dump) {
+                    Some("emulated_user_conflict")
+                } else if emulated.emulated_user_evidence() == EmulatedUserEvidence::Associated(0)
+                    && has_multiple_system_user_emulated_volumes(dump)
+                {
+                    Some("emulated_users_ambiguous")
+                } else {
+                    None
+                };
+                if let Some(reason) = ambiguity_reason {
+                    volumes.push(ambiguous_internal(reason));
+                    return None;
+                }
                 volumes.push(internal_volume(
                     emulated,
                     &["primary_storage_adopted", "emulated_user_associated"],
                 ));
-                Some(emulated.id.clone())
+                Some(*source_index)
             }
             [] => {
                 volumes.push(unavailable_internal("primary_storage_missing"));
@@ -1182,7 +1495,7 @@ fn resolve_adopted_backing(
 fn emulated_stacked_volumes<'a>(
     dump: &'a MountDump,
     private: &MountVolume,
-) -> Vec<&'a MountVolume> {
+) -> Vec<(usize, &'a MountVolume)> {
     let backing_key = private
         .id
         .strip_prefix("private:")
@@ -1191,10 +1504,11 @@ fn emulated_stacked_volumes<'a>(
     let disk_match = private.disk_id.as_deref();
     let mut by_id = Vec::new();
     let mut by_disk = Vec::new();
-    for volume in dump
+    for (volume_index, volume) in dump
         .volumes
         .iter()
-        .filter(|volume| volume.volume_type == MountVolumeType::Emulated)
+        .enumerate()
+        .filter(|(_, volume)| volume.volume_type == MountVolumeType::Emulated)
     {
         if let Some(key) = backing_key {
             if volume
@@ -1203,12 +1517,12 @@ fn emulated_stacked_volumes<'a>(
                 .and_then(|rest| rest.split_once(';'))
                 .is_some_and(|(candidate, _)| candidate == key)
             {
-                by_id.push(volume);
+                by_id.push((volume_index, volume));
                 continue;
             }
         }
         if disk_match.is_some() && volume.disk_id.as_deref() == disk_match {
-            by_disk.push(volume);
+            by_disk.push((volume_index, volume));
         }
     }
     if by_id.is_empty() {
@@ -1223,11 +1537,12 @@ fn resolve_public_by_uuid(
     shell: &ShellVolumeList,
     fs_uuid: &str,
     volumes: &mut Vec<DeviceVolume>,
-) -> Option<String> {
+) -> Option<usize> {
     let matches = dump
         .volumes
         .iter()
-        .filter(|volume| {
+        .enumerate()
+        .filter(|(_, volume)| {
             volume.volume_type == MountVolumeType::Public
                 && volume
                     .normalized_fs_uuid()
@@ -1235,7 +1550,9 @@ fn resolve_public_by_uuid(
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [volume] => promote_supported_public_primary(dump, shell, volume, volumes),
+        [(source_index, volume)] => {
+            promote_supported_public_primary(dump, shell, *source_index, volume, volumes)
+        }
         [] => {
             volumes.push(unavailable_internal("primary_storage_missing"));
             None
@@ -1253,11 +1570,12 @@ fn resolve_physical_primary(
     dump: &MountDump,
     shell: &ShellVolumeList,
     volumes: &mut Vec<DeviceVolume>,
-) -> Option<String> {
+) -> Option<usize> {
     let matches = dump
         .volumes
         .iter()
-        .filter(|volume| {
+        .enumerate()
+        .filter(|(_, volume)| {
             volume.volume_type == MountVolumeType::Public
                 && dump.disks.iter().any(|disk| {
                     disk.disk_id.is_some()
@@ -1267,7 +1585,9 @@ fn resolve_physical_primary(
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [volume] => promote_supported_public_primary(dump, shell, volume, volumes),
+        [(source_index, volume)] => {
+            promote_supported_public_primary(dump, shell, *source_index, volume, volumes)
+        }
         [] => {
             volumes.push(unavailable_internal("primary_storage_missing"));
             None
@@ -1287,14 +1607,18 @@ fn resolve_physical_primary(
 fn promote_supported_public_primary(
     dump: &MountDump,
     shell: &ShellVolumeList,
+    source_index: usize,
     volume: &MountVolume,
     volumes: &mut Vec<DeviceVolume>,
-) -> Option<String> {
+) -> Option<usize> {
     if classify_public_volume(dump, shell, volume).status != VolumeStatus::Available {
+        if dump.repeated_volumes.get(&volume.id) == Some(&RepeatedVolumeEvidence::Differing) {
+            volumes.push(ambiguous_internal("primary_storage_ambiguous"));
+        }
         return None;
     }
     volumes.push(internal_volume(volume, &["primary_storage_physical"]));
-    Some(volume.id.clone())
+    Some(source_index)
 }
 
 fn internal_volume(volume: &MountVolume, reasons: &[&str]) -> DeviceVolume {
@@ -1309,7 +1633,8 @@ fn internal_volume(volume: &MountVolume, reasons: &[&str]) -> DeviceVolume {
         .map(|value| (*value).to_string())
         .collect::<Vec<_>>();
     reasons.push(mount_reason(mount_state));
-    let (setup_location_kind, mount_root) = setup_location_root(volume, mount_state, &reasons);
+    let (setup_location_kind, mount_root) =
+        setup_location_root(volume, mount_state, &reasons, None);
     DeviceVolume {
         identity_token: identity_token(
             VolumeKind::InternalShared,
@@ -1339,10 +1664,14 @@ fn unavailable_internal(reason: &str) -> DeviceVolume {
 }
 
 fn ambiguous_internal(reason: &str) -> DeviceVolume {
+    ambiguous_volume(VolumeKind::InternalShared, reason)
+}
+
+fn ambiguous_volume(kind: VolumeKind, reason: &str) -> DeviceVolume {
     DeviceVolume {
-        identity_token: identity_token(VolumeKind::InternalShared, None),
+        identity_token: identity_token(kind, None),
         continuity_token: placeholder_continuity_token(),
-        kind: VolumeKind::InternalShared,
+        kind,
         status: VolumeStatus::Ambiguous,
         mount_state: VolumeMountState::Unknown,
         setup_location_kind: None,
@@ -1366,6 +1695,9 @@ fn classify_public_volume(
     shell: &ShellVolumeList,
     volume: &MountVolume,
 ) -> DeviceVolume {
+    if dump.repeated_volumes.get(&volume.id) == Some(&RepeatedVolumeEvidence::Differing) {
+        return ambiguous_volume(VolumeKind::RemovableSd, "duplicate_identity");
+    }
     let disk = volume.disk_id.as_ref().and_then(|disk_id| {
         dump.disks
             .iter()
@@ -1618,6 +1950,7 @@ fn setup_location_root(
     volume: &MountVolume,
     mount_state: VolumeMountState,
     reasons: &[String],
+    corroborated_system_user_root: Option<&str>,
 ) -> (Option<VolumeKind>, Option<String>) {
     if mount_state != VolumeMountState::MountedRw {
         return (None, None);
@@ -1643,13 +1976,20 @@ fn setup_location_root(
     let adopted_primary = reasons
         .iter()
         .any(|reason| reason == "primary_storage_adopted");
-    if associated_system_user
-        && !adopted_primary
-        && volume.path.as_deref() == Some("/storage/emulated/0")
+    if associated_system_user && !adopted_primary {
+        if volume.path.as_deref() == Some(SYSTEM_USER_STORAGE_ROOT) {
+            return (
+                Some(VolumeKind::InternalShared),
+                Some(SYSTEM_USER_STORAGE_ROOT.to_string()),
+            );
+        }
+    }
+    if is_eligible_system_user_parent_path(volume, mount_state, reasons)
+        && corroborated_system_user_root == Some(SYSTEM_USER_STORAGE_ROOT)
     {
         return (
             Some(VolumeKind::InternalShared),
-            Some("/storage/emulated/0".to_string()),
+            Some(SYSTEM_USER_STORAGE_ROOT.to_string()),
         );
     }
     (None, None)
@@ -2085,15 +2425,1150 @@ public:1A2B-3C4D mounted
 
     #[test]
     fn legacy_storage_manager_sections_still_parse() {
-        let observation =
-            list_device_volumes_with_runner("adb", SERIAL, &runner_with(LEGACY_DUMP, LEGACY_LIST))
-                .expect("legacy report should parse");
+        let runner = ScriptedRunner::new(vec![
+            one_available_device(),
+            completed(0, LEGACY_DUMP, ""),
+            completed(0, LEGACY_LIST, ""),
+            completed(0, "/storage/emulated/0\n", ""),
+        ]);
+        let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("legacy report should parse");
         assert_eq!(
             volume(&observation, "internalShared")["status"],
             "available"
         );
+        assert_eq!(
+            volume(&observation, "internalShared")["mountRoot"],
+            SYSTEM_USER_STORAGE_ROOT
+        );
         assert_eq!(volume(&observation, "removableSd")["status"], "available");
         assert_eq!(observation["volumes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn corroborated_parent_path_resolves_to_the_system_user_root() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let runner = ScriptedRunner::new(vec![
+            one_available_device(),
+            completed(0, &parent_path_dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(0, "/storage/emulated/0\n", ""),
+        ]);
+
+        let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("corroborated parent-path observation should succeed");
+        let internal = volume(&observation, "internalShared");
+
+        assert_eq!(internal["setupLocationKind"], "internalShared");
+        assert_eq!(internal["mountRoot"], "/storage/emulated/0");
+        assert_eq!(runner.calls().len(), 4);
+        assert!(runner
+            .operations
+            .borrow()
+            .iter()
+            .all(|operation| *operation == ProcessOperation::Probe));
+    }
+
+    #[test]
+    fn parent_root_probe_rejects_ambiguous_emulated_sources_in_any_order() {
+        let disks = "Disks:\n DiskInfo{disk:179,0}:\n  flags=DEFAULT_PRIMARY size=64000000000 label=null\n DiskInfo{disk:179,64}:\n  flags=SD size=32000000000 label=SDCARD\n";
+        let adopted_emulated = " VolumeInfo{emulated:179,64;0}:\n  type=EMULATED diskId=disk:179,64 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/ADOPTED-UUID/0 internalPath=/mnt/expand/ADOPTED-UUID/media/0\n";
+        let built_in_emulated = " VolumeInfo{emulated;0}:\n  type=EMULATED diskId=disk:179,0 partGuid=null mountFlags=PRIMARY|VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/emulated internalPath=/data/media/0\n";
+        let shell_report = "emulated:179,64;0 mounted null\nemulated;0 mounted null\n";
+        let mut outcomes = Vec::new();
+
+        for (authority, primary_report) in [
+            ("built-in", "Primary storage UUID: private\n"),
+            ("unreported", ""),
+        ] {
+            for (order, records) in [
+                (
+                    "adopted-before-built-in",
+                    format!("{adopted_emulated}{built_in_emulated}"),
+                ),
+                (
+                    "built-in-before-adopted",
+                    format!("{built_in_emulated}{adopted_emulated}"),
+                ),
+            ] {
+                let dump = format!("{disks}Volumes:\n{records}{primary_report}");
+                let runner = ScriptedRunner::new(vec![
+                    one_available_device(),
+                    completed(0, &dump, ""),
+                    completed(0, shell_report, ""),
+                    completed(0, "/storage/emulated/0\n", ""),
+                ]);
+                let parsed = parse_mount_dump(&dump).expect("conflicting reports are parseable");
+                let adopted_source = parsed
+                    .volumes
+                    .iter()
+                    .find(|volume| volume.id == "emulated:179,64;0")
+                    .expect("the stacked emulated source is present");
+                let adopted_continuity = continuity_token(adopted_source);
+                let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                    .expect("ambiguous storage authority remains observable");
+                let internal = volume(&observation, "internalShared");
+
+                outcomes.push(json!({
+                    "authority": authority,
+                    "order": order,
+                    "mountRoot": internal["mountRoot"],
+                    "setupLocationKind": internal["setupLocationKind"],
+            "status": internal["status"],
+            "ambiguousReason": internal["reasons"].as_array().is_some_and(|reasons| {
+                reasons
+                    .iter()
+                    .any(|reason| reason.as_str() == Some("emulated_users_ambiguous"))
+            }),
+                    "continuityFromStackedSource": internal["continuityToken"] == adopted_continuity,
+                    "probeCalls": runner.calls().len(),
+                }));
+            }
+        }
+
+        assert!(
+            outcomes.iter().all(|outcome| {
+                outcome["mountRoot"].is_null()
+                    && outcome["setupLocationKind"].is_null()
+                    && outcome["status"] == "ambiguous"
+                    && outcome["ambiguousReason"] == true
+                    && outcome["continuityFromStackedSource"] == false
+                    && outcome["probeCalls"] == 3
+            }),
+            "ambiguous reports must not cross-associate a projection or root probe: {outcomes:#?}"
+        );
+    }
+
+    #[test]
+    fn named_system_user_authority_rejects_conflicting_user_association_in_any_order() {
+        let conflicting = " VolumeInfo{emulated:179,64;10}:\n  type=EMULATED diskId=disk:179,64 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/ADOPTED-UUID/10 internalPath=/mnt/expand/ADOPTED-UUID/media/10\n";
+        let shell_report = format!("emulated:179,64;10 mounted null\n{API33_LIST}");
+        let mut outcomes = Vec::new();
+
+        for (order, marker) in [
+            ("conflict-before-primary", " VolumeInfo{emulated;0}:"),
+            ("conflict-after-primary", " VolumeInfo{public:179,65}:"),
+        ] {
+            let dump = API33_DUMP
+                .replace(
+                    "Primary storage UUID: null",
+                    "Primary storage UUID: emulated;0",
+                )
+                .replace(
+                    "path=/storage/emulated/0 internalPath=/data/media/0",
+                    "path=/storage/emulated internalPath=/data/media/0",
+                )
+                .replace(marker, &format!("{conflicting}{marker}"));
+            let runner = ScriptedRunner::new(vec![
+                one_available_device(),
+                completed(0, &dump, ""),
+                completed(0, &shell_report, ""),
+                completed(0, "/storage/emulated/0\n", ""),
+            ]);
+
+            let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                .expect("conflicting named-primary evidence remains observable");
+            let internal = volume(&observation, "internalShared");
+            outcomes.push(json!({
+                "order": order,
+                "status": internal["status"],
+                "mountRoot": internal["mountRoot"],
+                "setupLocationKind": internal["setupLocationKind"],
+                "reasons": internal["reasons"],
+                "probeCalls": runner.calls().len(),
+            }));
+        }
+
+        assert!(
+            outcomes.iter().all(|outcome| {
+                outcome["status"] == "ambiguous"
+                    && outcome["mountRoot"].is_null()
+                    && outcome["setupLocationKind"].is_null()
+                    && outcome["reasons"].as_array().is_some_and(|reasons| {
+                        reasons
+                            .iter()
+                            .any(|reason| reason.as_str() == Some("emulated_user_conflict"))
+                    })
+                    && outcome["probeCalls"] == 3
+            }),
+            "named system-user authority must reject conflicting evidence: {outcomes:#?}"
+        );
+    }
+
+    mod raw_storage_authority {
+        use super::*;
+
+        const HEADER: &str = " VolumeInfo{emulated;0}:\n";
+        const MOUNT: &str = "  type=EMULATED\n  mountUserId=0\n  state=MOUNTED\n";
+        const SHELL: &str = "emulated;0 mounted null\n";
+
+        fn observe(dump: &str, shell: &str) -> (Value, usize) {
+            let runner = ScriptedRunner::new(vec![
+                one_available_device(),
+                completed(0, dump, ""),
+                completed(0, shell, ""),
+                completed(0, "/storage/emulated/0\n", ""),
+            ]);
+            let result = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                .expect("storage inventory should remain observable");
+            (result, runner.calls().len())
+        }
+
+        #[test]
+        fn duplicate_selected_mount_ids_make_internal_source_ambiguous() {
+            for root in [SYSTEM_USER_STORAGE_PARENT, SYSTEM_USER_STORAGE_ROOT] {
+                let path = format!("  path={root}\n");
+                let complete = format!("{MOUNT}{path}");
+                for (first, second) in [
+                    (MOUNT, path.as_str()),
+                    (path.as_str(), MOUNT),
+                    (complete.as_str(), complete.as_str()),
+                ] {
+                    for separator in ["", "mVolumes:\n-", "Volumes:\n"] {
+                        let dump = format!("Volumes:\n{HEADER}{first}{separator}{HEADER}{second}Primary storage UUID: private\n");
+                        let (observed, calls) = observe(&dump, SHELL);
+                        let internal = volume(&observed, "internalShared");
+                        assert_eq!(
+                            (
+                                calls,
+                                &internal["mountRoot"],
+                                &internal["setupLocationKind"]
+                            ),
+                            (3, &Value::Null, &Value::Null),
+                            "repeated selected headers must not supply a root: {dump}\n{internal}"
+                        );
+                        assert_eq!(internal["status"], "ambiguous");
+                        assert_eq!(internal["continuityToken"], placeholder_continuity_token());
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn fresh_repeated_headers_retire_prior_setup_location_authority() {
+            let dump = format!("Volumes:\n{HEADER}{MOUNT}  path=/storage/emulated\nPrimary storage UUID: private\n");
+            let repeated = dump.replace("  path=", &format!("{HEADER}  path="));
+            let runner = ScriptedRunner::new(vec![
+                one_available_device(),
+                completed(0, &dump, ""),
+                completed(0, SHELL, ""),
+                completed(0, "/storage/emulated/0\n", ""),
+                one_available_device(),
+                completed(0, &repeated, ""),
+                completed(0, SHELL, ""),
+                completed(0, "/storage/emulated/0\n", ""),
+            ]);
+            let first = list_device_volumes_with_runner("adb", SERIAL, &runner).unwrap();
+            let next = list_device_volumes_with_runner("adb", SERIAL, &runner).unwrap();
+            let valid = volume(&first, "internalShared");
+            let ambiguous = volume(&next, "internalShared");
+            assert_eq!(valid["mountRoot"], SYSTEM_USER_STORAGE_ROOT);
+            assert_eq!(valid["setupLocationKind"], "internalShared");
+            assert_ne!(first["observationToken"], next["observationToken"]);
+            assert_eq!(ambiguous["continuityToken"], placeholder_continuity_token());
+            assert_ne!(valid["continuityToken"], ambiguous["continuityToken"]);
+            assert!(ambiguous["mountRoot"].is_null() && ambiguous["setupLocationKind"].is_null());
+            assert_eq!(runner.calls().len(), 7);
+
+            let binding = observed_internal_binding(&first);
+            assert_eq!(
+                binding.destination_path().unwrap(),
+                "/storage/emulated/0/ROMs/Handheld Games"
+            );
+            let mut executor = crate::executor::adb::FakeAdbCommandExecutor::default();
+            executor.push_completed(0, &one_available_device().unwrap().stdout, "");
+            executor.push_completed(0, &repeated, "");
+            executor.push_completed(0, SHELL, "");
+            executor.push_completed(0, "/storage/emulated/0\n", "");
+            let mut device =
+                crate::executor::adb::RealAdbDevice::with_executor("adb", Some(SERIAL), executor);
+            let error = device
+                .copy_commit_verify_setup_location(&binding)
+                .unwrap_err();
+            assert!(
+                matches!(error, crate::executor::adb::AdbCommandError::Resolution(message)
+                if message.contains("identity or continuity changed"))
+            );
+            assert_eq!(device.command_executor().calls().len(), 3);
+        }
+
+        #[test]
+        fn disagreeing_raw_headers_preserve_malformed_observation() {
+            for (first, second) in [("MOUNTED", "UNMOUNTED"), ("UNMOUNTED", "MOUNTED")] {
+                let dump = format!("mVolumes:\n{HEADER}  type=EMULATED mountUserId=0 state={first}\nVolumes:\n{HEADER}  state={second} path=/storage/emulated\n");
+                let runner = runner_with(&dump, SHELL);
+                let error = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                    .expect_err("contradictory mount records are malformed");
+                assert_eq!(error.details["reason"], "device_storage_malformed");
+                assert_eq!(runner.calls().len(), 3);
+            }
+        }
+
+        #[test]
+        fn competing_shell_system_user_mounts_preclude_parent_corroboration() {
+            let dump = format!("Volumes:\n{HEADER}{MOUNT}  path=/storage/emulated\n");
+            for state in [
+                "mounted",
+                "mounted_ro",
+                "unknown",
+                "mounted null\nemulated:179,64;0 unmounted",
+            ] {
+                let extra = format!("emulated:179,64;0 {state} null\n");
+                for shell in [format!("{SHELL}{extra}"), format!("{extra}{SHELL}")] {
+                    let (observed, calls) = observe(&dump, &shell);
+                    let internal = volume(&observed, "internalShared");
+                    assert!(internal["mountRoot"].is_null(), "{shell}\n{internal}");
+                    assert!(internal["setupLocationKind"].is_null());
+                    assert_eq!(calls, 3);
+                }
+            }
+            let shell = format!(
+                "{SHELL}emulated:179,64;10 mounted null\nemulated:179,96;0 unmounted null\n"
+            );
+            let (observed, calls) = observe(&dump, &shell);
+            assert_eq!(
+                volume(&observed, "internalShared")["mountRoot"],
+                SYSTEM_USER_STORAGE_ROOT
+            );
+            assert_eq!(calls, 4);
+        }
+
+        #[test]
+        fn complementary_public_records_cannot_supply_a_removable_or_primary_root() {
+            let disks = "Disks:\n DiskInfo{disk:179,64}:\n  flags=SD|DEFAULT_PRIMARY\n";
+            let header = " VolumeInfo{public:179,65}:\n";
+            let mount = "  type=PUBLIC diskId=disk:179,64 state=MOUNTED\n";
+            let storage = "  mountFlags=VISIBLE fsUuid=8C4B-1A2F path=/storage/8C4B-1A2F\n";
+            let shell = "public:179,65 mounted 8C4B-1A2F\n";
+            for primary in [
+                "private",
+                "primary_physical",
+                "public:8C4B-1A2F",
+                "8C4B-1A2F",
+            ] {
+                let report = |records: &str| {
+                    format!("{disks}Volumes:\n{records}Primary storage UUID: {primary}\n")
+                };
+                let (valid, _) = observe(&report(&format!("{header}{mount}{storage}")), shell);
+                assert!(
+                    valid["volumes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v["mountRoot"] == "/storage/8C4B-1A2F"),
+                    "{primary}"
+                );
+                for (left, right) in [(mount, storage), (storage, mount)] {
+                    let (observed, calls) =
+                        observe(&report(&format!("{header}{left}{header}{right}")), shell);
+                    assert!(
+                        observed["volumes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .all(|v| v["mountRoot"].is_null()),
+                        "{primary}\n{observed}"
+                    );
+                    let card = volume(&observed, "removableSd");
+                    assert_eq!(card["status"], "ambiguous");
+                    assert_eq!(card["continuityToken"], placeholder_continuity_token());
+                    assert_eq!(calls, 3);
+                }
+            }
+        }
+
+        #[test]
+        fn repeated_card_inventory_cannot_supply_a_setup_root() {
+            let header = " VolumeInfo{public:179,65}:\n";
+            let start = API34_DUMP.find(header).unwrap();
+            let end = API34_DUMP.find("Records:").unwrap();
+            let card = &API34_DUMP[start..end];
+            let duplicated = API34_DUMP.replace(card, &format!("{card}{card}"));
+            for primary in ["private", "public:5E6F-7A8B"] {
+                let dump = duplicated.replace(
+                    "Primary storage UUID: null",
+                    &format!("Primary storage UUID: {primary}"),
+                );
+                let (observed, calls) = observe(&dump, API34_LIST);
+                let card = volume(&observed, "removableSd");
+                assert!(
+                    card["mountRoot"].is_null() && card["setupLocationKind"].is_null(),
+                    "{observed}"
+                );
+                let internal = volume(&observed, "internalShared");
+                if primary == "private" {
+                    assert_eq!(card["status"], "available");
+                    assert_eq!(internal["mountRoot"], SYSTEM_USER_STORAGE_ROOT);
+                } else {
+                    assert_eq!(internal["status"], "ambiguous");
+                    assert!(internal["mountRoot"].is_null());
+                }
+                assert_eq!(calls, 3);
+            }
+        }
+
+        #[test]
+        fn disk_flags_must_agree_as_one_record_for_public_primary() {
+            let card = "Volumes:\n VolumeInfo{public:179,65}:\n  type=PUBLIC diskId=179,64 state=MOUNTED mountFlags=VISIBLE\n  fsUuid=8C4B-1A2F path=/storage/8C4B-1A2F\nPrimary storage UUID: primary_physical\n";
+            let shell = "public:179,65 mounted 8C4B-1A2F\n";
+            let disks = |first: &str, second: &str| {
+                format!("Disks:\n DiskInfo{{disk:179,64}}:\n  {first}\nmDisks:\n - DiskInfo{{179,64}}:\n  {second}\n{card}")
+            };
+            for (first, second) in [
+                ("size=320000", "flags=SD|DEFAULT_PRIMARY"),
+                ("flags=SD|DEFAULT_PRIMARY", "size=320000"),
+            ] {
+                let (observed, calls) = observe(&disks(first, second), shell);
+                assert_eq!(
+                    volume(&observed, "internalShared")["mountRoot"],
+                    "/storage/8C4B-1A2F"
+                );
+                assert_eq!(calls, 3);
+            }
+            for (first, second) in [
+                ("flags=SD", "flags=DEFAULT_PRIMARY"),
+                ("flags=DEFAULT_PRIMARY", "flags=SD"),
+            ] {
+                let runner = runner_with(&disks(first, second), shell);
+                let error = list_device_volumes_with_runner("adb", SERIAL, &runner).unwrap_err();
+                assert_eq!(error.details["reason"], "device_storage_malformed");
+            }
+        }
+
+        #[test]
+        fn duplicate_private_backing_cannot_establish_adopted_primary() {
+            let stacked = " VolumeInfo{emulated:179,64;0}:\n  type=EMULATED diskId=disk:179,64 mountUserId=0 state=MOUNTED\n  path=/storage/emulated/0\n";
+            let shell = "emulated:179,64;0 mounted null\n";
+            for id in ["private:179,64", "private"] {
+                let header = format!(" VolumeInfo{{{id}}}:\n");
+                let left = "  type=PRIVATE state=MOUNTED\n";
+                let right = "  diskId=disk:179,64 fsUuid=ADOPTED-UUID\n";
+                let report = |records: &str| {
+                    format!("Volumes:\n{records}{stacked}Primary storage UUID: ADOPTED-UUID\n")
+                };
+                let complete = format!("{left}{right}");
+                let (valid, _) = observe(&report(&format!("{header}{complete}")), shell);
+                assert_eq!(volume(&valid, "internalShared")["status"], "available");
+                assert!(volume(&valid, "internalShared")["mountRoot"].is_null());
+                for (first, second) in [
+                    (left, right),
+                    (right, left),
+                    (complete.as_str(), complete.as_str()),
+                ] {
+                    let (observed, calls) =
+                        observe(&report(&format!("{header}{first}{header}{second}")), shell);
+                    let internal = volume(&observed, "internalShared");
+                    assert_eq!(internal["status"], "ambiguous", "{id}\n{observed}");
+                    assert_eq!(internal["continuityToken"], placeholder_continuity_token());
+                    assert!(internal["mountRoot"].is_null());
+                    assert_eq!(calls, 3);
+                }
+            }
+        }
+
+        #[test]
+        fn top_level_primary_declarations_close_incomplete_volume_and_disk_records() {
+            for declaration in [
+                "Primary storage UUID: private",
+                "mPrimaryStorageUuid=private",
+                "System build date: today",
+            ] {
+                for root in [SYSTEM_USER_STORAGE_PARENT, SYSTEM_USER_STORAGE_ROOT] {
+                    let dump = format!("mVolumes:\n{HEADER}{MOUNT}{declaration}\n  path={root}\n");
+                    let (observed, calls) = observe(&dump, SHELL);
+                    assert!(
+                        volume(&observed, "internalShared")["mountRoot"].is_null(),
+                        "{dump}"
+                    );
+                    assert_eq!(calls, 3);
+                }
+                let dump = format!("mDisks:\n - DiskInfo{{disk:179,64}}:\n  size=32\n{declaration}\n  flags=SD\nVolumes:\n VolumeInfo{{public:179,65}}:\n  type=PUBLIC diskId=179,64 state=MOUNTED mountFlags=VISIBLE\n  fsUuid=8C4B-1A2F path=/storage/8C4B-1A2F\n");
+                let (observed, _) = observe(&dump, "public:179,65 mounted 8C4B-1A2F\n");
+                assert!(
+                    volume(&observed, "removableSd")["mountRoot"].is_null(),
+                    "{declaration}"
+                );
+            }
+        }
+
+        #[test]
+        fn conflicting_inline_disk_flags_cannot_establish_a_card_root() {
+            for flags in [
+                "flags=USB flags=SD|DEFAULT_PRIMARY",
+                "flags=SD|DEFAULT_PRIMARY flags=USB",
+            ] {
+                let dump = format!("Disks:\n DiskInfo{{disk:179,64}}:\n  {flags}\nVolumes:\n VolumeInfo{{public:179,65}}:\n  type=PUBLIC diskId=179,64 state=MOUNTED mountFlags=VISIBLE\n  fsUuid=8C4B-1A2F path=/storage/8C4B-1A2F\nPrimary storage UUID: primary_physical\n");
+                let runner = runner_with(&dump, "public:179,65 mounted 8C4B-1A2F\n");
+                let err = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                    .expect_err("conflicting disk transport evidence is malformed");
+                assert_eq!(err.details["reason"], "device_storage_malformed");
+                assert_eq!(runner.calls().len(), 3);
+            }
+        }
+
+        #[test]
+        fn legacy_section_names_require_a_header_delimiter() {
+            for marker in ["mVolumesLabel=archive", "mDisksLabel=archive"] {
+                // A metadata key with the same prefix cannot begin a current-volume section.
+                let dump = format!("{marker}\n{HEADER}{MOUNT}  path=/storage/emulated\n");
+                let (observed, calls) = observe(&dump, SHELL);
+                assert!(
+                    volume(&observed, "internalShared")["mountRoot"].is_null(),
+                    "{dump}"
+                );
+                assert_eq!(calls, 3);
+
+                let dump =
+                    format!("mVolumes:\n{HEADER}{MOUNT}{marker}\n  path=/storage/emulated\n");
+                let (observed, calls) = observe(&dump, SHELL);
+                assert_eq!(
+                    volume(&observed, "internalShared")["mountRoot"],
+                    SYSTEM_USER_STORAGE_ROOT
+                );
+                assert_eq!(calls, 4);
+            }
+        }
+
+        #[test]
+        fn colon_delimited_words_inside_a_path_are_literal() {
+            for root in [SYSTEM_USER_STORAGE_PARENT, SYSTEM_USER_STORAGE_ROOT] {
+                for suffix in [" id:emulated;0", " internalPath:/data/media/0"] {
+                    let dump = format!("Volumes:\n{HEADER}{MOUNT}  path={root}{suffix}\n");
+                    let (observed, calls) = observe(&dump, SHELL);
+                    assert!(
+                        volume(&observed, "internalShared")["mountRoot"].is_null(),
+                        "{dump}"
+                    );
+                    assert_eq!(calls, 3);
+                }
+            }
+        }
+
+        #[test]
+        fn display_labels_cannot_supply_paths_flags_or_record_headers() {
+            let dump = format!("Volumes:\n{HEADER}{MOUNT}  fsType=null fsLabel=Family Photos path=/storage/emulated\n");
+            let (observed, calls) = observe(&dump, SHELL);
+            assert!(volume(&observed, "internalShared")["mountRoot"].is_null());
+            assert_eq!(calls, 3);
+
+            let with_label_headers = API34_DUMP
+                .replace("fsLabel=SDCARD", "fsLabel=Family VolumeInfo{other}:")
+                .replace("label=SDCARD", "label=Family DiskInfo{other}:");
+            let (observed, _) = observe(&with_label_headers, API34_LIST);
+            assert_eq!(
+                volume(&observed, "removableSd")["mountRoot"],
+                "/storage/5E6F-7A8B"
+            );
+
+            let missing_flags = API34_DUMP.replace(
+                "flags=SD size=32000000000 label=SDCARD",
+                "size=32000000000 label=Family flags=SD",
+            );
+            let (observed, _) = observe(&missing_flags, API34_LIST);
+            assert!(volume(&observed, "removableSd")["mountRoot"].is_null());
+            assert_eq!(
+                volume(&observed, "internalShared")["mountRoot"],
+                SYSTEM_USER_STORAGE_ROOT
+            );
+        }
+
+        #[test]
+        fn repeated_inline_path_fields_do_not_substitute_for_a_literal_path() {
+            for fields in [
+                "path=/storage/emulated path=/storage/emulated",
+                "path=/storage/emulated/0 path=/storage/emulated/0",
+                "path=/storage/emulated path=/other",
+                "path=/other path=/storage/emulated",
+                "path=/storage/emulated internalPath=/data internalPath=/data",
+                "path=/storage/emulated internalPath=/data path=/other",
+                "path=/storage/emulated/0 internalPath=/data path=/other",
+                "path=/other internalPath=/data path=/storage/emulated/0",
+            ] {
+                let dump = format!("Volumes:\n{HEADER}{MOUNT}  {fields}\n");
+                let runner = ScriptedRunner::new(vec![
+                    one_available_device(),
+                    completed(0, &dump, ""),
+                    completed(0, SHELL, ""),
+                    completed(0, "/storage/emulated/0\n", ""),
+                ]);
+                let err = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                    .expect_err("repeated path assignments on one line are ambiguous");
+                assert_eq!(err.details["reason"], "device_storage_malformed");
+                assert_eq!(runner.calls().len(), 3);
+            }
+        }
+
+        #[test]
+        fn storage_paths_with_whitespace_do_not_match_root_prefixes() {
+            for root in [SYSTEM_USER_STORAGE_PARENT, SYSTEM_USER_STORAGE_ROOT] {
+                for suffix in [
+                    " archive",
+                    "\tarchive",
+                    " archive=one",
+                    " old:copy",
+                    " fsLabel=archive",
+                    " state=MOUNTED",
+                    " id=another",
+                    "/state",
+                ] {
+                    let dump = format!("Volumes:\n{HEADER}{MOUNT}  path={root}{suffix} internalPath=/data/media/0\n");
+                    let (observed, calls) = observe(&dump, SHELL);
+                    let parsed = parse_mount_dump(&dump).unwrap();
+                    assert_eq!(
+                        parsed.volumes[0].path.as_deref(),
+                        Some(format!("{root}{suffix}").as_str())
+                    );
+                    assert!(
+                        volume(&observed, "internalShared")["mountRoot"].is_null(),
+                        "{dump}"
+                    );
+                    assert_eq!(calls, 3);
+                }
+            }
+            let dump = API34_DUMP.replace(
+                "path=/storage/5E6F-7A8B ",
+                "path=/storage/5E6F-7A8B archive ",
+            );
+            let (observed, calls) = observe(&dump, API34_LIST);
+            assert!(volume(&observed, "removableSd")["mountRoot"].is_null());
+            assert_eq!(
+                volume(&observed, "internalShared")["mountRoot"],
+                SYSTEM_USER_STORAGE_ROOT
+            );
+            assert_eq!(calls, 3);
+        }
+    }
+
+    #[test]
+    fn a_failed_fresh_root_probe_removes_prior_setup_location_eligibility() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let runner = ScriptedRunner::new(vec![
+            one_available_device(),
+            completed(0, &parent_path_dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(0, "/storage/emulated/0\n", ""),
+            one_available_device(),
+            completed(0, &parent_path_dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(1, "", ""),
+        ]);
+
+        let first = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("the first corroborated observation should succeed");
+        let second = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("a failed optional probe should leave the fresh observation available");
+
+        let first_internal = volume(&first, "internalShared");
+        let second_internal = volume(&second, "internalShared");
+        assert_eq!(first_internal["mountRoot"], SYSTEM_USER_STORAGE_ROOT);
+        assert_eq!(first_internal["setupLocationKind"], "internalShared");
+        assert!(second_internal["mountRoot"].is_null());
+        assert!(second_internal["setupLocationKind"].is_null());
+        assert_ne!(first["observationToken"], second["observationToken"]);
+        assert_eq!(runner.calls().len(), 8);
+    }
+
+    fn observed_internal_binding(
+        observation: &Value,
+    ) -> crate::storage_targets::StorageTargetBinding {
+        let observed = volume(observation, "internalShared");
+        crate::storage_targets::StorageTargetBinding {
+            id: "internal-roms".to_string(),
+            device_plan: "konkr-pocket-advance".to_string(),
+            session_epoch: 1,
+            name: "ROMs".to_string(),
+            relative_path: "ROMs/Handheld Games".to_string(),
+            volume_handle: "1".repeat(32),
+            volume_kind: crate::storage_targets::StorageTargetVolumeKind::InternalShared,
+            mount_root: observed["mountRoot"]
+                .as_str()
+                .expect("the trusted root is present")
+                .to_string(),
+            volume_identity: observed["identityToken"]
+                .as_str()
+                .expect("the classified volume identity is present")
+                .to_string(),
+            volume_continuity: observed["continuityToken"]
+                .as_str()
+                .expect("the source continuity evidence is present")
+                .to_string(),
+            observation_token: observation["observationToken"]
+                .as_str()
+                .expect("the observation token is present")
+                .to_string(),
+        }
+    }
+
+    #[test]
+    fn corroborated_observation_resolves_nested_setup_location_binding() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let runner = ScriptedRunner::new(vec![
+            one_available_device(),
+            completed(0, &parent_path_dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(0, "/storage/emulated/0\n", ""),
+            one_available_device(),
+            completed(0, &parent_path_dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(1, "", ""),
+        ]);
+
+        let corroborated = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("the positively corroborated observation should be available");
+        let failed_fresh = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("a failed optional probe should leave fresh storage observable");
+        let observed = volume(&corroborated, "internalShared");
+        let failed = volume(&failed_fresh, "internalShared");
+        let parsed = parse_mount_dump(&parent_path_dump).expect("the parent-path report is valid");
+        let source = parsed
+            .volumes
+            .iter()
+            .find(|mount| mount.id == "emulated;0")
+            .expect("the selected raw source is present");
+        let binding = observed_internal_binding(&corroborated);
+
+        assert_eq!(observed["setupLocationKind"], "internalShared");
+        assert_eq!(binding.mount_root, "/storage/emulated/0");
+        assert_eq!(binding.volume_identity, observed["identityToken"]);
+        assert_eq!(
+            binding.volume_identity,
+            identity_token(VolumeKind::InternalShared, None)
+        );
+        assert_eq!(binding.volume_continuity, continuity_token(source));
+        assert_eq!(binding.observation_token, corroborated["observationToken"]);
+        assert!(binding.validate().is_ok());
+        assert_eq!(
+            binding
+                .destination_path()
+                .expect("the trusted binding resolves"),
+            "/storage/emulated/0/ROMs/Handheld Games"
+        );
+
+        assert_ne!(
+            corroborated["observationToken"],
+            failed_fresh["observationToken"]
+        );
+        assert_ne!(binding.observation_token, failed_fresh["observationToken"]);
+        assert!(failed["mountRoot"].is_null());
+        assert!(failed["setupLocationKind"].is_null());
+        assert_eq!(runner.calls().len(), 8);
+    }
+
+    #[test]
+    fn conflicting_fresh_authority_removes_prior_root_eligibility() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let conflicting_dump = "Disks:\n DiskInfo{disk:179,0}:\n flags=DEFAULT_PRIMARY size=64000000000 label=null\n DiskInfo{disk:179,64}:\n flags=SD size=32000000000 label=SDCARD\nVolumes:\n VolumeInfo{emulated:179,64;0}:\n type=EMULATED diskId=disk:179,64 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n fsType=null fsUuid=null fsLabel=null\n path=/storage/ADOPTED-UUID/0 internalPath=/mnt/expand/ADOPTED-UUID/media/0\n VolumeInfo{emulated;0}:\n type=EMULATED diskId=disk:179,0 partGuid=null mountFlags=PRIMARY|VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n fsType=null fsUuid=null fsLabel=null\n path=/storage/emulated internalPath=/data/media/0\nPrimary storage UUID: private\n";
+        let shell_report = "emulated:179,64;0 mounted null\nemulated;0 mounted null\n";
+        let runner = ScriptedRunner::new(vec![
+            one_available_device(),
+            completed(0, &parent_path_dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(0, "/storage/emulated/0\n", ""),
+            one_available_device(),
+            completed(0, conflicting_dump, ""),
+            completed(0, shell_report, ""),
+        ]);
+
+        let first = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("the initial observation should be eligible");
+        let fresh = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("conflicting fresh evidence should remain observable");
+        let first_internal = volume(&first, "internalShared");
+        let fresh_internal = volume(&fresh, "internalShared");
+
+        assert_eq!(first_internal["mountRoot"], SYSTEM_USER_STORAGE_ROOT);
+        assert_eq!(first_internal["setupLocationKind"], "internalShared");
+        assert!(fresh_internal["mountRoot"].is_null());
+        assert!(fresh_internal["setupLocationKind"].is_null());
+        assert_ne!(first["observationToken"], fresh["observationToken"]);
+        assert_eq!(runner.calls().len(), 7);
+    }
+
+    #[test]
+    fn failed_or_unexpected_root_probe_results_leave_the_parent_ineligible() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        for (status, stdout) in [
+            (0, ""),
+            (0, "/storage/emulated/1\n"),
+            (0, "/storage/emulated/0\nunexpected\n"),
+            (1, "/storage/emulated/0\n"),
+        ] {
+            let runner = ScriptedRunner::new(vec![
+                one_available_device(),
+                completed(0, &parent_path_dump, ""),
+                completed(0, API34_LIST, ""),
+                completed(status, stdout, ""),
+            ]);
+
+            let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                .expect("the optional probe must not discard storage inventory");
+            let internal = volume(&observation, "internalShared");
+
+            assert!(
+                internal["setupLocationKind"].is_null(),
+                "{status} {stdout:?}"
+            );
+            assert!(internal["mountRoot"].is_null(), "{status} {stdout:?}");
+            assert_eq!(runner.calls().len(), 4);
+        }
+    }
+
+    #[test]
+    fn parent_path_probe_requires_unambiguous_system_user_and_mounted_rw_evidence() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let missing_user = parent_path_dump.replace(" mountUserId=0", "");
+        let conflicting_user = parent_path_dump.replace("mountUserId=0", "mountUserId=10");
+        let read_only_dump = parent_path_dump.replace("state=MOUNTED", "state=MOUNTED_RO");
+        let read_only_list =
+            API34_LIST.replace("emulated;0 mounted null", "emulated;0 mounted_ro null");
+        let missing_shell_volume = API34_LIST.replace("emulated;0 mounted null\n", "");
+        let conflicting_shell_volume = format!(
+            "emulated;0 mounted null\nemulated;0 unmounted null\n{}",
+            API34_LIST.lines().skip(1).collect::<Vec<_>>().join("\n")
+        );
+
+        for (dump, list) in [
+            (missing_user.as_str(), API34_LIST),
+            (conflicting_user.as_str(), API34_LIST),
+            (parent_path_dump.as_str(), read_only_list.as_str()),
+            (parent_path_dump.as_str(), missing_shell_volume.as_str()),
+            (parent_path_dump.as_str(), conflicting_shell_volume.as_str()),
+            (read_only_dump.as_str(), read_only_list.as_str()),
+        ] {
+            let runner = runner_with(dump, list);
+            let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                .expect("incomplete evidence should preserve the inventory result");
+
+            let internal = volume(&observation, "internalShared");
+            assert!(internal["mountRoot"].is_null(), "{dump}\n{list}");
+            assert_eq!(runner.calls().len(), 3);
+        }
+    }
+
+    #[test]
+    fn unrelated_removable_and_adopted_volumes_do_not_block_system_user_root() {
+        let dump = API34_DUMP
+            .replace(
+                " VolumeInfo{emulated;0}:",
+                " VolumeInfo{private:179,64}:\n  type=PRIVATE diskId=disk:179,64 partGuid=null mountFlags=0 mountUserId=-1 state=MOUNTED\n  fsType=f2fs fsUuid=ADOPTED-UUID fsLabel=Adopted\n  path=/mnt/expand/ADOPTED-UUID internalPath=null\n VolumeInfo{emulated:179,64;10}:\n  type=EMULATED diskId=disk:179,64 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=10 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/ADOPTED-UUID internalPath=/mnt/expand/ADOPTED-UUID/media\n VolumeInfo{emulated;0}:",
+            )
+            .replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let runner = ScriptedRunner::new(vec![
+            one_available_device(),
+            completed(0, &dump, ""),
+            completed(0, API34_LIST, ""),
+            completed(0, "/storage/emulated/0\n", ""),
+        ]);
+
+        let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("unrelated storage should not block the internal root");
+        let internal = volume(&observation, "internalShared");
+
+        assert_eq!(internal["mountRoot"], SYSTEM_USER_STORAGE_ROOT);
+        assert_eq!(internal["setupLocationKind"], "internalShared");
+        assert_eq!(
+            volume(&observation, "removableSd")["mountRoot"],
+            "/storage/5E6F-7A8B"
+        );
+        let adopted = volume(&observation, "adoptedPrivate");
+        assert_eq!(adopted["status"], "unsupported");
+        assert!(adopted["mountRoot"].is_null());
+        assert_eq!(runner.calls().len(), 4);
+    }
+
+    #[test]
+    fn adopted_primary_storage_never_uses_the_parent_path_probe() {
+        let dump = API33_DUMP
+            .replace(
+                "Primary storage UUID: null",
+                "Primary storage UUID: ADOPTED-UUID",
+            )
+            .replace(
+                " VolumeInfo{emulated;0}:",
+                " VolumeInfo{private:179,64}:\n  type=PRIVATE diskId=disk:179,64 partGuid=null mountFlags=0 mountUserId=-1 state=MOUNTED\n  fsType=f2fs fsUuid=ADOPTED-UUID fsLabel=Adopted\n  path=/mnt/expand/ADOPTED-UUID internalPath=null\n VolumeInfo{emulated:179,64;10}:\n  type=EMULATED diskId=disk:179,64 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=10 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/ADOPTED-UUID internalPath=/mnt/expand/ADOPTED-UUID/media\n VolumeInfo{emulated;0}:",
+            )
+            .replace(
+                "path=/storage/emulated/0 internalPath=/data/media/0",
+                "path=/storage/emulated internalPath=/data/media/0",
+            );
+        let runner = runner_with(&dump, API33_LIST);
+
+        let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("adopted-storage inventory should remain observable");
+        let internal = volume(&observation, "internalShared");
+
+        assert!(internal["mountRoot"].is_null());
+        assert!(internal["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "primary_storage_adopted"));
+        assert_eq!(runner.calls().len(), 3);
+    }
+
+    #[test]
+    fn adopted_primary_with_conflicting_system_user_reports_fails_closed_in_any_order() {
+        let adopted_records = " VolumeInfo{private:179,64}:\n  type=PRIVATE diskId=disk:179,64 partGuid=null mountFlags=0 mountUserId=-1 state=MOUNTED\n  fsType=f2fs fsUuid=ADOPTED-UUID fsLabel=Adopted\n  path=/mnt/expand/ADOPTED-UUID internalPath=null\n VolumeInfo{emulated:179,64;0}:\n  type=EMULATED diskId=disk:179,64 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/ADOPTED-UUID/0 internalPath=/mnt/expand/ADOPTED-UUID/media/0\n";
+        let shell_report = format!("emulated:179,64;0 mounted null\n{API33_LIST}");
+        let mut outcomes = Vec::new();
+
+        for (order, marker) in [
+            ("stacked-before-system-user", " VolumeInfo{emulated;0}:"),
+            ("stacked-after-system-user", " VolumeInfo{public:179,65}:"),
+        ] {
+            let dump = API33_DUMP
+                .replace(
+                    "Primary storage UUID: null",
+                    "Primary storage UUID: ADOPTED-UUID",
+                )
+                .replace(marker, &format!("{adopted_records}{marker}"));
+            let runner = ScriptedRunner::new(vec![
+                one_available_device(),
+                completed(0, &dump, ""),
+                completed(0, &shell_report, ""),
+                completed(0, "/storage/emulated/0\n", ""),
+            ]);
+
+            let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                .expect("ambiguous adopted storage remains observable");
+            let internal = volume(&observation, "internalShared");
+            outcomes.push(json!({
+                "order": order,
+                "status": internal["status"],
+                "mountRoot": internal["mountRoot"],
+                "setupLocationKind": internal["setupLocationKind"],
+                "reasons": internal["reasons"],
+                "probeCalls": runner.calls().len(),
+            }));
+        }
+
+        assert!(
+            outcomes.iter().all(|outcome| {
+                outcome["status"] == "ambiguous"
+                    && outcome["mountRoot"].is_null()
+                    && outcome["setupLocationKind"].is_null()
+                    && outcome["reasons"].as_array().is_some_and(|reasons| {
+                        reasons
+                            .iter()
+                            .any(|reason| reason.as_str() == Some("emulated_users_ambiguous"))
+                    })
+                    && outcome["probeCalls"] == 3
+            }),
+            "adopted authority with conflicting system-user reports must fail closed: {outcomes:#?}"
+        );
+    }
+
+    #[test]
+    fn adopted_primary_rejects_conflicting_user_association_in_any_order() {
+        let private = " VolumeInfo{private:179,64}:\n  type=PRIVATE diskId=disk:179,64 partGuid=null mountFlags=0 mountUserId=-1 state=MOUNTED\n  fsType=f2fs fsUuid=ADOPTED-UUID fsLabel=Adopted\n  path=/mnt/expand/ADOPTED-UUID internalPath=null\n";
+        let selected = " VolumeInfo{emulated:179,64;10}:\n  type=EMULATED diskId=disk:179,64 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=10 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/ADOPTED-UUID/10 internalPath=/mnt/expand/ADOPTED-UUID/media/10\n";
+        let conflicting = " VolumeInfo{emulated:179,80;10}:\n  type=EMULATED diskId=disk:179,80 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/OTHER/10 internalPath=/mnt/expand/OTHER/media/10\n";
+        let shell_report = format!(
+            "emulated:179,64;10 mounted null\nemulated:179,80;10 mounted null\n{API33_LIST}"
+        );
+        let mut outcomes = Vec::new();
+
+        for (order, reports) in [
+            (
+                "selected-before-conflict",
+                format!("{selected}{conflicting}"),
+            ),
+            (
+                "conflict-before-selected",
+                format!("{conflicting}{selected}"),
+            ),
+        ] {
+            let dump = API33_DUMP
+                .replace(
+                    "Primary storage UUID: null",
+                    "Primary storage UUID: ADOPTED-UUID",
+                )
+                .replace(
+                    " VolumeInfo{public:179,65}:",
+                    &format!("{private}{reports} VolumeInfo{{public:179,65}}:"),
+                );
+            let runner = ScriptedRunner::new(vec![
+                one_available_device(),
+                completed(0, &dump, ""),
+                completed(0, &shell_report, ""),
+                completed(0, "/storage/emulated/0\n", ""),
+            ]);
+
+            let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                .expect("conflicting adopted storage remains observable");
+            let internal = volume(&observation, "internalShared");
+            outcomes.push(json!({
+                "order": order,
+                "status": internal["status"],
+                "mountRoot": internal["mountRoot"],
+                "setupLocationKind": internal["setupLocationKind"],
+                "reasons": internal["reasons"],
+                "probeCalls": runner.calls().len(),
+            }));
+        }
+
+        assert!(
+            outcomes.iter().all(|outcome| {
+                outcome["status"] == "ambiguous"
+                    && outcome["mountRoot"].is_null()
+                    && outcome["setupLocationKind"].is_null()
+                    && outcome["reasons"].as_array().is_some_and(|reasons| {
+                        reasons
+                            .iter()
+                            .any(|reason| reason.as_str() == Some("emulated_user_conflict"))
+                    })
+                    && outcome["probeCalls"] == 3
+            }),
+            "conflicting user association must fail closed before root probing: {outcomes:#?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn root_probe_for_test_paths(primary: &std::path::Path, selected: &std::path::Path) -> String {
+        use crate::executor::adb::shell_quote;
+        SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT
+            .replace(
+                "/storage/self/primary",
+                &shell_quote(primary.to_str().unwrap()),
+            )
+            .replace(
+                "\"/storage/emulated/0\"",
+                &shell_quote(selected.to_str().unwrap()),
+            )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_remote_shell_preserves_the_complete_root_probe_script() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::process::Command;
+
+        let temporary = tempfile::Builder::new()
+            .prefix("storage observer's ")
+            .tempdir()
+            .unwrap();
+        let root = temporary.path().join("system user's root");
+        fs::create_dir(&root).expect("test storage root should be created");
+        let canonical_root = fs::canonicalize(&root).expect("test root should be canonicalized");
+        let primary = temporary.path().join("primary");
+        symlink(&root, &primary).expect("test primary alias should be linked");
+
+        let binary_directory = temporary.path().join("bin");
+        fs::create_dir(&binary_directory).expect("test binary directory should be created");
+        let readlink = binary_directory.join("readlink");
+        fs::write(
+            &readlink,
+            "#!/bin/sh\n[ \"$1\" = \"-f\" ] || exit 10\n[ \"$2\" = \"$EMUCHEF_TEST_PRIMARY\" ] || exit 11\nprintf '%s\\n' \"$EMUCHEF_TEST_ROOT\"\n",
+        )
+        .expect("readlink test command should be written");
+        let mut permissions = fs::metadata(&readlink)
+            .expect("readlink test command should be available")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&readlink, permissions)
+            .expect("readlink test command should be executable");
+
+        let script = root_probe_for_test_paths(&primary, &canonical_root);
+        let argv = serial_shell_script_command("adb", SERIAL, &script);
+        assert_eq!(argv.len(), 7, "the probe must use a fixed remote command");
+        assert_eq!(&argv[4], "sh");
+        assert_eq!(&argv[5], "-c");
+        assert_eq!(
+            argv[6],
+            crate::executor::adb::shell_quote(&script),
+            "the complete script must be quoted as one remote argument"
+        );
+        let remote_command = argv[4..].join(" ");
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&remote_command)
+            .env(
+                "PATH",
+                format!("{}:/bin:/usr/bin", binary_directory.display()),
+            )
+            .env("EMUCHEF_TEST_PRIMARY", &primary)
+            .env("EMUCHEF_TEST_ROOT", &canonical_root)
+            .output()
+            .expect("remote shell command should run");
+
+        assert!(
+            output.status.success(),
+            "remote shell rejected the probe: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{}\n", canonical_root.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_remote_shell_rejects_a_missing_system_user_directory() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::process::Command;
+
+        let temporary = tempfile::Builder::new()
+            .prefix("storage observer's ")
+            .tempdir()
+            .unwrap();
+        let alias_target = temporary.path().join("existing primary target");
+        fs::create_dir(&alias_target).expect("primary alias target should be created");
+        let primary = temporary.path().join("primary");
+        symlink(&alias_target, &primary).expect("primary alias should be linked");
+        let missing_user_root = temporary.path().join("missing user root");
+        let binary_directory = temporary.path().join("bin");
+        fs::create_dir(&binary_directory).expect("test binary directory should be created");
+        let readlink = binary_directory.join("readlink");
+        fs::write(
+        &readlink,
+        "#!/bin/sh\n[ \"$1\" = \"-f\" ] || exit 10\n[ \"$2\" = \"$EMUCHEF_TEST_PRIMARY\" ] || exit 11\nprintf '%s\\n' \"$EMUCHEF_TEST_ROOT\"\n",
+    )
+    .expect("readlink test command should be written");
+        let mut permissions = fs::metadata(&readlink)
+            .expect("readlink test command should be available")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&readlink, permissions)
+            .expect("readlink test command should be executable");
+        let script = root_probe_for_test_paths(&primary, &missing_user_root);
+        let argv = serial_shell_script_command("adb", SERIAL, &script);
+        let remote_command = argv[4..].join(" ");
+        let run_probe = || {
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&remote_command)
+                .env(
+                    "PATH",
+                    format!("{}:/bin:/usr/bin", binary_directory.display()),
+                )
+                .env("EMUCHEF_TEST_PRIMARY", &primary)
+                .env("EMUCHEF_TEST_ROOT", &missing_user_root)
+                .output()
+                .expect("remote shell command should run")
+        };
+        let missing = run_probe();
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(missing.stdout.is_empty());
+        fs::create_dir(&missing_user_root).unwrap();
+        let present = run_probe();
+        assert!(
+            present.status.success(),
+            "{}",
+            String::from_utf8_lossy(&present.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&present.stdout),
+            format!("{}\n", missing_user_root.display())
+        );
     }
 
     #[test]
@@ -3308,6 +4783,41 @@ Primary storage UUID: ADOPTED-B",
         let error = list_device_volumes_with_runner("adb", SERIAL, &runner_with(&dump, API33_LIST))
             .expect_err("conflicting primary-storage declarations must fail closed");
         assert_eq!(error.details["reason"], "device_storage_malformed");
+    }
+
+    #[test]
+    fn case_variant_primary_storage_prefixes_fail_closed_in_any_order() {
+        for (first, second) in [
+            ("PUBLIC:UUID", "public:UUID"),
+            ("public:UUID", "PUBLIC:UUID"),
+            ("EMULATED;0", "emulated;0"),
+            ("emulated;0", "EMULATED;0"),
+        ] {
+            let declarations =
+                format!("Primary storage UUID: {first}\nPrimary storage UUID: {second}");
+            let dump = API34_DUMP.replace("Primary storage UUID: null", &declarations);
+            let runner = runner_with(&dump, API34_LIST);
+
+            let error = list_device_volumes_with_runner("adb", SERIAL, &runner)
+                .expect_err("case-variant source prefixes must fail closed");
+
+            assert_eq!(error.details["reason"], "device_storage_malformed");
+            assert_eq!(runner.calls().len(), 3);
+        }
+
+        let compatible = API34_DUMP.replace(
+            "Primary storage UUID: null",
+            "Primary storage UUID: PRIVATE\nPrimary storage UUID: private",
+        );
+        let runner = runner_with(&compatible, API34_LIST);
+        let observation = list_device_volumes_with_runner("adb", SERIAL, &runner)
+            .expect("case-insensitive built-in declarations remain equivalent");
+
+        assert_eq!(
+            volume(&observation, "internalShared")["mountRoot"],
+            "/storage/emulated/0"
+        );
+        assert_eq!(runner.calls().len(), 3);
     }
 
     #[test]

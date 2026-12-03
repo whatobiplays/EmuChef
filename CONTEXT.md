@@ -1747,6 +1747,13 @@ emulated volume by disk identity: a private volume with ID private:<major>,<mino
 corresponds to an emulated volume with ID emulated:<major>,<minor>;<user>. The
 private volume reports no mount user association, so its mountUserId is not used.
 Multiple matching stacked emulated volumes make the internal storage ambiguous.
+Duplicate mount records for the selected primary source are ambiguous too.
+For built-in or unreported primary storage, multiple emulated mount records
+positively associated with user 0 also make internal storage ambiguous.
+Separate public or adopted-private volumes and emulated volumes associated
+with other users do not compete for system-user authority.
+Repeated declarations that spell the `emulated;` or `public:` prefix with
+different casing conflict because the spelling changes source classification.
 
 Removable SD candidates are only public volumes in mounted or mounted_ro state
 with a non-empty filesystem UUID, corroborated by the current VolumeInfo entry
@@ -1870,19 +1877,65 @@ slot. React receives only the location ID, name, volume category, relative
 path, readiness, and fixed detail text. Volume roots, serials, UUIDs, and
 identity or continuity tokens remain in Rust/Tauri.
 
-Rust obtains the root from the current `VolumeInfo.path` and validates it
-against classification evidence: internal shared storage requires positive
-system-user association and exact `/storage/emulated/0`; removable SD requires
-the exact visible `/storage/<safe-volume-id>` path, mounted read-write state,
-and corroborating public-volume, disk, UUID, and `sm list-volumes all`
-evidence. `internalPath` is never a destination root. The executor separately
-checks actual path access. A public physical-primary volume keeps its T04
-classification but binds as a removable-SD Setup Location. Refresh preserves
-readiness only when the same volume kind, root, identity, continuity, device
-session, runtime generation, and Platform-Tools revision are still evidenced.
+Rust derives destination roots from current visible-mount evidence. Internal
+shared storage requires positive system-user association, mounted read-write
+state, and the exact `/storage/emulated/0` root. When an otherwise eligible
+system-user volume reports only `/storage/emulated`, the same fresh observation
+also requires a bounded, read-only ADB probe. The probe requires matching
+`dumpsys mount` and `sm list-volumes all` evidence for the uniquely identified
+mounted read-write `emulated;0` volume, confirms that `/storage/self/primary`
+canonically resolves to `/storage/emulated/0`, and checks that the user-specific
+directory is accessible to the probe process. The result is not cached outside
+that observation. Missing, malformed, conflicting, or inaccessible evidence
+leaves the parent-path volume ineligible. The classified projection remains
+paired with its exact raw mount record, and its continuity evidence must match
+before the root probe runs. These directory permission checks do
+not prove that an application write will succeed. Neither `/storage/emulated`
+nor `internalPath` is a destination root. Removable SD requires the exact
+visible `/storage/<safe-volume-id>` path, mounted read-write state, and
+corroborating public-volume, disk, UUID, and `sm list-volumes all` evidence.
+Fields under one current `VolumeInfo` header describe one source. Repeating
+the selected volume ID or its private backing ID makes primary authority
+ambiguous, including across legacy and AOSP sections. Repeated nonprimary
+card records can still describe one available card. Binding a card root
+requires a single current record. A top-level primary declaration ends the
+current record. Conflicting disk flags invalidate the report. Path comparisons
+use the whole reported path, including embedded whitespace.
+Built-in or unreported primary resolution rejects duplicate positive user-zero
+reports and conflicting user-zero evidence. A second system-user shell entry
+must report an unmounted state for parent-path corroboration to proceed.
+Adopted-primary resolution fails closed when an emulated report conflicts
+with user-zero evidence, or its
+selected user-zero backing is one of multiple positive user-zero reports.
+Separate removable or adopted inventory can coexist with an unambiguous
+built-in source.
+A public volume identified as physical primary keeps that classification and
+binds as a removable-SD Setup Location. Refresh preserves readiness only when
+the same volume kind, root, identity, continuity, device session, runtime
+generation, and Platform-Tools revision remain evidenced.
 Changed, unavailable, read-only, stale, or failed observations make the location
 unresolved; session or device-authority invalidation clears its authority.
 Recipe input description is independent of the named-location list request.
+
+Trusted Setup Location bindings resolve validated relative components to
+forward-slash Android device paths. Android lexical paths, canonical identities,
+and device arguments stay in that path domain and use component-based validation
+and containment. ADB path bindings used for Android review projection are
+validated as POSIX device paths independently of the host OS; host paths keep
+native filesystem canonicalization. Host filesystem paths remain native
+`PathBuf` values; the fake
+device maps Android components beneath its host filesystem root. Public
+dry-run review checks the observed anchor under the prepared fake-device
+root and displays the logical Setup Location. Shared host
+path canonicalization remains available for genuine host paths. Setup Location
+writer-scope admission validates its canonical scope as an Android path and
+uses `PathBuf` only for lexical component comparisons; it never opens that path
+through the host filesystem. Other device-path writer scopes fail closed when
+host canonicalization cannot classify them as native absolute paths. Native
+Windows checks exercise the Android observation and precondition handoff, but
+do not establish real-device mutation eligibility. Windows real-device copy
+mutation still fails closed where native no-follow filesystem support is
+unavailable.
 Inputs load that list separately and distinguish loading, unavailable, and
 successfully empty results, so a storage-list failure does not block describing
 the selected Recipes or appear as an empty list.

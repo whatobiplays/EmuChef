@@ -18,8 +18,8 @@ if (!Object.hasOwn(featureArgs, configuration)) {
   throw new Error(`unknown native Engine test configuration: ${configuration}`);
 }
 
-// These exercise Engine admission, recovery, process ownership, and the entry
-// points that depend on them. The product workflow runs the broader suite.
+// Keep high-risk Engine admission and Setup Location handoff tests in each
+// native matrix run. The product workflow runs the broader suite.
 const testFilters = [
   "engine::",
   "owned_process::",
@@ -34,6 +34,39 @@ const testFilters = [
   "setup_location_lease_attempt_can_be_retired",
   "adb_probe_command_preserves_configured_adb_path",
   "android_copy_paths_keep_device_separators_and_reject_host_prefixes",
+  "fake_setup_location_directory_reporting_maps_android_paths_under_the_host_root",
+  "corroborated_parent_path_resolves_to_the_system_user_root",
+  "a_failed_fresh_root_probe_removes_prior_setup_location_eligibility",
+  "conflicting_fresh_authority_removes_prior_root_eligibility",
+  "corroborated_observation_resolves_nested_setup_location_binding",
+  "failed_or_unexpected_root_probe_results_leave_the_parent_ineligible",
+  "parent_path_probe_requires_unambiguous_system_user_and_mounted_rw_evidence",
+  "parent_root_probe_rejects_ambiguous_emulated_sources_in_any_order",
+  "adopted_primary_with_conflicting_system_user_reports_fails_closed_in_any_order",
+  "adopted_primary_rejects_conflicting_user_association_in_any_order",
+  "named_system_user_authority_rejects_conflicting_user_association_in_any_order",
+  "setup_location_writer_scope_uses_android_path_domain_and_rebuilds_missing_suffix",
+  "raw_storage_authority::",
+  "legacy_storage_manager_sections_still_parse",
+  "repeated_records_differing_only_in_presentation_fields_are_accepted",
+  "setup_destination_predicate_tests::",
+  "setup_location_public_review::",
+  "fake_setup_directory_preserves_host_scope_in_ordered_review",
+  "fake_setup_recheck_requires_the_reviewed_host_scope",
+  "unrelated_removable_and_adopted_volumes_do_not_block_system_user_root",
+  "adopted_primary_storage_never_uses_the_parent_path_probe",
+  "setup_location_verification_rejects_changed_continuity_before_root_access",
+  "copy_commit_path_binding_validates_android_components_in_posix_domain",
+  "shared_copy_commit_binding_checks_shell_uid_and_reviewed_sdcard_alias_chain",
+  "setup_location_created_directory_prefix_requires_matching_missing_suffix",
+  "android_setup_destination_path_tests::",
+  "canonical_path_from_binding_tests::",
+  "setup_location_review_action_hides_physical_binding_and_shows_creation_effect",
+  "setup_location_review_action_rejects_an_unmatched_destination",
+  "copy_review_sanitizes_mixed_setup_and_legacy_shared_destinations",
+  "legacy_shared_alias_review_rejects_canonical_path_leaks",
+  "case_variant_primary_storage_prefixes_fail_closed_in_any_order",
+  "destination_path_is_a_nested_android_string_with_spaces",
   "relative_location_paths_reject_escape_and_ambiguous_syntax",
   "restricted_build_identity_enables_copy_commit_helper_support",
   "packaged_android_helper_materializes_outside_the_cargo_build_tree",
@@ -41,6 +74,10 @@ const testFilters = [
   "restricted_stream_rejects_same_serial_reselection_before_overwriting_target",
   "missing_remote_quiescence_keeps_cleanup_unresolved",
 ];
+if (process.platform !== "win32") {
+  testFilters.push("adb_remote_shell_preserves_the_complete_root_probe_script");
+  testFilters.push("adb_remote_shell_rejects_a_missing_system_user_directory");
+}
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifestPath = path.join(repositoryRoot, "crates/emuchef-rust-backend/Cargo.toml");
