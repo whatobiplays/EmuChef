@@ -2818,7 +2818,7 @@ mod tests {
             "--operation-id".to_owned(),
             "rom-op-1".to_owned(),
         ]);
-        assert_eq!(inspect["exitCode"], 1);
+        assert_eq!(inspect["exitCode"], 1, "inspect output: {inspect}");
         assert!(inspect["stderr"]
             .as_str()
             .unwrap()
