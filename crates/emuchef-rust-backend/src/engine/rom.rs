@@ -2662,14 +2662,13 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_source_collection_fails_closed_without_file_identity() {
+    fn windows_reviewed_source_fails_closed_without_file_identity() {
         let temporary = tempfile::tempdir().unwrap();
         let source_directory = temporary.path().join("roms");
         std::fs::create_dir(&source_directory).unwrap();
         std::fs::write(source_directory.join("game.rom"), b"ROM!").unwrap();
-        let source = ReviewedSourceTree::open(&source_directory).unwrap();
 
-        let error = collect_source_entries(&source).unwrap_err();
+        let error = ReviewedSourceTree::open(&source_directory).unwrap_err();
         assert!(
             error.contains("reviewed ROM source file identity changed"),
             "{error}"
