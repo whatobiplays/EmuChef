@@ -2668,7 +2668,10 @@ mod tests {
         std::fs::create_dir(&source_directory).unwrap();
         std::fs::write(source_directory.join("game.rom"), b"ROM!").unwrap();
 
-        let error = ReviewedSourceTree::open(&source_directory).unwrap_err();
+        let error = match ReviewedSourceTree::open(&source_directory) {
+            Ok(_) => panic!("reviewed source should reject missing Windows file identity"),
+            Err(error) => error,
+        };
         assert!(
             error.contains("reviewed ROM source file identity changed"),
             "{error}"
