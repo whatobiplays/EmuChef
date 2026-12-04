@@ -1645,8 +1645,77 @@ fn device_facts_from_properties(
     })
 }
 
+/// Resolve the catalog used to validate a ROM request's device profile.
+///
+/// macOS app bundles use `Contents/Resources/catalog`; development builds search
+/// workspace ancestors. Both layouts must match the catalog digest embedded at
+/// build time.
+fn resolve_authored_profile_catalog_root(
+    executable_path: &Path,
+    working_directory: &Path,
+    expected_catalog_sha256: &str,
+) -> Result<PathBuf, String> {
+    let matches_build_catalog = |root: &Path| {
+        let Ok(metadata) = std::fs::symlink_metadata(root) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return false;
+        }
+        if !["apps", "device_plans", "device_profiles", "recipes"]
+            .iter()
+            .all(|directory| root.join(directory).is_dir())
+        {
+            return false;
+        }
+        crate::catalog_source::compute_catalog_sha256(root)
+            .is_ok_and(|digest| digest.eq_ignore_ascii_case(expected_catalog_sha256))
+    };
+
+    let app_contents = executable_path
+        .parent()
+        .filter(|directory| directory.file_name().and_then(|name| name.to_str()) == Some("MacOS"))
+        .and_then(Path::parent)
+        .filter(|contents| {
+            contents.file_name().and_then(|name| name.to_str()) == Some("Contents")
+                && contents
+                    .parent()
+                    .and_then(Path::extension)
+                    .and_then(|extension| extension.to_str())
+                    == Some("app")
+        });
+    if let Some(contents) = app_contents {
+        let root = contents.join("Resources/catalog");
+        return if matches_build_catalog(&root) {
+            Ok(root)
+        } else {
+            Err("packaged profile catalog does not match the Engine build identity".to_owned())
+        };
+    }
+
+    for start in [executable_path, working_directory] {
+        for ancestor in start.ancestors() {
+            let root = ancestor.join("authored");
+            let manifest = ancestor.join("crates/emuchef-rust-backend/Cargo.toml");
+            if manifest.is_file() && matches_build_catalog(&root) {
+                return Ok(root);
+            }
+        }
+    }
+
+    Err("authored profile catalog could not be resolved with the Engine build identity".to_owned())
+}
+
 fn require_profile_match(profile_id: &str, facts: &DetectedDeviceFacts) -> Result<String, String> {
-    let authored_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../authored");
+    let executable_path =
+        std::env::current_exe().map_err(|_| "Engine executable path is unavailable".to_owned())?;
+    let working_directory = std::env::current_dir()
+        .map_err(|_| "Engine working directory is unavailable".to_owned())?;
+    let authored_root = resolve_authored_profile_catalog_root(
+        &executable_path,
+        &working_directory,
+        env!("EMUCHEF_AUTHORED_CATALOG_SHA256"),
+    )?;
     let snapshot = CatalogSnapshot::legacy_local(&authored_root)
         .map_err(|error| format!("authored profile catalog is unavailable: {error}"))?;
     let matches = crate::device_profile_resolution::match_device(&snapshot, facts)
@@ -1874,6 +1943,115 @@ fn rom_usage() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn copy_catalog_tree(source: &Path, destination: &Path) {
+        std::fs::create_dir_all(destination).unwrap();
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let source_path = entry.path();
+            let destination_path = destination.join(entry.file_name());
+            let metadata = std::fs::symlink_metadata(&source_path).unwrap();
+            assert!(!metadata.file_type().is_symlink());
+            if metadata.is_dir() {
+                copy_catalog_tree(&source_path, &destination_path);
+            } else {
+                std::fs::copy(source_path, destination_path).unwrap();
+            }
+        }
+    }
+
+    fn catalog_source_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../authored")
+    }
+
+    #[test]
+    fn build_profile_catalog_digest_matches_runtime_catalog_digest() {
+        let expected = env!("EMUCHEF_AUTHORED_CATALOG_SHA256");
+        let actual = crate::catalog_source::compute_catalog_sha256(&catalog_source_root()).unwrap();
+
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn development_profile_catalog_is_resolved_from_build_workspace() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let executable = workspace.join("target/release/emuchef");
+
+        let resolved = resolve_authored_profile_catalog_root(
+            &executable,
+            temporary.path(),
+            env!("EMUCHEF_AUTHORED_CATALOG_SHA256"),
+        )
+        .unwrap();
+
+        assert_eq!(resolved, workspace.join("authored"));
+    }
+
+    #[test]
+    fn packaged_profile_catalog_is_bound_to_build_digest() {
+        let temporary = tempfile::tempdir().unwrap();
+        let app_contents = temporary.path().join("EmuChef.app/Contents");
+        let executable = app_contents.join("MacOS/emuchef");
+        let packaged_catalog = app_contents.join("Resources/catalog");
+        copy_catalog_tree(&catalog_source_root(), &packaged_catalog);
+
+        let resolved = resolve_authored_profile_catalog_root(
+            &executable,
+            temporary.path(),
+            env!("EMUCHEF_AUTHORED_CATALOG_SHA256"),
+        )
+        .unwrap();
+
+        assert_eq!(resolved, packaged_catalog);
+    }
+
+    #[test]
+    fn packaged_profile_catalog_digest_mismatch_fails_without_workspace_fallback() {
+        let temporary = tempfile::tempdir().unwrap();
+        let app_contents = temporary.path().join("EmuChef.app/Contents");
+        let executable = app_contents.join("MacOS/emuchef");
+        let packaged_catalog = app_contents.join("Resources/catalog");
+        copy_catalog_tree(&catalog_source_root(), &packaged_catalog);
+        let profile = packaged_catalog.join("device_profiles/konkr.pocket_advance.yaml");
+        let mut contents = std::fs::read(&profile).unwrap();
+        contents.push(b'\n');
+        std::fs::write(profile, contents).unwrap();
+
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert!(resolve_authored_profile_catalog_root(
+            &executable,
+            &workspace,
+            env!("EMUCHEF_AUTHORED_CATALOG_SHA256"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn development_profile_catalog_resolution_rejects_changed_content() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        let authored = workspace.join("authored");
+        copy_catalog_tree(&catalog_source_root(), &authored);
+        let crate_directory = workspace.join("crates/emuchef-rust-backend");
+        std::fs::create_dir_all(&crate_directory).unwrap();
+        std::fs::write(crate_directory.join("Cargo.toml"), "[package]\n").unwrap();
+        let profile = authored.join("device_profiles/konkr.pocket_advance.yaml");
+        let mut contents = std::fs::read(&profile).unwrap();
+        contents.push(b'\n');
+        std::fs::write(profile, contents).unwrap();
+        let executable = workspace.join("target/release/emuchef");
+
+        assert!(resolve_authored_profile_catalog_root(
+            &executable,
+            &workspace,
+            env!("EMUCHEF_AUTHORED_CATALOG_SHA256"),
+        )
+        .is_err());
+    }
 
     #[test]
     fn operation_inspection_options_accept_only_safe_ids() {
