@@ -1501,7 +1501,7 @@ impl RomEffect {
     ) -> Result<Value, String> {
         let mut declarative_snapshot = serde_json::to_value(&self.snapshot)
             .map_err(|error| format!("cannot serialize ROM review snapshot: {error}"))?;
-        super::reviewed::remove_invocation_operation_ids(&mut declarative_snapshot);
+        super::reviewed::remove_invocation_specific_review_fields(&mut declarative_snapshot);
         let digest = digest_json(&declarative_snapshot)?;
         let mutation_ineligibility_reason = self.mutation_ineligibility_reason();
         Ok(serde_json::json!({
@@ -6565,6 +6565,49 @@ mod tests {
             .shell_commands
             .iter()
             .any(|command| command.contains("publish-stream")));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn cli_review_digest_is_stable_across_fresh_invocation_ids() {
+        let cli = IsolatedCli::new();
+        let serial = "device-review-digest";
+        let server = FakeAdbServer::start(serial, ServerBehavior::Stable, Vec::new());
+        let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
+        let mut review_args = cli_rom_args(RomOperation::Add, &request);
+        review_args.push("--review-only".to_owned());
+
+        let first_result = cli.run(&review_args, Some(server.endpoint()));
+        let second_result = cli.run(&review_args, Some(server.endpoint()));
+        assert_eq!(
+            first_result["exitCode"], 0,
+            "first review failed: {first_result}"
+        );
+        assert_eq!(
+            second_result["exitCode"], 0,
+            "second review failed: {second_result}"
+        );
+        let first: Value = serde_json::from_str(first_result["stdout"].as_str().unwrap()).unwrap();
+        let second: Value =
+            serde_json::from_str(second_result["stdout"].as_str().unwrap()).unwrap();
+
+        assert_ne!(
+            first["operationObligation"]["operationId"],
+            second["operationObligation"]["operationId"]
+        );
+        assert_ne!(
+            first["operationObligation"]["reviewedInputDigest"],
+            second["operationObligation"]["reviewedInputDigest"]
+        );
+        assert_eq!(
+            first["reviewSnapshotSha256"],
+            second["reviewSnapshotSha256"]
+        );
+        assert_eq!(
+        first["reviewDigest"], second["reviewDigest"],
+        "fresh invocation identity changed canonical review bounds:\nfirst={first:#}\nsecond={second:#}"
+    );
+        assert_eq!(server.snapshot().publish_dispatches, 0);
     }
 
     #[cfg(not(target_os = "windows"))]

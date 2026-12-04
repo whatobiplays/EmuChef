@@ -418,23 +418,25 @@ impl Engine {
 
 fn review_bounds_digest(document: &Value) -> Result<String, String> {
     let mut bounds = document.clone();
-    remove_invocation_operation_ids(&mut bounds);
+    remove_invocation_specific_review_fields(&mut bounds);
     let bytes = serde_json::to_vec(&bounds).map_err(|error| error.to_string())?;
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
-pub(super) fn remove_invocation_operation_ids(value: &mut Value) {
+/// Removes fresh invocation identity and its derived obligation digest from review bounds.
+pub(super) fn remove_invocation_specific_review_fields(value: &mut Value) {
     match value {
         Value::Object(object) => {
             object.remove("operationId");
             object.remove("operation_id");
+            object.remove("reviewedInputDigest");
             for value in object.values_mut() {
-                remove_invocation_operation_ids(value);
+                remove_invocation_specific_review_fields(value);
             }
         }
         Value::Array(values) => {
             for value in values {
-                remove_invocation_operation_ids(value);
+                remove_invocation_specific_review_fields(value);
             }
         }
         _ => {}
@@ -446,20 +448,45 @@ mod review_bounds_tests {
     use super::review_bounds_digest;
 
     #[test]
-    fn review_bounds_digest_ignores_fresh_operation_ids_and_binds_declared_bounds() {
+    fn review_bounds_digest_ignores_invocation_identity_and_binds_declared_bounds() {
         let first = serde_json::json!({
             "operationId": "rom-1",
-            "operationObligation": { "operation_id": "rom-1", "target": "device-a" },
+            "operationObligation": {
+                "operation_id": "rom-1",
+                "reviewedInputDigest": "digest-1",
+                "target": "device-a",
+                "recoveryEvidence": { "operationId": "rom-1", "source": "catalog-a" }
+            },
             "destination": "/storage/EmuChef"
         });
         let second = serde_json::json!({
             "operationId": "rom-2",
-            "operationObligation": { "operation_id": "rom-2", "target": "device-a" },
+            "operationObligation": {
+                "operation_id": "rom-2",
+                "reviewedInputDigest": "digest-2",
+                "target": "device-a",
+                "recoveryEvidence": { "operationId": "rom-2", "source": "catalog-a" }
+            },
             "destination": "/storage/EmuChef"
         });
         let changed_bounds = serde_json::json!({
             "operationId": "rom-3",
-            "operationObligation": { "operation_id": "rom-3", "target": "device-b" },
+            "operationObligation": {
+                "operation_id": "rom-3",
+                "reviewedInputDigest": "digest-3",
+                "target": "device-b",
+                "recoveryEvidence": { "operationId": "rom-3", "source": "catalog-a" }
+            },
+            "destination": "/storage/EmuChef"
+        });
+        let changed_recovery_evidence = serde_json::json!({
+            "operationId": "rom-4",
+            "operationObligation": {
+                "operation_id": "rom-4",
+                "reviewedInputDigest": "digest-4",
+                "target": "device-a",
+                "recoveryEvidence": { "operationId": "rom-4", "source": "catalog-b" }
+            },
             "destination": "/storage/EmuChef"
         });
 
@@ -470,6 +497,11 @@ mod review_bounds_tests {
         assert_ne!(
             review_bounds_digest(&first).expect("first review digest"),
             review_bounds_digest(&changed_bounds).expect("changed review digest")
+        );
+        assert_ne!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&changed_recovery_evidence)
+                .expect("changed recovery evidence digest")
         );
     }
 }
