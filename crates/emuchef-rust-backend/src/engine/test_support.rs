@@ -21,7 +21,6 @@ pub(super) const ROM_CLI_TEST_ADB_ENDPOINT: &str = "EMUCHEF_ENGINE_TEST_ROM_ADB_
 pub(super) const ROM_CLI_TEST_ADB_SERVER_PID: &str = "EMUCHEF_ENGINE_TEST_ROM_ADB_SERVER_PID";
 pub(super) const ROM_CLI_TEST_ADB_SERVER_EXECUTABLE: &str =
     "EMUCHEF_ENGINE_TEST_ROM_ADB_SERVER_EXECUTABLE";
-pub(super) const ROM_CLI_TEST_OPERATION_ID: &str = "EMUCHEF_ENGINE_TEST_ROM_OPERATION_ID";
 
 #[test]
 #[ignore = "invoked by cross-process Engine regressions"]
@@ -41,6 +40,8 @@ fn engine_subprocess() {
         "mandatory-sync-failure" => admission_tests::run_mandatory_sync_failure(),
         "check-account-bound-state" => admission_tests::run_account_bound_state_child(),
         "rom-cli" => run_rom_cli_child(),
+        "rom-cancellation" => super::rom::run_cancellation_test_child(),
+        "rom-revalidation-cancellation" => super::rom::run_revalidation_cancellation_test_child(),
         "expect-canonical-lock" => {
             let error = Engine::new().ensure_admission_clear().unwrap_err();
             assert!(error
@@ -75,10 +76,7 @@ fn run_rom_cli_child() {
         super::adb_server::install_test_server(endpoint, server_pid, &server_executable)
             .expect("install isolated ROM ADB server identity");
     }
-    let output = match std::env::var(ROM_CLI_TEST_OPERATION_ID) {
-        Ok(operation_id) => super::rom::run_cli_with_test_operation_id(&args, &operation_id),
-        Err(_) => super::rom::run_cli(&args),
-    };
+    let output = super::rom::run_cli(&args);
     let value = serde_json::json!({
         "exitCode": output.exit_code,
         "stdout": output.stdout,
@@ -154,7 +152,6 @@ pub(super) fn make_child_command(
         .env_remove(ROM_CLI_TEST_ADB_ENDPOINT)
         .env_remove(ROM_CLI_TEST_ADB_SERVER_PID)
         .env_remove(ROM_CLI_TEST_ADB_SERVER_EXECUTABLE)
-        .env_remove(ROM_CLI_TEST_OPERATION_ID)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
 

@@ -8,6 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "macos")]
+use std::{os::unix::fs::MetadataExt, process::Command};
+
 use crate::device_probe::{CommandRunner, ProcessCommandRunner};
 use crate::end_user_runtime::list_adb_devices_with_runner;
 
@@ -17,6 +20,10 @@ const LOOPBACK_ARGS: [&str; 4] = ["-H", "127.0.0.1", "-P", "5037"];
 pub(super) struct ExecutableIdentity {
     pub(super) path: PathBuf,
     pub(super) sha256: [u8; 32],
+    #[cfg(target_os = "macos")]
+    /// Hashes of the signed code directories in supported macOS executable slices.
+    /// Engine compares the process's kernel-reported hash with this list.
+    pub(super) code_directory_hashes: Vec<[u8; 20]>,
 }
 
 impl ExecutableIdentity {
@@ -43,14 +50,15 @@ impl ExecutableIdentity {
 
     pub(super) fn read(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
-        if !path.metadata()?.is_file() {
+        let mut file = File::open(&path)?;
+        let metadata_before = file.metadata()?;
+        if !metadata_before.is_file() {
             return Err(invalid("ADB executable must be a regular file"));
         }
-        let mut file = File::open(&path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if file.metadata()?.permissions().mode() & 0o111 == 0 {
+            if metadata_before.permissions().mode() & 0o111 == 0 {
                 return Err(invalid("ADB file is not executable"));
             }
         }
@@ -71,11 +79,84 @@ impl ExecutableIdentity {
             }
             digest.update(&buffer[..size]);
         }
+        #[cfg(target_os = "macos")]
+        let code_directory_hashes = macos_code_directory_hashes(&path);
+        #[cfg(target_os = "macos")]
+        {
+            let metadata_after = file.metadata()?;
+            let path_metadata = path.metadata()?;
+            if !same_macos_file(&metadata_before, &metadata_after)
+                || !same_macos_file(&metadata_before, &path_metadata)
+            {
+                return Err(invalid(
+                    "ADB executable changed while its identity was being read",
+                ));
+            }
+        }
         Ok(Self {
             path,
             sha256: digest.finalize().into(),
+            #[cfg(target_os = "macos")]
+            code_directory_hashes,
         })
     }
+}
+
+#[cfg(target_os = "macos")]
+/// Reads code-directory hashes from the supported macOS executable slices.
+fn macos_code_directory_hashes(path: &Path) -> Vec<[u8; 20]> {
+    let mut hashes = Vec::new();
+    for architecture in ["arm64", "x86_64"] {
+        let Ok(output) = Command::new("/usr/bin/codesign")
+            .args(["--display", "--verbose=4", "--arch", architecture])
+            .arg(path)
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let output_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for line in output_text.lines() {
+            if let Some(value) = line.strip_prefix("CDHash=") {
+                if let Some(hash) = parse_code_directory_hash(value) {
+                    hashes.push(hash);
+                }
+            }
+        }
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+#[cfg(target_os = "macos")]
+fn parse_code_directory_hash(value: &str) -> Option<[u8; 20]> {
+    let value = value.trim();
+    if value.len() != 40 || !value.is_ascii() {
+        return None;
+    }
+    let mut hash = [0; 20];
+    for (index, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(hash)
+}
+
+#[cfg(target_os = "macos")]
+fn same_macos_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
 }
 
 /// Pins the executable bytes, selected transport, and device identity at the local ADB endpoint.

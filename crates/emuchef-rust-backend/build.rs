@@ -330,6 +330,66 @@ fn embed_restricted_execution_identity() -> bool {
     {
         panic!("restricted execution identity requires a debug real-execution build");
     }
+
+    for name in ["HOST", "TARGET", "PROFILE", "CARGO_FEATURE_REAL_EXECUTION"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").expect("Cargo provides CARGO_MANIFEST_DIR"),
+    );
+    let repository_root = manifest_dir.join("../..");
+    let host = env::var("HOST").expect("Cargo provides HOST");
+    let target = env::var("TARGET").expect("Cargo provides TARGET");
+    if host != target {
+        panic!("restricted execution identity requires a native host target");
+    }
+    let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo provides target OS");
+    let target_arch =
+        env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo provides target architecture");
+    if !matches!(target_os.as_str(), "linux" | "macos")
+        || !matches!(target_arch.as_str(), "aarch64" | "x86_64")
+    {
+        panic!("restricted execution identity requires a supported native host and target");
+    }
+
+    let tracked_files = Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(&repository_root)
+        .output()
+        .expect("git must be available to validate a restricted candidate");
+    if !tracked_files.status.success() {
+        panic!("could not enumerate restricted candidate source inputs");
+    }
+    let tracked_files = String::from_utf8(tracked_files.stdout)
+        .expect("tracked restricted candidate paths must be UTF-8");
+    for path in tracked_files.split('\0').filter(|path| !path.is_empty()) {
+        println!(
+            "cargo:rerun-if-changed={}",
+            repository_root.join(path).display()
+        );
+    }
+
+    let computed_identity = Command::new("node")
+        .args([
+            "tools/device-qualification.mjs",
+            "--build-identity",
+            "--require-clean",
+        ])
+        .current_dir(&repository_root)
+        .output()
+        .expect("Node.js must be available to validate a restricted candidate");
+    if !computed_identity.status.success() {
+        panic!(
+            "restricted candidate identity validation failed: {}",
+            String::from_utf8_lossy(&computed_identity.stderr).trim()
+        );
+    }
+    let computed_identity = String::from_utf8(computed_identity.stdout)
+        .expect("restricted candidate identity must be UTF-8");
+    if computed_identity.trim_end_matches(['\r', '\n']) != identity.as_ref() {
+        panic!("restricted execution identity does not match the clean source candidate");
+    }
+
     println!("cargo:rustc-env={RESTRICTED_EXECUTION_BUILD_IDENTITY_ENV}={identity}");
     true
 }

@@ -1,13 +1,41 @@
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::{
     io::{Cursor, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     thread,
+    time::Duration,
 };
 
 use super::{
-    host_query_on, parse_server_version, read_length_prefixed, send_service_request,
-    validate_test_server_endpoint, AdbProtocolError,
+    host_query_on, identity_from_process, parse_server_version, read_length_prefixed,
+    send_service_request, validate_test_server_endpoint, AdbProtocolError,
 };
+
+#[cfg(target_os = "macos")]
+#[test]
+fn process_identity_rejects_executable_replacement_after_review() {
+    let temporary = tempfile::tempdir().unwrap();
+    let executable = temporary.path().join("adb");
+    let replacement = temporary.path().join("replacement");
+    std::fs::copy("/bin/sleep", &executable).unwrap();
+    let mut process = Command::new(&executable).arg("60").spawn().unwrap();
+
+    let reviewed = identity_from_process(
+        process.id(),
+        "server-start-token".to_owned(),
+        executable.clone(),
+    );
+    std::fs::copy("/bin/cat", &replacement).unwrap();
+    std::fs::rename(&replacement, &executable).unwrap();
+    let after_replacement =
+        identity_from_process(process.id(), "server-start-token".to_owned(), executable);
+    let _ = process.kill();
+    let _ = process.wait();
+
+    assert!(reviewed.is_ok());
+    assert!(after_replacement.is_err());
+}
 
 #[test]
 fn test_server_endpoint_requires_ephemeral_ipv4_loopback() {
@@ -85,5 +113,90 @@ fn host_service_rejection_is_not_interpreted_as_a_successful_connection() {
         send_service_request(&mut stream, "host:transport-id:11"),
         Err(AdbProtocolError::ServiceRejected)
     ));
+    server.join().unwrap();
+}
+
+#[test]
+fn cancellable_host_query_stops_waiting_after_engine_cancellation() {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut header = [0_u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let length = usize::from_str_radix(std::str::from_utf8(&header).unwrap(), 16).unwrap();
+        let mut service = vec![0; length];
+        stream.read_exact(&mut service).unwrap();
+        assert_eq!(service, b"host:transport-id:11:features");
+        stream.write_all(b"OKAY").unwrap();
+        thread::sleep(std::time::Duration::from_millis(250));
+    });
+
+    let token = super::CancellationToken::new();
+    let cancel = token.clone();
+    let requester = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(25));
+        cancel.request();
+    });
+    let mut stream = TcpStream::connect(address).unwrap();
+    let result =
+        super::host_query_cancellable_on(&mut stream, "host:transport-id:11:features", 64, &token);
+
+    assert!(matches!(result, Err(AdbProtocolError::Cancelled)));
+    requester.join().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn cancellable_adb_stream_times_out_when_peer_stalls_without_cancellation() {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(100));
+    });
+
+    let mut socket = TcpStream::connect(address).unwrap();
+    let cancellation = super::CancellationToken::new();
+    let mut stream = super::CancellableAdbStream {
+        stream: &mut socket,
+        cancellation: &cancellation,
+        idle_timeout: Duration::from_millis(30),
+    };
+    let started = std::time::Instant::now();
+    let error = stream.read(&mut [0_u8; 1]).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_millis(250));
+    server.join().unwrap();
+}
+
+#[test]
+fn cancellable_adb_stream_times_out_when_peer_stops_reading() {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let mut socket = TcpStream::connect(address).unwrap();
+    let cancellation = super::CancellationToken::new();
+    let mut stream = super::CancellableAdbStream {
+        stream: &mut socket,
+        cancellation: &cancellation,
+        idle_timeout: Duration::from_millis(30),
+    };
+    let payload = [0_u8; 64 * 1024];
+    let started = std::time::Instant::now();
+    let error = loop {
+        match stream.write(&payload) {
+            Ok(written) => assert!(written > 0),
+            Err(error) => break error,
+        }
+    };
+
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_millis(250));
     server.join().unwrap();
 }

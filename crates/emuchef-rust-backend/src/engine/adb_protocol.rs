@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 
 const MAX_ADB_SERVICE_BYTES: usize = 4096;
 const MAX_SHELL_PACKET_BYTES: usize = 1024 * 1024;
+const MAX_MUTATION_AUTHORITY_BYTES: usize = 2048;
 
 #[derive(Debug)]
 pub(super) enum AdbProtocolError {
@@ -12,7 +13,9 @@ pub(super) enum AdbProtocolError {
     TransportUnavailable,
     AmbiguousTransport,
     ShellV2Unavailable,
+    MutationAuthorityMismatch,
     ServerIdentityUnavailable,
+    Cancelled,
     ServiceRejected,
     MalformedProtocol,
     OutputLimitExceeded,
@@ -27,9 +30,13 @@ impl std::fmt::Display for AdbProtocolError {
             Self::TransportUnavailable => "the reviewed ADB transport is unavailable",
             Self::AmbiguousTransport => "the ADB transport identity is ambiguous",
             Self::ShellV2Unavailable => "the selected Android transport lacks shell-v2",
+            Self::MutationAuthorityMismatch => {
+                "the mutation service did not prove the reviewed device and shell authority"
+            }
             Self::ServerIdentityUnavailable => {
                 "the connected ADB server process identity could not be established"
             }
+            Self::Cancelled => "the ADB operation was cancelled",
             Self::ServiceRejected => "the ADB server rejected the requested service",
             Self::MalformedProtocol => "the ADB server returned malformed protocol data",
             Self::OutputLimitExceeded => "the ADB service exceeded its output limit",
@@ -294,6 +301,7 @@ pub(super) fn decode_shell_v2_output(
 pub(super) fn authorize_shell_v2_after_ready(
     stream: &mut (impl Read + Write),
     operation_id: &str,
+    expected_authority_frame: &[u8],
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<ShellV2Output, AdbProtocolError> {
@@ -301,6 +309,7 @@ pub(super) fn authorize_shell_v2_after_ready(
     authorize_shell_v2_after_ready_with_payload(
         stream,
         operation_id,
+        expected_authority_frame,
         stdout_limit,
         stderr_limit,
         &mut empty,
@@ -311,6 +320,7 @@ pub(super) fn authorize_shell_v2_after_ready(
 pub(super) fn authorize_shell_v2_after_ready_with_payload(
     stream: &mut (impl Read + Write),
     operation_id: &str,
+    expected_authority_frame: &[u8],
     stdout_limit: usize,
     stderr_limit: usize,
     payload: &mut impl Read,
@@ -324,26 +334,43 @@ pub(super) fn authorize_shell_v2_after_ready_with_payload(
     {
         return Err(AdbProtocolError::InvalidService);
     }
-    let expected = format!("READY {operation_id}\n").into_bytes();
-    if expected.len() > stdout_limit {
+    if expected_authority_frame.is_empty()
+        || expected_authority_frame.len() > MAX_MUTATION_AUTHORITY_BYTES
+        || !expected_authority_frame.ends_with(b"\n")
+        || expected_authority_frame.contains(&0)
+    {
+        return Err(AdbProtocolError::InvalidService);
+    }
+    let expected_ready = format!("READY {operation_id}\n").into_bytes();
+    if expected_ready.len() > stdout_limit {
         return Err(AdbProtocolError::OutputLimitExceeded);
     }
+    let mut expected_preamble =
+        Vec::with_capacity(expected_authority_frame.len() + expected_ready.len());
+    expected_preamble.extend_from_slice(expected_authority_frame);
+    expected_preamble.extend_from_slice(&expected_ready);
 
-    let mut ready = Vec::new();
+    let mut preamble = Vec::new();
     let mut stderr = Vec::new();
     loop {
         let (id, frame_payload) =
             read_shell_v2_frame(stream)?.ok_or(AdbProtocolError::MalformedProtocol)?;
         match id {
             1 => {
-                if ready.len().saturating_add(frame_payload.len()) > expected.len() {
+                if preamble.len().saturating_add(frame_payload.len()) > expected_preamble.len() {
                     return Err(AdbProtocolError::MalformedProtocol);
                 }
-                ready.extend_from_slice(&frame_payload);
-                if !expected.starts_with(&ready) {
-                    return Err(AdbProtocolError::MalformedProtocol);
+                preamble.extend_from_slice(&frame_payload);
+                if !expected_preamble.starts_with(&preamble) {
+                    let authority_matches = expected_authority_frame.starts_with(&preamble)
+                        || preamble.starts_with(expected_authority_frame);
+                    return Err(if authority_matches {
+                        AdbProtocolError::MalformedProtocol
+                    } else {
+                        AdbProtocolError::MutationAuthorityMismatch
+                    });
                 }
-                if ready == expected {
+                if preamble == expected_preamble {
                     let commit = format!("COMMIT {operation_id}\n");
                     stream.write_all(&stdin_frame(commit.as_bytes())?)?;
                     let mut sent = 0_u64;
@@ -382,16 +409,17 @@ pub(super) fn authorize_shell_v2_after_ready_with_payload(
         }
     }
 
+    let mut stdout = expected_ready;
     let terminal = decode_shell_v2_output(stream, stdout_limit, stderr_limit)?;
-    if ready.len().saturating_add(terminal.stdout.len()) > stdout_limit
+    if stdout.len().saturating_add(terminal.stdout.len()) > stdout_limit
         || stderr.len().saturating_add(terminal.stderr.len()) > stderr_limit
     {
         return Err(AdbProtocolError::OutputLimitExceeded);
     }
-    ready.extend_from_slice(&terminal.stdout);
+    stdout.extend_from_slice(&terminal.stdout);
     stderr.extend_from_slice(&terminal.stderr);
     Ok(ShellV2Output {
-        stdout: ready,
+        stdout,
         stderr,
         exit_code: terminal.exit_code,
     })

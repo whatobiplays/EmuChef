@@ -90,7 +90,7 @@ fn rom_inspection_reports_unresolved_phases_without_settling_the_obligation() {
 }
 
 #[test]
-fn rom_phases_are_append_only_and_receipt_v3_binds_the_phase_chain() {
+fn rom_phases_are_append_only_and_receipts_bind_phase_chain_and_lock_disposition() {
     let root = TempDir::new().expect("temporary safety-state root");
     let store = SafetyState::initialize(root.path()).expect("initialize safety state");
     let obligation = rom_obligation("rom-operation-a");
@@ -119,8 +119,9 @@ fn rom_phases_are_append_only_and_receipt_v3_binds_the_phase_chain() {
         .expect("publish ROM receipt");
     let receipt = std::fs::read_to_string(root.path().join("receipts/rom-operation-a.json"))
         .expect("read ROM receipt");
-    assert!(receipt.contains("\"version\":3"));
+    assert!(receipt.contains("\"version\":5"));
     assert!(receipt.contains("\"remoteArtifactCleanup\":\"pending\""));
+    assert!(receipt.contains("\"remoteWriterLockDisposition\":\"released\""));
     store
         .ensure_admission_clear()
         .expect("verified ROM receipt clears state");

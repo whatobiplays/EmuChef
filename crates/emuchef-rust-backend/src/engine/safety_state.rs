@@ -7,15 +7,41 @@ use sha2::{Digest, Sha256};
 
 const FORMAT_VERSION: u8 = 1;
 const RECEIPT_VERSION: u8 = 2;
-const ROM_RECEIPT_VERSION: u8 = 3;
+// Version 3 remains readable for recovery, but carries no durable lock disposition.
+const ROM_RECEIPT_VERSION_WITHOUT_WRITER_LOCK_DISPOSITION: u8 = 3;
+// Version 4 records only locks released by the operation.
+const ROM_RECEIPT_VERSION_WITH_RELEASED_LOCK: u8 = 4;
+// Version 5 can record a safely retained stale lock separately from device settlement.
+const ROM_RECEIPT_VERSION: u8 = 5;
 const PHASE_VERSION: u8 = 1;
+/// Keeps complete ROM manifests available for reconciliation after restart.
+pub(super) const MAX_ROM_RECOVERY_EVIDENCE_BYTES: usize = 128 * 1024 * 1024;
+
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
+/// Leaves room for the operation descriptor beside its bounded recovery evidence.
+const MAX_ROM_OBLIGATION_RECORD_BYTES: u64 = MAX_ROM_RECOVERY_EVIDENCE_BYTES as u64 + 64 * 1024;
+
+fn rom_recovery_evidence_fits(encoded_bytes: usize) -> bool {
+    encoded_bytes <= MAX_ROM_RECOVERY_EVIDENCE_BYTES
+}
+
+fn valid_operation_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
 const MAX_ROM_PHASES: usize = 16;
 const FORMAT_FILE: &str = "state-format.json";
 const OBLIGATIONS_DIR: &str = "obligations";
 const RECEIPTS_DIR: &str = "receipts";
 const PHASES_DIR: &str = "phases";
-const ALLOWED_QUIESCENCE_SOURCES: [&str; 2] = ["helper_terminal_ack", "transport_quiescence_ack"];
+const ALLOWED_QUIESCENCE_SOURCES: [&str; 3] = [
+    "helper_terminal_ack",
+    "transport_quiescence_ack",
+    "remote_journal_reconciliation",
+];
 
 /// An immutable record published before a device mutation is dispatched.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -41,6 +67,8 @@ pub(super) struct RomOperationDescriptor {
     device_identity_digest: String,
     stable_device_identity_digest: String,
     transport_id: u64,
+    #[serde(default)]
+    recovery_evidence: Option<serde_json::Value>,
 }
 
 impl RomOperationDescriptor {
@@ -63,9 +91,54 @@ impl RomOperationDescriptor {
             device_identity_digest: device_identity_digest.into(),
             stable_device_identity_digest: stable_device_identity_digest.into(),
             transport_id,
+            recovery_evidence: None,
         };
         descriptor.validate()?;
         Ok(descriptor)
+    }
+
+    pub(super) fn with_recovery_evidence(
+        mut self,
+        evidence: serde_json::Value,
+    ) -> Result<Self, SafetyStateError> {
+        let encoded = serde_json::to_vec(&evidence).map_err(|error| {
+            SafetyStateError::InvalidState(format!("cannot encode ROM recovery evidence: {error}"))
+        })?;
+        if !rom_recovery_evidence_fits(encoded.len()) {
+            return Err(SafetyStateError::InvalidState(format!(
+                "ROM recovery evidence exceeds the {MAX_ROM_RECOVERY_EVIDENCE_BYTES}-byte limit"
+            )));
+        }
+        self.recovery_evidence = Some(evidence);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub(super) fn recovery_evidence(&self) -> Option<&serde_json::Value> {
+        self.recovery_evidence.as_ref()
+    }
+
+    pub(super) fn matches_recovery_snapshot(
+        &self,
+        operation_id: &str,
+        operation: &str,
+        profile_id: &str,
+        source_root: &str,
+        source_manifest_digest: &str,
+        destination: &str,
+        target_authority_digest: &str,
+        stable_device_identity_digest: &str,
+        transport_id: u64,
+    ) -> bool {
+        self.operation == operation
+            && self.profile_id == profile_id
+            && self.source_root == source_root
+            && self.source_manifest_digest == source_manifest_digest
+            && self.destination == destination
+            && self.device_identity_digest == target_authority_digest
+            && self.stable_device_identity_digest == stable_device_identity_digest
+            && self.transport_id == transport_id
+            && valid_operation_id(operation_id)
     }
 
     fn validate(&self) -> Result<(), SafetyStateError> {
@@ -107,7 +180,20 @@ impl RomOperationDescriptor {
         validate_digest(
             &self.stable_device_identity_digest,
             "ROM stable device identity",
-        )
+        )?;
+        if let Some(evidence) = &self.recovery_evidence {
+            let encoded = serde_json::to_vec(evidence).map_err(|error| {
+                SafetyStateError::InvalidState(format!(
+                    "cannot encode ROM recovery evidence: {error}"
+                ))
+            })?;
+            if !rom_recovery_evidence_fits(encoded.len()) {
+                return Err(SafetyStateError::InvalidState(format!(
+                    "ROM recovery evidence exceeds the {MAX_ROM_RECOVERY_EVIDENCE_BYTES}-byte limit"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn matches_reconciliation_identity(&self, observed: &Self) -> bool {
@@ -117,7 +203,6 @@ impl RomOperationDescriptor {
             && self.source_manifest_digest == observed.source_manifest_digest
             && self.destination == observed.destination
             && self.stable_device_identity_digest == observed.stable_device_identity_digest
-            && self.transport_id == observed.transport_id
     }
 }
 
@@ -141,7 +226,20 @@ pub(super) enum RemoteArtifactCleanup {
     Cleaned,
 }
 
+/// Records the durable disposition of a ROM transaction's remote writer lock.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RemoteWriterLockDisposition {
+    NotCreated,
+    Released,
+    Retained,
+}
+
 impl OperationObligation {
+    pub(super) fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
     /// Validates and creates an obligation record before any mutation is dispatched.
     pub fn new(
         operation_id: impl Into<String>,
@@ -364,6 +462,8 @@ struct StoredReceipt {
     phase_chain_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_artifact_cleanup: Option<RemoteArtifactCleanup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_writer_lock_disposition: Option<RemoteWriterLockDisposition>,
 }
 
 impl StoredReceipt {
@@ -391,28 +491,58 @@ impl StoredReceipt {
                 if !phase_chain.records.is_empty()
                     || self.phase_chain_digest.is_some()
                     || self.remote_artifact_cleanup.is_some()
+                    || self.remote_writer_lock_disposition.is_some()
                 {
                     return Err(SafetyStateError::InvalidState(
                         "legacy receipt contains ROM phase evidence".to_owned(),
                     ));
                 }
             }
-            ROM_RECEIPT_VERSION if obligation.rom.is_some() => {
-                validate_digest(
-                    self.phase_chain_digest.as_deref().unwrap_or_default(),
-                    "ROM phase chain",
-                )?;
-                if self.phase_chain_digest.as_deref() != Some(phase_chain.digest.as_str()) {
+            ROM_RECEIPT_VERSION_WITHOUT_WRITER_LOCK_DISPOSITION
+                if obligation.rom.is_some() && self.remote_writer_lock_disposition.is_none() =>
+            {
+                self.validate_rom_fields(phase_chain)?;
+            }
+            ROM_RECEIPT_VERSION_WITH_RELEASED_LOCK if obligation.rom.is_some() => {
+                let disposition_matches_evidence = matches!(
+                    (&self.evidence, self.remote_writer_lock_disposition),
+                    (
+                        SettlementEvidence::NotDispatched { .. },
+                        Some(RemoteWriterLockDisposition::NotCreated)
+                    ) | (
+                        SettlementEvidence::RemoteQuiescent { .. },
+                        Some(RemoteWriterLockDisposition::Released)
+                    )
+                );
+                if !disposition_matches_evidence {
                     return Err(SafetyStateError::InvalidState(
-                        "ROM receipt does not bind its phase chain".to_owned(),
+                        "ROM receipt writer lock disposition conflicts with its terminal evidence"
+                            .to_owned(),
                     ));
                 }
-                let cleanup = self.remote_artifact_cleanup.ok_or_else(|| {
-                    SafetyStateError::InvalidState(
-                        "ROM receipt is missing remote artifact cleanup status".to_owned(),
+                self.validate_rom_fields(phase_chain)?;
+            }
+            ROM_RECEIPT_VERSION if obligation.rom.is_some() => {
+                let disposition_matches_evidence = matches!(
+                    (&self.evidence, self.remote_writer_lock_disposition),
+                    (
+                        SettlementEvidence::NotDispatched { .. },
+                        Some(RemoteWriterLockDisposition::NotCreated)
+                    ) | (
+                        SettlementEvidence::RemoteQuiescent { .. },
+                        Some(
+                            RemoteWriterLockDisposition::Released
+                                | RemoteWriterLockDisposition::Retained
+                        )
                     )
-                })?;
-                validate_rom_terminal(&self.evidence, cleanup, phase_chain)?;
+                );
+                if !disposition_matches_evidence {
+                    return Err(SafetyStateError::InvalidState(
+                        "ROM receipt writer-lock disposition conflicts with its terminal evidence"
+                            .to_owned(),
+                    ));
+                }
+                self.validate_rom_fields(phase_chain)?;
             }
             _ => {
                 return Err(SafetyStateError::InvalidState(
@@ -421,6 +551,24 @@ impl StoredReceipt {
             }
         }
         Ok(())
+    }
+
+    fn validate_rom_fields(&self, phase_chain: &RomPhaseChain) -> Result<(), SafetyStateError> {
+        validate_digest(
+            self.phase_chain_digest.as_deref().unwrap_or_default(),
+            "ROM phase chain",
+        )?;
+        if self.phase_chain_digest.as_deref() != Some(phase_chain.digest.as_str()) {
+            return Err(SafetyStateError::InvalidState(
+                "ROM receipt does not bind its phase chain".to_owned(),
+            ));
+        }
+        let cleanup = self.remote_artifact_cleanup.ok_or_else(|| {
+            SafetyStateError::InvalidState(
+                "ROM receipt is missing remote artifact cleanup status".to_owned(),
+            )
+        })?;
+        validate_rom_terminal(&self.evidence, cleanup, phase_chain)
     }
 }
 
@@ -559,6 +707,21 @@ impl SafetyState {
         }
         let stored = StoredObligation::from(obligation);
         let bytes = canonical_json(&stored)?;
+        let record_limit = if stored
+            .rom
+            .as_ref()
+            .and_then(RomOperationDescriptor::recovery_evidence)
+            .is_some()
+        {
+            MAX_ROM_OBLIGATION_RECORD_BYTES
+        } else {
+            MAX_RECORD_BYTES
+        };
+        if bytes.len() as u64 > record_limit {
+            return Err(SafetyStateError::InvalidState(
+                "safety-state record exceeds size limit".to_owned(),
+            ));
+        }
         let path = self.obligation_path(&stored.operation_id);
         let fail_parent_sync = self.take_obligation_sync_failure();
         match write_immutable(&path, &bytes, fail_parent_sync) {
@@ -580,7 +743,7 @@ impl SafetyState {
         let (obligation, evidence) = proof.into_record();
         if obligation.rom.is_some() {
             return Err(SafetyStateError::InvalidEvidence(
-                "ROM operations require a version 3 receipt".to_owned(),
+                "ROM operations require a version 4 receipt".to_owned(),
             ));
         }
         self.write_receipt(&obligation.operation_id, evidence, Some(&obligation))
@@ -598,8 +761,7 @@ impl SafetyState {
                 "ROM phase evidence requires a ROM obligation".to_owned(),
             ));
         }
-        let stored: StoredObligation =
-            read_canonical_json(&self.obligation_path(&obligation.operation_id))?;
+        let stored = read_stored_obligation(&self.obligation_path(&obligation.operation_id))?;
         stored.validate(&obligation.operation_id)?;
         if stored != StoredObligation::from(obligation.clone()) {
             return Err(SafetyStateError::InvalidEvidence(
@@ -640,12 +802,30 @@ impl SafetyState {
         write_immutable(&path, &canonical_json(&record)?, false)
     }
 
+    pub(super) fn last_rom_phase(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<RomPhase>, SafetyStateError> {
+        if !valid_operation_id(operation_id) {
+            return Err(SafetyStateError::InvalidState(
+                "ROM phase lookup identity is malformed".to_owned(),
+            ));
+        }
+        Ok(read_phase_chain(&self.root, operation_id)?.last())
+    }
+
     pub(super) fn settle_rom_verified(
         &self,
         proof: super::reviewed::VerifiedRomTerminal,
     ) -> Result<(), SafetyStateError> {
-        let (obligation, evidence, remote_artifact_cleanup) = proof.into_record();
-        self.write_rom_receipt(&obligation, evidence, remote_artifact_cleanup)
+        let (obligation, evidence, remote_artifact_cleanup, writer_lock_disposition) =
+            proof.into_record();
+        self.write_rom_receipt(
+            &obligation,
+            evidence,
+            remote_artifact_cleanup,
+            writer_lock_disposition,
+        )
     }
 
     #[cfg(test)]
@@ -670,7 +850,7 @@ impl SafetyState {
         }
         evidence.validate()?;
         let obligation_path = self.obligation_path(operation_id);
-        let obligation: StoredObligation = read_canonical_json(&obligation_path)?;
+        let obligation = read_stored_obligation(&obligation_path)?;
         obligation.validate(operation_id)?;
         if let Some(expected) = expected_obligation {
             if obligation != StoredObligation::from(expected.clone()) {
@@ -681,7 +861,7 @@ impl SafetyState {
         }
         if obligation.rom.is_some() {
             return Err(SafetyStateError::InvalidEvidence(
-                "ROM operations require a version 3 receipt".to_owned(),
+                "ROM operations require a version 4 receipt".to_owned(),
             ));
         }
         let receipt_path = self.receipt_path(operation_id);
@@ -695,6 +875,7 @@ impl SafetyState {
             evidence,
             phase_chain_digest: None,
             remote_artifact_cleanup: None,
+            remote_writer_lock_disposition: None,
         };
         let bytes = canonical_json(&receipt)?;
         let fail_parent_sync = self.take_receipt_sync_failure();
@@ -706,17 +887,18 @@ impl SafetyState {
         expected_obligation: &OperationObligation,
         evidence: SettlementEvidence,
         remote_artifact_cleanup: RemoteArtifactCleanup,
+        remote_writer_lock_disposition: RemoteWriterLockDisposition,
     ) -> Result<(), SafetyStateError> {
         expected_obligation.validate()?;
         if expected_obligation.rom.is_none() {
             return Err(SafetyStateError::InvalidEvidence(
-                "version 3 receipt requires a ROM obligation".to_owned(),
+                "version 4 receipt requires a ROM obligation".to_owned(),
             ));
         }
         evidence.validate()?;
         let operation_id = &expected_obligation.operation_id;
         let obligation_path = self.obligation_path(operation_id);
-        let obligation: StoredObligation = read_canonical_json(&obligation_path)?;
+        let obligation = read_stored_obligation(&obligation_path)?;
         obligation.validate(operation_id)?;
         if obligation != StoredObligation::from(expected_obligation.clone()) {
             return Err(SafetyStateError::InvalidEvidence(
@@ -736,6 +918,7 @@ impl SafetyState {
             evidence,
             phase_chain_digest: Some(phase_chain.digest),
             remote_artifact_cleanup: Some(remote_artifact_cleanup),
+            remote_writer_lock_disposition: Some(remote_writer_lock_disposition),
         };
         let bytes = canonical_json(&receipt)?;
         let fail_parent_sync = self.take_receipt_sync_failure();
@@ -769,7 +952,7 @@ impl SafetyState {
         for id in ids {
             let obligation_path = self.obligation_path(&id);
             let (obligation, obligation_bytes) =
-                read_canonical_json_with_bytes::<StoredObligation>(&obligation_path)?;
+                read_stored_obligation_with_bytes(&obligation_path)?;
             obligation.validate(&id)?;
             sync_record_file(&obligation_path)?;
 
@@ -821,8 +1004,7 @@ impl SafetyState {
                 "ROM operation identifier is invalid".to_owned(),
             ));
         }
-        let obligation: StoredObligation =
-            read_canonical_json(&self.obligation_path(operation_id))?;
+        let obligation = read_stored_obligation(&self.obligation_path(operation_id))?;
         obligation.validate(operation_id)?;
         if obligation.rom.is_none() {
             return Err(SafetyStateError::InvalidState(
@@ -1142,10 +1324,17 @@ fn read_canonical_json<T: for<'de> Deserialize<'de> + Serialize>(
 fn read_canonical_json_with_bytes<T: for<'de> Deserialize<'de> + Serialize>(
     path: &Path,
 ) -> Result<(T, Vec<u8>), SafetyStateError> {
+    read_canonical_json_with_bytes_limit(path, MAX_RECORD_BYTES)
+}
+
+fn read_canonical_json_with_bytes_limit<T: for<'de> Deserialize<'de> + Serialize>(
+    path: &Path,
+    maximum_bytes: u64,
+) -> Result<(T, Vec<u8>), SafetyStateError> {
     require_regular_file(path, "safety-state record")?;
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
-    if metadata.len() > MAX_RECORD_BYTES {
+    if metadata.len() > maximum_bytes {
         return Err(SafetyStateError::InvalidState(
             "safety-state record exceeds the size limit".to_owned(),
         ));
@@ -1161,6 +1350,40 @@ fn read_canonical_json_with_bytes<T: for<'de> Deserialize<'de> + Serialize>(
         ));
     }
     Ok((value, bytes))
+}
+
+fn read_stored_obligation(path: &Path) -> Result<StoredObligation, SafetyStateError> {
+    read_stored_obligation_with_bytes(path).map(|(obligation, _)| obligation)
+}
+
+fn read_stored_obligation_with_bytes(
+    path: &Path,
+) -> Result<(StoredObligation, Vec<u8>), SafetyStateError> {
+    require_regular_file(path, "safety-state obligation")?;
+    let file_bytes = fs::metadata(path)?.len();
+    let (obligation, bytes) = match read_canonical_json_with_bytes_limit::<StoredObligation>(
+        path,
+        MAX_ROM_OBLIGATION_RECORD_BYTES,
+    ) {
+        Ok(record) => record,
+        Err(_) if file_bytes > MAX_RECORD_BYTES => {
+            return Err(SafetyStateError::InvalidState(
+                "safety-state record exceeds the size limit".to_owned(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let has_recovery_evidence = obligation
+        .rom
+        .as_ref()
+        .and_then(RomOperationDescriptor::recovery_evidence)
+        .is_some();
+    if file_bytes > MAX_RECORD_BYTES && !has_recovery_evidence {
+        return Err(SafetyStateError::InvalidState(
+            "safety-state record exceeds the size limit".to_owned(),
+        ));
+    }
+    Ok((obligation, bytes))
 }
 
 fn read_record_ids(directory: &Path) -> Result<Vec<String>, SafetyStateError> {
@@ -1303,7 +1526,107 @@ fn sync_directory(path: &Path) -> Result<(), SafetyStateError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{valid_identifier, valid_profile_identifier};
+    use super::{valid_identifier, valid_profile_identifier, RomOperationDescriptor};
+
+    #[test]
+    fn reconciliation_identity_uses_stable_device_identity_not_transport_authority() {
+        let stored = RomOperationDescriptor::new(
+            "add",
+            "ayaneo.pocket_s_mini",
+            "/reviewed/source",
+            "a".repeat(64),
+            "/storage/EmuChef",
+            "b".repeat(64),
+            "c".repeat(64),
+            17,
+        )
+        .expect("stored ROM descriptor");
+        let observed = RomOperationDescriptor::new(
+            "add",
+            "ayaneo.pocket_s_mini",
+            "/reviewed/source",
+            "a".repeat(64),
+            "/storage/EmuChef",
+            "d".repeat(64),
+            "c".repeat(64),
+            23,
+        )
+        .expect("observed ROM descriptor");
+
+        assert!(stored.matches_reconciliation_identity(&observed));
+
+        let different_device = RomOperationDescriptor::new(
+            "add",
+            "ayaneo.pocket_s_mini",
+            "/reviewed/source",
+            "a".repeat(64),
+            "/storage/EmuChef",
+            "e".repeat(64),
+            "f".repeat(64),
+            23,
+        )
+        .expect("different device descriptor");
+        assert!(!stored.matches_reconciliation_identity(&different_device));
+    }
+
+    #[test]
+    fn recovery_evidence_limit_is_inclusive_and_legacy_descriptors_remain_readable() {
+        let descriptor = RomOperationDescriptor::new(
+            "add",
+            "ayaneo.pocket_s_mini",
+            "/reviewed/source",
+            "a".repeat(64),
+            "/storage/EmuChef",
+            "b".repeat(64),
+            "c".repeat(64),
+            17,
+        )
+        .expect("create a valid ROM operation descriptor");
+
+        assert!(super::rom_recovery_evidence_fits(
+            super::MAX_ROM_RECOVERY_EVIDENCE_BYTES
+        ));
+        assert!(!super::rom_recovery_evidence_fits(
+            super::MAX_ROM_RECOVERY_EVIDENCE_BYTES + 1
+        ));
+
+        let mut legacy_value =
+            serde_json::to_value(descriptor).expect("serialize a ROM operation descriptor");
+        legacy_value
+            .as_object_mut()
+            .expect("descriptor serializes as an object")
+            .remove("recoveryEvidence");
+        let restored: RomOperationDescriptor = serde_json::from_value(legacy_value)
+            .expect("read a descriptor written before recovery evidence was added");
+        assert!(restored.recovery_evidence().is_none());
+    }
+
+    #[test]
+    fn recovery_snapshot_matching_rejects_unsafe_operation_ids() {
+        let descriptor = RomOperationDescriptor::new(
+            "add",
+            "ayaneo.pocket_s_mini",
+            "/reviewed/source",
+            "a".repeat(64),
+            "/storage/EmuChef",
+            "b".repeat(64),
+            "c".repeat(64),
+            17,
+        )
+        .expect("create a valid ROM operation descriptor");
+
+        assert!(!descriptor.matches_recovery_snapshot(
+            "../rom-operation-17",
+            "add",
+            "ayaneo.pocket_s_mini",
+            "/reviewed/source",
+            &"a".repeat(64),
+            "/storage/EmuChef",
+            &"b".repeat(64),
+            &"c".repeat(64),
+            17,
+        ));
+    }
 
     #[test]
     fn profile_ids_allow_catalog_namespaces_without_loosening_other_identifiers() {

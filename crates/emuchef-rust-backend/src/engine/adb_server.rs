@@ -2,12 +2,13 @@
 
 use sha2::{Digest, Sha256};
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use super::CancellationToken;
 use super::{
     adb_identity::ExecutableIdentity,
     adb_protocol::{
@@ -22,6 +23,8 @@ const ADB_SERVER_ENDPOINT: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5037));
 const ADB_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ADB_IO_TIMEOUT: Duration = Duration::from_secs(90);
+const ADB_CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const ADB_CANCELLABLE_IO_IDLE_TIMEOUT: Duration = ADB_IO_TIMEOUT;
 const MAX_HOST_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_SERVICE_ERROR_BYTES: usize = 4096;
 
@@ -141,6 +144,16 @@ impl DirectAdbServer {
         let listing = self.devices()?;
         super::adb_protocol::select_transport(&listing, serial, transport_id)
     }
+    pub(super) fn select_transport_cancellable(
+        &self,
+        serial: &str,
+        transport_id: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedTransport, AdbProtocolError> {
+        let listing =
+            self.host_query_cancellable("host:devices-l", MAX_HOST_RESPONSE_BYTES, cancellation)?;
+        super::adb_protocol::select_transport(&listing, serial, transport_id)
+    }
 
     /// Resolves one exact online serial and retains its current transport ID.
     pub(super) fn select_transport_for_serial(
@@ -148,6 +161,15 @@ impl DirectAdbServer {
         serial: &str,
     ) -> Result<SelectedTransport, AdbProtocolError> {
         select_transport_for_serial(&self.devices()?, serial)
+    }
+    pub(super) fn select_transport_for_serial_cancellable(
+        &self,
+        serial: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedTransport, AdbProtocolError> {
+        let listing =
+            self.host_query_cancellable("host:devices-l", MAX_HOST_RESPONSE_BYTES, cancellation)?;
+        select_transport_for_serial(&listing, serial)
     }
 
     /// Reads selected-device features using its exact transport ID.
@@ -162,6 +184,26 @@ impl DirectAdbServer {
             &format!("host-transport-id:{transport_id}:features"),
             64 * 1024,
         )?;
+        require_shell_v2(&features)
+    }
+
+    /// Reads the selected device's features and stops if Engine requests cancellation.
+    fn require_device_shell_v2_cancellable(
+        &self,
+        transport_id: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<(), AdbProtocolError> {
+        if transport_id == 0 {
+            return Err(AdbProtocolError::InvalidTransport);
+        }
+        let features = self.host_query_cancellable(
+            &format!("host-transport-id:{transport_id}:features"),
+            64 * 1024,
+            cancellation,
+        )?;
+        if cancellation.is_requested() {
+            return Err(AdbProtocolError::Cancelled);
+        }
         require_shell_v2(&features)
     }
 
@@ -189,12 +231,48 @@ impl DirectAdbServer {
         decode_shell_v2_output(&mut stream, stdout_limit, stderr_limit)
     }
 
+    /// Runs a bounded raw shell-v2 command and stops waiting when Engine requests cancellation.
+    pub(super) fn shell_v2_cancellable(
+        &self,
+        transport_id: u64,
+        command: &str,
+        stdout_limit: usize,
+        stderr_limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ShellV2Output, AdbProtocolError> {
+        if command.is_empty()
+            || command.len() > 16 * 1024
+            || command.as_bytes().contains(&0)
+            || transport_id == 0
+        {
+            return Err(AdbProtocolError::InvalidService);
+        }
+        if cancellation.is_requested() {
+            return Err(AdbProtocolError::Cancelled);
+        }
+        self.require_device_shell_v2_cancellable(transport_id, cancellation)?;
+
+        let mut socket = self.open_verified_connection()?;
+        socket.set_read_timeout(Some(ADB_CANCELLATION_POLL_INTERVAL))?;
+        socket.set_write_timeout(Some(ADB_CANCELLATION_POLL_INTERVAL))?;
+        let mut stream = CancellableAdbStream {
+            stream: &mut socket,
+            cancellation,
+            idle_timeout: ADB_CANCELLABLE_IO_IDLE_TIMEOUT,
+        };
+        send_service_request(&mut stream, &format!("host:transport-id:{transport_id}"))?;
+        send_service_request(&mut stream, &format!("shell,v2,raw:{command}"))?;
+        stream.write_all(&close_stdin_frame())?;
+        decode_shell_v2_output(&mut stream, stdout_limit, stderr_limit)
+    }
+
     /// Runs a retained helper operation and commits only after its exact READY frame.
     pub(super) fn shell_v2_authorized(
         &self,
         transport_id: u64,
         command: &str,
         operation_id: &str,
+        expected_authority_frame: &[u8],
         stdout_limit: usize,
         stderr_limit: usize,
     ) -> Result<ShellV2Output, AdbProtocolError> {
@@ -209,7 +287,13 @@ impl DirectAdbServer {
         let mut stream = self.open_verified_connection()?;
         send_service_request(&mut stream, &format!("host:transport-id:{transport_id}"))?;
         send_service_request(&mut stream, &format!("shell,v2,raw:{command}"))?;
-        authorize_shell_v2_after_ready(&mut stream, operation_id, stdout_limit, stderr_limit)
+        authorize_shell_v2_after_ready(
+            &mut stream,
+            operation_id,
+            expected_authority_frame,
+            stdout_limit,
+            stderr_limit,
+        )
     }
 
     /// Sends bounded binary payload only after the helper authorizes this operation.
@@ -218,6 +302,7 @@ impl DirectAdbServer {
         transport_id: u64,
         command: &str,
         operation_id: &str,
+        expected_authority_frame: &[u8],
         stdout_limit: usize,
         stderr_limit: usize,
         payload: &mut impl Read,
@@ -237,6 +322,7 @@ impl DirectAdbServer {
         authorize_shell_v2_after_ready_with_payload(
             &mut stream,
             operation_id,
+            expected_authority_frame,
             stdout_limit,
             stderr_limit,
             payload,
@@ -249,6 +335,100 @@ impl DirectAdbServer {
         host_query_on(&mut stream, service, maximum)
     }
 
+    fn host_query_cancellable(
+        &self,
+        service: &str,
+        maximum: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, AdbProtocolError> {
+        let mut stream = self.open_verified_connection()?;
+        host_query_cancellable_on(&mut stream, service, maximum, cancellation)
+    }
+
+    pub(super) fn shell_v2_authorized_cancellable(
+        &self,
+        transport_id: u64,
+        command: &str,
+        operation_id: &str,
+        expected_authority_frame: &[u8],
+        stdout_limit: usize,
+        stderr_limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ShellV2Output, AdbProtocolError> {
+        if command.is_empty()
+            || command.len() > 16 * 1024
+            || command.as_bytes().contains(&0)
+            || transport_id == 0
+        {
+            return Err(AdbProtocolError::InvalidService);
+        }
+        if cancellation.is_requested() {
+            return Err(AdbProtocolError::Cancelled);
+        }
+        self.require_device_shell_v2_cancellable(transport_id, cancellation)?;
+        let mut socket = self.open_verified_connection()?;
+        socket.set_read_timeout(Some(ADB_CANCELLATION_POLL_INTERVAL))?;
+        socket.set_write_timeout(Some(ADB_CANCELLATION_POLL_INTERVAL))?;
+        let mut stream = CancellableAdbStream {
+            stream: &mut socket,
+            cancellation,
+            idle_timeout: ADB_CANCELLABLE_IO_IDLE_TIMEOUT,
+        };
+        send_service_request(&mut stream, &format!("host:transport-id:{transport_id}"))?;
+        send_service_request(&mut stream, &format!("shell,v2,raw:{command}"))?;
+        authorize_shell_v2_after_ready(
+            &mut stream,
+            operation_id,
+            expected_authority_frame,
+            stdout_limit,
+            stderr_limit,
+        )
+    }
+
+    pub(super) fn shell_v2_authorized_with_payload_cancellable(
+        &self,
+        transport_id: u64,
+        command: &str,
+        operation_id: &str,
+        expected_authority_frame: &[u8],
+        stdout_limit: usize,
+        stderr_limit: usize,
+        payload: &mut impl Read,
+        payload_limit: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<ShellV2Output, AdbProtocolError> {
+        if command.is_empty()
+            || command.len() > 16 * 1024
+            || command.as_bytes().contains(&0)
+            || transport_id == 0
+        {
+            return Err(AdbProtocolError::InvalidService);
+        }
+        if cancellation.is_requested() {
+            return Err(AdbProtocolError::Cancelled);
+        }
+        self.require_device_shell_v2_cancellable(transport_id, cancellation)?;
+        let mut socket = self.open_verified_connection()?;
+        socket.set_read_timeout(Some(ADB_CANCELLATION_POLL_INTERVAL))?;
+        socket.set_write_timeout(Some(ADB_CANCELLATION_POLL_INTERVAL))?;
+        let mut stream = CancellableAdbStream {
+            stream: &mut socket,
+            cancellation,
+            idle_timeout: ADB_CANCELLABLE_IO_IDLE_TIMEOUT,
+        };
+        send_service_request(&mut stream, &format!("host:transport-id:{transport_id}"))?;
+        send_service_request(&mut stream, &format!("shell,v2,raw:{command}"))?;
+        authorize_shell_v2_after_ready_with_payload(
+            &mut stream,
+            operation_id,
+            expected_authority_frame,
+            stdout_limit,
+            stderr_limit,
+            payload,
+            payload_limit,
+        )
+    }
+
     fn open_verified_connection(&self) -> Result<TcpStream, AdbProtocolError> {
         let stream = connect_loopback(self.endpoint)?;
         let process = identify_connected_server(&stream, self.endpoint)?;
@@ -256,6 +436,106 @@ impl DirectAdbServer {
             return Err(AdbProtocolError::ServerIdentityUnavailable);
         }
         Ok(stream)
+    }
+}
+
+struct CancellableAdbStream<'a> {
+    stream: &'a mut TcpStream,
+    cancellation: &'a CancellationToken,
+    idle_timeout: Duration,
+}
+
+impl Read for CancellableAdbStream<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let deadline = Instant::now() + self.idle_timeout;
+        loop {
+            if self.cancellation.is_requested() {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "ADB operation cancelled",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ADB service made no read progress before the idle deadline",
+                ));
+            }
+            self.stream
+                .set_read_timeout(Some(remaining.min(ADB_CANCELLATION_POLL_INTERVAL)))?;
+            match self.stream.read(buffer) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) && Instant::now() < deadline => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "ADB service made no read progress before the idle deadline",
+                    ));
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Write for CancellableAdbStream<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let deadline = Instant::now() + self.idle_timeout;
+        loop {
+            if self.cancellation.is_requested() {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "ADB operation cancelled",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ADB service made no write progress before the idle deadline",
+                ));
+            }
+            self.stream
+                .set_write_timeout(Some(remaining.min(ADB_CANCELLATION_POLL_INTERVAL)))?;
+            match self.stream.write(buffer) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) && Instant::now() < deadline => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "ADB service made no write progress before the idle deadline",
+                    ));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.cancellation.is_requested() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "ADB operation cancelled",
+            ));
+        }
+        self.stream.flush()
     }
 }
 
@@ -273,7 +553,7 @@ fn connect_loopback(endpoint: SocketAddr) -> Result<TcpStream, AdbProtocolError>
 }
 
 fn host_query_on(
-    stream: &mut TcpStream,
+    stream: &mut (impl Read + Write),
     service: &str,
     maximum: usize,
 ) -> Result<Vec<u8>, AdbProtocolError> {
@@ -281,7 +561,34 @@ fn host_query_on(
     read_length_prefixed(stream, maximum)
 }
 
-fn send_service_request(stream: &mut TcpStream, service: &str) -> Result<(), AdbProtocolError> {
+/// Reads a bounded ADB host response while checking the Engine cancellation token.
+fn host_query_cancellable_on(
+    stream: &mut TcpStream,
+    service: &str,
+    maximum: usize,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>, AdbProtocolError> {
+    if cancellation.is_requested() {
+        return Err(AdbProtocolError::Cancelled);
+    }
+    stream.set_read_timeout(Some(ADB_CANCELLATION_POLL_INTERVAL))?;
+    stream.set_write_timeout(Some(ADB_CANCELLATION_POLL_INTERVAL))?;
+    let mut stream = CancellableAdbStream {
+        stream,
+        cancellation,
+        idle_timeout: ADB_CANCELLABLE_IO_IDLE_TIMEOUT,
+    };
+    let response = host_query_on(&mut stream, service, maximum);
+    if cancellation.is_requested() {
+        return Err(AdbProtocolError::Cancelled);
+    }
+    response
+}
+
+fn send_service_request(
+    stream: &mut (impl Read + Write),
+    service: &str,
+) -> Result<(), AdbProtocolError> {
     stream.write_all(&host_service_frame(service)?)?;
     let mut status = [0_u8; 4];
     stream.read_exact(&mut status)?;
@@ -380,12 +687,49 @@ fn identity_from_process(
     executable_path: PathBuf,
 ) -> Result<ServerProcessIdentity, AdbProtocolError> {
     let executable = ExecutableIdentity::read(&executable_path)?;
+    #[cfg(target_os = "macos")]
+    {
+        let process_code_directory_hash = macos_process_code_directory_hash(pid)
+            .ok_or(AdbProtocolError::ServerIdentityUnavailable)?;
+        if !executable
+            .code_directory_hashes
+            .contains(&process_code_directory_hash)
+        {
+            return Err(AdbProtocolError::ServerIdentityUnavailable);
+        }
+    }
     Ok(ServerProcessIdentity {
         pid,
         start_token,
         executable_path: executable.path,
         executable_sha256: executable.sha256,
     })
+}
+
+#[cfg(target_os = "macos")]
+const CS_OPS_CDHASH: u32 = 5;
+#[cfg(target_os = "macos")]
+const CODE_DIRECTORY_HASH_LENGTH: usize = 20;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn csops(pid: i32, operations: u32, output: *mut std::ffi::c_void, output_length: usize)
+        -> i32;
+}
+
+#[cfg(target_os = "macos")]
+/// Returns the code-directory hash the kernel reports for a running process.
+fn macos_process_code_directory_hash(pid: u32) -> Option<[u8; CODE_DIRECTORY_HASH_LENGTH]> {
+    let mut hash = [0; CODE_DIRECTORY_HASH_LENGTH];
+    let result = unsafe {
+        csops(
+            pid as i32,
+            CS_OPS_CDHASH,
+            hash.as_mut_ptr().cast(),
+            hash.len(),
+        )
+    };
+    (result == 0).then_some(hash)
 }
 
 #[cfg(target_os = "windows")]

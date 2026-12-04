@@ -26,6 +26,7 @@ const testFilters = [
   "operation_fence::",
   "qualification_build::",
   "copy_commit_helper_tests::",
+  "executor::copy_commit::windows_tests::",
   "real_apply_fails_closed_without_constructing_a_device",
   "real_sidecar_start_checks_engine_then_fails_closed",
   "dry_run_start_still_uses_existing_sidecar_validation",
@@ -74,6 +75,13 @@ const testFilters = [
   "restricted_stream_rejects_same_serial_reselection_before_overwriting_target",
   "missing_remote_quiescence_keeps_cleanup_unresolved",
 ];
+const cliWorkflowTestNames = [
+  "engine::rom::tests::cli_root_options_collect_configured_roots_with_a_fixed_bound",
+  "engine::rom::tests::cli_add_and_update_admit_transfer_verify_settle_and_export_evidence",
+  "engine::rom::tests::cli_retains_an_unresolved_obligation_after_disconnect_post_dispatch",
+  "engine::rom::tests::cli_guided_workflow_reports_terminal_outcome_and_exports_evidence",
+  "engine::rom::tests::cli_rejects_transport_drift_after_a_successful_review",
+];
 if (process.platform !== "win32") {
   testFilters.push("adb_remote_shell_preserves_the_complete_root_probe_script");
   testFilters.push("adb_remote_shell_rejects_a_missing_system_user_directory");
@@ -82,6 +90,17 @@ if (process.platform !== "win32") {
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifestPath = path.join(repositoryRoot, "crates/emuchef-rust-backend/Cargo.toml");
 const restricted = configuration === "restricted-candidate";
+if (restricted) {
+  cliWorkflowTestNames.push(
+    "engine::rom::tests::cli_reports_verified_transfer_when_remote_cleanup_remains_pending",
+    "engine::rom::tests::engine_cancellation_during_file_transfer_stops_later_mutation_dispatch",
+    "engine::rom::tests::cli_refuses_mutation_when_service_authority_changes_at_each_stage",
+    "engine::rom::tests::cli_blocks_mutation_when_configured_runtime_root_has_a_legacy_marker",
+  "engine::rom::tests::cli_serializes_concurrent_reconciliation_and_recovers_a_quiescent_stale_owner",
+  "engine::rom::tests::cli_keeps_obligations_unresolved_when_lock_or_terminal_evidence_is_ambiguous",
+  "engine::rom::tests::cli_preserves_replacement_owner_and_rejects_reused_process_identity",
+  );
+}
 const candidateIdentity = () =>
   JSON.stringify(buildMaterialIdentity({ repoRoot: repositoryRoot, requireClean: true }));
 const env = { ...process.env };
@@ -117,6 +136,48 @@ if (result.signal) {
   throw new Error(`native Engine test suite ended after signal ${result.signal}`);
 }
 process.exitCode = result.status ?? 1;
+
+if (process.exitCode === 0 && process.platform !== "win32") {
+  for (const testName of cliWorkflowTestNames) {
+    const checked = spawnSync(
+      "cargo",
+      [
+        "test",
+        "--locked",
+        "--manifest-path",
+        manifestPath,
+        "--lib",
+        ...featureArgs[configuration],
+        "--",
+        "--exact",
+        testName,
+        "--nocapture",
+      ],
+      {
+        cwd: repositoryRoot,
+        env,
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    const output = `${checked.stdout ?? ""}${checked.stderr ?? ""}`;
+    process.stdout.write(checked.stdout ?? "");
+    process.stderr.write(checked.stderr ?? "");
+    if (
+      checked.error ||
+      checked.signal ||
+      checked.status !== 0 ||
+      !output.includes(`test ${testName} ... ok`) ||
+      !output.includes("1 passed; 0 failed")
+    ) {
+      process.stderr.write(
+        `native Engine configuration ${configuration} did not execute ${testName}\n`,
+      );
+      process.exitCode = checked.status === 0 ? 1 : (checked.status ?? 1);
+      break;
+    }
+  }
+}
 
 if (restricted && process.exitCode === 0) {
   const opts = { cwd: repositoryRoot, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 };

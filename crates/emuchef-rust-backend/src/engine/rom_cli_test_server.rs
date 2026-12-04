@@ -4,6 +4,7 @@
 //! tree. It exercises the real Engine protocol and safety-state paths without
 //! contacting a device or the host ADB server.
 
+use super::CancellationToken;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -22,14 +23,36 @@ const SETUP_LOCATION: &str = "EmuChef";
 const TEST_DEVICE_ROOT_IDENTITY: &str = "8:90";
 const TEST_SETUP_LOCATION_IDENTITY: &str = "8:101";
 const TEST_HELPER_ROOT_IDENTITY: &str = "8:200";
+const TEST_STORAGE_MOUNT_REPORT: &str = "Disks:\n DiskInfo{disk:179,0}:\n  flags=DEFAULT_PRIMARY size=64000000000 label=null\n  sysPath=/sys/block/sda\n\nVolumes:\n VolumeInfo{emulated;0}:\n  type=EMULATED diskId=disk:179,0 partGuid=null mountFlags=PRIMARY|VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/emulated/0 internalPath=/data/media/0\n";
+const TEST_STORAGE_VOLUME_REPORT: &str = "emulated;0 mounted null\n";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_SHELL_PACKET_BYTES: usize = 1024 * 1024;
+
+fn test_device_identity_properties(serial: &str) -> String {
+    format!(
+        "SERIAL={serial}\nFINGERPRINT=AYANEO/pocket_s_mini/test\nMANUFACTURER=AYANEO\nBRAND=AYANEO\nMODEL=AYANEO Pocket S mini\nPRODUCT=pocket_s_mini\nDEVICE=pocket_s_mini\nBOARD=handheld\nHARDWARE=handheld\n"
+    )
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ServerBehavior {
     Stable,
     ChangeTransportAfterFirstListing,
+    DeviceIdentityChangesBeforeMutation,
+    DeviceIdentityChangesBeforeDirectory,
+    ShellAuthorityChangesBeforeMutation,
+    ShellAuthorityChangesBeforeCleanup,
+    AbiChangesBeforeHelperExecution,
+    HelperChangesAfterReview,
     DisconnectAfterPublishDispatch,
+    ConnectionLossDuringLockAcquisition,
+    RemoteWriterContinuesAfterHostDisconnect,
+    DelayedReleaseAfterOwnershipChanges,
+    ProcessIdReusedByNewOwner,
+    CrashDuringLockRelease,
+    TerminalEvidencePublicationFails,
+    CancelAfterFirstFilePayload,
+    CleanupFails,
 }
 
 #[derive(Clone, Debug)]
@@ -39,10 +62,20 @@ pub(super) struct ServerSnapshot {
     pub(super) shell_commands: Vec<String>,
     pub(super) transport_listing_requests: usize,
     pub(super) publish_dispatches: usize,
+    pub(super) directory_dispatches: usize,
     pub(super) helper_payload_bytes: usize,
+    pub(super) helper_replacements: usize,
     pub(super) published_payloads: Vec<Vec<u8>>,
     pub(super) files: BTreeMap<String, Vec<u8>>,
     pub(super) failures: Vec<String>,
+    pub(super) remote_writer_lock_owner: Option<String>,
+    pub(super) remote_writer_lock_root_exists: bool,
+    pub(super) remote_writer_active: bool,
+    pub(super) retired_writer_lock_owners: Vec<String>,
+    pub(super) delayed_release_attempted_owner: Option<String>,
+    pub(super) delayed_release_preserved_owner: Option<String>,
+    pub(super) remote_journal_terminals: BTreeMap<String, String>,
+    pub(super) helper_root_exists: bool,
 }
 
 pub(super) struct FakeAdbServer {
@@ -60,27 +93,61 @@ struct ServerState {
     shell_commands: Vec<String>,
     transport_listing_requests: usize,
     publish_dispatches: usize,
+    directory_dispatches: usize,
     helper_payload_bytes: usize,
+    helper_replacements: usize,
+    cancellation_token: Option<CancellationToken>,
+    cancel_after_next_host_request: bool,
     published_payloads: Vec<Vec<u8>>,
     directories: BTreeMap<String, String>,
     files: BTreeMap<String, Vec<u8>>,
     file_identities: BTreeMap<String, String>,
+    helper_digest: Option<String>,
+    remote_writer_lock_owner: Option<String>,
+    remote_writer_lock_root_exists: bool,
+    remote_writer_active: bool,
+    retired_writer_lock_owners: Vec<String>,
+    delayed_release_attempted_owner: Option<String>,
+    delayed_release_preserved_owner: Option<String>,
+    remote_journals: BTreeMap<String, FakeRemoteJournal>,
+    helper_root_exists: bool,
     next_inode: u64,
     failures: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FakeRemoteJournal {
+    invocations: BTreeMap<String, Option<i32>>,
+    started_invocations: std::collections::BTreeSet<String>,
+    transaction_digest: Option<String>,
+    terminal: Option<String>,
+    cleanup_lock_disposition: Option<String>,
 }
 
 enum AuthorizedCommand {
     Bootstrap {
         operation_id: String,
+        top_operation_id: String,
     },
     PublishStream {
         path: String,
         digest: String,
         operation_id: String,
+        top_operation_id: String,
         length: u64,
     },
     PublishDirectory {
         operation_id: String,
+        top_operation_id: String,
+    },
+    Cleanup {
+        operation_id: String,
+        cleanup_id: String,
+    },
+    JournalStatus {
+        operation_id: String,
+        query_id: String,
+        invocation_ids: Vec<String>,
     },
 }
 
@@ -107,11 +174,24 @@ impl FakeAdbServer {
             shell_commands: Vec::new(),
             transport_listing_requests: 0,
             publish_dispatches: 0,
+            directory_dispatches: 0,
             helper_payload_bytes: 0,
+            helper_replacements: 0,
+            cancellation_token: None,
+            cancel_after_next_host_request: false,
             published_payloads: Vec::new(),
             directories: BTreeMap::new(),
             files: BTreeMap::new(),
             file_identities: BTreeMap::new(),
+            helper_digest: None,
+            remote_writer_lock_owner: None,
+            remote_writer_lock_root_exists: false,
+            remote_writer_active: false,
+            retired_writer_lock_owners: Vec::new(),
+            delayed_release_attempted_owner: None,
+            delayed_release_preserved_owner: None,
+            remote_journals: BTreeMap::new(),
+            helper_root_exists: false,
             next_inode: 102,
             failures: Vec::new(),
         };
@@ -198,11 +278,98 @@ impl FakeAdbServer {
             shell_commands: state.shell_commands.clone(),
             transport_listing_requests: state.transport_listing_requests,
             publish_dispatches: state.publish_dispatches,
+            directory_dispatches: state.directory_dispatches,
             helper_payload_bytes: state.helper_payload_bytes,
+            helper_replacements: state.helper_replacements,
             published_payloads: state.published_payloads.clone(),
             files: state.files.clone(),
             failures: state.failures.clone(),
+            remote_writer_lock_owner: state.remote_writer_lock_owner.clone(),
+            remote_writer_lock_root_exists: state.remote_writer_lock_root_exists,
+            remote_writer_active: state.remote_writer_active,
+            retired_writer_lock_owners: state.retired_writer_lock_owners.clone(),
+            delayed_release_attempted_owner: state.delayed_release_attempted_owner.clone(),
+            delayed_release_preserved_owner: state.delayed_release_preserved_owner.clone(),
+            remote_journal_terminals: state
+                .remote_journals
+                .iter()
+                .filter_map(|(operation_id, journal)| {
+                    journal
+                        .terminal
+                        .as_ref()
+                        .map(|terminal| (operation_id.clone(), terminal.clone()))
+                })
+                .collect(),
+            helper_root_exists: state.helper_root_exists,
         }
+    }
+
+    pub(super) fn set_behavior(&self, behavior: ServerBehavior) {
+        self.state.lock().expect("lock fake ADB state").behavior = behavior;
+    }
+
+    pub(super) fn set_cancellation_token(&self, token: CancellationToken) {
+        self.state
+            .lock()
+            .expect("lock fake ADB state")
+            .cancellation_token = Some(token);
+    }
+    pub(super) fn cancel_after_next_host_request(&self) {
+        self.state
+            .lock()
+            .expect("lock fake ADB state")
+            .cancel_after_next_host_request = true;
+    }
+    pub(super) fn mark_remote_quiescent(
+        &self,
+        operation_id: &str,
+        cleaned: bool,
+        release_lock: bool,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().expect("lock fake ADB state");
+        let journal = state
+            .remote_journals
+            .get_mut(operation_id)
+            .ok_or_else(|| "fake remote journal does not exist".to_owned())?;
+        if journal
+            .invocations
+            .values()
+            .any(|status| status.is_some_and(|status| status != 0))
+        {
+            return Err("fake remote journal has an incomplete invocation".to_owned());
+        }
+        let unfinished = journal
+            .invocations
+            .iter()
+            .filter_map(|(invocation, status)| (*status == None).then_some(invocation.clone()))
+            .collect::<Vec<_>>();
+        if unfinished
+            .iter()
+            .any(|invocation| !journal.started_invocations.contains(invocation))
+        {
+            return Err("fake remote journal has an unstarted invocation".to_owned());
+        }
+        for invocation in unfinished {
+            journal.invocations.insert(invocation, Some(0));
+        }
+        journal.terminal = Some(if cleaned { "cleaned" } else { "pending" }.to_owned());
+        journal.cleanup_lock_disposition = Some(if release_lock {
+            "released".to_owned()
+        } else {
+            "retained".to_owned()
+        });
+        let cleanup_id = format!("{operation_id}-cleanup");
+        journal.started_invocations.insert(cleanup_id.clone());
+        journal.invocations.insert(cleanup_id, Some(0));
+        state.helper_root_exists = !cleaned;
+        if release_lock {
+            if let Some(owner) = state.remote_writer_lock_owner.take() {
+                state.retired_writer_lock_owners.push(owner);
+            }
+            state.remote_writer_lock_root_exists = false;
+        }
+        state.remote_writer_active = false;
+        Ok(())
     }
 }
 
@@ -224,11 +391,19 @@ fn handle_connection(
         let Some(service) = read_adb_service(stream)? else {
             return Ok(());
         };
-        shared_state
-            .lock()
-            .expect("lock fake ADB state")
-            .host_requests
-            .push(service.clone());
+        let cancellation = {
+            let mut state = shared_state.lock().expect("lock fake ADB state");
+            state.host_requests.push(service.clone());
+            if state.cancel_after_next_host_request {
+                state.cancel_after_next_host_request = false;
+                state.cancellation_token.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(cancellation) = cancellation {
+            cancellation.request();
+        }
         match service.as_str() {
             "host:version" => {
                 write_host_payload(stream, b"0029")?;
@@ -304,7 +479,7 @@ fn handle_read_only_shell(
         ));
     }
     let response = {
-        let state = shared_state.lock().expect("lock fake ADB state");
+        let mut state = shared_state.lock().expect("lock fake ADB state");
         state.read_only_output(command)
     };
     match response {
@@ -320,19 +495,115 @@ fn handle_authorized_shell(
     operation: AuthorizedCommand,
 ) -> io::Result<()> {
     let operation_id = match &operation {
-        AuthorizedCommand::Bootstrap { operation_id }
+        AuthorizedCommand::Bootstrap { operation_id, .. }
         | AuthorizedCommand::PublishStream { operation_id, .. }
-        | AuthorizedCommand::PublishDirectory { operation_id } => operation_id,
+        | AuthorizedCommand::PublishDirectory { operation_id, .. } => operation_id,
+        AuthorizedCommand::Cleanup { cleanup_id, .. } => cleanup_id,
+        AuthorizedCommand::JournalStatus { query_id, .. } => query_id,
     };
+    let authority = shared_state
+        .lock()
+        .expect("lock fake ADB state")
+        .mutation_authority_frame(operation_id, &operation)?;
+    write_shell_frame(stream, 1, &authority)?;
     let ready = format!("READY {operation_id}\n");
     write_shell_frame(stream, 1, ready.as_bytes())?;
-    let payload = read_committed_payload(stream, operation_id)?;
+    let payload = match read_committed_payload(stream, operation_id) {
+        Ok(payload) => payload,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+            ) && matches!(
+                shared_state.lock().expect("lock fake ADB state").behavior,
+                ServerBehavior::DeviceIdentityChangesBeforeMutation
+                    | ServerBehavior::DeviceIdentityChangesBeforeDirectory
+                    | ServerBehavior::ShellAuthorityChangesBeforeMutation
+                    | ServerBehavior::ShellAuthorityChangesBeforeCleanup
+                    | ServerBehavior::AbiChangesBeforeHelperExecution
+                    | ServerBehavior::HelperChangesAfterReview
+            ) =>
+        {
+            return Ok(())
+        }
+        Err(error) => return Err(error),
+    };
 
     let (stdout, disconnect) = {
         let mut state = shared_state.lock().expect("lock fake ADB state");
         match operation {
-            AuthorizedCommand::Bootstrap { operation_id } => {
+            AuthorizedCommand::Bootstrap {
+                operation_id,
+                top_operation_id,
+            } => {
+                if state.behavior == ServerBehavior::ProcessIdReusedByNewOwner
+                    && !state.remote_writer_lock_root_exists
+                {
+                    state.remote_writer_lock_root_exists = true;
+                    state.remote_writer_lock_owner =
+                        Some(format!("stale-owner-pid-{}", std::process::id()));
+                }
+                if state.remote_writer_lock_root_exists {
+                    let previous_owner = state.remote_writer_lock_owner.clone();
+                    let previous_quiescent = previous_owner
+                        .as_deref()
+                        .and_then(|owner| {
+                            state.remote_journals.get(owner).map(|journal| {
+                                let cleanup_id = format!("{owner}-cleanup");
+                                journal.transaction_digest.is_some()
+                                    && matches!(
+                                        journal.terminal.as_deref(),
+                                        Some("cleaned" | "pending")
+                                    )
+                                    && journal.started_invocations.contains(&cleanup_id)
+                                    && journal.started_invocations.iter().all(|invocation| {
+                                        invocation == &cleanup_id
+                                            || journal.invocations.get(invocation) == Some(&Some(0))
+                                    })
+                            })
+                        })
+                        .unwrap_or(false);
+                    if state.remote_writer_active
+                        || !previous_quiescent
+                        || previous_owner.as_deref() == Some(top_operation_id.as_str())
+                    {
+                        state
+                            .failures
+                            .push("ROM writer lock lacked durable quiescence proof".to_owned());
+                        return write_shell_result(
+                            stream,
+                            b"",
+                            b"ROM writer lock lacked durable quiescence proof",
+                            1,
+                        );
+                    }
+                    state
+                        .retired_writer_lock_owners
+                        .push(previous_owner.expect("quiescence proof requires a previous owner"));
+                    state.remote_writer_lock_owner = None;
+                }
+                state.remote_writer_lock_root_exists = true;
+                if state.behavior == ServerBehavior::ConnectionLossDuringLockAcquisition {
+                    state.remote_writer_active = true;
+                    return Ok(());
+                }
+                state.remote_writer_lock_owner = Some(top_operation_id.clone());
+                let mut journal = FakeRemoteJournal::default();
+                journal.transaction_digest = command
+                    .split_once(": EMUCHEF_TRANSACTION_DIGEST ")
+                    .and_then(|(_, record)| record.split(';').next())
+                    .map(str::trim)
+                    .filter(|digest| digest.len() == 64)
+                    .map(str::to_owned);
+                journal.invocations.insert(operation_id.clone(), Some(0));
+                journal.started_invocations.insert(operation_id.clone());
+                state.remote_journals.insert(top_operation_id, journal);
+                state.helper_root_exists = true;
                 state.helper_payload_bytes += payload.len();
+                state.helper_digest = Some(hex::encode(Sha256::digest(&payload)));
+                state.remote_writer_active = false;
                 (
                     format!("BOOTSTRAP_OK {operation_id} {TEST_HELPER_ROOT_IDENTITY}\n")
                         .into_bytes(),
@@ -342,9 +613,18 @@ fn handle_authorized_shell(
             AuthorizedCommand::PublishStream {
                 path,
                 digest,
-                operation_id: _,
+                operation_id,
+                top_operation_id,
                 length,
             } => {
+                if !state.remote_writer_lock_root_exists
+                    || state.remote_writer_lock_owner.as_deref() != Some(top_operation_id.as_str())
+                {
+                    state
+                        .failures
+                        .push("file publication lacked transaction writer ownership".to_owned());
+                    return write_shell_result(stream, b"", b"ROM writer lock owner mismatch", 1);
+                }
                 let actual_digest = hex::encode(Sha256::digest(&payload));
                 if payload.len() as u64 != length || actual_digest != digest {
                     return write_shell_result(
@@ -368,15 +648,240 @@ fn handle_authorized_shell(
                         .insert(path.clone(), format!("8:{inode}"));
                 }
                 state.files.insert(path, payload);
+                let writer_continues = matches!(
+                    state.behavior,
+                    ServerBehavior::DisconnectAfterPublishDispatch
+                        | ServerBehavior::RemoteWriterContinuesAfterHostDisconnect
+                );
+                if let Some(journal) = state.remote_journals.get_mut(&top_operation_id) {
+                    journal.started_invocations.insert(operation_id.clone());
+                    journal
+                        .invocations
+                        .insert(operation_id, if writer_continues { None } else { Some(0) });
+                }
+                if state.behavior == ServerBehavior::CancelAfterFirstFilePayload {
+                    state
+                        .cancellation_token
+                        .as_ref()
+                        .expect("cancellation test installs the Engine token")
+                        .request();
+                }
+                state.remote_writer_active = writer_continues;
                 (
                     format!("APPLIED {digest} {length}\n").into_bytes(),
-                    state.behavior == ServerBehavior::DisconnectAfterPublishDispatch,
+                    writer_continues,
                 )
             }
-            AuthorizedCommand::PublishDirectory { operation_id } => (
-                format!("DIRECTORY_CREATED {operation_id}\n").into_bytes(),
-                false,
-            ),
+            AuthorizedCommand::PublishDirectory {
+                operation_id,
+                top_operation_id,
+            } => {
+                if !state.remote_writer_lock_root_exists
+                    || state.remote_writer_lock_owner.as_deref() != Some(top_operation_id.as_str())
+                {
+                    state.failures.push(
+                        "directory publication lacked transaction writer ownership".to_owned(),
+                    );
+                    return write_shell_result(stream, b"", b"ROM writer lock owner mismatch", 1);
+                }
+                if let Some(journal) = state.remote_journals.get_mut(&top_operation_id) {
+                    journal.started_invocations.insert(operation_id.clone());
+                    journal.invocations.insert(operation_id.clone(), Some(0));
+                }
+                state.remote_writer_active = false;
+                state.directory_dispatches += 1;
+                (
+                    format!("DIRECTORY_CREATED {operation_id}\n").into_bytes(),
+                    false,
+                )
+            }
+            AuthorizedCommand::Cleanup { operation_id, .. } => {
+                if !state.remote_writer_lock_root_exists
+                    || state.remote_writer_lock_owner.as_deref() != Some(operation_id.as_str())
+                {
+                    state
+                        .failures
+                        .push("cleanup lacked transaction writer ownership".to_owned());
+                    return write_shell_result(stream, b"", b"ROM writer lock owner mismatch", 1);
+                }
+                if state.behavior == ServerBehavior::DelayedReleaseAfterOwnershipChanges {
+                    let Some(delayed_owner) = state.retired_writer_lock_owners.last().cloned()
+                    else {
+                        state
+                            .failures
+                            .push("delayed release had no retired owner identity".to_owned());
+                        return write_shell_result(
+                            stream,
+                            b"",
+                            b"delayed owner identity was unavailable",
+                            1,
+                        );
+                    };
+                    if delayed_owner == operation_id
+                        || state.remote_writer_lock_owner.as_deref() != Some(operation_id.as_str())
+                    {
+                        state
+                            .failures
+                            .push("delayed release did not belong to a replaced owner".to_owned());
+                        return write_shell_result(
+                            stream,
+                            b"",
+                            b"delayed owner identity was ambiguous",
+                            1,
+                        );
+                    }
+                    state.delayed_release_attempted_owner = Some(delayed_owner);
+                    if state.remote_writer_lock_owner.as_deref()
+                        == state.delayed_release_attempted_owner.as_deref()
+                    {
+                        state.remote_writer_lock_owner = None;
+                        state.remote_writer_lock_root_exists = false;
+                    }
+                    state.delayed_release_preserved_owner = state.remote_writer_lock_owner.clone();
+                    if state.delayed_release_preserved_owner.as_deref()
+                        != Some(operation_id.as_str())
+                    {
+                        state
+                            .failures
+                            .push("stale owner release changed the current lock owner".to_owned());
+                        return write_shell_result(
+                            stream,
+                            b"",
+                            b"stale owner release changed the current lock owner",
+                            1,
+                        );
+                    }
+                }
+                let behavior = state.behavior;
+                let pending = behavior == ServerBehavior::CleanupFails;
+                let invocation_records_complete = state
+                    .remote_journals
+                    .get(&operation_id)
+                    .is_some_and(|journal| {
+                        journal
+                            .invocations
+                            .values()
+                            .all(|status| *status == Some(0))
+                    });
+                if !invocation_records_complete {
+                    return write_shell_result(
+                        stream,
+                        b"",
+                        b"ROM invocation journal is incomplete",
+                        1,
+                    );
+                }
+                let disposition = if pending { "pending" } else { "cleaned" };
+                let cleanup_id = format!("{operation_id}-cleanup");
+                if behavior == ServerBehavior::TerminalEvidencePublicationFails {
+                    state
+                        .remote_journals
+                        .get_mut(&operation_id)
+                        .expect("validated fake journal")
+                        .started_invocations
+                        .insert(cleanup_id);
+                    state.remote_writer_active = false;
+                    return write_shell_result(
+                        stream,
+                        b"",
+                        b"terminal evidence publication failed",
+                        1,
+                    );
+                }
+                {
+                    let journal = state
+                        .remote_journals
+                        .get_mut(&operation_id)
+                        .expect("validated fake journal");
+                    journal.started_invocations.insert(cleanup_id.clone());
+                    journal.terminal = Some(disposition.to_owned());
+                }
+                state.helper_root_exists = pending;
+                if behavior == ServerBehavior::CrashDuringLockRelease {
+                    state.remote_writer_active = false;
+                    return Ok(());
+                }
+                {
+                    let journal = state
+                        .remote_journals
+                        .get_mut(&operation_id)
+                        .expect("validated fake journal");
+                    journal.cleanup_lock_disposition = Some("released".to_owned());
+                    journal.invocations.insert(cleanup_id, Some(0));
+                }
+                state.retired_writer_lock_owners.push(operation_id.clone());
+                state.remote_writer_lock_owner = None;
+                state.remote_writer_lock_root_exists = false;
+                state.remote_writer_active = false;
+                (
+                    format!("QUIESCENT {operation_id} {disposition} lock=released\n").into_bytes(),
+                    false,
+                )
+            }
+            AuthorizedCommand::JournalStatus {
+                operation_id,
+                invocation_ids,
+                ..
+            } => {
+                let journal = state.remote_journals.get(&operation_id);
+                let terminal = journal
+                    .and_then(|journal| journal.terminal.as_deref())
+                    .unwrap_or("missing");
+                let helpers = if journal.is_some_and(|journal| {
+                    invocation_ids.iter().all(|invocation_id| {
+                        journal.started_invocations.contains(invocation_id)
+                            && (invocation_id.ends_with("-cleanup")
+                                || journal.invocations.get(invocation_id) == Some(&Some(0)))
+                    })
+                }) {
+                    "complete"
+                } else {
+                    "incomplete"
+                };
+                let helper_root = if state.helper_root_exists {
+                    "present"
+                } else {
+                    "absent"
+                };
+                let lock = if !state.remote_writer_lock_root_exists {
+                    "absent"
+                } else if state.remote_writer_lock_owner.is_some() {
+                    "owned"
+                } else {
+                    "empty"
+                };
+                let owner = if state.remote_writer_lock_root_exists {
+                    state.remote_writer_lock_owner.as_deref().unwrap_or("none")
+                } else {
+                    "none"
+                };
+                let writer = if state.remote_writer_active {
+                    "busy"
+                } else {
+                    "idle"
+                };
+                let transaction = journal
+                    .and_then(|journal| journal.transaction_digest.as_deref())
+                    .unwrap_or("missing");
+                let cleanup_id = format!("{operation_id}-cleanup");
+                let cleanup_invocation = if journal
+                    .is_some_and(|journal| journal.invocations.get(&cleanup_id) == Some(&Some(0)))
+                {
+                    "complete"
+                } else {
+                    "incomplete"
+                };
+                let cleanup_lock = journal
+                    .and_then(|journal| journal.cleanup_lock_disposition.as_deref())
+                    .unwrap_or("unknown");
+                (
+                    format!(
+                        "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} transaction={transaction}\n"
+                    )
+                    .into_bytes(),
+                    false,
+                )
+            }
         }
     };
 
@@ -421,9 +926,69 @@ fn read_committed_payload(stream: &mut TcpStream, operation_id: &str) -> io::Res
 }
 
 fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
+    let (_, suffix) = command.rsplit_once("AUTH-END")?;
+    let (_, after_authority) = suffix.split_once(';')?;
+    let inner_command = if let Some((mutex_preamble, inner)) =
+        after_authority.split_once(": EMUCHEF_WRITER_MUTEX;")
+    {
+        if !mutex_preamble.contains("toybox flock -x 9")
+            || !mutex_preamble.contains(super::ROM_WRITER_MUTEX_PATH)
+        {
+            return None;
+        }
+        inner
+    } else if after_authority.contains(": JOURNAL_STATUS ") {
+        after_authority
+    } else {
+        return None;
+    };
+    let command = inner_command.trim();
+    let command = command
+        .rsplit_once("exec ")
+        .map(|(_, inner_command)| inner_command.trim())
+        .unwrap_or(command);
+    if command.contains("printf 'QUIESCENT ") {
+        let cleanup_id = command
+            .strip_prefix("printf 'READY ")?
+            .split("\\n'")
+            .next()?
+            .to_owned();
+        let operation_id = cleanup_id.strip_suffix("-cleanup")?.to_owned();
+        return Some(AuthorizedCommand::Cleanup {
+            operation_id,
+            cleanup_id,
+        });
+    }
+    if let Some((_, status_tail)) = command.split_once(": JOURNAL_STATUS ") {
+        let operation_id = status_tail.split(';').next()?.trim().to_owned();
+        let query_id = command
+            .strip_prefix("printf 'READY ")?
+            .split("\\n'")
+            .next()?
+            .to_owned();
+        let mut invocation_ids = Vec::new();
+        for path in command.split("/invocation-").skip(1) {
+            if let Some(invocation_id) = path.split(".terminal").next() {
+                let invocation_id = invocation_id.trim_matches('\'');
+                if !invocation_id.is_empty() && !invocation_ids.iter().any(|id| id == invocation_id)
+                {
+                    invocation_ids.push(invocation_id.to_owned());
+                }
+            }
+        }
+        return Some(AuthorizedCommand::JournalStatus {
+            operation_id,
+            query_id,
+            invocation_ids,
+        });
+    }
     if let Some(rest) = command.strip_prefix("printf 'READY ") {
         let operation_id = rest.split("\\n'").next()?.to_owned();
-        return Some(AuthorizedCommand::Bootstrap { operation_id });
+        let top_operation_id = top_operation_id_from_journal(command)?;
+        return Some(AuthorizedCommand::Bootstrap {
+            operation_id,
+            top_operation_id,
+        });
     }
     if let Some((_, rest)) = command.split_once(" publish-stream ") {
         let mut fields = rest.split_ascii_whitespace();
@@ -432,10 +997,12 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
         let digest = fields.next()?.to_owned();
         let operation_id = fields.next()?.to_owned();
         let length = fields.next()?.parse().ok()?;
+        let top_operation_id = top_operation_id_from_journal(command)?;
         return Some(AuthorizedCommand::PublishStream {
             path,
             digest,
             operation_id,
+            top_operation_id,
             length,
         });
     }
@@ -443,13 +1010,90 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
         let mut fields = rest.split_ascii_whitespace();
         let _precondition = fields.next()?;
         let operation_id = fields.next()?.to_owned();
-        return Some(AuthorizedCommand::PublishDirectory { operation_id });
+        let top_operation_id = top_operation_id_from_journal(command)?;
+        return Some(AuthorizedCommand::PublishDirectory {
+            operation_id,
+            top_operation_id,
+        });
     }
     None
 }
 
+fn top_operation_id_from_journal(command: &str) -> Option<String> {
+    command
+        .split_once("'DISPATCH ")?
+        .1
+        .split_ascii_whitespace()
+        .next()
+        .map(str::to_owned)
+}
+
 impl ServerState {
-    fn read_only_output(&self, command: &str) -> io::Result<Vec<u8>> {
+    fn mutation_authority_frame(
+        &mut self,
+        operation_id: &str,
+        operation: &AuthorizedCommand,
+    ) -> io::Result<Vec<u8>> {
+        let substituted_device = self.behavior
+            == ServerBehavior::DeviceIdentityChangesBeforeMutation
+            || (self.behavior == ServerBehavior::DeviceIdentityChangesBeforeDirectory
+                && matches!(operation, AuthorizedCommand::PublishDirectory { .. }));
+        let privilege_changed = self.behavior
+            == ServerBehavior::ShellAuthorityChangesBeforeMutation
+            || (self.behavior == ServerBehavior::ShellAuthorityChangesBeforeCleanup
+                && matches!(operation, AuthorizedCommand::Cleanup { .. }));
+        let (uid, context) = if privilege_changed {
+            ("0", "u:r:su:s0")
+        } else {
+            ("2000", "u:r:shell:s0")
+        };
+        let serial = if substituted_device {
+            "substituted-device"
+        } else {
+            &self.serial
+        };
+        let properties = test_device_identity_properties(serial);
+        let helper_required = matches!(
+            operation,
+            AuthorizedCommand::PublishStream { .. } | AuthorizedCommand::PublishDirectory { .. }
+        );
+        let abi = if helper_required
+            && self.behavior == ServerBehavior::AbiChangesBeforeHelperExecution
+        {
+            "x86_64"
+        } else {
+            "arm64-v8a"
+        };
+        let mut helper_digest = if helper_required {
+            self.helper_digest.as_deref().unwrap_or_default().to_owned()
+        } else {
+            String::new()
+        };
+        if helper_required && self.behavior == ServerBehavior::HelperChangesAfterReview {
+            if helper_digest.is_empty() {
+                helper_digest = "0".repeat(64);
+            } else {
+                let replacement = if helper_digest.starts_with('0') {
+                    '1'
+                } else {
+                    '0'
+                };
+                helper_digest.replace_range(0..1, &replacement.to_string());
+            }
+            self.helper_digest = Some(helper_digest.clone());
+            self.helper_replacements += 1;
+        }
+        super::service_authority_frame(operation_id, uid, context, abi, &helper_digest, &properties)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    fn read_only_output(&mut self, command: &str) -> io::Result<Vec<u8>> {
+        if command == "dumpsys mount" {
+            return Ok(TEST_STORAGE_MOUNT_REPORT.as_bytes().to_vec());
+        }
+        if command == "sm list-volumes all" {
+            return Ok(TEST_STORAGE_VOLUME_REPORT.as_bytes().to_vec());
+        }
         if command == "id -u" {
             return Ok(b"2000\n".to_vec());
         }

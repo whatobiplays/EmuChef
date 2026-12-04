@@ -11,6 +11,7 @@ on:
       - "crates/emuchef-rust-backend/src/owned_process.rs"
       - "crates/emuchef-rust-backend/src/owned_process_windows.rs"
       - "tools/run-native-engine-tests.mjs"
+      - "tools/run-native-engine-tests.test.mjs"
       - "docs/manual/phase-6c-1-non-root-executor-qualification.md"
       - "docs/qualification/phase-6c2-root-executor.md"
       - "docs/qualification/phase-6c2-root-executor-evidence-template.md"
@@ -39,6 +40,7 @@ on:
       - "crates/emuchef-rust-backend/src/owned_process.rs"
       - "crates/emuchef-rust-backend/src/owned_process_windows.rs"
       - "tools/run-native-engine-tests.mjs"
+      - "tools/run-native-engine-tests.test.mjs"
       - "docs/manual/phase-6c-1-non-root-executor-qualification.md"
       - "docs/qualification/phase-6c2-root-executor.md"
       - "docs/qualification/phase-6c2-root-executor-evidence-template.md"
@@ -112,6 +114,10 @@ jobs:
           - android-copy-commit-helper
           - combined
           - restricted-candidate
+        # The restricted mutation candidate is not eligible on Windows yet.
+        exclude:
+          - os: windows-2025
+            configuration: restricted-candidate
     env:
       ANDROID_NDK_VERSION: 30.0.16248370
     steps:
@@ -253,6 +259,8 @@ jobs:
         run: npm ci --prefix apps/emuchef-app
       - name: Verify execution feature policy
         run: npm --prefix apps/emuchef-app run test:security
+      - name: Verify native Engine test runner failure handling
+        run: node tools/run-native-engine-tests.test.mjs
 
   rust-feature-matrix:
     name: Tauri Rust (${{ matrix.configuration }})

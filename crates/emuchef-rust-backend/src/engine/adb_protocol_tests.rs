@@ -35,6 +35,11 @@ fn shell_packet(id: u8, bytes: &[u8]) -> Vec<u8> {
     packet
 }
 
+fn service_authority(operation_id: &str) -> Vec<u8> {
+    format!("AUTH {operation_id} 2000 u:r:shell:s0 arm64-v8a helper-digest device-digest\n")
+        .into_bytes()
+}
+
 #[test]
 fn host_service_request_uses_the_adb_four_digit_length_prefix() {
     assert_eq!(
@@ -128,7 +133,9 @@ fn shell_v2_input_frames_have_bounded_binary_lengths() {
 
 #[test]
 fn helper_commit_is_sent_only_after_exact_ready_and_terminal_output_is_retained() {
-    let mut input = shell_packet(1, b"READY op-7\n");
+    let mut authority_and_ready = service_authority("op-7");
+    authority_and_ready.extend_from_slice(b"READY op-7\n");
+    let mut input = shell_packet(1, &authority_and_ready);
     input.extend(shell_packet(1, b"APPLIED 1\n"));
     input.extend(shell_packet(3, &0_i32.to_le_bytes()));
     let mut stream = MemoryDuplex {
@@ -136,7 +143,9 @@ fn helper_commit_is_sent_only_after_exact_ready_and_terminal_output_is_retained(
         output: Vec::new(),
     };
 
-    let result = authorize_shell_v2_after_ready(&mut stream, "op-7", 64, 64).unwrap();
+    let result =
+        authorize_shell_v2_after_ready(&mut stream, "op-7", &service_authority("op-7"), 64, 64)
+            .unwrap();
 
     assert_eq!(result.stdout, b"READY op-7\nAPPLIED 1\n");
     assert_eq!(result.exit_code, 0);
@@ -152,24 +161,61 @@ fn helper_commit_is_sent_only_after_exact_ready_and_terminal_output_is_retained(
 
 #[test]
 fn helper_commit_is_not_sent_for_a_different_or_unbounded_ready_frame() {
-    let mut wrong = MemoryDuplex {
-        input: Cursor::new(shell_packet(1, b"READY other\n")),
+    let mut wrong_authority = MemoryDuplex {
+        input: Cursor::new(shell_packet(
+            1,
+            b"AUTH op-7 0 u:r:shell:s0 arm64-v8a helper-digest device-digest\nREADY op-7\n",
+        )),
         output: Vec::new(),
     };
-    assert!(authorize_shell_v2_after_ready(&mut wrong, "op-7", 64, 64).is_err());
+    assert!(matches!(
+        authorize_shell_v2_after_ready(
+            &mut wrong_authority,
+            "op-7",
+            &service_authority("op-7"),
+            64,
+            64
+        ),
+        Err(AdbProtocolError::MutationAuthorityMismatch)
+    ));
+    assert!(wrong_authority.output.is_empty());
+
+    let mut wrong = MemoryDuplex {
+        input: Cursor::new(shell_packet(
+            1,
+            &[service_authority("op-7"), b"READY other\n".to_vec()].concat(),
+        )),
+        output: Vec::new(),
+    };
+    assert!(
+        authorize_shell_v2_after_ready(&mut wrong, "op-7", &service_authority("op-7"), 64, 64)
+            .is_err()
+    );
     assert!(wrong.output.is_empty());
 
     let mut oversized = MemoryDuplex {
-        input: Cursor::new(shell_packet(1, b"READY op-7\nextra")),
+        input: Cursor::new(shell_packet(
+            1,
+            &[service_authority("op-7"), b"READY op-7\nextra".to_vec()].concat(),
+        )),
         output: Vec::new(),
     };
-    assert!(authorize_shell_v2_after_ready(&mut oversized, "op-7", 64, 64).is_err());
+    assert!(authorize_shell_v2_after_ready(
+        &mut oversized,
+        "op-7",
+        &service_authority("op-7"),
+        64,
+        64
+    )
+    .is_err());
     assert!(oversized.output.is_empty());
 }
 
 #[test]
 fn binary_payload_follows_commit_and_is_closed_only_after_transfer() {
-    let mut input = shell_packet(1, b"READY op-8\n");
+    let mut authority_and_ready = service_authority("op-8");
+    authority_and_ready.extend_from_slice(b"READY op-8\n");
+    let mut input = shell_packet(1, &authority_and_ready);
     input.extend(shell_packet(1, b"APPLIED\n"));
     input.extend(shell_packet(3, &0_i32.to_le_bytes()));
     let mut stream = MemoryDuplex {
@@ -178,9 +224,16 @@ fn binary_payload_follows_commit_and_is_closed_only_after_transfer() {
     };
     let mut payload = Cursor::new(b"ROM\0bytes".to_vec());
 
-    let result =
-        authorize_shell_v2_after_ready_with_payload(&mut stream, "op-8", 64, 64, &mut payload, 32)
-            .unwrap();
+    let result = authorize_shell_v2_after_ready_with_payload(
+        &mut stream,
+        "op-8",
+        &service_authority("op-8"),
+        64,
+        64,
+        &mut payload,
+        32,
+    )
+    .unwrap();
 
     assert_eq!(result.exit_code, 0);
     assert_eq!(
