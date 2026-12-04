@@ -357,13 +357,14 @@ fn invocation_terminal_record(
 
 /// Retires a stale lock only after its transaction has durable quiescence evidence.
 /// The caller must hold the remote writer mutex for the entire check-and-move sequence.
-fn writer_lock_takeover_preamble(writer_lock: &str, new_operation_id: &str) -> String {
+/// Builds the evidence checks required before replacing a stale owner directory.
+fn writer_lock_takeover_script(writer_lock: &str, new_operation_id: &str) -> String {
     let retired_path = format!("{writer_lock}.retired-before-{new_operation_id}");
     let writer_lock = shell_quote(writer_lock);
     let retired_lock = shell_quote(&retired_path);
     let journal_parent = shell_quote(ROM_JOURNAL_PARENT_PATH);
     let new_owner = shell_quote(new_operation_id);
-    format!(
+    let script = format!(
         r#"if toybox mkdir {writer_lock} 2>/dev/null; then
   :
 else
@@ -464,7 +465,8 @@ else
   toybox mv {writer_lock} {retired_lock} || exit 152
   toybox mkdir {writer_lock} || exit 153
 fi"#
-    )
+    );
+    script
 }
 
 fn remote_journal_status_command(
@@ -769,7 +771,68 @@ fn authorized_service_command(
         shell_quote(operation_id),
         shell_quote(operation_id),
     );
-    Ok((wrapped, authority_frame))
+    let service_command = encode_adb_service_command(&wrapped)?;
+    Ok((service_command, authority_frame))
+}
+
+/// Encodes a shell command as one bounded, newline-free ADB service command.
+fn encode_adb_service_command(command: &str) -> Result<String, String> {
+    if command.as_bytes().contains(&0) || command.contains('\r') {
+        return Err("ADB shell command contains an unsupported control byte".to_owned());
+    }
+    let mut format = String::new();
+    let mut arguments = Vec::new();
+    let bytes = command.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if (b' '..=b'~').contains(&byte) {
+            let start = index;
+            while index < bytes.len() && (b' '..=b'~').contains(&bytes[index]) {
+                index += 1;
+            }
+            format.push_str("%s");
+            arguments.push(
+                std::str::from_utf8(&bytes[start..index])
+                    .expect("printable ASCII is valid UTF-8")
+                    .to_owned(),
+            );
+        } else if byte == b'\n' {
+            format.push_str("\\n");
+            index += 1;
+        } else {
+            let start = index;
+            while index < bytes.len()
+                && !(b' '..=b'~').contains(&bytes[index])
+                && bytes[index] != b'\n'
+            {
+                index += 1;
+            }
+            let mut octal = String::with_capacity((index - start) * 4);
+            for byte in &bytes[start..index] {
+                use std::fmt::Write as _;
+                write!(&mut octal, "\\0{byte:03o}").expect("writing to a String cannot fail");
+            }
+            format.push_str("%b");
+            arguments.push(octal);
+        }
+    }
+    let format = shell_quote(&format);
+    let arguments = arguments
+        .iter()
+        .map(|argument| shell_quote(argument))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let service_command = format!(
+        "decoded_script=$(printf {format} {arguments}; printf '.'); eval \"${{decoded_script%?}}\""
+    );
+    if service_command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES {
+        return Err(format!(
+            "ADB shell command exceeds the {} byte service limit after encoding",
+            super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
+        ));
+    }
+    Ok(service_command)
 }
 
 #[cfg(test)]
@@ -1741,7 +1804,9 @@ impl RomEffect {
         if cancellation.is_requested() {
             return self.not_dispatched(obligation);
         }
-        if self.mutation_ineligibility_reason().is_some() {
+        if let Some(reason) = self.mutation_ineligibility_reason() {
+            #[cfg(test)]
+            eprintln!("ROM_MUTATION_INELIGIBLE={reason}");
             return (ExecutionResult::Unresolved, None);
         }
         match self.execute_rom(obligation, safety, cancellation) {
@@ -1757,7 +1822,11 @@ impl RomEffect {
             {
                 self.not_dispatched(obligation)
             }
-            Err(_failure) => (ExecutionResult::Unresolved, None),
+            Err(failure) => {
+                #[cfg(test)]
+                eprintln!("ROM_EXECUTION_FAILURE={failure}");
+                (ExecutionResult::Unresolved, None)
+            }
         }
     }
 
@@ -2802,7 +2871,7 @@ fn bootstrap_command(
     abi: &str,
 ) -> String {
     let transaction_digest = transaction_record_digest(transaction_record);
-    let lock_acquisition = writer_lock_takeover_preamble(writer_lock, top_operation_id);
+    let lock_acquisition = writer_lock_takeover_script(writer_lock, top_operation_id);
     let owner_dir = writer_owner_directory(writer_lock, top_operation_id);
     let owner_path = format!("{owner_dir}/owner.v1");
     let owner_temp = format!("{owner_path}.tmp");
@@ -5983,6 +6052,8 @@ mod tests {
             "{}.retired-{operation_id}",
             super::ROM_WRITER_LOCK_PATH
         ));
+        let lock_script =
+            super::writer_lock_takeover_script(super::ROM_WRITER_LOCK_PATH, operation_id);
         let bootstrap = super::bootstrap_command(
             "/data/local/tmp/remote",
             "/data/local/tmp/remote/copy-commit",
@@ -5995,12 +6066,44 @@ mod tests {
             &helper_digest,
             "arm64-v8a",
         );
-
-        assert!(bootstrap.contains(&format!("toybox mkdir {lock_path}")));
-        assert!(bootstrap.contains("QUIESCENT $stale_owner $stale_owner $stale_digest cleaned"));
-        assert!(bootstrap.contains("invocation-*.started"));
-        assert!(bootstrap.contains("toybox mv"));
-        assert!(bootstrap.contains(".retired-before-rom-operation-17"));
+        let (bootstrap_service, _) = super::mutation_service_command(
+            &bootstrap,
+            "rom-operation-17-bootstrap",
+            &DetectedDeviceFacts::default(),
+            "arm64-v8a",
+            Some(("/data/local/tmp/remote/copy-commit", &helper_digest)),
+        )
+        .expect("bootstrap mutation command has valid service authority");
+        let bootstrap_service = format!("shell,v2,raw:{bootstrap_service}");
+        assert!(bootstrap_service.is_ascii());
+        assert!(
+            bootstrap_service.len() <= 16 * 1024 + "shell,v2,raw:".len(),
+            "bootstrap service frame is too large: {} bytes",
+            bootstrap_service.len()
+        );
+        assert!(!bootstrap_service
+            .bytes()
+            .any(|byte| matches!(byte, b'\r' | b'\n' | 0)));
+        super::super::adb_protocol::host_service_frame(&bootstrap_service)
+            .expect("bootstrap command fits an ADB service frame");
+        assert!(lock_script.contains(&format!("toybox mkdir {lock_path}")));
+        assert!(lock_script.contains("QUIESCENT $stale_owner $stale_owner $stale_digest cleaned"));
+        assert!(lock_script.contains("invocation-*.started"));
+        assert!(lock_script.contains("toybox mv"));
+        assert!(lock_script.contains(".retired-before-rom-operation-17"));
+        #[cfg(unix)]
+        {
+            let syntax = std::process::Command::new("sh")
+                .args(["-n", "-c"])
+                .arg(&lock_script)
+                .output()
+                .expect("system shell is available for syntax validation");
+            assert!(
+                syntax.status.success(),
+                "stale owner script is invalid shell syntax: {}",
+                String::from_utf8_lossy(&syntax.stderr)
+            );
+        }
         assert!(bootstrap.contains(&format!("toybox mkdir {owner_dir}")));
         assert!(bootstrap.contains(&owner_path));
         assert!(bootstrap.contains(&transaction_digest));
@@ -6033,6 +6136,65 @@ mod tests {
         assert!(quiescence_publication < lock_release);
         assert!(lock_release < cleanup_terminal);
         assert!(cleanup.contains("writer_lock_disposition=retained"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_service_command_encoding_preserves_shell_quotes_and_backslashes() {
+        let script = r#"printf '%s' "double: \"quoted\"; slash: \\; apostrophe: '";
+printf '\n';
+printf '%s' 'literal\slash café'"#;
+        let encoded = super::encode_adb_service_command(script).unwrap();
+        let service = format!("shell,v2,raw:{encoded}");
+        assert!(service.is_ascii());
+        assert!(!service
+            .bytes()
+            .any(|byte| matches!(byte, b'\r' | b'\n' | 0)));
+        super::super::adb_protocol::host_service_frame(&service)
+            .expect("encoded command fits an ADB service frame");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &encoded])
+            .output()
+            .expect("system shell is available for encoded command validation");
+
+        assert!(
+            output.status.success(),
+            "encoded command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            output.stdout,
+            "double: \"quoted\"; slash: \\; apostrophe: '\nliteral\\slash café".as_bytes()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_service_command_encoding_keeps_large_multiline_script_within_frame_bound() {
+        let line = "printf x;".repeat(8);
+        let script = format!("{line}\n").repeat(180);
+        assert!(script.len() > 12 * 1024);
+
+        let encoded = super::encode_adb_service_command(&script)
+            .expect("large reviewed script fits the bounded ADB command frame");
+        assert!(encoded.len() <= super::super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES);
+        assert!(!encoded
+            .bytes()
+            .any(|byte| matches!(byte, b'\r' | b'\n' | 0)));
+        let service = format!("shell,v2,raw:{encoded}");
+        super::super::adb_protocol::host_service_frame(&service)
+            .expect("large script fits the bounded ADB service frame");
+
+        let output = std::process::Command::new("sh")
+            .args(["-c", &encoded])
+            .output()
+            .expect("system shell is available for large command validation");
+        assert!(
+            output.status.success(),
+            "encoded command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"x".repeat(8 * 180));
     }
 
     #[test]

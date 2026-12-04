@@ -2,7 +2,9 @@
 
 use std::io::{self, Read, Write};
 
-const MAX_ADB_SERVICE_BYTES: usize = 4096;
+/// Caps shell commands before the ADB service prefix is added.
+pub(super) const MAX_ADB_SHELL_COMMAND_BYTES: usize = 16 * 1024;
+const MAX_ADB_SERVICE_BYTES: usize = MAX_ADB_SHELL_COMMAND_BYTES + "shell,v2,raw:".len();
 const MAX_SHELL_PACKET_BYTES: usize = 1024 * 1024;
 const MAX_MUTATION_AUTHORITY_BYTES: usize = 2048;
 

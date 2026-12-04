@@ -34,6 +34,162 @@ fn test_device_identity_properties(serial: &str) -> String {
     )
 }
 
+fn decode_service_command(command: &str) -> io::Result<String> {
+    const PREFIX: &str = "decoded_script=$(printf ";
+    const SUFFIX: &str = "; printf '.'); eval \"${decoded_script%?}\"";
+
+    let Some(encoded) = command.strip_prefix(PREFIX) else {
+        return Ok(command.to_owned());
+    };
+    let encoded = encoded.strip_suffix(SUFFIX).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encoded ADB command wrapper is malformed",
+        )
+    })?;
+    let (format, arguments) = parse_encoded_printf_words(encoded)?;
+    let decoded = decode_encoded_printf(&format, &arguments)?;
+    String::from_utf8(decoded).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn parse_encoded_printf_words(encoded: &str) -> io::Result<(String, Vec<String>)> {
+    let mut cursor = encoded;
+    let mut words = Vec::new();
+    let (word, rest) = parse_single_quoted_word(cursor)?;
+    words.push(word);
+    cursor = rest;
+    while !cursor.is_empty() {
+        let Some(rest) = cursor.strip_prefix(' ') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encoded ADB printf arguments are malformed",
+            ));
+        };
+        cursor = rest;
+        if cursor.is_empty() {
+            break;
+        }
+        let (word, rest) = parse_single_quoted_word(cursor)?;
+        words.push(word);
+        cursor = rest;
+    }
+    if words.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encoded ADB printf format is missing",
+        ));
+    }
+    let mut words = words.into_iter();
+    let format = words.next().expect("encoded printf format was checked");
+    Ok((format, words.collect()))
+}
+
+fn parse_single_quoted_word(input: &str) -> io::Result<(String, &str)> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'\'') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encoded ADB printf word is not shell-quoted",
+        ));
+    }
+    let mut value = Vec::new();
+    let mut index = 1;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"'\\''") {
+            value.push(b'\'');
+            index += 4;
+        } else if bytes[index] == b'\'' {
+            index += 1;
+            let value = String::from_utf8(value)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            return Ok((value, &input[index..]));
+        } else {
+            value.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "encoded ADB printf word is unterminated",
+    ))
+}
+
+fn decode_encoded_printf(format: &str, arguments: &[String]) -> io::Result<Vec<u8>> {
+    let bytes = format.as_bytes();
+    let mut output = Vec::new();
+    let mut argument_index = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            index += 1;
+            let directive = *bytes.get(index).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "encoded printf directive is incomplete",
+                )
+            })?;
+            index += 1;
+            let argument = arguments.get(argument_index).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "encoded printf argument is missing",
+                )
+            })?;
+            argument_index += 1;
+            match directive {
+                b's' => output.extend_from_slice(argument.as_bytes()),
+                b'b' => output.extend(decode_octal_argument(argument)?),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "encoded printf directive is unsupported",
+                    ));
+                }
+            }
+        } else if bytes[index..].starts_with(b"\\n") {
+            output.push(b'\n');
+            index += 2;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encoded printf format contains an unexpected byte",
+            ));
+        }
+    }
+    if argument_index != arguments.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encoded printf arguments contain extra words",
+        ));
+    }
+    Ok(output)
+}
+
+fn decode_octal_argument(argument: &str) -> io::Result<Vec<u8>> {
+    let bytes = argument.as_bytes();
+    if bytes.len() % 5 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encoded printf octal argument has invalid length",
+        ));
+    }
+    let mut decoded = Vec::with_capacity(bytes.len() / 5);
+    for chunk in bytes.chunks_exact(5) {
+        if chunk[0] != b'\\' || chunk[1] != b'0' || !chunk[2..].iter().all(u8::is_ascii_digit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encoded printf octal argument is malformed",
+            ));
+        }
+        let digits = std::str::from_utf8(&chunk[2..])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let byte = u8::from_str_radix(digits, 8)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        decoded.push(byte);
+    }
+    Ok(decoded)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ServerBehavior {
     Stable,
@@ -440,16 +596,16 @@ fn handle_connection(
             }
             service if service.starts_with("shell,v2,raw:") => {
                 stream.write_all(b"OKAY")?;
-                let command = service.trim_start_matches("shell,v2,raw:");
+                let command = decode_service_command(service.trim_start_matches("shell,v2,raw:"))?;
                 shared_state
                     .lock()
                     .expect("lock fake ADB state")
                     .shell_commands
-                    .push(command.to_owned());
-                if let Some(authorized) = parse_authorized_command(command) {
-                    handle_authorized_shell(stream, shared_state, command, authorized)?;
+                    .push(command.clone());
+                if let Some(authorized) = parse_authorized_command(&command) {
+                    handle_authorized_shell(stream, shared_state, &command, authorized)?;
                 } else {
-                    handle_read_only_shell(stream, shared_state, command)?;
+                    handle_read_only_shell(stream, shared_state, &command)?;
                 }
                 return Ok(());
             }

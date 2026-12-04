@@ -216,7 +216,7 @@ impl DirectAdbServer {
         stderr_limit: usize,
     ) -> Result<ShellV2Output, AdbProtocolError> {
         if command.is_empty()
-            || command.len() > 16 * 1024
+            || command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
             || command.as_bytes().contains(&0)
             || transport_id == 0
         {
@@ -241,7 +241,7 @@ impl DirectAdbServer {
         cancellation: &CancellationToken,
     ) -> Result<ShellV2Output, AdbProtocolError> {
         if command.is_empty()
-            || command.len() > 16 * 1024
+            || command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
             || command.as_bytes().contains(&0)
             || transport_id == 0
         {
@@ -277,7 +277,7 @@ impl DirectAdbServer {
         stderr_limit: usize,
     ) -> Result<ShellV2Output, AdbProtocolError> {
         if command.is_empty()
-            || command.len() > 16 * 1024
+            || command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
             || command.as_bytes().contains(&0)
             || transport_id == 0
         {
@@ -309,7 +309,7 @@ impl DirectAdbServer {
         payload_limit: u64,
     ) -> Result<ShellV2Output, AdbProtocolError> {
         if command.is_empty()
-            || command.len() > 16 * 1024
+            || command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
             || command.as_bytes().contains(&0)
             || transport_id == 0
         {
@@ -356,7 +356,7 @@ impl DirectAdbServer {
         cancellation: &CancellationToken,
     ) -> Result<ShellV2Output, AdbProtocolError> {
         if command.is_empty()
-            || command.len() > 16 * 1024
+            || command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
             || command.as_bytes().contains(&0)
             || transport_id == 0
         {
@@ -398,7 +398,7 @@ impl DirectAdbServer {
         cancellation: &CancellationToken,
     ) -> Result<ShellV2Output, AdbProtocolError> {
         if command.is_empty()
-            || command.len() > 16 * 1024
+            || command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
             || command.as_bytes().contains(&0)
             || transport_id == 0
         {
