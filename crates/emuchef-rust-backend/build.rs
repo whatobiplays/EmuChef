@@ -95,22 +95,25 @@ fn is_authored_yaml(path: &Path) -> bool {
 }
 
 fn is_app_configuration_template_asset(root: &Path, path: &Path) -> bool {
-    let Some(relative) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+    let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    let components = relative.split('/').collect::<Vec<_>>();
+    let components = relative.components().collect::<Vec<_>>();
+    let Some(app_id) = components
+        .get(1)
+        .and_then(|component| component.as_os_str().to_str())
+    else {
+        return false;
+    };
     components.len() >= 3
-        && components[0] == "apps"
-        && components[1].bytes().all(|byte| {
+        && components[0].as_os_str() == "apps"
+        && app_id.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
         })
-        && components[1]
+        && app_id
             .bytes()
             .any(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        && Path::new(&relative)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            == Some("cfg")
+        && path.extension().and_then(|extension| extension.to_str()) == Some("cfg")
 }
 
 fn main() {
