@@ -2633,6 +2633,7 @@ mod tests {
         assert!(cleanup.contains("CLEANED op-1"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn source_collection_records_file_digest_length_and_directories() {
         let temporary = tempfile::tempdir().unwrap();
@@ -2657,6 +2658,22 @@ mod tests {
         assert_eq!(file.kind, CopyEntryKind::File);
         assert_eq!(file.length, Some(4));
         assert!(file.sha256.as_deref().is_some_and(is_sha256));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_source_collection_fails_closed_without_file_identity() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source_directory = temporary.path().join("roms");
+        std::fs::create_dir(&source_directory).unwrap();
+        std::fs::write(source_directory.join("game.rom"), b"ROM!").unwrap();
+        let source = ReviewedSourceTree::open(&source_directory).unwrap();
+
+        let error = collect_source_entries(&source).unwrap_err();
+        assert!(
+            error.contains("reviewed ROM source file identity changed"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2824,11 +2841,12 @@ mod tests {
             .unwrap()
             .contains("cannot inspect ROM operation"));
 
-        let source_directory = tempfile::tempdir().unwrap();
-        std::fs::write(source_directory.path().join("game.rom"), b"ROM!").unwrap();
-        let request_path = source_directory.path().join("request.json");
+        let temporary = tempfile::tempdir().unwrap();
+        let source_directory = temporary.path().join("roms");
+        std::fs::create_dir(&source_directory).unwrap();
+        let request_path = temporary.path().join("request.json");
         let mut request = valid_request();
-        request.source = source_directory.path().to_path_buf();
+        request.source = source_directory;
         std::fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
         let reconcile = run_isolated_cli(&[
             "rom".to_owned(),
@@ -2838,7 +2856,7 @@ mod tests {
             "--request".to_owned(),
             request_path.to_string_lossy().into_owned(),
         ]);
-        assert_eq!(reconcile["exitCode"], 1);
+        assert_eq!(reconcile["exitCode"], 1, "reconcile output: {reconcile}");
         assert!(reconcile["stderr"]
             .as_str()
             .unwrap()
