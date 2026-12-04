@@ -43,6 +43,17 @@ impl Review {
     pub(super) fn digest(&self) -> &str {
         &self.digest
     }
+
+    #[cfg(test)]
+    pub(super) fn with_test_digest(digest: impl Into<String>) -> Self {
+        Self {
+            key: Arc::new(()),
+            operation: OperationObligation::new("rom-review-test", "a".repeat(64), "b".repeat(64))
+                .expect("create a valid test operation obligation"),
+            document: serde_json::Value::Null,
+            digest: digest.into(),
+        }
+    }
 }
 
 pub(super) struct Consent {

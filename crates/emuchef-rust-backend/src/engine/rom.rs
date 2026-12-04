@@ -1231,6 +1231,9 @@ fn verify_destination_readback(
         return Err("ROM destination readback returned a different entry count".to_owned());
     }
     for (source, destination) in source_entries.iter().zip(destination_entries) {
+        if source.relative_path != destination.relative_path {
+            return Err("ROM destination readback changed an entry path".to_owned());
+        }
         if source.kind != destination.kind {
             return Err("ROM destination readback changed an entry type".to_owned());
         }
@@ -2133,5 +2136,712 @@ mod tests {
         let error = require_profile_match("konkr.pocket_advance", &facts).unwrap_err();
 
         assert!(error.contains("shared storage write"), "{error}");
+    }
+
+    fn valid_request() -> RomRequest {
+        RomRequest {
+            schema_version: 1,
+            operation: RomOperation::Add,
+            source: std::env::temp_dir(),
+            serial: "device-1".to_owned(),
+            profile_id: "konkr.pocket_advance".to_owned(),
+            setup_location: SetupLocationRequest {
+                id: "internal".to_owned(),
+                name: "Internal storage".to_owned(),
+                volume_kind: VolumeKind::InternalShared,
+                relative_path: PathBuf::from("EmuChef"),
+            },
+            adb_path: None,
+        }
+    }
+
+    fn run_isolated_cli(args: &[String]) -> Value {
+        let temporary = tempfile::tempdir().unwrap();
+        let home = temporary.path().join("home");
+        let local_app_data = temporary.path().join("local-app-data");
+        let state_home = temporary.path().join("state-home");
+        for directory in [&home, &local_app_data, &state_home] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let result_path = temporary.path().join("rom-cli-result.json");
+        let mut child =
+            super::super::test_support::make_child_command(&home, &local_app_data, &state_home)
+                .env(super::super::test_support::CHILD_MODE, "rom-cli")
+                .env(
+                    super::super::test_support::ROM_CLI_ARGS,
+                    serde_json::to_string(args).unwrap(),
+                )
+                .env(super::super::test_support::RESULT_PATH, &result_path)
+                .spawn()
+                .unwrap();
+        super::super::test_support::wait_for_exit(&mut child);
+        serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap()
+    }
+
+    fn assert_request_error(request: &RomRequest, command_operation: RomOperation, expected: &str) {
+        let error = validate_request(request, command_operation).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    fn reviewed_source_file(length: u64, sha256: &str) -> ReviewedSourceEntry {
+        ReviewedSourceEntry {
+            relative_path: "game.rom".to_owned(),
+            kind: CopyEntryKind::File,
+            sha256: Some(sha256.to_owned()),
+            length: Some(length),
+        }
+    }
+
+    fn reviewed_destination_file(length: u64, sha256: &str) -> ReviewedDestinationEntry {
+        ReviewedDestinationEntry {
+            relative_path: "game.rom".to_owned(),
+            kind: CopyEntryKind::File,
+            state: DestinationEntryState::File {
+                identity: "1:2".to_owned(),
+                length,
+                sha256: sha256.to_owned(),
+            },
+        }
+    }
+
+    fn device_property_response(release: &str, sdk: &str, abis: &str) -> String {
+        format!(
+            "SERIAL=device-1\nFINGERPRINT=vendor/device/build\nMANUFACTURER=AYANEO\nBRAND=AYANEO\nMODEL=Pocket S2\nPRODUCT=pocket_s2\nDEVICE=pocket_s2\nBOARD=board\nHARDWARE=hardware\nABIS={abis}\nRELEASE={release}\nSDK={sdk}\n"
+        )
+    }
+
+    #[test]
+    fn request_validation_accepts_add_and_update() {
+        for operation in [RomOperation::Add, RomOperation::Update] {
+            let mut request = valid_request();
+            request.operation = operation;
+            validate_request(&request, operation).unwrap();
+        }
+    }
+
+    #[test]
+    fn request_validation_rejects_unsupported_schema_and_operation_mismatch() {
+        let mut request = valid_request();
+        request.schema_version = 2;
+        assert_request_error(&request, RomOperation::Add, "unsupported schemaVersion");
+
+        let request = valid_request();
+        assert_request_error(
+            &request,
+            RomOperation::Update,
+            "does not match the CLI command",
+        );
+    }
+
+    #[test]
+    fn request_validation_rejects_relative_source_and_adb_paths() {
+        let mut request = valid_request();
+        request.source = PathBuf::from("roms");
+        assert_request_error(&request, RomOperation::Add, "source must be an absolute");
+
+        let mut request = valid_request();
+        request.adb_path = Some(PathBuf::from("adb"));
+        assert_request_error(&request, RomOperation::Add, "adbPath must be an absolute");
+    }
+
+    #[test]
+    fn request_validation_rejects_invalid_serial_and_profile_id() {
+        for serial in [String::new(), "x".repeat(513), "device\n1".to_owned()] {
+            let mut request = valid_request();
+            request.serial = serial;
+            assert_request_error(&request, RomOperation::Add, "serial must contain");
+        }
+
+        for profile_id in [String::new(), "bad/profile".to_owned(), "x".repeat(129)] {
+            let mut request = valid_request();
+            request.profile_id = profile_id;
+            assert_request_error(&request, RomOperation::Add, "profileId is invalid");
+        }
+    }
+
+    #[test]
+    fn request_validation_rejects_invalid_setup_location() {
+        for (id, name, relative_path) in [
+            (
+                String::new(),
+                "Internal".to_owned(),
+                PathBuf::from("EmuChef"),
+            ),
+            (
+                "internal".to_owned(),
+                "x".repeat(257),
+                PathBuf::from("EmuChef"),
+            ),
+            (
+                "internal".to_owned(),
+                "Internal".to_owned(),
+                PathBuf::from("../outside"),
+            ),
+            (
+                "internal".to_owned(),
+                "Internal".to_owned(),
+                PathBuf::from("/absolute/path"),
+            ),
+        ] {
+            let mut request = valid_request();
+            request.setup_location.id = id;
+            request.setup_location.name = name;
+            request.setup_location.relative_path = relative_path;
+            assert_request_error(&request, RomOperation::Add, "setupLocation");
+        }
+    }
+
+    #[test]
+    fn cli_options_parse_supported_values_and_reject_malformed_arguments() {
+        let parsed = parse_cli_options(&[
+            "--request".to_owned(),
+            "request.json".to_owned(),
+            "--review-only".to_owned(),
+            "--approve-review".to_owned(),
+            "a".repeat(64),
+            "--export-evidence".to_owned(),
+            "evidence.json".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.request, Some(PathBuf::from("request.json")));
+        assert!(parsed.review_only);
+        assert_eq!(
+            parsed.approved_review.as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        assert_eq!(parsed.evidence_path, Some(PathBuf::from("evidence.json")));
+
+        for (args, expected) in [
+            (vec!["--request"], "requires one argument"),
+            (
+                vec!["--request", "one.json", "--request", "two.json"],
+                "may be supplied only once",
+            ),
+            (
+                vec!["--operation-id", "../unsafe"],
+                "safe operation identifier",
+            ),
+            (vec!["--unknown"], "unexpected argument"),
+            (
+                vec!["--review-only", "--review-only"],
+                "unexpected argument",
+            ),
+        ] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let error = parse_cli_options(&args).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn destination_state_parser_accepts_absent_directory_and_file() {
+        let digest = "a".repeat(64);
+        assert_eq!(
+            parse_destination_state("ABSENT").unwrap(),
+            DestinationEntryState::Absent
+        );
+        assert_eq!(
+            parse_destination_state("DIRECTORY 1:2").unwrap(),
+            DestinationEntryState::Directory {
+                identity: "1:2".to_owned()
+            }
+        );
+        assert_eq!(
+            parse_destination_state(&format!("FILE 1:2 42 {digest}")).unwrap(),
+            DestinationEntryState::File {
+                identity: "1:2".to_owned(),
+                length: 42,
+                sha256: digest,
+            }
+        );
+    }
+
+    #[test]
+    fn destination_state_parser_rejects_links_unsupported_objects_and_bad_records() {
+        let digest = "a".repeat(64);
+        for (record, expected) in [
+            ("SYMLINK".to_owned(), "symlink"),
+            ("OTHER".to_owned(), "unsupported filesystem object"),
+            ("DIRECTORY x:2".to_owned(), "malformed data"),
+            (format!("FILE 1:2 nope {digest}"), "malformed data"),
+            (format!("FILE 1:2 42 {}", "A".repeat(64)), "malformed data"),
+            (format!("FILE 1:2 42 {digest} extra"), "malformed data"),
+        ] {
+            let error = parse_destination_state(&record).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn destination_readback_accepts_matching_file_and_directory_entries() {
+        let digest = "b".repeat(64);
+        let sources = vec![
+            ReviewedSourceEntry {
+                relative_path: "roms".to_owned(),
+                kind: CopyEntryKind::Directory,
+                sha256: None,
+                length: None,
+            },
+            reviewed_source_file(42, &digest),
+        ];
+        let destinations = vec![
+            ReviewedDestinationEntry {
+                relative_path: "roms".to_owned(),
+                kind: CopyEntryKind::Directory,
+                state: DestinationEntryState::Directory {
+                    identity: "1:3".to_owned(),
+                },
+            },
+            reviewed_destination_file(42, &digest),
+        ];
+
+        verify_destination_readback(&sources, &destinations).unwrap();
+    }
+
+    #[test]
+    fn destination_readback_rejects_a_different_relative_path() {
+        let digest = "b".repeat(64);
+        let source = reviewed_source_file(42, &digest);
+        let mut destination = reviewed_destination_file(42, &digest);
+        destination.relative_path = "other.rom".to_owned();
+
+        assert!(verify_destination_readback(&[source], &[destination]).is_err());
+    }
+
+    #[test]
+    fn destination_readback_rejects_count_type_length_and_digest_mismatches() {
+        let digest = "c".repeat(64);
+        let source = reviewed_source_file(42, &digest);
+        let matching = reviewed_destination_file(42, &digest);
+        assert!(verify_destination_readback(&[source.clone()], &[]).is_err());
+
+        let mut wrong_kind = matching.clone();
+        wrong_kind.kind = CopyEntryKind::Directory;
+        assert!(verify_destination_readback(&[source.clone()], &[wrong_kind]).is_err());
+
+        for destination in [
+            reviewed_destination_file(43, &digest),
+            reviewed_destination_file(42, &"d".repeat(64)),
+            ReviewedDestinationEntry {
+                relative_path: "game.rom".to_owned(),
+                kind: CopyEntryKind::File,
+                state: DestinationEntryState::Directory {
+                    identity: "1:2".to_owned(),
+                },
+            },
+        ] {
+            assert!(verify_destination_readback(&[source.clone()], &[destination]).is_err());
+        }
+    }
+
+    #[test]
+    fn destination_readback_rejects_missing_source_file_metadata() {
+        let source = ReviewedSourceEntry {
+            relative_path: "game.rom".to_owned(),
+            kind: CopyEntryKind::File,
+            sha256: None,
+            length: None,
+        };
+        let destination = reviewed_destination_file(42, &"e".repeat(64));
+        let error = verify_destination_readback(&[source], &[destination]).unwrap_err();
+        assert!(error.contains("no content digest"), "{error}");
+
+        let mut source = reviewed_source_file(42, &"e".repeat(64));
+        source.length = None;
+        let destination = reviewed_destination_file(42, &"e".repeat(64));
+        let error = verify_destination_readback(&[source], &[destination]).unwrap_err();
+        assert!(error.contains("no content length"), "{error}");
+    }
+
+    #[test]
+    fn source_size_sums_files_and_rejects_overflow() {
+        let mut entries = vec![reviewed_source_file(42, &"f".repeat(64))];
+        entries.push(ReviewedSourceEntry {
+            relative_path: "roms".to_owned(),
+            kind: CopyEntryKind::Directory,
+            sha256: None,
+            length: None,
+        });
+        assert_eq!(total_source_bytes(&entries).unwrap(), 42);
+
+        entries[0].length = Some(u64::MAX);
+        entries[1].length = Some(1);
+        assert!(total_source_bytes(&entries).is_err());
+    }
+
+    #[test]
+    fn json_digest_is_stable_lowercase_sha256() {
+        let value = serde_json::json!({"a": 1});
+        assert_eq!(
+            digest_json(&value).unwrap(),
+            "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+        );
+    }
+
+    #[test]
+    fn destination_precondition_binds_absent_directory_and_file_states() {
+        assert_eq!(
+            destination_precondition(&DestinationEntryState::Absent).unwrap(),
+            "absent"
+        );
+        assert_eq!(
+            destination_precondition(&DestinationEntryState::Directory {
+                identity: "1:2".to_owned(),
+            })
+            .unwrap(),
+            "directory|1:2"
+        );
+        assert_eq!(
+            destination_precondition(&DestinationEntryState::File {
+                identity: "1:3".to_owned(),
+                length: 42,
+                sha256: "a".repeat(64),
+            })
+            .unwrap(),
+            format!("file|1:3|{}", "a".repeat(64))
+        );
+    }
+
+    #[test]
+    fn relative_source_paths_reject_traversal_and_nonportable_components() {
+        validate_relative_source_path("roms/ps1/game.rom").unwrap();
+        for path in [
+            "",
+            "/outside.rom",
+            "../outside.rom",
+            "roms/../outside.rom",
+            "roms//game.rom",
+            "roms\\game.rom",
+            "roms/game\n.rom",
+        ] {
+            assert!(validate_relative_source_path(path).is_err(), "{path:?}");
+        }
+        assert!(validate_relative_source_path(&"x".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn selected_root_identity_parser_requires_two_numeric_components() {
+        assert_eq!(parse_filesystem_identity(" 12:34\n").unwrap(), "12:34");
+        for identity in ["", "12", "12:x", ":34", "12:34:56"] {
+            assert!(parse_filesystem_identity(identity).is_err(), "{identity:?}");
+        }
+    }
+
+    #[test]
+    fn setup_location_resolution_is_bounded_to_internal_shared_storage() {
+        let mut location = valid_request().setup_location;
+        assert_eq!(
+            resolve_destination(&location).unwrap(),
+            "/storage/emulated/0/EmuChef"
+        );
+
+        location.volume_kind = VolumeKind::Removable;
+        assert!(resolve_destination(&location)
+            .unwrap_err()
+            .contains("removable Setup Locations"));
+
+        location.volume_kind = VolumeKind::InternalShared;
+        location.relative_path = PathBuf::from("../outside");
+        assert!(resolve_destination(&location)
+            .unwrap_err()
+            .contains("unsafe component"));
+    }
+
+    #[test]
+    fn reconcile_request_reader_validates_bounded_request_files() {
+        let temporary = tempfile::tempdir().unwrap();
+        let request_path = temporary.path().join("request.json");
+        let request = valid_request();
+        std::fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+        assert_eq!(read_request_for_reconcile(&request_path).unwrap(), request);
+
+        std::fs::write(&request_path, b"not-json").unwrap();
+        assert!(read_request_for_reconcile(&request_path).is_err());
+
+        std::fs::write(&request_path, vec![b'x'; MAX_REQUEST_BYTES as usize + 1]).unwrap();
+        assert!(read_request_for_reconcile(&request_path)
+            .unwrap_err()
+            .contains("64 KiB limit"));
+    }
+
+    #[test]
+    fn explicit_review_approval_must_match_the_current_digest() {
+        let digest = "a".repeat(64);
+        let review = super::super::reviewed::Review::with_test_digest(digest.clone());
+        confirm_review(&review, Some(&digest)).unwrap();
+        assert!(confirm_review(&review, Some(&"b".repeat(64))).is_err());
+        assert!(confirm_review(&review, Some(&"A".repeat(64))).is_err());
+        if !std::io::stdin().is_terminal() {
+            assert!(confirm_review(&review, None)
+                .unwrap_err()
+                .contains("noninteractive ROM mutation"));
+        }
+    }
+
+    #[test]
+    fn helper_acknowledgement_rejects_malformed_and_non_utf8_output() {
+        assert!(
+            parse_bootstrap_ack(b"READY other\nBOOTSTRAP_OK other 1:2\n", "expected")
+                .unwrap_err()
+                .contains("malformed acknowledgement")
+        );
+        assert!(parse_bootstrap_ack(&[0xff], "expected")
+            .unwrap_err()
+            .contains("non-UTF-8"));
+    }
+
+    #[test]
+    fn helper_lookup_rejects_an_unsupported_abi() {
+        assert!(embedded_android_helper("unsupported-abi").is_err());
+    }
+
+    #[test]
+    fn helper_commands_bind_reviewed_paths_and_cleanup_identity() {
+        let digest = "a".repeat(64);
+        assert_eq!(
+            helper_publish_stream_command(
+                "/tmp/helper",
+                "/storage/emulated/0",
+                "1:2",
+                "/tmp/stage",
+                "roms/game.rom",
+                "absent",
+                &digest,
+                "op-1",
+                42,
+            ),
+            format!(
+                "'/tmp/helper' '/storage/emulated/0' '/storage/emulated/0' '1:2' '/tmp/stage' publish-stream 'roms/game.rom' 'absent' {digest} op-1 42"
+            )
+        );
+        assert_eq!(
+            helper_publish_directory_command(
+                "/tmp/helper",
+                "/storage/emulated/0",
+                "1:2",
+                "/tmp/stage",
+                "roms",
+                "op-1",
+            ),
+            "'/tmp/helper' '/storage/emulated/0' '/storage/emulated/0' '1:2' '/tmp/stage' publish-directory 'roms' absent op-1"
+        );
+
+        let cleanup = cleanup_command("/tmp/remote", "1:2", "op-1");
+        assert!(cleanup.contains("test ! -L '/tmp/remote'"));
+        assert!(cleanup.contains("test \"$identity\" = '1:2'"));
+        assert!(cleanup.contains("toybox rm -r '/tmp/remote'"));
+        assert!(cleanup.contains("CLEANED op-1"));
+    }
+
+    #[test]
+    fn source_collection_records_file_digest_length_and_directories() {
+        let temporary = tempfile::tempdir().unwrap();
+        let rom_directory = temporary.path().join("roms");
+        std::fs::create_dir(&rom_directory).unwrap();
+        std::fs::write(rom_directory.join("game.rom"), b"ROM!").unwrap();
+        let source = ReviewedSourceTree::open(temporary.path()).unwrap();
+
+        let entries = collect_source_entries(&source).unwrap();
+        let directory = entries
+            .iter()
+            .find(|entry| entry.relative_path == "roms")
+            .unwrap();
+        assert_eq!(directory.kind, CopyEntryKind::Directory);
+        assert_eq!(directory.sha256, None);
+        assert_eq!(directory.length, None);
+
+        let file = entries
+            .iter()
+            .find(|entry| entry.relative_path == "roms/game.rom")
+            .unwrap();
+        assert_eq!(file.kind, CopyEntryKind::File);
+        assert_eq!(file.length, Some(4));
+        assert!(file.sha256.as_deref().is_some_and(is_sha256));
+    }
+
+    #[test]
+    fn device_property_parser_rejects_incomplete_duplicate_malformed_and_unbounded_data() {
+        let valid = device_property_response("14.0", "34", "arm64-v8a");
+        let cases = [
+            (valid.replace("SDK=34\n", ""), "complete identity set"),
+            (format!("{valid}EXTRA=value\n"), "complete identity set"),
+            (format!("{valid}SDK=34\n"), "duplicate key"),
+            (valid.replace("SDK=34\n", "not-a-property\n"), "malformed"),
+            (
+                valid.replace(
+                    "MODEL=Pocket S2\n",
+                    &format!("MODEL={}\n", "x".repeat(1025)),
+                ),
+                "review bound",
+            ),
+            (
+                valid.replace("MODEL=Pocket S2\n", "MODEL=bad\tmodel\n"),
+                "review bound",
+            ),
+        ];
+        for (response, expected) in cases {
+            let error = parse_device_properties(response.as_bytes()).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(parse_device_properties(&[0xff])
+            .unwrap_err()
+            .contains("not UTF-8"));
+    }
+
+    #[test]
+    fn device_facts_validate_release_and_api_level_and_deduplicate_abis() {
+        let values = parse_device_properties(
+            device_property_response("14.0", "34", "arm64-v8a,arm64-v8a,x86_64").as_bytes(),
+        )
+        .unwrap();
+        let facts = device_facts_from_properties(values, "device-1").unwrap();
+        assert_eq!(facts.android_version, Some(14));
+        assert_eq!(facts.android_api_level, Some(34));
+        assert_eq!(
+            facts.abis,
+            vec!["arm64-v8a".to_owned(), "x86_64".to_owned()]
+        );
+
+        for (release, sdk, expected) in [
+            ("unknown", "34", "release version"),
+            ("0", "34", "release version"),
+            ("14", "bad", "API level"),
+            ("14", "0", "API level"),
+        ] {
+            let values = parse_device_properties(
+                device_property_response(release, sdk, "arm64-v8a").as_bytes(),
+            )
+            .unwrap();
+            let error = device_facts_from_properties(values, "device-1").unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn shell_identity_lines_trim_terminators_and_reject_non_utf8() {
+        assert_eq!(trim_line(b"2000\r\n").unwrap(), "2000");
+        assert!(trim_line(&[0xff])
+            .unwrap_err()
+            .contains("non-UTF-8 identity output"));
+    }
+
+    #[test]
+    fn profile_match_accepts_an_eligible_profile_and_rejects_unknown_selection() {
+        let facts = DetectedDeviceFacts {
+            serial: Some("device-1".to_owned()),
+            manufacturer: Some("AYANEO".to_owned()),
+            brand: Some("AYANEO".to_owned()),
+            model: Some("Pocket S2".to_owned()),
+            android_version: Some(14),
+            ..DetectedDeviceFacts::default()
+        };
+        assert_eq!(
+            require_profile_match("ayaneo.pocket_s2", &facts).unwrap(),
+            "AYANEO Pocket S2"
+        );
+        assert!(require_profile_match("ayaneo.generic", &facts)
+            .unwrap_err()
+            .contains("not an eligible match"));
+        assert!(require_profile_match("unknown.profile", &facts)
+            .unwrap_err()
+            .contains("not present in the authored catalog"));
+    }
+
+    #[test]
+    fn json_output_preserves_exit_code_and_emits_one_json_document() {
+        let value = serde_json::json!({"result":"ok"});
+        let output = json_output(value.clone(), 7);
+        assert_eq!(output.exit_code, 7);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.stdout).unwrap(),
+            value
+        );
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn operation_names_match_the_cli_add_update_commands() {
+        assert_eq!(operation_name(RomOperation::Add), "add");
+        assert_eq!(operation_name(RomOperation::Update), "update");
+    }
+
+    #[test]
+    fn cli_reports_usage_for_missing_or_unknown_rom_commands() {
+        let output = run_cli(&[]);
+        assert_eq!(output.exit_code, 2);
+        assert!(output.stderr.contains(&engine_usage()));
+
+        for args in [vec!["rom"], vec!["rom", "unknown"]] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let output = run_cli(&args);
+            assert_eq!(output.exit_code, 2);
+            assert!(output.stderr.contains(&rom_usage()));
+        }
+    }
+
+    #[test]
+    fn inspect_and_reconcile_reject_mutation_options_before_engine_access() {
+        let inspect = run_inspect(&[]);
+        assert_eq!(inspect.exit_code, 2);
+        assert!(inspect.stderr.contains("inspect requires --operation-id"));
+
+        let inspect = run_inspect(&["--request".to_owned(), "request.json".to_owned()]);
+        assert_eq!(inspect.exit_code, 2);
+        assert!(inspect
+            .stderr
+            .contains("inspect accepts only --operation-id"));
+
+        let reconcile = run_reconcile(&[]);
+        assert_eq!(reconcile.exit_code, 2);
+        assert!(reconcile
+            .stderr
+            .contains("reconcile requires --operation-id"));
+
+        let reconcile = run_reconcile(&["--operation-id".to_owned(), "rom-op-1".to_owned()]);
+        assert_eq!(reconcile.exit_code, 2);
+        assert!(reconcile.stderr.contains("reconcile requires --request"));
+
+        let reconcile = run_reconcile(&[
+            "--operation-id".to_owned(),
+            "rom-op-1".to_owned(),
+            "--review-only".to_owned(),
+        ]);
+        assert_eq!(reconcile.exit_code, 2);
+        assert!(reconcile.stderr.contains("read-only"));
+    }
+
+    #[test]
+    fn inspect_and_reconcile_cli_open_an_isolated_engine_without_device_access() {
+        let inspect = run_isolated_cli(&[
+            "rom".to_owned(),
+            "inspect".to_owned(),
+            "--operation-id".to_owned(),
+            "rom-op-1".to_owned(),
+        ]);
+        assert_eq!(inspect["exitCode"], 1);
+        assert!(inspect["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("cannot inspect ROM operation"));
+
+        let source_directory = tempfile::tempdir().unwrap();
+        std::fs::write(source_directory.path().join("game.rom"), b"ROM!").unwrap();
+        let request_path = source_directory.path().join("request.json");
+        let mut request = valid_request();
+        request.source = source_directory.path().to_path_buf();
+        std::fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+        let reconcile = run_isolated_cli(&[
+            "rom".to_owned(),
+            "reconcile".to_owned(),
+            "--operation-id".to_owned(),
+            "rom-op-1".to_owned(),
+            "--request".to_owned(),
+            request_path.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(reconcile["exitCode"], 1);
+        assert!(reconcile["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("cannot inspect ROM operation"));
     }
 }

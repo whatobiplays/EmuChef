@@ -15,6 +15,7 @@ pub(super) const CHILD_MODE: &str = "EMUCHEF_ENGINE_SIGNAL_TEST_CHILD";
 pub(super) const READY_PATH: &str = "EMUCHEF_ENGINE_SIGNAL_TEST_READY";
 pub(super) const RESULT_PATH: &str = "EMUCHEF_ENGINE_SIGNAL_TEST_RESULT";
 pub(super) const FIXTURE: &str = "EMUCHEF_ENGINE_TEST_EFFECT_DIRECTORY";
+pub(super) const ROM_CLI_ARGS: &str = "EMUCHEF_ENGINE_TEST_ROM_CLI_ARGS";
 
 #[test]
 #[ignore = "invoked by cross-process Engine regressions"]
@@ -33,6 +34,7 @@ fn engine_subprocess() {
         "race-contender" => admission_tests::run_race_contender(),
         "mandatory-sync-failure" => admission_tests::run_mandatory_sync_failure(),
         "check-account-bound-state" => admission_tests::run_account_bound_state_child(),
+        "rom-cli" => run_rom_cli_child(),
         "expect-canonical-lock" => {
             let error = Engine::new().ensure_admission_clear().unwrap_err();
             assert!(error
@@ -45,6 +47,24 @@ fn engine_subprocess() {
         }
         _ => panic!("unknown Engine fixture mode: {mode}"),
     }
+}
+
+fn run_rom_cli_child() {
+    let args = serde_json::from_str::<Vec<String>>(
+        &std::env::var(ROM_CLI_ARGS).expect("ROM CLI arguments"),
+    )
+    .expect("parse ROM CLI arguments");
+    let output = super::rom::run_cli(&args);
+    let value = serde_json::json!({
+        "exitCode": output.exit_code,
+        "stdout": output.stdout,
+        "stderr": output.stderr,
+    });
+    fs::write(
+        std::env::var_os(RESULT_PATH).expect("ROM CLI result path"),
+        serde_json::to_vec(&value).expect("serialize ROM CLI result"),
+    )
+    .expect("write ROM CLI result");
 }
 
 pub(super) fn result_path() -> PathBuf {
