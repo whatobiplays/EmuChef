@@ -1,13 +1,23 @@
 use std::{
     io::{Cursor, Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     thread,
 };
 
 use super::{
     host_query_on, parse_server_version, read_length_prefixed, send_service_request,
-    AdbProtocolError,
+    validate_test_server_endpoint, AdbProtocolError,
 };
+
+#[test]
+fn test_server_endpoint_requires_ephemeral_ipv4_loopback() {
+    assert!(validate_test_server_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 49152))).is_ok());
+    assert!(validate_test_server_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 5037))).is_err());
+    assert!(validate_test_server_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).is_err());
+    assert!(
+        validate_test_server_endpoint(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 49152))).is_err()
+    );
+}
 
 #[test]
 fn server_protocol_version_is_parsed_as_hexadecimal() {

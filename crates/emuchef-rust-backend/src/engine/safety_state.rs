@@ -74,7 +74,7 @@ impl RomOperationDescriptor {
                 "ROM operation must be add or update".to_owned(),
             ));
         }
-        if !valid_identifier(&self.profile_id) {
+        if !valid_profile_identifier(&self.profile_id) {
             return Err(SafetyStateError::InvalidState(
                 "ROM Profile identifier is invalid".to_owned(),
             ));
@@ -916,6 +916,11 @@ fn valid_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+/// Accepts catalog profile IDs with nonempty dot-separated namespace parts.
+fn valid_profile_identifier(value: &str) -> bool {
+    value.len() <= 96 && value.split('.').all(valid_identifier)
+}
+
 fn validate_phase_transition(
     previous: Option<RomPhase>,
     next: RomPhase,
@@ -1293,6 +1298,21 @@ fn sync_directory(path: &Path) -> Result<(), SafetyStateError> {
             io::ErrorKind::Unsupported,
             "directory synchronization is not implemented for this platform",
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{valid_identifier, valid_profile_identifier};
+
+    #[test]
+    fn profile_ids_allow_catalog_namespaces_without_loosening_other_identifiers() {
+        assert!(valid_profile_identifier("ayaneo.pocket_s_mini"));
+        assert!(!valid_profile_identifier(".pocket_s_mini"));
+        assert!(!valid_profile_identifier("ayaneo..pocket_s_mini"));
+        assert!(!valid_profile_identifier("../pocket_s_mini"));
+        assert!(!valid_identifier("rom.operation"));
+        assert!(valid_identifier("rom-operation"));
     }
 }
 

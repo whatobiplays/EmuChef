@@ -17,12 +17,59 @@ use super::{
     },
 };
 
+#[cfg_attr(test, allow(dead_code))]
 const ADB_SERVER_ENDPOINT: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5037));
 const ADB_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ADB_IO_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_HOST_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_SERVICE_ERROR_BYTES: usize = 4096;
+
+#[cfg(test)]
+static TEST_SERVER: std::sync::OnceLock<(SocketAddr, ServerProcessIdentity)> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+/// Installs the fixture endpoint and server identity for one test subprocess.
+pub(super) fn install_test_server(
+    endpoint: SocketAddr,
+    pid: u32,
+    executable_path: &Path,
+) -> Result<(), AdbProtocolError> {
+    validate_test_server_endpoint(endpoint)?;
+    if pid == 0 {
+        return Err(AdbProtocolError::ServerIdentityUnavailable);
+    }
+    let process = identity_from_process(
+        pid,
+        format!("test-process-{pid}"),
+        executable_path.to_path_buf(),
+    )?;
+    TEST_SERVER
+        .set((endpoint, process))
+        .map_err(|_| AdbProtocolError::ServerIdentityUnavailable)
+}
+
+#[cfg(test)]
+fn validate_test_server_endpoint(endpoint: SocketAddr) -> Result<(), AdbProtocolError> {
+    if endpoint.ip() != Ipv4Addr::LOCALHOST || endpoint.port() == 0 || endpoint.port() == 5037 {
+        return Err(AdbProtocolError::ServerIdentityUnavailable);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn configured_server_endpoint() -> Result<SocketAddr, AdbProtocolError> {
+    TEST_SERVER
+        .get()
+        .map(|(endpoint, _)| *endpoint)
+        .ok_or(AdbProtocolError::ServerIdentityUnavailable)
+}
+
+#[cfg(not(test))]
+fn configured_server_endpoint() -> Result<SocketAddr, AdbProtocolError> {
+    Ok(ADB_SERVER_ENDPOINT)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ServerProcessIdentity {
@@ -37,15 +84,17 @@ pub(super) struct DirectAdbServer {
     executable: ExecutableIdentity,
     process: ServerProcessIdentity,
     protocol_version: u32,
+    endpoint: SocketAddr,
 }
 
 impl DirectAdbServer {
-    /// Connects only to the already running server at 127.0.0.1:5037.
+    /// Connects to the pinned local server and verifies which process owns it.
     pub(super) fn connect(explicit_adb_path: Option<&Path>) -> Result<Self, AdbProtocolError> {
+        let endpoint = configured_server_endpoint()?;
         let search = std::env::var_os("PATH");
         let executable = ExecutableIdentity::resolve(explicit_adb_path, search.as_deref())?;
-        let mut stream = connect_loopback()?;
-        let process = identify_connected_server(&stream)?;
+        let mut stream = connect_loopback(endpoint)?;
+        let process = identify_connected_server(&stream, endpoint)?;
         if process.executable_path != executable.path
             || process.executable_sha256 != executable.sha256
         {
@@ -57,6 +106,7 @@ impl DirectAdbServer {
             executable,
             process,
             protocol_version,
+            endpoint,
         })
     }
 
@@ -200,8 +250,8 @@ impl DirectAdbServer {
     }
 
     fn open_verified_connection(&self) -> Result<TcpStream, AdbProtocolError> {
-        let stream = connect_loopback()?;
-        let process = identify_connected_server(&stream)?;
+        let stream = connect_loopback(self.endpoint)?;
+        let process = identify_connected_server(&stream, self.endpoint)?;
         if process != self.process {
             return Err(AdbProtocolError::ServerIdentityUnavailable);
         }
@@ -209,14 +259,14 @@ impl DirectAdbServer {
     }
 }
 
-fn connect_loopback() -> Result<TcpStream, AdbProtocolError> {
-    let stream = TcpStream::connect_timeout(&ADB_SERVER_ENDPOINT, ADB_CONNECT_TIMEOUT)?;
+fn connect_loopback(endpoint: SocketAddr) -> Result<TcpStream, AdbProtocolError> {
+    let stream = TcpStream::connect_timeout(&endpoint, ADB_CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(ADB_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(ADB_IO_TIMEOUT))?;
     stream.set_nodelay(true)?;
     let peer = stream.peer_addr()?;
     let local = stream.local_addr()?;
-    if peer != ADB_SERVER_ENDPOINT || !local.ip().is_loopback() {
+    if peer != endpoint || !local.ip().is_loopback() {
         return Err(AdbProtocolError::ServerIdentityUnavailable);
     }
     Ok(stream)
@@ -279,29 +329,48 @@ fn parse_server_version(bytes: &[u8]) -> Result<u32, AdbProtocolError> {
 
 fn identify_connected_server(
     stream: &TcpStream,
+    endpoint: SocketAddr,
 ) -> Result<ServerProcessIdentity, AdbProtocolError> {
-    let local = stream.local_addr()?;
-    let peer = stream.peer_addr()?;
-    if peer != ADB_SERVER_ENDPOINT || !local.ip().is_loopback() {
-        return Err(AdbProtocolError::ServerIdentityUnavailable);
+    #[cfg(test)]
+    {
+        let Some((test_endpoint, process)) = TEST_SERVER.get() else {
+            return Err(AdbProtocolError::ServerIdentityUnavailable);
+        };
+        if *test_endpoint != endpoint {
+            return Err(AdbProtocolError::ServerIdentityUnavailable);
+        }
+        let local = stream.local_addr()?;
+        let peer = stream.peer_addr()?;
+        if peer != endpoint || !local.ip().is_loopback() {
+            return Err(AdbProtocolError::ServerIdentityUnavailable);
+        }
+        return Ok(process.clone());
     }
+    #[cfg(not(test))]
+    {
+        let local = stream.local_addr()?;
+        let peer = stream.peer_addr()?;
+        if peer != endpoint || !local.ip().is_loopback() {
+            return Err(AdbProtocolError::ServerIdentityUnavailable);
+        }
 
-    #[cfg(target_os = "linux")]
-    {
-        return linux::identify(local, peer);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        return macos::identify(local, peer);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        return windows::identify(local, peer);
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (local, peer);
-        Err(AdbProtocolError::ServerIdentityUnavailable)
+        #[cfg(target_os = "linux")]
+        {
+            return linux::identify(local, peer, endpoint);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return macos::identify(local, peer, endpoint);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return windows::identify(local, peer, endpoint);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (local, peer, endpoint);
+            Err(AdbProtocolError::ServerIdentityUnavailable)
+        }
     }
 }
 
@@ -349,11 +418,12 @@ mod windows {
     pub(super) fn identify(
         local: SocketAddr,
         peer: SocketAddr,
+        endpoint: SocketAddr,
     ) -> Result<ServerProcessIdentity, AdbProtocolError> {
         let (IpAddr::V4(local_address), IpAddr::V4(peer_address)) = (local.ip(), peer.ip()) else {
             return Err(AdbProtocolError::ServerIdentityUnavailable);
         };
-        if peer_address.octets() != [127, 0, 0, 1] || peer.port() != 5037 {
+        if peer != endpoint || peer_address.octets() != [127, 0, 0, 1] {
             return Err(AdbProtocolError::ServerIdentityUnavailable);
         }
 
@@ -544,7 +614,11 @@ mod linux {
     pub(super) fn identify(
         local: SocketAddr,
         peer: SocketAddr,
+        endpoint: SocketAddr,
     ) -> Result<ServerProcessIdentity, AdbProtocolError> {
+        if peer != endpoint {
+            return Err(AdbProtocolError::ServerIdentityUnavailable);
+        }
         let local_v4 = match local.ip() {
             IpAddr::V4(address) => address,
             IpAddr::V6(_) => return Err(AdbProtocolError::ServerIdentityUnavailable),
@@ -654,13 +728,15 @@ mod macos {
     pub(super) fn identify(
         local: SocketAddr,
         peer: SocketAddr,
+        endpoint: SocketAddr,
     ) -> Result<ServerProcessIdentity, AdbProtocolError> {
-        if !local.is_ipv4() || !peer.is_ipv4() || peer.port() != 5037 {
+        if !local.is_ipv4() || !peer.is_ipv4() || peer != endpoint {
             return Err(AdbProtocolError::ServerIdentityUnavailable);
         }
-        let expected_socket = format!("127.0.0.1:5037->127.0.0.1:{}", local.port());
+        let expected_socket = format!("{peer}->{}:{}", local.ip(), local.port());
+        let interface = format!("-iTCP:{}", endpoint.port());
         let output = Command::new("/usr/sbin/lsof")
-            .args(["-nP", "-Fpn", "-iTCP:5037", "-sTCP:ESTABLISHED"])
+            .args(["-nP", "-Fpn", &interface, "-sTCP:ESTABLISHED"])
             .output()
             .map_err(|_| AdbProtocolError::ServerIdentityUnavailable)?;
         if !output.status.success() {

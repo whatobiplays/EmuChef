@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io::{BufRead, Cursor, IsTerminal, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -23,7 +24,12 @@ use crate::executor::copy_commit::{CopyEntryKind, ReviewedSourceTree};
 use crate::{catalog_source::CatalogSnapshot, device_probe::DetectedDeviceFacts};
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+const MAX_DESTINATION_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const DEVICE_PROPERTY_COMMAND: &str = "printf 'SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\nABIS=%s\\nRELEASE=%s\\nSDK=%s\\n' \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\" \"$(getprop ro.product.cpu.abilist)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.build.version.sdk)\"";
+
+#[cfg(test)]
+#[path = "rom_cli_test_server.rs"]
+mod cli_test_server;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -107,6 +113,7 @@ struct ReviewSnapshot {
     setup_location: SetupLocationRequest,
     destination: String,
     destination_entries: Vec<ReviewedDestinationEntry>,
+    destination_manifest: Vec<ReviewedDestinationEntry>,
 }
 
 /// Retains the read-only identities needed to recheck one ROM review.
@@ -127,6 +134,22 @@ struct RomCliOptions {
 }
 
 pub(super) fn run_cli(args: &[String]) -> crate::ProcessOutput {
+    run_cli_with_operation_id(args, next_operation_id)
+}
+
+/// Runs the same CLI path with a stable identifier in subprocess tests.
+#[cfg(test)]
+pub(super) fn run_cli_with_test_operation_id(
+    args: &[String],
+    operation_id: &str,
+) -> crate::ProcessOutput {
+    run_cli_with_operation_id(args, || Ok(operation_id.to_owned()))
+}
+
+fn run_cli_with_operation_id(
+    args: &[String],
+    operation_id: impl FnOnce() -> Result<String, String>,
+) -> crate::ProcessOutput {
     let error = |message: String, exit_code| crate::ProcessOutput {
         exit_code,
         stdout: String::new(),
@@ -180,7 +203,11 @@ pub(super) fn run_cli(args: &[String]) -> crate::ProcessOutput {
             );
         }
     };
-    let effect = match RomEffect::prepare(request, source) {
+    let operation_id = match operation_id() {
+        Ok(operation_id) => operation_id,
+        Err(message) => return error(format!("emuchef engine rom {command}: {message}"), 2),
+    };
+    let effect = match RomEffect::prepare_for_operation(request, source, operation_id) {
         Ok(effect) => effect,
         Err(message) => {
             return error(format!("emuchef engine rom {command}: {message}"), 2);
@@ -464,12 +491,16 @@ impl RomEffect {
         let source_entries = collect_source_entries(&source)?;
         let source_bytes = total_source_bytes(&source_entries)?;
         let source_manifest_digest = digest_json(&source_entries)?;
-        let destination_entries = inspect_destination_entries(
+        let destination_manifest = inspect_destination_manifest(
             &server,
             &transport,
             &selected_root,
             &request.setup_location,
+        )?;
+        let destination_entries = inspect_destination_entries(
+            &request.setup_location,
             &source_entries,
+            &destination_manifest,
         )?;
         let snapshot = ReviewSnapshot {
             operation_id,
@@ -489,6 +520,7 @@ impl RomEffect {
             setup_location: request.setup_location.clone(),
             destination,
             destination_entries,
+            destination_manifest,
         };
         source.revalidate()?;
         Ok(Self {
@@ -527,6 +559,7 @@ impl RomEffect {
             "destination": {
                 "path": self.snapshot.destination,
                 "reviewedEntries": self.snapshot.destination_entries,
+            "baselineManifest": self.snapshot.destination_manifest,
                 "destinationOnlyEntries": "retained",
             },
             "device": {
@@ -562,6 +595,7 @@ impl RomEffect {
             "profileId": self.snapshot.profile_id,
             "setupLocation": self.snapshot.setup_location,
             "destinationEntries": self.snapshot.destination_entries,
+        "destinationManifest": self.snapshot.destination_manifest,
         }))
         .map_err(EngineError::review)?;
         let descriptor = RomOperationDescriptor::new(
@@ -874,14 +908,17 @@ impl RomEffect {
             RomPhase::PayloadApplied,
             &payload_evidence,
         )?;
-        let readback = inspect_destination_entries(
+        let readback = inspect_destination_manifest(
             &self.server,
             &transport,
             &self.snapshot.selected_root,
             &self.snapshot.setup_location,
-            &self.snapshot.source_entries,
         )?;
-        verify_destination_readback(&self.snapshot.source_entries, &readback)?;
+        verify_destination_union_readback(
+            &self.snapshot.destination_manifest,
+            &self.snapshot.source_entries,
+            &readback,
+        )?;
         append_rom_phase(safety, obligation, RomPhase::DestinationVerified, &readback)?;
         let quiescence_evidence = serde_json::json!({
             "operationId": operation_id,
@@ -1040,12 +1077,16 @@ impl RomEffect {
         let source_entries = collect_source_entries(&self.source)?;
         let source_bytes = total_source_bytes(&source_entries)?;
         let source_manifest_digest = digest_json(&source_entries)?;
-        let destination_entries = inspect_destination_entries(
+        let destination_manifest = inspect_destination_manifest(
             &self.server,
             &transport,
             &self.snapshot.selected_root,
             &self.request.setup_location,
+        )?;
+        let destination_entries = inspect_destination_entries(
+            &self.request.setup_location,
             &source_entries,
+            &destination_manifest,
         )?;
         let current = ReviewSnapshot {
             operation_id: self.snapshot.operation_id.clone(),
@@ -1065,6 +1106,7 @@ impl RomEffect {
             setup_location: self.request.setup_location.clone(),
             destination,
             destination_entries,
+            destination_manifest,
         };
         if current != self.snapshot {
             return Err(
@@ -1261,6 +1303,74 @@ fn verify_destination_readback(
     Ok(())
 }
 
+fn verify_destination_union_readback(
+    baseline: &[ReviewedDestinationEntry],
+    source_entries: &[ReviewedSourceEntry],
+    readback: &[ReviewedDestinationEntry],
+) -> Result<(), String> {
+    let mut expected = BTreeMap::<String, (CopyEntryKind, Option<u64>, Option<String>)>::new();
+    for entry in baseline {
+        let (length, sha256) = match (&entry.kind, &entry.state) {
+            (CopyEntryKind::Directory, DestinationEntryState::Directory { .. }) => (None, None),
+            (CopyEntryKind::File, DestinationEntryState::File { length, sha256, .. })
+                if is_sha256(sha256) =>
+            {
+                (Some(*length), Some(sha256.clone()))
+            }
+            _ => return Err("reviewed ROM destination manifest is inconsistent".to_owned()),
+        };
+        expected.insert(entry.relative_path.clone(), (entry.kind, length, sha256));
+    }
+
+    for source in source_entries {
+        let (length, sha256) = match source.kind {
+            CopyEntryKind::Directory => (None, None),
+            CopyEntryKind::File => {
+                let length = source
+                    .length
+                    .ok_or_else(|| "reviewed ROM file has no content length".to_owned())?;
+                let sha256 = source
+                    .sha256
+                    .as_ref()
+                    .filter(|digest| is_sha256(digest))
+                    .ok_or_else(|| "reviewed ROM file has no valid content digest".to_owned())?;
+                (Some(length), Some(sha256.clone()))
+            }
+        };
+        if expected
+            .get(&source.relative_path)
+            .is_some_and(|(kind, _, _)| *kind != source.kind)
+        {
+            return Err("reviewed ROM source conflicts with destination entry type".to_owned());
+        }
+        expected.insert(source.relative_path.clone(), (source.kind, length, sha256));
+    }
+
+    if expected.len() != readback.len() {
+        return Err(
+            "ROM destination readback differs from the reviewed destination union".to_owned(),
+        );
+    }
+    for ((expected_path, (expected_kind, expected_length, expected_digest)), actual) in
+        expected.iter().zip(readback)
+    {
+        if expected_path != &actual.relative_path {
+            return Err("ROM destination readback contains an unexpected entry path".to_owned());
+        }
+        if expected_kind != &actual.kind {
+            return Err("ROM destination readback changed an entry type".to_owned());
+        }
+        match (&actual.kind, &actual.state) {
+            (CopyEntryKind::Directory, DestinationEntryState::Directory { .. }) => {}
+            (CopyEntryKind::File, DestinationEntryState::File { length, sha256, .. })
+                if Some(length) == expected_length.as_ref()
+                    && Some(sha256) == expected_digest.as_ref() => {}
+            _ => return Err("ROM destination content failed union readback".to_owned()),
+        }
+    }
+    Ok(())
+}
+
 fn total_source_bytes(entries: &[ReviewedSourceEntry]) -> Result<u64, String> {
     entries
         .iter()
@@ -1325,23 +1435,44 @@ fn inspect_selected_root(
 }
 
 fn inspect_destination_entries(
-    server: &DirectAdbServer,
-    transport: &SelectedTransport,
-    selected_root: &str,
     location: &SetupLocationRequest,
     source_entries: &[ReviewedSourceEntry],
+    destination_manifest: &[ReviewedDestinationEntry],
 ) -> Result<Vec<ReviewedDestinationEntry>, String> {
     let location_relative = location
         .relative_path
         .to_str()
         .ok_or_else(|| "setupLocation.relativePath is not valid UTF-8".to_owned())?;
+    let destination_by_path = destination_manifest
+        .iter()
+        .map(|entry| (entry.relative_path.as_str(), entry))
+        .collect::<BTreeMap<_, _>>();
     let mut reviewed = Vec::with_capacity(source_entries.len());
     for source in source_entries {
         let relative_path = format!("{location_relative}/{}", source.relative_path);
         if relative_path.len() >= 256 {
             return Err("ROM destination path exceeds the helper's 255-byte limit".to_owned());
         }
-        let state = inspect_destination_entry(server, transport, selected_root, &relative_path)?;
+        let parent_components = source.relative_path.split('/').count().saturating_sub(1);
+        let mut parent = String::new();
+        for component in source.relative_path.split('/').take(parent_components) {
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(component);
+            if destination_by_path
+                .get(parent.as_str())
+                .is_some_and(|entry| entry.kind == CopyEntryKind::File)
+            {
+                return Err(format!(
+                    "ROM destination parent is a file: {location_relative}/{parent}"
+                ));
+            }
+        }
+        let state = destination_by_path
+            .get(source.relative_path.as_str())
+            .map(|entry| entry.state.clone())
+            .unwrap_or(DestinationEntryState::Absent);
         match (&source.kind, &state) {
             (
                 CopyEntryKind::Directory,
@@ -1364,6 +1495,55 @@ fn inspect_destination_entries(
         });
     }
     Ok(reviewed)
+}
+
+/// Reads the complete destination subtree so readback can verify retained files too.
+fn inspect_destination_manifest(
+    server: &DirectAdbServer,
+    transport: &SelectedTransport,
+    selected_root: &str,
+    location: &SetupLocationRequest,
+) -> Result<Vec<ReviewedDestinationEntry>, String> {
+    let location_relative = location
+        .relative_path
+        .to_str()
+        .ok_or_else(|| "setupLocation.relativePath is not valid UTF-8".to_owned())?;
+    let mut prefix = String::new();
+    for component in location_relative.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(component);
+        match inspect_destination_entry(server, transport, selected_root, &prefix)? {
+            DestinationEntryState::Directory { .. } => {}
+            DestinationEntryState::Absent => return Ok(Vec::new()),
+            DestinationEntryState::File { .. } => {
+                return Err(format!(
+                    "ROM destination path component is not a directory: {prefix}"
+                ));
+            }
+        }
+    }
+
+    let destination = format!("{selected_root}/{location_relative}");
+    let command = format!(
+        "toybox find {} -mindepth 1 -exec sh -c 'for entry do \
+if [ -L \"$entry\" ]; then printf \"%s\\tSYMLINK\\n\" \"$entry\"; \
+elif [ -d \"$entry\" ]; then \
+identity=$(toybox stat -c \"%d:%i\" \"$entry\") || exit 61; \
+printf \"%s\\tDIRECTORY\\t%s\\n\" \"$entry\" \"$identity\"; \
+elif [ -f \"$entry\" ]; then \
+identity=$(toybox stat -c \"%d:%i\" \"$entry\") || exit 62; \
+length=$(toybox stat -c \"%s\" \"$entry\") || exit 63; \
+checksum=$(toybox sha256sum \"$entry\") || exit 64; \
+digest=$(printf \"%s\\n\" \"$checksum\" | toybox cut -d \" \" -f 1) || exit 65; \
+printf \"%s\\tFILE\\t%s\\t%s\\t%s\\n\" \"$entry\" \"$identity\" \"$length\" \"$digest\"; \
+else printf \"%s\\tOTHER\\n\" \"$entry\"; fi; \
+done' sh {{}} +",
+        shell_quote(&destination)
+    );
+    let output = run_read_only_shell(server, transport, &command, MAX_DESTINATION_MANIFEST_BYTES)?;
+    parse_destination_manifest(&output, &destination)
 }
 
 fn inspect_destination_entry(
@@ -1409,14 +1589,94 @@ fn run_read_only_shell(
     command: &str,
     output_limit: usize,
 ) -> Result<String, String> {
+    let output = run_read_only_shell_bytes(server, transport, command, output_limit)?;
+    String::from_utf8(output)
+        .map_err(|_| "Android read-only inspection returned non-UTF-8 data".to_owned())
+}
+
+fn run_read_only_shell_bytes(
+    server: &DirectAdbServer,
+    transport: &SelectedTransport,
+    command: &str,
+    output_limit: usize,
+) -> Result<Vec<u8>, String> {
     let output = server
         .shell_v2(transport.transport_id, command, output_limit, 1024)
         .map_err(|error| format!("direct ADB read-only command failed: {error}"))?;
     if output.exit_code != 0 || !output.stderr.is_empty() {
         return Err("Android read-only inspection failed".to_owned());
     }
-    String::from_utf8(output.stdout)
-        .map_err(|_| "Android read-only inspection returned non-UTF-8 data".to_owned())
+    Ok(output.stdout)
+}
+
+fn parse_destination_manifest(
+    output: &str,
+    destination: &str,
+) -> Result<Vec<ReviewedDestinationEntry>, String> {
+    if output.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !output.ends_with('\n') {
+        return Err("Android destination manifest returned a truncated record".to_owned());
+    }
+
+    let destination_prefix = format!("{destination}/");
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        let absolute_path = fields
+            .first()
+            .ok_or_else(|| "Android destination manifest returned malformed data".to_owned())?;
+        let relative_path = absolute_path
+            .strip_prefix(&destination_prefix)
+            .ok_or_else(|| "Android destination manifest escaped its reviewed root".to_owned())?;
+        validate_relative_source_path(relative_path)?;
+        let (kind, state) = match fields.as_slice() {
+            [_, "DIRECTORY", identity] if valid_filesystem_identity(identity) => (
+                CopyEntryKind::Directory,
+                DestinationEntryState::Directory {
+                    identity: (*identity).to_owned(),
+                },
+            ),
+            [_, "FILE", identity, length, digest]
+                if valid_filesystem_identity(identity)
+                    && length.parse::<u64>().is_ok()
+                    && is_sha256(digest) =>
+            {
+                (
+                    CopyEntryKind::File,
+                    DestinationEntryState::File {
+                        identity: (*identity).to_owned(),
+                        length: length.parse().map_err(|_| {
+                            "Android destination manifest has invalid length".to_owned()
+                        })?,
+                        sha256: (*digest).to_owned(),
+                    },
+                )
+            }
+            [_, "SYMLINK", ..] => {
+                return Err("ROM destination contains symlink or reparse-like path".to_owned());
+            }
+            [_, "OTHER", ..] => {
+                return Err("ROM destination contains an unsupported filesystem object".to_owned());
+            }
+            _ => return Err("Android destination manifest returned malformed data".to_owned()),
+        };
+        entries.push(ReviewedDestinationEntry {
+            relative_path: relative_path.to_owned(),
+            kind,
+            state,
+        });
+    }
+
+    entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    if entries
+        .windows(2)
+        .any(|pair| pair[0].relative_path == pair[1].relative_path)
+    {
+        return Err("Android destination manifest contains duplicate paths".to_owned());
+    }
+    Ok(entries)
 }
 
 fn parse_destination_state(output: &str) -> Result<DestinationEntryState, String> {
@@ -1945,6 +2205,7 @@ fn rom_usage() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::cli_test_server::{FakeAdbServer, ServerBehavior};
     use super::*;
 
     fn copy_catalog_tree(source: &Path, destination: &Path) {
@@ -2155,27 +2416,138 @@ mod tests {
         }
     }
 
-    fn run_isolated_cli(args: &[String]) -> Value {
-        let temporary = tempfile::tempdir().unwrap();
-        let home = temporary.path().join("home");
-        let local_app_data = temporary.path().join("local-app-data");
-        let state_home = temporary.path().join("state-home");
-        for directory in [&home, &local_app_data, &state_home] {
-            std::fs::create_dir_all(directory).unwrap();
+    struct IsolatedCli {
+        temporary: tempfile::TempDir,
+        home: PathBuf,
+        local_app_data: PathBuf,
+        safety_state: PathBuf,
+        result_path: PathBuf,
+    }
+
+    impl IsolatedCli {
+        fn new() -> Self {
+            let temporary = tempfile::tempdir().unwrap();
+            let home = temporary.path().join("home");
+            let local_app_data = temporary.path().join("local-app-data");
+            let safety_state = temporary.path().join("safety-state");
+            let result_path = temporary.path().join("rom-cli-result.json");
+            for directory in [&home, &local_app_data, &safety_state] {
+                std::fs::create_dir_all(directory).unwrap();
+            }
+            Self {
+                temporary,
+                home,
+                local_app_data,
+                safety_state,
+                result_path,
+            }
         }
-        let result_path = temporary.path().join("rom-cli-result.json");
-        let mut child =
-            super::super::test_support::make_child_command(&home, &local_app_data, &state_home)
+
+        fn root(&self) -> &Path {
+            self.temporary.path()
+        }
+
+        fn run(
+            &self,
+            args: &[String],
+            endpoint: Option<std::net::SocketAddr>,
+            operation_id: Option<&str>,
+        ) -> Value {
+            let _ = std::fs::remove_file(&self.result_path);
+            let mut child = super::super::test_support::make_child_command(
+                &self.home,
+                &self.local_app_data,
+                &self.safety_state,
+            );
+            child
                 .env(super::super::test_support::CHILD_MODE, "rom-cli")
                 .env(
                     super::super::test_support::ROM_CLI_ARGS,
                     serde_json::to_string(args).unwrap(),
                 )
-                .env(super::super::test_support::RESULT_PATH, &result_path)
-                .spawn()
-                .unwrap();
-        super::super::test_support::wait_for_exit(&mut child);
-        serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap()
+                .env(super::super::test_support::RESULT_PATH, &self.result_path)
+                .env_remove(super::super::test_support::ROM_CLI_TEST_ADB_ENDPOINT)
+                .env_remove(super::super::test_support::ROM_CLI_TEST_ADB_SERVER_PID)
+                .env_remove(super::super::test_support::ROM_CLI_TEST_ADB_SERVER_EXECUTABLE)
+                .env_remove(super::super::test_support::ROM_CLI_TEST_OPERATION_ID);
+            if let Some(endpoint) = endpoint {
+                child
+                    .env(
+                        super::super::test_support::ROM_CLI_TEST_ADB_ENDPOINT,
+                        endpoint.to_string(),
+                    )
+                    .env(
+                        super::super::test_support::ROM_CLI_TEST_ADB_SERVER_PID,
+                        std::process::id().to_string(),
+                    )
+                    .env(
+                        super::super::test_support::ROM_CLI_TEST_ADB_SERVER_EXECUTABLE,
+                        test_adb_path(),
+                    );
+            }
+            if let Some(operation_id) = operation_id {
+                child.env(
+                    super::super::test_support::ROM_CLI_TEST_OPERATION_ID,
+                    operation_id,
+                );
+            }
+            let mut child = child.spawn().unwrap();
+            super::super::test_support::wait_for_exit(&mut child);
+            serde_json::from_slice(&std::fs::read(&self.result_path).unwrap()).unwrap()
+        }
+    }
+    fn run_isolated_cli(args: &[String]) -> Value {
+        IsolatedCli::new().run(args, None, None)
+    }
+
+    fn write_cli_request(
+        cli: &IsolatedCli,
+        operation: RomOperation,
+        serial: &str,
+        adb_path: PathBuf,
+    ) -> PathBuf {
+        let source = cli.root().join("rom-source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("game.rom"), b"reviewed ROM bytes").unwrap();
+
+        let mut request = valid_request();
+        request.operation = operation;
+        request.source = source;
+        request.serial = serial.to_owned();
+        request.profile_id = "ayaneo.pocket_s_mini".to_owned();
+        request.adb_path = Some(adb_path);
+        let request_path = cli.root().join("rom-request.json");
+        std::fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+        request_path
+    }
+
+    fn cli_rom_args(operation: RomOperation, request_path: &Path) -> Vec<String> {
+        vec![
+            "rom".to_owned(),
+            operation_name(operation).to_owned(),
+            "--request".to_owned(),
+            request_path.to_string_lossy().into_owned(),
+        ]
+    }
+
+    fn test_adb_path() -> PathBuf {
+        std::env::current_exe().unwrap()
+    }
+
+    fn create_mismatched_adb_path(cli: &IsolatedCli) -> PathBuf {
+        #[cfg(windows)]
+        let path = cli.root().join("different-adb.exe");
+        #[cfg(not(windows))]
+        let path = cli.root().join("different-adb");
+        std::fs::write(&path, b"not the process serving the test endpoint").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+        path
     }
 
     fn assert_request_error(request: &RomRequest, command_operation: RomOperation, expected: &str) {
@@ -2373,6 +2745,50 @@ mod tests {
     }
 
     #[test]
+    fn destination_manifest_parser_sorts_files_and_directories_under_the_reviewed_root() {
+        let destination = "/storage/emulated/0/Games/roms";
+        let digest = "a".repeat(64);
+        let output = format!(
+            "{destination}/ps1\tDIRECTORY\t1:2\n{destination}/old.rom\tFILE\t1:3\t4\t{digest}\n"
+        );
+
+        let manifest = parse_destination_manifest(&output, destination).unwrap();
+
+        assert_eq!(manifest.len(), 2);
+        assert_eq!(manifest[0].relative_path, "old.rom");
+        assert_eq!(manifest[0].kind, CopyEntryKind::File);
+        assert_eq!(manifest[1].relative_path, "ps1");
+        assert_eq!(manifest[1].kind, CopyEntryKind::Directory);
+    }
+
+    #[test]
+    fn destination_manifest_parser_rejects_unsafe_or_incomplete_records() {
+        let destination = "/storage/emulated/0/Games/roms";
+        for (output, expected) in [
+            (format!("{destination}/link\tSYMLINK\n"), "symlink"),
+            (
+                format!("{destination}/socket\tOTHER\n"),
+                "unsupported filesystem object",
+            ),
+            (
+                format!("{destination}evil/file\tFILE\t1:2\t1\t{}\n", "a".repeat(64)),
+                "escaped its reviewed root",
+            ),
+            (
+                format!("{destination}/bad\tFILE\t1:2\t1\t{}", "a".repeat(64)),
+                "truncated record",
+            ),
+            (
+                format!("{destination}/bad\tDIRECTORY\tx:2\n"),
+                "malformed data",
+            ),
+        ] {
+            let error = parse_destination_manifest(&output, destination).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
     fn destination_readback_accepts_matching_file_and_directory_entries() {
         let digest = "b".repeat(64);
         let sources = vec![
@@ -2396,6 +2812,99 @@ mod tests {
         ];
 
         verify_destination_readback(&sources, &destinations).unwrap();
+    }
+
+    #[test]
+    fn destination_union_readback_preserves_baseline_entries_and_lets_source_win() {
+        let baseline_digest = "a".repeat(64);
+        let source_digest = "b".repeat(64);
+        let retained_digest = "c".repeat(64);
+        let sources = vec![reviewed_source_file(42, &source_digest)];
+        let mut baseline_replacement = reviewed_destination_file(17, &baseline_digest);
+        baseline_replacement.relative_path = "game.rom".to_owned();
+        let mut destination_only = reviewed_destination_file(8, &retained_digest);
+        destination_only.relative_path = "old.rom".to_owned();
+        let baseline = vec![baseline_replacement, destination_only.clone()];
+        let mut source_result = reviewed_destination_file(42, &source_digest);
+        source_result.relative_path = "game.rom".to_owned();
+        let readback = vec![source_result, destination_only];
+
+        verify_destination_union_readback(&baseline, &sources, &readback).unwrap();
+    }
+
+    #[test]
+    fn destination_preconditions_come_from_the_reviewed_tree_manifest() {
+        let digest = "a".repeat(64);
+        let source = reviewed_source_file(42, &digest);
+        let baseline = vec![reviewed_destination_file(42, &digest)];
+        let location = valid_request().setup_location;
+
+        let entries = inspect_destination_entries(&location, &[source], &baseline).unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].relative_path, "EmuChef/game.rom");
+        assert_eq!(
+            entries[0].state,
+            DestinationEntryState::File {
+                identity: "1:2".to_owned(),
+                length: 42,
+                sha256: digest,
+            }
+        );
+    }
+
+    #[test]
+    fn destination_preconditions_reject_a_file_in_a_source_parent_path() {
+        let mut source = reviewed_source_file(42, &"a".repeat(64));
+        source.relative_path = "nested/game.rom".to_owned();
+        let mut parent = reviewed_destination_file(1, &"b".repeat(64));
+        parent.relative_path = "nested".to_owned();
+        let location = valid_request().setup_location;
+
+        let error = inspect_destination_entries(&location, &[source], &[parent]).unwrap_err();
+
+        assert!(error.contains("destination parent is a file"), "{error}");
+    }
+
+    #[test]
+    fn destination_union_readback_rejects_missing_or_unexpected_entries() {
+        let source_digest = "b".repeat(64);
+        let retained_digest = "c".repeat(64);
+        let sources = vec![reviewed_source_file(42, &source_digest)];
+        let mut retained = reviewed_destination_file(8, &retained_digest);
+        retained.relative_path = "old.rom".to_owned();
+        let baseline = vec![retained.clone()];
+        let source_result = reviewed_destination_file(42, &source_digest);
+
+        assert!(verify_destination_union_readback(
+            &baseline,
+            &sources,
+            std::slice::from_ref(&source_result),
+        )
+        .is_err());
+
+        let mut unexpected = reviewed_destination_file(5, &"d".repeat(64));
+        unexpected.relative_path = "unexpected.rom".to_owned();
+        let readback = vec![source_result, retained, unexpected];
+        assert!(verify_destination_union_readback(&baseline, &sources, &readback).is_err());
+    }
+
+    #[test]
+    fn destination_union_readback_rejects_changed_destination_only_content() {
+        let source_digest = "b".repeat(64);
+        let retained_digest = "c".repeat(64);
+        let sources = vec![reviewed_source_file(42, &source_digest)];
+        let mut baseline_retained = reviewed_destination_file(8, &retained_digest);
+        baseline_retained.relative_path = "old.rom".to_owned();
+        let baseline = vec![baseline_retained];
+        let mut actual_retained = reviewed_destination_file(8, &"d".repeat(64));
+        actual_retained.relative_path = "old.rom".to_owned();
+        let readback = vec![
+            reviewed_destination_file(42, &source_digest),
+            actual_retained,
+        ];
+
+        assert!(verify_destination_union_readback(&baseline, &sources, &readback).is_err());
     }
 
     #[test]
@@ -2863,5 +3372,290 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("cannot inspect ROM operation"));
+    }
+
+    #[test]
+    fn cli_rejects_a_test_server_whose_process_identity_does_not_match_adb_path() {
+        let cli = IsolatedCli::new();
+        let server = FakeAdbServer::start(
+            "device-identity-mismatch",
+            ServerBehavior::Stable,
+            Vec::new(),
+        );
+        let request = write_cli_request(
+            &cli,
+            RomOperation::Add,
+            "device-identity-mismatch",
+            create_mismatched_adb_path(&cli),
+        );
+        let args = {
+            let mut args = cli_rom_args(RomOperation::Add, &request);
+            args.push("--review-only".to_owned());
+            args
+        };
+
+        let result = cli.run(&args, Some(server.endpoint()), None);
+        assert_ne!(
+            result["exitCode"], 0,
+            "CLI unexpectedly accepted the server: {result}"
+        );
+        assert!(result["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("cannot use pinned ADB server"));
+        let observed = server.snapshot();
+        assert_eq!(observed.accepted_connections, 1);
+        assert!(observed.host_requests.is_empty());
+        assert_eq!(observed.publish_dispatches, 0);
+    }
+
+    #[test]
+    fn cli_rejects_a_transport_id_that_changes_during_review() {
+        let cli = IsolatedCli::new();
+        let server = FakeAdbServer::start(
+            "device-transport-change",
+            ServerBehavior::ChangeTransportAfterFirstListing,
+            Vec::new(),
+        );
+        let request = write_cli_request(
+            &cli,
+            RomOperation::Add,
+            "device-transport-change",
+            test_adb_path(),
+        );
+        let mut args = cli_rom_args(RomOperation::Add, &request);
+        args.push("--review-only".to_owned());
+
+        let result = cli.run(
+            &args,
+            Some(server.endpoint()),
+            Some("rom-cli-transport-change"),
+        );
+        let observed = server.snapshot();
+        assert_ne!(
+            result["exitCode"], 0,
+            "CLI unexpectedly accepted the changed transport: {result}; fake ADB: {observed:?}"
+        );
+        assert!(observed.transport_listing_requests >= 2);
+        assert_eq!(observed.publish_dispatches, 0);
+        assert!(!observed
+            .shell_commands
+            .iter()
+            .any(|command| command.contains("publish-stream")));
+    }
+
+    #[cfg(all(
+        feature = "real-execution",
+        feature = "android-copy-commit-helper",
+        not(target_os = "windows")
+    ))]
+    #[test]
+    fn cli_add_and_update_admit_transfer_verify_settle_and_export_evidence() {
+        for operation in [RomOperation::Add, RomOperation::Update] {
+            let cli = IsolatedCli::new();
+            let serial = "device-success";
+            let operation_id = match operation {
+                RomOperation::Add => "rom-cli-add-success",
+                RomOperation::Update => "rom-cli-update-success",
+            };
+            let mut initial_files = vec![("EmuChef/keep.bin".to_owned(), b"keep me".to_vec())];
+            if operation == RomOperation::Update {
+                initial_files.push(("EmuChef/game.rom".to_owned(), b"old ROM bytes".to_vec()));
+            }
+            let server = FakeAdbServer::start(serial, ServerBehavior::Stable, initial_files);
+            assert_ne!(server.endpoint().port(), 5037);
+            let request = write_cli_request(&cli, operation, serial, test_adb_path());
+
+            let mut review_args = cli_rom_args(operation, &request);
+            review_args.push("--review-only".to_owned());
+            let review_result = cli.run(&review_args, Some(server.endpoint()), Some(operation_id));
+            assert_eq!(
+                review_result["exitCode"],
+                0,
+                "review failed: {review_result}; fake ADB: {:?}",
+                server.snapshot()
+            );
+            let review: Value =
+                serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
+            assert_eq!(review["mutationEligible"], true, "review: {review}");
+            let review_digest = review["reviewDigest"].as_str().unwrap();
+
+            let evidence_path = cli.root().join("qualification-evidence.json");
+            let mut mutation_args = cli_rom_args(operation, &request);
+            mutation_args.extend([
+                "--approve-review".to_owned(),
+                review_digest.to_owned(),
+                "--export-evidence".to_owned(),
+                evidence_path.to_string_lossy().into_owned(),
+            ]);
+            let mutation_result =
+                cli.run(&mutation_args, Some(server.endpoint()), Some(operation_id));
+            assert_eq!(
+                mutation_result["exitCode"],
+                0,
+                "approved CLI workflow failed: {mutation_result}; fake ADB: {:?}",
+                server.snapshot()
+            );
+            let outcome: Value =
+                serde_json::from_str(mutation_result["stdout"].as_str().unwrap()).unwrap();
+            assert_eq!(outcome["outcome"], "settled");
+            assert_eq!(outcome["evidenceExported"], true);
+            assert!(evidence_path.is_file());
+
+            let inspection = cli.run(
+                &[
+                    "rom".to_owned(),
+                    "inspect".to_owned(),
+                    "--operation-id".to_owned(),
+                    operation_id.to_owned(),
+                ],
+                None,
+                None,
+            );
+            assert_eq!(inspection["exitCode"], 0, "inspect failed: {inspection}");
+            let inspection: Value =
+                serde_json::from_str(inspection["stdout"].as_str().unwrap()).unwrap();
+            assert_eq!(inspection["status"], "settled");
+            assert!(inspection["receipt"].is_object());
+
+            let observed = server.snapshot();
+            assert!(observed.failures.is_empty(), "{:?}", observed.failures);
+            assert_eq!(observed.publish_dispatches, 1);
+            assert_eq!(
+                observed.published_payloads,
+                vec![b"reviewed ROM bytes".to_vec()]
+            );
+            assert!(observed.helper_payload_bytes > 0);
+            assert_eq!(
+                observed.files.get("EmuChef/game.rom").map(Vec::as_slice),
+                Some(b"reviewed ROM bytes".as_slice())
+            );
+            assert_eq!(
+                observed.files.get("EmuChef/keep.bin").map(Vec::as_slice),
+                Some(b"keep me".as_slice())
+            );
+        }
+    }
+
+    #[cfg(all(
+        feature = "real-execution",
+        feature = "android-copy-commit-helper",
+        not(target_os = "windows")
+    ))]
+    #[test]
+    fn cli_retains_an_unresolved_obligation_after_disconnect_post_dispatch() {
+        let cli = IsolatedCli::new();
+        let serial = "device-disconnect";
+        let operation_id = "rom-cli-disconnect";
+        let server = FakeAdbServer::start(
+            serial,
+            ServerBehavior::DisconnectAfterPublishDispatch,
+            vec![("EmuChef/keep.bin".to_owned(), b"keep me".to_vec())],
+        );
+        let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
+        let mut review_args = cli_rom_args(RomOperation::Add, &request);
+        review_args.push("--review-only".to_owned());
+        let review_result = cli.run(&review_args, Some(server.endpoint()), Some(operation_id));
+        assert_eq!(
+            review_result["exitCode"],
+            0,
+            "review failed: {review_result}; fake ADB: {:?}",
+            server.snapshot()
+        );
+        let review: Value =
+            serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
+        let mut mutation_args = cli_rom_args(RomOperation::Add, &request);
+        mutation_args.extend([
+            "--approve-review".to_owned(),
+            review["reviewDigest"].as_str().unwrap().to_owned(),
+        ]);
+
+        let mutation_result = cli.run(&mutation_args, Some(server.endpoint()), Some(operation_id));
+        assert_eq!(
+            mutation_result["exitCode"],
+            1,
+            "disconnect was treated as settled: {mutation_result}; fake ADB: {:?}",
+            server.snapshot()
+        );
+        let outcome: Value =
+            serde_json::from_str(mutation_result["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(outcome["outcome"], "unresolved");
+
+        let inspection = cli.run(
+            &[
+                "rom".to_owned(),
+                "inspect".to_owned(),
+                "--operation-id".to_owned(),
+                operation_id.to_owned(),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(inspection["exitCode"], 0, "inspect failed: {inspection}");
+        let inspection: Value =
+            serde_json::from_str(inspection["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(inspection["status"], "unresolved");
+        assert!(inspection["receipt"].is_null());
+        assert!(!inspection["phases"].as_array().unwrap().is_empty());
+        let observed = server.snapshot();
+        assert_eq!(observed.publish_dispatches, 1);
+        assert_eq!(
+            observed.files.get("EmuChef/game.rom").map(Vec::as_slice),
+            Some(b"reviewed ROM bytes".as_slice())
+        );
+    }
+
+    #[test]
+    fn concurrent_cli_harnesses_use_distinct_loopback_endpoints_and_state() {
+        let left_cli = IsolatedCli::new();
+        let right_cli = IsolatedCli::new();
+        assert_ne!(left_cli.safety_state, right_cli.safety_state);
+        let left_server =
+            FakeAdbServer::start("device-concurrent-left", ServerBehavior::Stable, Vec::new());
+        let right_server = FakeAdbServer::start(
+            "device-concurrent-right",
+            ServerBehavior::Stable,
+            Vec::new(),
+        );
+        let left_endpoint = left_server.endpoint();
+        let right_endpoint = right_server.endpoint();
+        assert_ne!(left_endpoint, right_endpoint);
+        assert_ne!(left_endpoint.port(), 5037);
+        assert_ne!(right_endpoint.port(), 5037);
+        let left_request = write_cli_request(
+            &left_cli,
+            RomOperation::Add,
+            "device-concurrent-left",
+            test_adb_path(),
+        );
+        let right_request = write_cli_request(
+            &right_cli,
+            RomOperation::Add,
+            "device-concurrent-right",
+            test_adb_path(),
+        );
+        let mut left_args = cli_rom_args(RomOperation::Add, &left_request);
+        left_args.push("--review-only".to_owned());
+        let mut right_args = cli_rom_args(RomOperation::Add, &right_request);
+        right_args.push("--review-only".to_owned());
+
+        let left = std::thread::spawn(move || left_cli.run(&left_args, Some(left_endpoint), None));
+        let right =
+            std::thread::spawn(move || right_cli.run(&right_args, Some(right_endpoint), None));
+        let left_result = left.join().unwrap();
+        let right_result = right.join().unwrap();
+        assert_eq!(left_result["exitCode"], 0, "left CLI failed: {left_result}");
+        assert_eq!(
+            right_result["exitCode"], 0,
+            "right CLI failed: {right_result}"
+        );
+        let left_review: Value =
+            serde_json::from_str(left_result["stdout"].as_str().unwrap()).unwrap();
+        let right_review: Value =
+            serde_json::from_str(right_result["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(left_review["device"]["serial"], "device-concurrent-left");
+        assert_eq!(right_review["device"]["serial"], "device-concurrent-right");
+        assert!(left_server.snapshot().failures.is_empty());
+        assert!(right_server.snapshot().failures.is_empty());
     }
 }
