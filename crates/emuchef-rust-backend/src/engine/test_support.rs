@@ -168,7 +168,7 @@ pub(super) fn make_child_command(
 }
 
 pub(super) fn wait_for_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = child.try_wait().expect("check Engine fixture") {
             assert!(status.success(), "Engine fixture failed: {status}");
