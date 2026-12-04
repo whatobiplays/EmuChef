@@ -41,6 +41,11 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+cap-fs-ext = "=4.0.3"
+cap-primitives = "=4.0.3"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [build-dependencies]
 hex = "0.4"
 sha2 = "0.11.0"

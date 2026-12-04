@@ -57,6 +57,11 @@ impl Engine {
         LockedState::open(root)
     }
 
+    fn lock_existing_state(&self) -> Result<LockedState, EngineError> {
+        let root = resolve_engine_root().map_err(EngineError::root)?;
+        LockedState::open_existing(root)
+    }
+
     /// Inspects current safety state under mutation exclusion and releases it on return.
     pub fn ensure_admission_clear(&self) -> Result<(), EngineError> {
         self.lock_state()?.ensure_admission_clear()
@@ -82,6 +87,11 @@ impl Engine {
             .map_err(EngineError::device_identity)
     }
 
+    /// Runs the internal Engine ROM command and keeps mutation authority inside the Engine.
+    pub(crate) fn run_rom_cli(args: &[String]) -> crate::ProcessOutput {
+        rom::run_cli(args)
+    }
+
     /// Returns a token that execution code can poll while Engine-owned work is active.
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancellation.clone()
@@ -100,6 +110,22 @@ struct LockedState {
 }
 
 impl LockedState {
+    fn open_existing(root: ResolvedRoot) -> Result<Self, EngineError> {
+        if root.needs_initialization() {
+            return Err(EngineError::safety_state(
+                safety_state::SafetyStateError::InvalidState(
+                    "read-only ROM inspection requires initialized Engine state".to_owned(),
+                ),
+            ));
+        }
+        let safety = safety_state::SafetyState::open_existing(root.state_root())
+            .map_err(EngineError::safety_state)?;
+        Ok(Self {
+            safety,
+            _root: root,
+        })
+    }
+
     fn open(mut root: ResolvedRoot) -> Result<Self, EngineError> {
         let safety = if root.needs_initialization() {
             let safety = safety_state::SafetyState::initialize(root.state_root())
@@ -280,11 +306,14 @@ mod tests {
 
 mod account;
 mod adb_identity;
+mod adb_protocol;
+mod adb_server;
 mod cancellation;
 mod legacy_state;
 #[cfg(windows)]
 mod platform_sync;
 mod reviewed;
+mod rom;
 mod root;
 mod safety_state;
 

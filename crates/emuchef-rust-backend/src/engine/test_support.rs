@@ -5,6 +5,7 @@ use super::{
 };
 use std::{
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -15,6 +16,12 @@ pub(super) const CHILD_MODE: &str = "EMUCHEF_ENGINE_SIGNAL_TEST_CHILD";
 pub(super) const READY_PATH: &str = "EMUCHEF_ENGINE_SIGNAL_TEST_READY";
 pub(super) const RESULT_PATH: &str = "EMUCHEF_ENGINE_SIGNAL_TEST_RESULT";
 pub(super) const FIXTURE: &str = "EMUCHEF_ENGINE_TEST_EFFECT_DIRECTORY";
+pub(super) const ROM_CLI_ARGS: &str = "EMUCHEF_ENGINE_TEST_ROM_CLI_ARGS";
+pub(super) const ROM_CLI_TEST_ADB_ENDPOINT: &str = "EMUCHEF_ENGINE_TEST_ROM_ADB_ENDPOINT";
+pub(super) const ROM_CLI_TEST_ADB_SERVER_PID: &str = "EMUCHEF_ENGINE_TEST_ROM_ADB_SERVER_PID";
+pub(super) const ROM_CLI_TEST_ADB_SERVER_EXECUTABLE: &str =
+    "EMUCHEF_ENGINE_TEST_ROM_ADB_SERVER_EXECUTABLE";
+pub(super) const ROM_CLI_TEST_OPERATION_ID: &str = "EMUCHEF_ENGINE_TEST_ROM_OPERATION_ID";
 
 #[test]
 #[ignore = "invoked by cross-process Engine regressions"]
@@ -33,6 +40,7 @@ fn engine_subprocess() {
         "race-contender" => admission_tests::run_race_contender(),
         "mandatory-sync-failure" => admission_tests::run_mandatory_sync_failure(),
         "check-account-bound-state" => admission_tests::run_account_bound_state_child(),
+        "rom-cli" => run_rom_cli_child(),
         "expect-canonical-lock" => {
             let error = Engine::new().ensure_admission_clear().unwrap_err();
             assert!(error
@@ -45,6 +53,42 @@ fn engine_subprocess() {
         }
         _ => panic!("unknown Engine fixture mode: {mode}"),
     }
+}
+
+fn run_rom_cli_child() {
+    let args = serde_json::from_str::<Vec<String>>(
+        &std::env::var(ROM_CLI_ARGS).expect("ROM CLI arguments"),
+    )
+    .expect("parse ROM CLI arguments");
+    if let Ok(endpoint) = std::env::var(ROM_CLI_TEST_ADB_ENDPOINT) {
+        let endpoint = endpoint
+            .parse::<SocketAddr>()
+            .expect("parse isolated ROM ADB endpoint");
+        let server_pid = std::env::var(ROM_CLI_TEST_ADB_SERVER_PID)
+            .expect("isolated ADB server PID")
+            .parse::<u32>()
+            .expect("parse isolated ADB server PID");
+        let server_executable = PathBuf::from(
+            std::env::var_os(ROM_CLI_TEST_ADB_SERVER_EXECUTABLE)
+                .expect("isolated ADB server executable"),
+        );
+        super::adb_server::install_test_server(endpoint, server_pid, &server_executable)
+            .expect("install isolated ROM ADB server identity");
+    }
+    let output = match std::env::var(ROM_CLI_TEST_OPERATION_ID) {
+        Ok(operation_id) => super::rom::run_cli_with_test_operation_id(&args, &operation_id),
+        Err(_) => super::rom::run_cli(&args),
+    };
+    let value = serde_json::json!({
+        "exitCode": output.exit_code,
+        "stdout": output.stdout,
+        "stderr": output.stderr,
+    });
+    fs::write(
+        std::env::var_os(RESULT_PATH).expect("ROM CLI result path"),
+        serde_json::to_vec(&value).expect("serialize ROM CLI result"),
+    )
+    .expect("write ROM CLI result");
 }
 
 pub(super) fn result_path() -> PathBuf {
@@ -107,6 +151,10 @@ pub(super) fn make_child_command(
         .env("LOCALAPPDATA", local_app_data)
         .env("XDG_DATA_HOME", home.join("data-home"))
         .env("XDG_STATE_HOME", state_home)
+        .env_remove(ROM_CLI_TEST_ADB_ENDPOINT)
+        .env_remove(ROM_CLI_TEST_ADB_SERVER_PID)
+        .env_remove(ROM_CLI_TEST_ADB_SERVER_EXECUTABLE)
+        .env_remove(ROM_CLI_TEST_OPERATION_ID)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
 
@@ -120,7 +168,7 @@ pub(super) fn make_child_command(
 }
 
 pub(super) fn wait_for_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = child.try_wait().expect("check Engine fixture") {
             assert!(status.success(), "Engine fixture failed: {status}");

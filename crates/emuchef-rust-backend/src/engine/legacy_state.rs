@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const LEGACY_MARKER_RELATIVE_PATH: &str = "com.emuchef.desktop/active-device-operation.marker";
 
@@ -46,39 +46,34 @@ pub(crate) fn check_known_legacy_obligations() -> Result<(), LegacyStateError> {
 }
 
 fn known_legacy_marker_paths(account: &super::account::AccountDirectories) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        paths.push(
-            account
-                .home
-                .join("Library/Application Support")
-                .join(LEGACY_MARKER_RELATIVE_PATH),
-        );
+    let xdg_data_home = super::account::AccountDirectories::xdg_directory("XDG_DATA_HOME");
+    legacy_marker_paths(account, xdg_data_home.as_deref())
+}
+
+/// Finds marker locations used by the Tauri app on each host.
+///
+/// The app stores its durable marker in app data. Candidates include the macOS,
+/// Linux, and Windows defaults plus the current absolute `XDG_DATA_HOME`.
+/// Sidecar runtime and cache roots hold execution files, not this marker.
+fn legacy_marker_paths(
+    account: &super::account::AccountDirectories,
+    xdg_data_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = vec![
+        account.home.join("Library/Application Support"),
+        account.home.join(".local/share"),
+    ];
+    roots.extend(account.local_app_data.iter().cloned());
+    roots.extend(account.roaming_app_data.iter().cloned());
+
+    if let Some(xdg_data_home) = xdg_data_home.filter(|path| path.is_absolute()) {
+        roots.push(xdg_data_home.to_path_buf());
     }
 
-    #[cfg(target_os = "windows")]
-    if let Some(app_data) = &account.roaming_app_data {
-        paths.push(app_data.join(LEGACY_MARKER_RELATIVE_PATH));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        paths.push(
-            account
-                .home
-                .join(".local/share")
-                .join(LEGACY_MARKER_RELATIVE_PATH),
-        );
-        if let Some(xdg_data_home) =
-            super::account::AccountDirectories::xdg_directory("XDG_DATA_HOME")
-        {
-            if xdg_data_home.is_absolute() {
-                paths.push(xdg_data_home.join(LEGACY_MARKER_RELATIVE_PATH));
-            }
-        }
-    }
-
+    let mut paths = roots
+        .into_iter()
+        .map(|root| root.join(LEGACY_MARKER_RELATIVE_PATH))
+        .collect::<Vec<_>>();
     paths.sort();
     paths.dedup();
     paths

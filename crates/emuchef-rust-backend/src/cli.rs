@@ -24,7 +24,11 @@ use crate::planner::{
 use crate::planner_runtime::{plan_with_adb_runner, ExplicitDeviceContext, PlanningRequest};
 use crate::{validation, yaml, ProcessOutput};
 
-const CLI_COMMANDS: &[&str] = &["plan", "validate", "apply", "-h", "--help"];
+const CLI_COMMANDS: &[&str] = &["plan", "validate", "apply", "engine", "-h", "--help"];
+
+#[cfg(test)]
+#[path = "cli_rom_tests.rs"]
+mod rom_cli_tests;
 
 pub(crate) fn is_cli_command(arg: &str) -> bool {
     CLI_COMMANDS.contains(&arg)
@@ -35,6 +39,7 @@ pub(crate) fn run(args: &[String]) -> ProcessOutput {
         Some("plan") => run_plan(&args[1..]),
         Some("validate") => run_validate(&args[1..]),
         Some("apply") => run_apply(&args[1..]),
+        Some("engine") => crate::engine::Engine::run_rom_cli(&args[1..]),
         Some("-h" | "--help") => ProcessOutput {
             exit_code: 0,
             stdout: format!("{}\n", cli_usage()),
@@ -1547,7 +1552,7 @@ fn plan_usage() -> &'static str {
 }
 
 fn cli_usage() -> &'static str {
-    "usage: emuchef {plan,validate,apply} ...\n       emuchef --sidecar"
+    "usage: emuchef {plan,validate,apply,engine} ...\n       emuchef --sidecar"
 }
 
 #[cfg(test)]

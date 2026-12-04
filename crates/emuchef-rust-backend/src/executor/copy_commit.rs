@@ -26,6 +26,12 @@ use crate::storage_targets::{
 
 mod ordered;
 #[cfg(test)]
+#[path = "copy_commit_source_tests.rs"]
+mod source_tests;
+#[cfg(all(test, windows))]
+#[path = "copy_commit_windows_tests.rs"]
+mod windows_tests;
+#[cfg(test)]
 pub(super) use ordered::ordered_runtime_destination_state;
 pub(super) use ordered::{
     current_copy_destination_manifest, prepare_ordered_copy_projections,
@@ -176,7 +182,7 @@ impl CopyCommitRequest {
     ) -> Result<Self, CopyCommitError> {
         let source_metadata = fs::symlink_metadata(source_root)
             .map_err(|error| CopyCommitError::Rejected(format!("inspect source: {error}")))?;
-        if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
+        if metadata_is_link_or_reparse(&source_metadata) || !source_metadata.is_dir() {
             return Err(CopyCommitError::Rejected(
                 "copy source must be a non-symlink directory".to_string(),
             ));
@@ -185,7 +191,7 @@ impl CopyCommitRequest {
             .map_err(|error| CopyCommitError::Rejected(format!("resolve source: {error}")))?;
         let fake_root_metadata = fs::symlink_metadata(fake_device_root)
             .map_err(|error| CopyCommitError::Rejected(format!("inspect fake root: {error}")))?;
-        if fake_root_metadata.file_type().is_symlink() || !fake_root_metadata.is_dir() {
+        if metadata_is_link_or_reparse(&fake_root_metadata) || !fake_root_metadata.is_dir() {
             return Err(CopyCommitError::Rejected(
                 "fake device root must be a non-symlink directory".to_string(),
             ));
@@ -298,7 +304,7 @@ impl CopyCommitRequest {
         binding.validate().map_err(CopyCommitError::Rejected)?;
         let source_metadata = fs::symlink_metadata(source_root)
             .map_err(|error| CopyCommitError::Rejected(format!("inspect source: {error}")))?;
-        if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
+        if metadata_is_link_or_reparse(&source_metadata) || !source_metadata.is_dir() {
             return Err(CopyCommitError::Rejected(
                 "copy source must be a non-symlink directory".to_string(),
             ));
@@ -307,7 +313,7 @@ impl CopyCommitRequest {
             .map_err(|error| CopyCommitError::Rejected(format!("resolve source: {error}")))?;
         let fake_root_metadata = fs::symlink_metadata(fake_device_root)
             .map_err(|error| CopyCommitError::Rejected(format!("inspect fake root: {error}")))?;
-        if fake_root_metadata.file_type().is_symlink() || !fake_root_metadata.is_dir() {
+        if metadata_is_link_or_reparse(&fake_root_metadata) || !fake_root_metadata.is_dir() {
             return Err(CopyCommitError::Rejected(
                 "fake device root must be a non-symlink directory".to_string(),
             ));
@@ -3250,7 +3256,7 @@ fn fake_observed_setup_location_created_directories(
             continue;
         }
         match fs::symlink_metadata(&fake_path) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Ok(metadata) if metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() => {
                 verified = false;
             }
             Ok(_) => created.push(relative),
@@ -3726,6 +3732,167 @@ fn validate_fake_setup_paths(
 struct SourceTreeReader {
     #[cfg(unix)]
     root: File,
+    #[cfg(windows)]
+    root: File,
+}
+
+fn metadata_is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(windows)]
+fn open_absolute_directory_nofollow_windows(path: &Path) -> Result<File, CopyCommitError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    if !path.is_absolute() {
+        return Err(CopyCommitError::Rejected(
+            "reviewed directory root must be absolute".to_string(),
+        ));
+    }
+    let mut volume_root = PathBuf::new();
+    let mut root_seen = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) if !root_seen => volume_root.push(prefix.as_os_str()),
+            Component::RootDir if !root_seen => {
+                volume_root.push(component.as_os_str());
+                root_seen = true;
+                break;
+            }
+            Component::Normal(_) => break,
+            _ => {
+                return Err(CopyCommitError::Rejected(
+                    "reviewed directory root contains an invalid prefix".to_string(),
+                ));
+            }
+        }
+    }
+    if !root_seen {
+        return Err(CopyCommitError::Rejected(
+            "reviewed directory root has no volume root".to_string(),
+        ));
+    }
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let mut current = options
+        .open(&volume_root)
+        .map_err(|error| CopyCommitError::Io(format!("open reviewed volume root: {error}")))?;
+    if windows_handle_is_reparse_or_wrong_type(&current, true)
+        .map_err(|error| CopyCommitError::Io(format!("inspect reviewed volume root: {error}")))?
+    {
+        return Err(CopyCommitError::Rejected(
+            "reviewed volume root is a reparse point".to_string(),
+        ));
+    }
+
+    let relative = path.strip_prefix(&volume_root).map_err(|_| {
+        CopyCommitError::Rejected("reviewed directory escaped its volume root".to_string())
+    })?;
+    for component in normal_components(relative)? {
+        current = open_child_directory_windows(&current, component).map_err(|error| {
+            CopyCommitError::Rejected(format!(
+                "reviewed directory crosses a reparse point or changed component: {error}"
+            ))
+        })?;
+    }
+    Ok(current)
+}
+
+#[cfg(windows)]
+fn open_child_directory_windows(
+    parent: &File,
+    component: &std::ffi::OsStr,
+) -> std::io::Result<File> {
+    let child = cap_primitives::fs::open_dir_nofollow(parent, Path::new(component))?;
+    if windows_handle_is_reparse_or_wrong_type(&child, true)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory component is a reparse point or not a directory",
+        ));
+    }
+    Ok(child)
+}
+
+#[cfg(windows)]
+fn open_child_file_windows(
+    parent: &File,
+    component: &std::ffi::OsStr,
+) -> Result<File, CopyCommitError> {
+    let mut options = cap_primitives::fs::OpenOptions::new();
+    options.read(true);
+    use cap_fs_ext::OpenOptionsFollowExt;
+    options.follow(cap_primitives::fs::FollowSymlinks::No);
+    let file = cap_primitives::fs::open(parent, Path::new(component), &options)
+        .map_err(|error| CopyCommitError::Io(format!("open no-reparse source file: {error}")))?;
+    if windows_handle_is_reparse_or_wrong_type(&file, false)
+        .map_err(|error| CopyCommitError::Io(format!("inspect source file handle: {error}")))?
+    {
+        return Err(CopyCommitError::Rejected(
+            "source entry is a reparse point or not a regular file".to_string(),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn windows_handle_is_reparse_or_wrong_type(file: &File, directory: bool) -> std::io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    let metadata = file.metadata()?;
+    Ok(
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || if directory {
+                !metadata.is_dir()
+            } else {
+                !metadata.is_file()
+            },
+    )
+}
+
+#[cfg(windows)]
+fn windows_file_identity(file: &File) -> Result<String, CopyCommitError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut information = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    let result =
+        unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) };
+    if result == 0 {
+        return Err(CopyCommitError::Io(format!(
+            "read Windows file identity: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let information = unsafe { information.assume_init() };
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(CopyCommitError::Rejected(
+            "reviewed source contains a reparse point".to_string(),
+        ));
+    }
+    let volume = information.dwVolumeSerialNumber;
+    let file_index =
+        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+    Ok(format!("{volume:08x}:{file_index:016x}"))
 }
 
 impl SourceTreeReader {
@@ -3749,8 +3916,16 @@ impl SourceTreeReader {
         }
         #[cfg(not(unix))]
         {
-            let _ = source_root;
-            Err(no_follow_unavailable())
+            #[cfg(windows)]
+            {
+                let root = open_absolute_directory_nofollow_windows(source_root)?;
+                Ok(Self { root })
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = source_root;
+                Err(no_follow_unavailable())
+            }
         }
     }
 
@@ -3794,14 +3969,196 @@ impl SourceTreeReader {
         }
         #[cfg(not(unix))]
         {
-            let _ = (self, relative_path);
-            Err(no_follow_unavailable())
+            #[cfg(windows)]
+            {
+                let components = relative_components(relative_path)?;
+                let (leaf, parents) = components.split_last().ok_or_else(|| {
+                    CopyCommitError::Rejected(format!(
+                        "unsafe reviewed source relative path {relative_path:?}"
+                    ))
+                })?;
+                let mut parent = self.root.try_clone().map_err(|error| {
+                    CopyCommitError::Io(format!("duplicate source root: {error}"))
+                })?;
+                for component in parents {
+                    parent = open_child_directory_windows(&parent, component).map_err(|error| {
+                        CopyCommitError::Stale(format!(
+                            "reviewed source parent changed for {relative_path}: {error}"
+                        ))
+                    })?;
+                }
+                open_child_file_windows(&parent, leaf).map_err(|error| {
+                    CopyCommitError::Stale(format!(
+                        "reviewed source entry changed for {relative_path}: {error}"
+                    ))
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (self, relative_path);
+                Err(no_follow_unavailable())
+            }
         }
     }
 }
 
 /// Holds the selected directory open and applies child operations through its
 /// descriptor. Each child component is opened without following symbolic links.
+pub(crate) struct ReviewedSourceTree {
+    root: PathBuf,
+    root_identity: String,
+    reader: SourceTreeReader,
+    entries: Vec<CopyManifestEntry>,
+}
+
+impl ReviewedSourceTree {
+    pub(crate) fn open(root: &Path) -> Result<Self, String> {
+        if !root.is_absolute() {
+            return Err("ROM source directory must be absolute".to_string());
+        }
+        let metadata = fs::symlink_metadata(root)
+            .map_err(|error| format!("inspect ROM source directory: {error}"))?;
+        if metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
+            return Err("ROM source directory must be a regular directory".to_string());
+        }
+        let reader = SourceTreeReader::open(root).map_err(|error| error.to_string())?;
+        let root_identity =
+            source_directory_identity(&reader.root).map_err(|error| error.to_string())?;
+        let root = root
+            .canonicalize()
+            .map_err(|error| format!("resolve ROM source directory: {error}"))?;
+        let entries = scan_tree(&root).map_err(|error| error.to_string())?;
+        let reopened = SourceTreeReader::open(&root).map_err(|error| error.to_string())?;
+        if source_directory_identity(&reopened.root).map_err(|error| error.to_string())?
+            != root_identity
+        {
+            return Err("ROM source directory changed during review".to_string());
+        }
+        let reviewed = Self {
+            root,
+            root_identity,
+            reader,
+            entries,
+        };
+        reviewed.revalidate()?;
+        Ok(reviewed)
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn entries(&self) -> &[CopyManifestEntry] {
+        &self.entries
+    }
+
+    pub(crate) fn revalidate(&self) -> Result<(), String> {
+        let current = SourceTreeReader::open(&self.root)
+            .map_err(|error| format!("reopen reviewed ROM source: {error}"))?;
+        if source_directory_identity(&current.root).map_err(|error| error.to_string())?
+            != self.root_identity
+            || scan_tree(&self.root).map_err(|error| error.to_string())? != self.entries
+        {
+            return Err("reviewed ROM source changed after review".to_string());
+        }
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == CopyEntryKind::File)
+        {
+            let mut file = self
+                .reader
+                .open_file(&entry.relative_path)
+                .map_err(|error| error.to_string())?;
+            verify_source_file(&mut file, entry)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_file(&self, relative_path: &str) -> Result<File, String> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.relative_path == relative_path)
+            .filter(|entry| entry.kind == CopyEntryKind::File)
+            .ok_or_else(|| "ROM source entry is not in the reviewed manifest".to_string())?;
+        let mut file = self
+            .reader
+            .open_file(relative_path)
+            .map_err(|error| error.to_string())?;
+        verify_source_file(&mut file, entry)?;
+        Ok(file)
+    }
+}
+
+fn source_directory_identity(file: &File) -> Result<String, CopyCommitError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file
+            .metadata()
+            .map_err(|error| CopyCommitError::Io(format!("inspect ROM source handle: {error}")))?;
+        return Ok(format!("{}:{}", metadata.dev(), metadata.ino()));
+    }
+    #[cfg(windows)]
+    {
+        windows_file_identity(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(no_follow_unavailable())
+    }
+}
+
+fn source_file_identity(file: &File) -> Result<String, CopyCommitError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file
+            .metadata()
+            .map_err(|error| CopyCommitError::Io(format!("inspect ROM source file: {error}")))?;
+        return Ok(format!("{}:{}", metadata.dev(), metadata.ino()));
+    }
+    #[cfg(windows)]
+    {
+        windows_file_identity(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(no_follow_unavailable())
+    }
+}
+
+fn verify_source_file(file: &mut File, entry: &CopyManifestEntry) -> Result<(), String> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("inspect reviewed ROM source file: {error}"))?;
+    if !metadata.is_file() {
+        return Err("reviewed ROM source entry is no longer a regular file".to_string());
+    }
+    let identity = source_file_identity(file).map_err(|error| error.to_string())?;
+    if entry.entry_identity.as_deref() != Some(identity.as_str()) {
+        return Err("reviewed ROM source file identity changed".to_string());
+    }
+    let expected_digest = entry
+        .sha256
+        .as_deref()
+        .ok_or_else(|| "reviewed ROM source file has no content digest".to_string())?;
+    let cloned = file
+        .try_clone()
+        .map_err(|error| format!("duplicate reviewed ROM source file: {error}"))?;
+    let actual_digest = hash_open_file(cloned).map_err(|error| error.to_string())?;
+    if actual_digest != expected_digest {
+        return Err("reviewed ROM source content changed".to_string());
+    }
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|error| format!("rewind reviewed ROM source file: {error}"))?;
+    Ok(())
+}
+
 #[cfg(unix)]
 struct SelectedRootMutator {
     root: std::fs::File,
@@ -4241,13 +4598,13 @@ fn open_child_file(parent: std::os::fd::RawFd, name: &CString) -> std::io::Resul
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn relative_components(path: &str) -> Result<Vec<&std::ffi::OsStr>, CopyCommitError> {
     let path = Path::new(path);
     normal_components(path)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn normal_components(path: &Path) -> Result<Vec<&std::ffi::OsStr>, CopyCommitError> {
     let mut components = Vec::new();
     for component in path.components() {
@@ -4270,7 +4627,6 @@ fn component_cstring(component: &std::ffi::OsStr) -> Result<CString, CopyCommitE
         .map_err(|_| CopyCommitError::Rejected("selected path contains a NUL byte".to_string()))
 }
 
-#[cfg(unix)]
 fn hash_open_file(mut file: std::fs::File) -> Result<String, CopyCommitError> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -4287,7 +4643,6 @@ fn hash_open_file(mut file: std::fs::File) -> Result<String, CopyCommitError> {
     Ok(hex_digest(&hasher.finalize()))
 }
 
-#[cfg(unix)]
 fn copy_commit_error_to_io(error: CopyCommitError) -> std::io::Error {
     std::io::Error::other(error.to_string())
 }
@@ -4302,10 +4657,298 @@ unsafe fn errno_location() -> *mut libc::c_int {
     libc::__error()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+struct SelectedRootMutator {
+    root: File,
+}
+
+#[cfg(windows)]
+impl SelectedRootMutator {
+    #[cfg(test)]
+    fn open(selected_root: &Path) -> Result<Self, CopyCommitError> {
+        Ok(Self {
+            root: open_absolute_directory_nofollow_windows(selected_root)?,
+        })
+    }
+
+    fn open_or_create(fake_root: &Path, selected_root: &Path) -> Result<Self, CopyCommitError> {
+        let relative = selected_root.strip_prefix(fake_root).map_err(|_| {
+            CopyCommitError::Rejected("selected root escaped the fake device root".to_string())
+        })?;
+        let components = normal_components(relative)?;
+        if components.is_empty() {
+            return Err(CopyCommitError::Rejected(
+                "selected root cannot be the fake device root".to_string(),
+            ));
+        }
+        let mut current = open_absolute_directory_nofollow_windows(fake_root)?;
+        for component in components {
+            match cap_primitives::fs::create_dir(
+                &current,
+                Path::new(component),
+                &cap_primitives::fs::DirOptions::new(),
+            ) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(CopyCommitError::Io(format!(
+                        "create selected-root component: {error}"
+                    )));
+                }
+            }
+            current = open_child_directory_windows(&current, component).map_err(|error| {
+                CopyCommitError::Rejected(format!(
+                    "selected-root component is not a no-reparse directory: {error}"
+                ))
+            })?;
+        }
+        Ok(Self { root: current })
+    }
+
+    fn scan_tree(&self) -> Result<Vec<CopyManifestEntry>, CopyCommitError> {
+        fn visit(
+            directory: &File,
+            prefix: &str,
+            entries: &mut Vec<CopyManifestEntry>,
+        ) -> Result<(), CopyCommitError> {
+            let mut names = Vec::new();
+            for entry in cap_primitives::fs::read_base_dir(directory).map_err(|error| {
+                CopyCommitError::Io(format!("read selected-root directory: {error}"))
+            })? {
+                let entry = entry.map_err(|error| {
+                    CopyCommitError::Io(format!("read selected-root directory entry: {error}"))
+                })?;
+                let name = entry.file_name();
+                let name_text = name.to_str().map(str::to_owned).ok_or_else(|| {
+                    CopyCommitError::Rejected(
+                        "selected tree contains a non-UTF-8 path component".to_string(),
+                    )
+                })?;
+                names.push((
+                    name,
+                    name_text,
+                    entry.file_type().map_err(|error| {
+                        CopyCommitError::Io(format!("inspect selected-root entry: {error}"))
+                    })?,
+                ));
+            }
+            names.sort_by(|left, right| left.1.cmp(&right.1));
+
+            for (name, name_text, file_type) in names {
+                if file_type.is_symlink() {
+                    return Err(CopyCommitError::Rejected(format!(
+                        "selected tree contains a reparse point: {prefix}{name_text}"
+                    )));
+                }
+                let relative = if prefix.is_empty() {
+                    name_text.clone()
+                } else {
+                    format!("{prefix}/{name_text}")
+                };
+                if file_type.is_dir() {
+                    let child = open_child_directory_windows(directory, &name).map_err(|error| {
+                        CopyCommitError::Rejected(format!(
+                            "selected directory is a reparse point or changed during inspection: {relative}: {error}"
+                        ))
+                    })?;
+                    entries.push(CopyManifestEntry {
+                        relative_path: relative.clone(),
+                        kind: CopyEntryKind::Directory,
+                        sha256: None,
+                        entry_identity: Some(windows_file_identity(&child)?),
+                    });
+                    visit(&child, &relative, entries)?;
+                } else if file_type.is_file() {
+                    let file = open_child_file_windows(directory, &name).map_err(|error| {
+                        CopyCommitError::Rejected(format!(
+                            "selected file is a reparse point or changed during inspection: {relative}: {error}"
+                        ))
+                    })?;
+                    entries.push(CopyManifestEntry {
+                        relative_path: relative,
+                        kind: CopyEntryKind::File,
+                        sha256: Some(hash_open_file(file.try_clone().map_err(|error| {
+                            CopyCommitError::Io(format!("duplicate selected file: {error}"))
+                        })?)?),
+                        entry_identity: Some(windows_file_identity(&file)?),
+                    });
+                } else {
+                    return Err(CopyCommitError::Rejected(format!(
+                        "selected tree contains an unsupported object: {relative}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        let mut entries = Vec::new();
+        visit(&self.root, "", &mut entries)?;
+        entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+        Ok(entries)
+    }
+
+    fn ensure_directory(&self, relative_path: &str) -> Result<(), CopyCommitError> {
+        let mut current = self
+            .root
+            .try_clone()
+            .map_err(|error| CopyCommitError::Io(format!("duplicate selected root: {error}")))?;
+        for component in relative_components(relative_path)? {
+            match cap_primitives::fs::create_dir(
+                &current,
+                Path::new(component),
+                &cap_primitives::fs::DirOptions::new(),
+            ) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(CopyCommitError::Io(format!(
+                        "create selected directory {relative_path}: {error}"
+                    )));
+                }
+            }
+            current = open_child_directory_windows(&current, component).map_err(|error| {
+                CopyCommitError::Stale(format!(
+                    "selected directory {relative_path} is not a no-reparse directory: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn remove_file(&self, relative_path: &str) -> Result<(), CopyCommitError> {
+        self.remove_entry(relative_path, false)
+    }
+
+    fn remove_directory(&self, relative_path: &str) -> Result<(), CopyCommitError> {
+        self.remove_entry(relative_path, true)
+    }
+
+    fn remove_entry(&self, relative_path: &str, directory: bool) -> Result<(), CopyCommitError> {
+        let (parent, name) = self.open_parent(relative_path)?;
+        let entry_path = Path::new(&name);
+        let metadata =
+            cap_primitives::fs::stat(&parent, entry_path, cap_primitives::fs::FollowSymlinks::No)
+                .map_err(|error| {
+                CopyCommitError::Stale(format!("reviewed deletion {relative_path}: {error}"))
+            })?;
+        if metadata.is_symlink()
+            || metadata.is_dir() != directory
+            || metadata.is_file() == directory
+        {
+            return Err(CopyCommitError::Stale(format!(
+                "reviewed deletion changed type or became a reparse point: {relative_path}"
+            )));
+        }
+        let result = if directory {
+            cap_primitives::fs::remove_dir(&parent, entry_path)
+        } else {
+            cap_primitives::fs::remove_file(&parent, entry_path)
+        };
+        result.map_err(|error| {
+            CopyCommitError::Io(format!("remove reviewed entry {relative_path}: {error}"))
+        })
+    }
+
+    fn publish_file(
+        &self,
+        source_tree: &SourceTreeReader,
+        relative_path: &str,
+        expected_sha256: &str,
+    ) -> Result<(), std::io::Error> {
+        let (parent, name) = self
+            .open_parent(relative_path)
+            .map_err(copy_commit_error_to_io)?;
+        let mut source_file = source_tree
+            .open_file(relative_path)
+            .map_err(copy_commit_error_to_io)?;
+        let mut options = cap_primitives::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        use cap_fs_ext::OpenOptionsFollowExt;
+        options.follow(cap_primitives::fs::FollowSymlinks::No);
+        let mut temporary = None;
+        let mut temporary_name = None;
+        for attempt in 0..32u32 {
+            let candidate = format!(".emuchef-copy-{}-{attempt}", std::process::id());
+            match cap_primitives::fs::open(&parent, Path::new(&candidate), &options) {
+                Ok(file) => {
+                    temporary = Some(file);
+                    temporary_name = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut target = temporary.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "temporary name exhausted",
+            )
+        })?;
+        if windows_handle_is_reparse_or_wrong_type(&target, false)? {
+            return Err(std::io::Error::other(
+                "temporary destination is a reparse point or not a regular file",
+            ));
+        }
+        let temporary_name = temporary_name.expect("temporary name accompanies its handle");
+        let copy_result = copy_reviewed_file(
+            &mut source_file,
+            &mut target,
+            expected_sha256,
+            relative_path,
+        )
+        .map_err(copy_commit_error_to_io)
+        .and_then(|_| target.sync_all());
+        if let Err(error) = copy_result {
+            let _ = cap_primitives::fs::remove_file(&parent, Path::new(&temporary_name));
+            return Err(error);
+        }
+        drop(target);
+        if let Err(error) = cap_primitives::fs::rename(
+            &parent,
+            Path::new(&temporary_name),
+            &parent,
+            Path::new(&name),
+        ) {
+            let _ = cap_primitives::fs::remove_file(&parent, Path::new(&temporary_name));
+            return Err(error);
+        }
+        parent.sync_all()?;
+        Ok(())
+    }
+
+    fn open_parent(
+        &self,
+        relative_path: &str,
+    ) -> Result<(File, std::ffi::OsString), CopyCommitError> {
+        let components = relative_components(relative_path)?;
+        let (leaf, parents) = components.split_last().ok_or_else(|| {
+            CopyCommitError::Rejected(format!("unsafe selected relative path {relative_path:?}"))
+        })?;
+        let mut current = self
+            .root
+            .try_clone()
+            .map_err(|error| CopyCommitError::Io(format!("duplicate selected root: {error}")))?;
+        for component in parents {
+            current = open_child_directory_windows(&current, component).map_err(|error| {
+                CopyCommitError::Stale(format!(
+                    "selected path parent changed for {relative_path}: {error}"
+                ))
+            })?;
+        }
+        Ok((current, (*leaf).to_os_string()))
+    }
+}
+
+#[cfg(windows)]
+fn no_follow_unavailable() -> CopyCommitError {
+    CopyCommitError::Rejected("Windows no-reparse filesystem access is unavailable".to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
 struct SelectedRootMutator;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl SelectedRootMutator {
     fn open(_selected_root: &Path) -> Result<Self, CopyCommitError> {
         Err(no_follow_unavailable())
@@ -4341,7 +4984,7 @@ impl SelectedRootMutator {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn no_follow_unavailable() -> CopyCommitError {
     CopyCommitError::Rejected(
         "selected-root mutation requires an openat no-follow filesystem primitive".to_string(),
@@ -4362,6 +5005,13 @@ fn selected_path(root: &Path, device_path: &str) -> Result<PathBuf, CopyCommitEr
 }
 
 fn validate_path_binding(root: &Path, selected: &Path) -> Result<(), CopyCommitError> {
+    let root_metadata = fs::symlink_metadata(root)
+        .map_err(|error| CopyCommitError::Io(format!("inspect fake root: {error}")))?;
+    if metadata_is_link_or_reparse(&root_metadata) {
+        return Err(CopyCommitError::Rejected(
+            "fake device root is a symbolic link or reparse point".to_string(),
+        ));
+    }
     let relative = selected.strip_prefix(root).map_err(|_| {
         CopyCommitError::Rejected("selected destination escaped the fake device root".to_string())
     })?;
@@ -4383,7 +5033,7 @@ fn validate_path_binding(root: &Path, selected: &Path) -> Result<(), CopyCommitE
         };
         current.push(name);
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if metadata_is_link_or_reparse(&metadata) => {
                 return Err(CopyCommitError::Rejected(format!(
                     "selected destination crosses a symbolic link: {}",
                     current.display()
@@ -4448,7 +5098,7 @@ fn fake_setup_path_binding(path: &Path) -> Result<String, CopyCommitError> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         CopyCommitError::Io(format!("inspect fake Setup Location anchor: {error}"))
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
         return Err(CopyCommitError::Rejected(
             "fake Setup Location anchor is not a non-symlink directory".to_string(),
         ));
@@ -4473,7 +5123,7 @@ fn fake_setup_path_binding(path: &Path) -> Result<String, CopyCommitError> {
 
 fn scan_tree(root: &Path) -> Result<Vec<CopyManifestEntry>, CopyCommitError> {
     match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if metadata_is_link_or_reparse(&metadata) => {
             return Err(CopyCommitError::Rejected(format!(
                 "tree root is a symbolic link: {}",
                 root.display()
@@ -4517,6 +5167,11 @@ fn scan_tree(root: &Path) -> Result<Vec<CopyManifestEntry>, CopyCommitError> {
             }
             let metadata = fs::symlink_metadata(&path)
                 .map_err(|error| CopyCommitError::Io(format!("inspect {relative}: {error}")))?;
+            if metadata_is_link_or_reparse(&metadata) {
+                return Err(CopyCommitError::Rejected(format!(
+                    "tree contains a reparse point: {relative}"
+                )));
+            }
             let entry_identity = filesystem_identity(&metadata);
             if file_type.is_dir() {
                 entries.push(CopyManifestEntry {

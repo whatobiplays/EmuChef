@@ -117,6 +117,122 @@ impl HelperHarness {
         }
     }
 
+    fn invoke_stream(
+        &self,
+        operation_id: &str,
+        relative_path: &str,
+        precondition: &str,
+        payload: &[u8],
+        replace_destination_before_publish: bool,
+        rollback_race: Option<&str>,
+    ) -> Output {
+        let metadata = fs::metadata(&self.selected_root).unwrap();
+        let selected_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let source_digest = crate::runtime_configuration::sha256_hex(payload);
+        let mut command = Command::new(&self.executable);
+        command
+            .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_DESTINATION_RACE")
+            .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE");
+        if replace_destination_before_publish {
+            command.env("EMU_CHEF_TEST_PUBLISH_STREAM_DESTINATION_RACE", "1");
+        }
+        if let Some(rollback_race) = rollback_race {
+            command.env("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE", rollback_race);
+        }
+        let mut child = command
+            .arg(&self.selected_root)
+            .arg(&self.selected_root)
+            .arg(selected_identity)
+            .arg(&self.stage_root)
+            .arg("publish-stream")
+            .arg(relative_path)
+            .arg(precondition)
+            .arg(source_digest)
+            .arg(operation_id)
+            .arg(payload.len().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ROM helper process should start");
+        let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+        let mut ready_frame = String::new();
+        stdout_reader.read_line(&mut ready_frame).unwrap();
+        if ready_frame == format!("READY {operation_id}\n") {
+            let mut stdin = child.stdin.take().unwrap();
+            let mut committed_payload = format!("COMMIT {operation_id}\n").into_bytes();
+            committed_payload.extend_from_slice(payload);
+            stdin.write_all(&committed_payload).unwrap();
+            drop(stdin);
+        } else {
+            drop(child.stdin.take());
+        }
+        let mut stdout = ready_frame.into_bytes();
+        stdout_reader.read_to_end(&mut stdout).unwrap();
+        let status = child.wait().unwrap();
+        let mut stderr = Vec::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr)
+            .unwrap();
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+
+    fn invoke_directory(
+        &self,
+        operation_id: &str,
+        commit_id: &str,
+        relative_path: &str,
+        precondition: &str,
+    ) -> Output {
+        let metadata = fs::metadata(&self.selected_root).unwrap();
+        let selected_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let mut child = Command::new(&self.executable)
+            .arg(&self.selected_root)
+            .arg(&self.selected_root)
+            .arg(selected_identity)
+            .arg(&self.stage_root)
+            .arg("publish-directory")
+            .arg(relative_path)
+            .arg(precondition)
+            .arg(operation_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ROM directory helper process should start");
+        let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+        let mut ready_frame = String::new();
+        stdout_reader.read_line(&mut ready_frame).unwrap();
+        if ready_frame == format!("READY {operation_id}\n") {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, "COMMIT {commit_id}").unwrap();
+        } else {
+            drop(child.stdin.take());
+        }
+        let mut stdout = ready_frame.into_bytes();
+        stdout_reader.read_to_end(&mut stdout).unwrap();
+        let status = child.wait().unwrap();
+        let mut stderr = Vec::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr)
+            .unwrap();
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+
     fn invoke(
         &self,
         race: Option<&str>,
@@ -457,4 +573,240 @@ fn selected_root_helper_rejects_fifo_replacement_during_final_readback() {
         .unwrap()
         .file_type()
         .is_fifo());
+}
+
+#[test]
+fn selected_root_helper_creates_a_directory_only_after_matching_commit() {
+    let harness = HelperHarness::new();
+    fs::create_dir(harness.selected_root.join("nested")).unwrap();
+    let target = harness.selected_root.join("nested/empty");
+
+    let rejected = harness.invoke_directory(
+        "rom-directory-1",
+        "wrong-operation",
+        "nested/empty",
+        "absent",
+    );
+    assert!(!rejected.status.success());
+    assert!(
+        !target.exists(),
+        "directory mutation requires matching COMMIT"
+    );
+
+    let applied = harness.invoke_directory(
+        "rom-directory-2",
+        "rom-directory-2",
+        "nested/empty",
+        "absent",
+    );
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(applied.stdout).unwrap(),
+        "READY rom-directory-2\nDIRECTORY_CREATED rom-directory-2\n"
+    );
+    assert!(target.is_dir());
+}
+
+#[test]
+fn selected_root_helper_streams_and_journals_one_rom_after_matching_commit() {
+    let harness = HelperHarness::new();
+    fs::write(
+        harness.selected_root.join("sentinel.txt"),
+        b"keep destination-only data",
+    )
+    .unwrap();
+    let payload = b"ROM bytes with\0binary data";
+    let output = harness.invoke_stream(
+        "rom-operation-1",
+        "nested/game.rom",
+        "absent",
+        payload,
+        false,
+        None,
+    );
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("READY rom-operation-1\n"));
+    assert!(stdout.contains(&format!(
+        "APPLIED {} {}\n",
+        crate::runtime_configuration::sha256_hex(payload),
+        payload.len()
+    )));
+    assert_eq!(
+        fs::read(harness.selected_root.join("nested/game.rom")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        fs::read(harness.selected_root.join("sentinel.txt")).unwrap(),
+        b"keep destination-only data"
+    );
+
+    let status = harness.operation_status("rom-operation-1");
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(status.contains(" publish complete nested/game.rom "));
+    assert!(status.ends_with(" complete complete\n"));
+}
+
+#[test]
+fn selected_root_helper_updates_only_the_reviewed_existing_rom() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("game.rom");
+    let original = b"old ROM bytes";
+    let replacement = b"new ROM bytes";
+    fs::write(&target, original).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    let precondition = format!(
+        "file|{}:{}|{}",
+        metadata.dev(),
+        metadata.ino(),
+        crate::runtime_configuration::sha256_hex(original)
+    );
+
+    let output = harness.invoke_stream(
+        "rom-update-1",
+        "library/game.rom",
+        &precondition,
+        replacement,
+        false,
+        None,
+    );
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&target).unwrap(), replacement);
+}
+
+#[test]
+fn selected_root_helper_preserves_destination_changed_after_final_precondition() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("game.rom");
+    let reviewed = b"reviewed ROM bytes";
+    let concurrent = b"concurrent ROM bytes";
+    let replacement = b"candidate ROM bytes";
+    fs::write(&target, reviewed).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    let precondition = format!(
+        "file|{}:{}|{}",
+        metadata.dev(),
+        metadata.ino(),
+        crate::runtime_configuration::sha256_hex(reviewed)
+    );
+
+    let output = harness.invoke_stream(
+        "rom-update-raced",
+        "library/game.rom",
+        &precondition,
+        replacement,
+        true,
+        None,
+    );
+
+    assert!(
+        !output.status.success(),
+        "a destination that changed after review must not be overwritten"
+    );
+    assert_eq!(fs::read(&target).unwrap(), concurrent);
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("APPLIED "),
+        "a stale destination must not receive a success receipt"
+    );
+}
+
+#[test]
+fn selected_root_helper_preserves_destination_changed_during_rollback() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("game.rom");
+    let reviewed = b"reviewed ROM bytes";
+    let before_rollback = b"concurrent bytes before rollback";
+    let during_rollback = b"concurrent bytes during rollback";
+    let replacement = b"candidate ROM bytes";
+    fs::write(&target, reviewed).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    let precondition = format!(
+        "file|{}:{}|{}",
+        metadata.dev(),
+        metadata.ino(),
+        crate::runtime_configuration::sha256_hex(reviewed)
+    );
+
+    let output = harness.invoke_stream(
+        "rom-update-rollback-raced",
+        "library/game.rom",
+        &precondition,
+        replacement,
+        false,
+        Some("during"),
+    );
+
+    assert!(
+        !output.status.success(),
+        "a destination changed during rollback must not be reported as applied"
+    );
+    assert_eq!(fs::read(&target).unwrap(), during_rollback);
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("APPLIED "),
+        "a destination changed during rollback must not receive a success receipt"
+    );
+    let retained_entry = fs::read_dir(&parent)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| fs::read(path).is_ok_and(|bytes| bytes == before_rollback))
+        .expect("the pre-rollback destination must remain recoverable");
+    assert!(retained_entry.exists());
+}
+
+#[test]
+fn selected_root_helper_restores_destination_changed_before_exchange() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("game.rom");
+    let reviewed = b"reviewed ROM bytes";
+    let changed = b"concurrent bytes before rollback";
+    let replacement = b"candidate ROM bytes";
+    fs::write(&target, reviewed).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    let precondition = format!(
+        "file|{}:{}|{}",
+        metadata.dev(),
+        metadata.ino(),
+        crate::runtime_configuration::sha256_hex(reviewed)
+    );
+
+    let output = harness.invoke_stream(
+        "rom-update-stale-before-exchange",
+        "library/game.rom",
+        &precondition,
+        replacement,
+        false,
+        Some("before"),
+    );
+
+    assert!(!output.status.success());
+    assert_eq!(fs::read(&target).unwrap(), changed);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("APPLIED "));
 }

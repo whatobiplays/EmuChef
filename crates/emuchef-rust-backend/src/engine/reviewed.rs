@@ -2,12 +2,14 @@
 // No production effect is wired to this boundary until an operator workflow exists.
 #![cfg_attr(not(test), allow(dead_code))]
 
-#[cfg(test)]
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io, sync::Arc};
 
 use super::{
-    safety_state::{OperationObligation, SettlementEvidence},
+    safety_state::{
+        OperationObligation, RemoteArtifactCleanup, SettledOutcome, SettlementEvidence,
+    },
     Engine, EngineError,
 };
 
@@ -25,11 +27,32 @@ struct ReviewedOperation {
 pub(super) struct Review {
     key: Arc<()>,
     operation: OperationObligation,
+    document: Value,
+    digest: String,
 }
 
 impl Review {
     pub(super) fn operation(&self) -> &OperationObligation {
         &self.operation
+    }
+
+    pub(super) fn document(&self) -> &Value {
+        &self.document
+    }
+
+    pub(super) fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_digest(digest: impl Into<String>) -> Self {
+        Self {
+            key: Arc::new(()),
+            operation: OperationObligation::new("rom-review-test", "a".repeat(64), "b".repeat(64))
+                .expect("create a valid test operation obligation"),
+            document: serde_json::Value::Null,
+            digest: digest.into(),
+        }
     }
 }
 
@@ -45,10 +68,77 @@ pub(super) struct VerifiedTerminal {
     observation: TerminalObservation,
 }
 
+pub(super) struct VerifiedRomTerminal {
+    obligation: OperationObligation,
+    evidence: SettlementEvidence,
+    remote_artifact_cleanup: RemoteArtifactCleanup,
+}
+
+impl VerifiedRomTerminal {
+    pub(super) fn into_record(
+        self,
+    ) -> (
+        OperationObligation,
+        SettlementEvidence,
+        RemoteArtifactCleanup,
+    ) {
+        (self.obligation, self.evidence, self.remote_artifact_cleanup)
+    }
+
+    pub(super) fn not_dispatched(
+        obligation: OperationObligation,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            obligation,
+            evidence: SettlementEvidence::NotDispatched {
+                reason: reason.into(),
+            },
+            remote_artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+        }
+    }
+
+    pub(super) fn remote_quiescent(
+        obligation: OperationObligation,
+        outcome: SettledOutcome,
+        evidence_digest: String,
+        remote_artifact_cleanup: RemoteArtifactCleanup,
+    ) -> Self {
+        Self {
+            obligation,
+            evidence: SettlementEvidence::RemoteQuiescent {
+                outcome,
+                source: "helper_terminal_ack".to_owned(),
+                evidence_digest,
+                host_cleanup_complete: true,
+            },
+            remote_artifact_cleanup,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        obligation: OperationObligation,
+        evidence: SettlementEvidence,
+        remote_artifact_cleanup: RemoteArtifactCleanup,
+    ) -> Self {
+        Self {
+            obligation,
+            evidence,
+            remote_artifact_cleanup,
+        }
+    }
+}
+
 enum TerminalObservation {
     CancelledBeforeDispatch,
     #[cfg(test)]
     ControlledWrite([u8; 32]),
+}
+
+pub(super) enum CompletionEvidence {
+    Terminal(TerminalObservation),
+    Rom(VerifiedRomTerminal),
 }
 
 impl VerifiedTerminal {
@@ -70,6 +160,7 @@ impl VerifiedTerminal {
 }
 
 pub(super) enum Effect {
+    Rom(super::rom::RomEffect),
     #[cfg(test)]
     Controlled(ControlledEffect),
 }
@@ -93,11 +184,33 @@ impl FinishedOperation {
     pub(super) fn outcome(&self) -> ExecutionResult {
         self.outcome
     }
+
+    pub(super) fn operation(&self) -> &OperationObligation {
+        &self.operation
+    }
 }
 
 impl Engine {
+    pub(super) fn inspect_rom_operation(&self, operation_id: &str) -> Result<Value, EngineError> {
+        let locked = self.lock_existing_state()?;
+        locked
+            .safety
+            .inspect_rom_operation(operation_id)
+            .map_err(EngineError::safety_state)
+    }
+
     pub(super) fn review_effect(&mut self, effect: Effect) -> Result<Review, EngineError> {
         let obligation = effect.observe_identity()?;
+        let mut document = effect
+            .review_document(&obligation)
+            .map_err(EngineError::review)?;
+        document["operationObligation"] = serde_json::to_value(&obligation)
+            .map_err(|error| EngineError::review(error.to_string()))?;
+        let digest = hex::encode(Sha256::digest(
+            serde_json::to_vec(&document)
+                .map_err(|error| EngineError::review(error.to_string()))?,
+        ));
+        document["reviewDigest"] = Value::String(digest.clone());
         let key = Arc::new(());
         self.reviews.current = Some(ReviewedOperation {
             key: key.clone(),
@@ -107,6 +220,8 @@ impl Engine {
         Ok(Review {
             key,
             operation: obligation,
+            document,
+            digest,
         })
     }
 
@@ -175,22 +290,26 @@ impl Engine {
             .current
             .take()
             .expect("the admitted operation is retained");
-        let (result, observation) = if self.cancellation.is_requested() {
-            (
-                ExecutionResult::NotDispatched,
-                Some(TerminalObservation::CancelledBeforeDispatch),
-            )
+        let (result, settlement) = if self.cancellation.is_requested() {
+            reviewed.effect.not_dispatched(&reviewed.obligation)
         } else {
-            reviewed.effect.execute(&self.cancellation)
+            reviewed
+                .effect
+                .execute(&reviewed.obligation, &self.cancellation, &locked.safety)
         };
-        if let Some(observation) = observation {
-            locked
+        match settlement {
+            Some(CompletionEvidence::Terminal(observation)) => locked
                 .safety
                 .settle_verified(VerifiedTerminal {
                     obligation: reviewed.obligation.clone(),
                     observation,
                 })
-                .map_err(EngineError::safety_state)?;
+                .map_err(EngineError::safety_state)?,
+            Some(CompletionEvidence::Rom(proof)) => locked
+                .safety
+                .settle_rom_verified(proof)
+                .map_err(EngineError::safety_state)?,
+            None => {}
         }
         Ok(FinishedOperation {
             operation: reviewed.obligation,
@@ -206,7 +325,7 @@ fn stale_review() -> EngineError {
 }
 
 impl EngineError {
-    fn review(reason: impl Into<String>) -> Self {
+    pub(super) fn review(reason: impl Into<String>) -> Self {
         Self {
             context: "Engine reviewed admission is blocked",
             source: Box::new(io::Error::other(reason.into())),
@@ -217,18 +336,49 @@ impl EngineError {
 impl Effect {
     fn observe_identity(&self) -> Result<OperationObligation, EngineError> {
         match *self {
+            Self::Rom(ref effect) => effect.observe_identity(),
             #[cfg(test)]
             Self::Controlled(ref effect) => effect.observe_identity(),
         }
     }
 
+    fn review_document(&self, obligation: &OperationObligation) -> Result<Value, String> {
+        match self {
+            Self::Rom(effect) => effect.review_document(obligation),
+            #[cfg(test)]
+            Self::Controlled(_) => Ok(serde_json::json!({"operation": obligation})),
+        }
+    }
+
     fn execute(
         self,
-        _cancellation: &super::CancellationToken,
-    ) -> (ExecutionResult, Option<TerminalObservation>) {
+        obligation: &OperationObligation,
+        cancellation: &super::CancellationToken,
+        safety: &super::safety_state::SafetyState,
+    ) -> (ExecutionResult, Option<CompletionEvidence>) {
         match self {
+            Self::Rom(effect) => effect.execute(obligation, cancellation, safety),
             #[cfg(test)]
-            Self::Controlled(effect) => effect.execute(_cancellation),
+            Self::Controlled(effect) => {
+                let (result, observation) = effect.execute(cancellation);
+                (result, observation.map(CompletionEvidence::Terminal))
+            }
+        }
+    }
+
+    fn not_dispatched(
+        self,
+        obligation: &OperationObligation,
+    ) -> (ExecutionResult, Option<CompletionEvidence>) {
+        match self {
+            Self::Rom(effect) => effect.not_dispatched(obligation),
+            #[cfg(test)]
+            Self::Controlled(_) => (
+                ExecutionResult::NotDispatched,
+                Some(CompletionEvidence::Terminal(
+                    TerminalObservation::CancelledBeforeDispatch,
+                )),
+            ),
         }
     }
 }

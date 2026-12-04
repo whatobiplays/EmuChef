@@ -1,0 +1,195 @@
+use std::io::{self, Cursor, Read, Write};
+
+use super::{
+    authorize_shell_v2_after_ready, authorize_shell_v2_after_ready_with_payload, close_stdin_frame,
+    decode_shell_v2_output, host_service_frame, require_shell_v2, select_transport,
+    select_transport_for_serial, stdin_frame, AdbProtocolError,
+};
+
+struct MemoryDuplex {
+    input: Cursor<Vec<u8>>,
+    output: Vec<u8>,
+}
+
+impl Read for MemoryDuplex {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.input.read(buffer)
+    }
+}
+
+impl Write for MemoryDuplex {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.output.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn shell_packet(id: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut packet = vec![id];
+    packet.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    packet.extend_from_slice(bytes);
+    packet
+}
+
+#[test]
+fn host_service_request_uses_the_adb_four_digit_length_prefix() {
+    assert_eq!(
+        host_service_frame("host:version").unwrap(),
+        b"000chost:version"
+    );
+}
+
+#[test]
+fn host_service_request_rejects_empty_oversized_and_non_ascii_services() {
+    assert!(matches!(
+        host_service_frame(""),
+        Err(AdbProtocolError::InvalidService)
+    ));
+    assert!(matches!(
+        host_service_frame(&"x".repeat(0x10000)),
+        Err(AdbProtocolError::InvalidService)
+    ));
+    assert!(matches!(
+        host_service_frame("host:version☃"),
+        Err(AdbProtocolError::InvalidService)
+    ));
+}
+
+#[test]
+fn transport_selection_requires_the_exact_serial_and_transport_id() {
+    let listing = b"List of devices attached\nserial-A device product:p model:m transport_id:11\nserial-B unauthorized transport_id:12\n";
+    select_transport(listing, "serial-A", 11).expect("exact transport should be selectable");
+    assert!(select_transport(listing, "serial-B", 12).is_err());
+    assert!(select_transport(listing, "serial-A", 12).is_err());
+}
+
+#[test]
+fn transport_selection_rejects_duplicate_and_malformed_rows() {
+    let duplicate = b"serial-A device transport_id:11\nserial-B device transport_id:11\n";
+    assert!(select_transport(duplicate, "serial-A", 11).is_err());
+    assert!(select_transport(b"serial-A device transport_id:zero\n", "serial-A", 0).is_err());
+    assert!(select_transport(b"serial-A device\n", "serial-A", 1).is_err());
+}
+
+#[test]
+fn transport_discovery_resolves_one_online_serial_to_its_current_id() {
+    let listing = b"List of devices attached\nserial-A device product:p transport_id:11\nserial-B device transport_id:12\n";
+    let selected = select_transport_for_serial(listing, "serial-B").unwrap();
+    assert_eq!(selected.serial, "serial-B");
+    assert_eq!(selected.transport_id, 12);
+    assert!(select_transport_for_serial(listing, "missing").is_err());
+}
+
+#[test]
+fn shell_v2_must_be_negotiated_as_a_device_feature() {
+    require_shell_v2(b"cmd,shell_v2,stat_v2").unwrap();
+    assert!(matches!(
+        require_shell_v2(b"cmd,stat_v2"),
+        Err(AdbProtocolError::ShellV2Unavailable)
+    ));
+    assert!(require_shell_v2(b"cmd,shell_v2_extra").is_err());
+}
+
+#[test]
+fn shell_v2_output_preserves_binary_streams_and_requires_a_terminal_exit() {
+    let mut bytes = shell_packet(1, b"ready\0");
+    bytes.extend(shell_packet(2, b"warning\n"));
+    bytes.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    let output = decode_shell_v2_output(&mut Cursor::new(bytes), 64, 64).unwrap();
+    assert_eq!(output.stdout, b"ready\0");
+    assert_eq!(output.stderr, b"warning\n");
+    assert_eq!(output.exit_code, 0);
+
+    assert!(decode_shell_v2_output(&mut Cursor::new(shell_packet(1, b"open")), 64, 64).is_err());
+}
+
+#[test]
+fn shell_v2_output_rejects_unknown_oversized_and_malformed_exit_frames() {
+    assert!(decode_shell_v2_output(&mut Cursor::new(shell_packet(9, b"x")), 64, 64).is_err());
+    let mut oversized = shell_packet(1, b"too long");
+    oversized.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    assert!(decode_shell_v2_output(&mut Cursor::new(oversized), 4, 64).is_err());
+    assert!(decode_shell_v2_output(&mut Cursor::new(shell_packet(3, &[0])), 64, 64).is_err());
+}
+
+#[test]
+fn shell_v2_input_frames_have_bounded_binary_lengths() {
+    assert_eq!(
+        stdin_frame(b"\0x").unwrap(),
+        [vec![0], 2_u32.to_le_bytes().to_vec(), b"\0x".to_vec()].concat()
+    );
+    assert_eq!(close_stdin_frame(), [4, 0, 0, 0, 0]);
+    assert!(stdin_frame(&vec![0; 1_048_577]).is_err());
+}
+
+#[test]
+fn helper_commit_is_sent_only_after_exact_ready_and_terminal_output_is_retained() {
+    let mut input = shell_packet(1, b"READY op-7\n");
+    input.extend(shell_packet(1, b"APPLIED 1\n"));
+    input.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    let mut stream = MemoryDuplex {
+        input: Cursor::new(input),
+        output: Vec::new(),
+    };
+
+    let result = authorize_shell_v2_after_ready(&mut stream, "op-7", 64, 64).unwrap();
+
+    assert_eq!(result.stdout, b"READY op-7\nAPPLIED 1\n");
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        stream.output,
+        [
+            stdin_frame(b"COMMIT op-7\n").unwrap(),
+            close_stdin_frame().to_vec()
+        ]
+        .concat()
+    );
+}
+
+#[test]
+fn helper_commit_is_not_sent_for_a_different_or_unbounded_ready_frame() {
+    let mut wrong = MemoryDuplex {
+        input: Cursor::new(shell_packet(1, b"READY other\n")),
+        output: Vec::new(),
+    };
+    assert!(authorize_shell_v2_after_ready(&mut wrong, "op-7", 64, 64).is_err());
+    assert!(wrong.output.is_empty());
+
+    let mut oversized = MemoryDuplex {
+        input: Cursor::new(shell_packet(1, b"READY op-7\nextra")),
+        output: Vec::new(),
+    };
+    assert!(authorize_shell_v2_after_ready(&mut oversized, "op-7", 64, 64).is_err());
+    assert!(oversized.output.is_empty());
+}
+
+#[test]
+fn binary_payload_follows_commit_and_is_closed_only_after_transfer() {
+    let mut input = shell_packet(1, b"READY op-8\n");
+    input.extend(shell_packet(1, b"APPLIED\n"));
+    input.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    let mut stream = MemoryDuplex {
+        input: Cursor::new(input),
+        output: Vec::new(),
+    };
+    let mut payload = Cursor::new(b"ROM\0bytes".to_vec());
+
+    let result =
+        authorize_shell_v2_after_ready_with_payload(&mut stream, "op-8", 64, 64, &mut payload, 32)
+            .unwrap();
+
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        stream.output,
+        [
+            stdin_frame(b"COMMIT op-8\n").unwrap(),
+            stdin_frame(b"ROM\0bytes").unwrap(),
+            close_stdin_frame().to_vec()
+        ]
+        .concat()
+    );
+}
