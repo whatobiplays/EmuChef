@@ -1388,13 +1388,18 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
             .next()?
             .to_owned();
         let mut invocation_ids = Vec::new();
-        for path in command.split("/invocation-").skip(1) {
-            if let Some(invocation_id) = path.split(".terminal").next() {
-                let invocation_id = invocation_id.trim_matches('\'');
-                if !invocation_id.is_empty() && !invocation_ids.iter().any(|id| id == invocation_id)
-                {
-                    invocation_ids.push(invocation_id.to_owned());
-                }
+        for (marker_index, _) in command.match_indices("/invocation-") {
+            let filename = command[marker_index + "/invocation-".len()..]
+                .split('\'')
+                .next()?;
+            let Some(invocation_id) = filename.strip_suffix(".terminal") else {
+                continue;
+            };
+            if super::valid_operation_id(invocation_id)
+                && super::invocation_phase(&operation_id, invocation_id).is_some()
+                && !invocation_ids.iter().any(|id| id == invocation_id)
+            {
+                invocation_ids.push(invocation_id.to_owned());
             }
         }
         return Some(AuthorizedCommand::JournalStatus {
@@ -1961,5 +1966,49 @@ mod authorized_command_tests {
         );
         assert_eq!(files["EmuChef/assets"], b"file");
         assert!(directories.is_empty());
+    }
+
+    #[test]
+    fn journal_status_parser_extracts_invocation_ids_from_started_and_terminal_paths() {
+        let operation_id = "rom-operation-17";
+        let owner_id = format!("writer-{}", "a".repeat(32));
+        let query_id = "reconcile-17";
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let command = super::super::remote_journal_status_command(
+            operation_id,
+            &owner_id,
+            query_id,
+            &transaction_digest,
+            &format!("/data/local/tmp/.emuchef-rom-journals/{operation_id}"),
+            &format!("/data/local/tmp/emuchef-rom-{operation_id}"),
+            &invocation_ids,
+        )
+        .unwrap();
+        let facts = DetectedDeviceFacts {
+            serial: Some("device-test".to_owned()),
+            ..DetectedDeviceFacts::default()
+        };
+        let (service_command, _) =
+            super::super::read_only_service_command(&command, query_id, &facts, "arm64-v8a")
+                .unwrap();
+        let decoded_command = decode_service_command(&service_command).unwrap();
+        let Some(AuthorizedCommand::JournalStatus {
+            operation_id: parsed_operation_id,
+            query_id: parsed_query_id,
+            invocation_ids: parsed_invocation_ids,
+            owner_id: parsed_owner_id,
+        }) = parse_authorized_command(&decoded_command)
+        else {
+            panic!("journal status command was not recognized");
+        };
+        assert_eq!(parsed_operation_id, operation_id);
+        assert_eq!(parsed_query_id, query_id);
+        assert_eq!(parsed_owner_id, owner_id);
+        assert_eq!(parsed_invocation_ids, invocation_ids);
     }
 }
