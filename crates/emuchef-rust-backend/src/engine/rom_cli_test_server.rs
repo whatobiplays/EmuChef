@@ -855,7 +855,7 @@ fn handle_authorized_shell(
                 journal.owner_id = Some(owner_id);
                 journal.transaction_digest = command
                     .split_once(": EMUCHEF_TRANSACTION_DIGEST ")
-                    .and_then(|(_, record)| record.split(';').next())
+                    .and_then(|(_, record)| record.lines().next())
                     .map(str::trim)
                     .filter(|digest| digest.len() == 64)
                     .map(str::to_owned);
