@@ -297,7 +297,8 @@ fn recovery_invocation_ids(snapshot: &ReviewSnapshot) -> Result<Vec<String>, Str
             ids.push(format!("{}-f{index:06}", snapshot.operation_id));
         }
     }
-    let directories = ordered_directory_entries(snapshot);
+    let directories =
+        ordered_directory_entries(&snapshot.source_entries, &snapshot.destination_entries);
     for (directory_index, (_, destination)) in directories.iter().enumerate() {
         let destination = *destination;
         let file_descendant = snapshot.destination_entries.iter().any(|entry| {
@@ -316,13 +317,13 @@ fn recovery_invocation_ids(snapshot: &ReviewSnapshot) -> Result<Vec<String>, Str
 }
 
 /// Returns directories in the order used for helper dispatch and recovery IDs.
-fn ordered_directory_entries(
-    snapshot: &ReviewSnapshot,
-) -> Vec<(&ReviewedSourceEntry, &ReviewedDestinationEntry)> {
-    let mut directories = snapshot
-        .source_entries
+fn ordered_directory_entries<'a>(
+    source_entries: &'a [ReviewedSourceEntry],
+    destination_entries: &'a [ReviewedDestinationEntry],
+) -> Vec<(&'a ReviewedSourceEntry, &'a ReviewedDestinationEntry)> {
+    let mut directories = source_entries
         .iter()
-        .zip(&snapshot.destination_entries)
+        .zip(destination_entries)
         .filter(|(source, _)| source.kind == CopyEntryKind::Directory)
         .collect::<Vec<_>>();
     directories.sort_by_key(|(_, destination)| {
@@ -3034,7 +3035,10 @@ impl RomEffect {
             }));
         }
 
-        let directories = ordered_directory_entries(&self.snapshot);
+        let directories = ordered_directory_entries(
+            &self.snapshot.source_entries,
+            &self.snapshot.destination_entries,
+        );
         let transport = SelectedTransport {
             serial: self.snapshot.serial.clone(),
             transport_id: self.snapshot.transport_id,
@@ -4090,11 +4094,8 @@ fn planned_cleanup_invocations(
             invocation_ids.push(format!("{operation_id}-f{index:06}"));
         }
     }
-    for (index, (source, destination)) in source_entries.iter().zip(destination_entries).enumerate()
-    {
-        if source.kind != CopyEntryKind::Directory {
-            continue;
-        }
+    let directories = ordered_directory_entries(source_entries, destination_entries);
+    for (index, (_, destination)) in directories.into_iter().enumerate() {
         let file_descendant = destination_entries.iter().any(|entry| {
             entry.kind == CopyEntryKind::File
                 && entry
@@ -8586,6 +8587,46 @@ mod tests {
     }
 
     #[test]
+    fn planned_cleanup_directory_ids_ignore_preceding_file_entries() {
+        let sources = vec![
+            super::ReviewedSourceEntry {
+                relative_path: "game.rom".to_owned(),
+                kind: super::CopyEntryKind::File,
+                sha256: Some("a".repeat(64)),
+                length: Some(1),
+            },
+            super::ReviewedSourceEntry {
+                relative_path: "empty".to_owned(),
+                kind: super::CopyEntryKind::Directory,
+                sha256: None,
+                length: None,
+            },
+        ];
+        let destinations = vec![
+            super::ReviewedDestinationEntry {
+                relative_path: "EmuChef/game.rom".to_owned(),
+                kind: super::CopyEntryKind::File,
+                state: super::DestinationEntryState::Absent,
+            },
+            super::ReviewedDestinationEntry {
+                relative_path: "EmuChef/empty".to_owned(),
+                kind: super::CopyEntryKind::Directory,
+                state: super::DestinationEntryState::Absent,
+            },
+        ];
+
+        assert_eq!(
+            super::planned_cleanup_invocations("rom-operation", "EmuChef", &sources, &destinations)
+                .expect("plan cleanup invocation evidence"),
+            vec![
+                "rom-operation-bootstrap",
+                "rom-operation-f000000",
+                "rom-operation-d000000",
+            ]
+        );
+    }
+
+    #[test]
     fn cleanup_service_frame_fits_with_completed_helper_invocations() {
         let operation_id = "rom-0123456789abcdef0123456789abcdef";
         let owner_id = "writer-0123456789abcdef0123456789abcdef";
@@ -9050,7 +9091,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                             == Some("publish-file")
                         {
                             let status = format!(
-                                "STATUS 1 {invocation_id} publish roms/fixture.rom {source_sha256} 11 absent 0 {source_sha256} 11 complete complete\n"
+                                "STATUS 1 {invocation_id} complete publish roms/fixture.rom {source_sha256} 11 absent 0 {source_sha256} 11 complete complete\n"
                             );
                             std::fs::write(
                                 helper_journal.join(format!(".operation-{invocation_id}.v1")),
@@ -9112,10 +9153,26 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 .collect::<Vec<_>>();
             journal.sort_by_key(|(name, _)| name.clone());
             assert!(
-                journal
-                    .iter()
-                    .any(|(_, record)| record.ends_with(b"complete complete\n")),
-                "pre-cleanup fixture must contain a completed helper journal record"
+                journal.iter().any(|(_, record)| {
+                    let line = String::from_utf8_lossy(record);
+                    let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+                    fields.len() == 14
+                        && fields[0] == "STATUS"
+                        && fields[1] == "1"
+                        && invocation_ids.iter().any(|id| id == fields[2])
+                        && fields[3] == "complete"
+                        && fields[4] == "publish"
+                        && fields[5] == "roms/fixture.rom"
+                        && super::is_sha256(fields[6])
+                        && fields[7] == "11"
+                        && fields[8] == "absent"
+                        && fields[9] == "0"
+                        && fields[10] == fields[6]
+                        && fields[11] == "11"
+                        && fields[12] == "complete"
+                        && fields[13] == "complete"
+                }),
+                "pre-cleanup fixture must contain a complete helper journal record"
             );
             (helper, journal)
         });
