@@ -292,6 +292,28 @@ fn recovery_invocation_ids(snapshot: &ReviewSnapshot) -> Result<Vec<String>, Str
             ids.push(format!("{}-f{index:06}", snapshot.operation_id));
         }
     }
+    let directories = ordered_directory_entries(snapshot);
+    for (directory_index, (_, destination)) in directories.iter().enumerate() {
+        let destination = *destination;
+        let file_descendant = snapshot.destination_entries.iter().any(|entry| {
+            entry.kind == CopyEntryKind::File
+                && entry
+                    .relative_path
+                    .strip_prefix(&destination.relative_path)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        });
+        if matches!(&destination.state, DestinationEntryState::Absent) && !file_descendant {
+            ids.push(format!("{}-d{directory_index:06}", snapshot.operation_id));
+        }
+    }
+    ids.push(format!("{}-cleanup", snapshot.operation_id));
+    Ok(ids)
+}
+
+/// Returns directories in the order used for helper dispatch and recovery IDs.
+fn ordered_directory_entries(
+    snapshot: &ReviewSnapshot,
+) -> Vec<(&ReviewedSourceEntry, &ReviewedDestinationEntry)> {
     let mut directories = snapshot
         .source_entries
         .iter()
@@ -304,11 +326,7 @@ fn recovery_invocation_ids(snapshot: &ReviewSnapshot) -> Result<Vec<String>, Str
             destination.relative_path.clone(),
         )
     });
-    for index in 0..directories.len() {
-        ids.push(format!("{}-d{index:06}", snapshot.operation_id));
-    }
-    ids.push(format!("{}-cleanup", snapshot.operation_id));
-    Ok(ids)
+    directories
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2132,19 +2150,7 @@ impl RomEffect {
             }));
         }
 
-        let mut directories = self
-            .snapshot
-            .source_entries
-            .iter()
-            .zip(&self.snapshot.destination_entries)
-            .filter(|(source, _)| source.kind == CopyEntryKind::Directory)
-            .collect::<Vec<_>>();
-        directories.sort_by_key(|(_, destination)| {
-            (
-                destination.relative_path.matches('/').count(),
-                destination.relative_path.clone(),
-            )
-        });
+        let directories = ordered_directory_entries(&self.snapshot);
         let transport = SelectedTransport {
             serial: self.snapshot.serial.clone(),
             transport_id: self.snapshot.transport_id,
@@ -3192,37 +3198,39 @@ fn cleanup_command(
     let transaction_digest_value = transaction_digest;
     let transaction_digest = shell_quote(transaction_digest_value);
     let operation = shell_quote(operation_id);
+    let owner_identity = shell_quote(owner_id);
     let expected_identity = shell_quote(expected_identity);
-    let completed_invocation_checks = completed_invocations
+    let completed_invocation_checks = if completed_invocations.is_empty() {
+        "exit 70;".to_owned()
+    } else if completed_invocations
         .iter()
-        .map(|id| {
-            let Some(phase) = invocation_phase(operation_id, id) else {
-                return "exit 70;".to_owned();
-            };
-            let started =
-                shell_quote(&format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}/invocation-{id}.started"));
-            let terminal =
-                shell_quote(&format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}/invocation-{id}.terminal"));
-            let started_record = shell_quote(&invocation_started_record(
-                operation_id,
-                owner_id,
-                transaction_digest_value,
-                id,
-                phase,
-            ));
-            let terminal_record = shell_quote(&invocation_terminal_record(
-                operation_id,
-                owner_id,
-                transaction_digest_value,
-                id,
-            ));
-            format!(
-                "test -f {started} && test ! -L {started} && [ \"$(cat {started})\" = {started_record} ] || exit 70; \
-                 test -f {terminal} && test ! -L {terminal} && [ \"$(cat {terminal})\" = {terminal_record} ] || exit 71;"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+        .all(|id| invocation_phase(operation_id, id).is_some())
+    {
+        let invocation_records = completed_invocations
+            .iter()
+            .map(|id| {
+                let phase = invocation_phase(operation_id, id)
+                    .expect("completed invocation phase was validated");
+                shell_quote(&format!("{id}:{phase}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "for completed_invocation in {invocation_records}; do \
+             invocation_id=${{completed_invocation%%:*}}; phase=${{completed_invocation#*:}}; \
+             started={journal_root}/invocation-\"$invocation_id\".started; \
+             terminal={journal_root}/invocation-\"$invocation_id\".terminal; \
+             test -f \"$started\" && test ! -L \"$started\" || exit 70; \
+             started_record=$(cat \"$started\") || exit 71; \
+             [ \"$started_record\" = \"DISPATCH $rom_operation_id $rom_owner_id $rom_transaction_digest $invocation_id $phase\" ] || exit 72; \
+             test -f \"$terminal\" && test ! -L \"$terminal\" || exit 73; \
+             terminal_record=$(cat \"$terminal\") || exit 74; \
+             [ \"$terminal_record\" = \"TERMINAL $rom_operation_id $rom_owner_id $rom_transaction_digest $invocation_id 0\" ] || exit 75; \
+             done;"
+        )
+    } else {
+        "exit 70;".to_owned()
+    };
     let quiescent_cleaned = shell_quote(&format!(
         "QUIESCENT {operation_id} {owner_id} {transaction_digest_value} cleaned"
     ));
@@ -3242,6 +3250,7 @@ fn cleanup_command(
          test -f {owner_path} && test ! -L {owner_path} || exit 65; \
          owner=$(cat {owner_path}) || exit 66; \
 [ \"$owner\" = {owner_record} ] || exit 67; \
+         rom_operation_id={operation}; rom_owner_id={owner_identity}; rom_transaction_digest={transaction_digest}; \
          test -d {journal_root} && test ! -L {journal_root} || exit 68; \
          test -f {transaction_path} && test ! -L {transaction_path} || exit 69; \
          recorded_digest=$(sha256sum {transaction_path} | cut -d ' ' -f 1) || exit 70; \
@@ -4790,15 +4799,46 @@ mod tests {
     }
 
     #[test]
-    fn recovery_invocation_ids_include_cleanup_after_all_mutations() {
+    fn recovery_invocation_ids_include_dispatched_helpers_and_cleanup() {
         let snapshot = super::ReviewSnapshot {
             operation_id: "rom-operation-17".to_owned(),
             writer_owner_id: None,
             operation: super::RomOperation::Add,
             source_root: String::new(),
             source_manifest_digest: String::new(),
-            source_entries: Vec::new(),
-            source_bytes: 0,
+            source_entries: vec![
+                super::ReviewedSourceEntry {
+                    relative_path: "assets".to_owned(),
+                    kind: super::CopyEntryKind::Directory,
+                    sha256: None,
+                    length: None,
+                },
+                super::ReviewedSourceEntry {
+                    relative_path: "assets/empty".to_owned(),
+                    kind: super::CopyEntryKind::Directory,
+                    sha256: None,
+                    length: None,
+                },
+                super::ReviewedSourceEntry {
+                    relative_path: "assets/subdir".to_owned(),
+                    kind: super::CopyEntryKind::Directory,
+                    sha256: None,
+                    length: None,
+                },
+                super::ReviewedSourceEntry {
+                    relative_path: "assets/subdir/art.bin".to_owned(),
+                    kind: super::CopyEntryKind::File,
+                    sha256: Some("a".repeat(64)),
+                    length: Some(1),
+                },
+                super::ReviewedSourceEntry {
+                    relative_path: "game.rom".to_owned(),
+                    kind: super::CopyEntryKind::File,
+                    sha256: Some("b".repeat(64)),
+                    length: Some(1),
+                },
+            ],
+            source_bytes: 2,
             profile_id: String::new(),
             profile_name: String::new(),
             serial: String::new(),
@@ -4818,14 +4858,48 @@ mod tests {
                 relative_path: std::path::PathBuf::new(),
             },
             destination: String::new(),
-            destination_entries: Vec::new(),
+            destination_entries: vec![
+                super::ReviewedDestinationEntry {
+                    relative_path: "assets".to_owned(),
+                    kind: super::CopyEntryKind::Directory,
+                    state: super::DestinationEntryState::Directory {
+                        identity: "8:100".to_owned(),
+                    },
+                },
+                super::ReviewedDestinationEntry {
+                    relative_path: "assets/empty".to_owned(),
+                    kind: super::CopyEntryKind::Directory,
+                    state: super::DestinationEntryState::Absent,
+                },
+                super::ReviewedDestinationEntry {
+                    relative_path: "assets/subdir".to_owned(),
+                    kind: super::CopyEntryKind::Directory,
+                    state: super::DestinationEntryState::Absent,
+                },
+                super::ReviewedDestinationEntry {
+                    relative_path: "assets/subdir/art.bin".to_owned(),
+                    kind: super::CopyEntryKind::File,
+                    state: super::DestinationEntryState::Absent,
+                },
+                super::ReviewedDestinationEntry {
+                    relative_path: "game.rom".to_owned(),
+                    kind: super::CopyEntryKind::File,
+                    state: super::DestinationEntryState::Absent,
+                },
+            ],
             destination_manifest: Vec::new(),
         };
 
         let invocation_ids = super::recovery_invocation_ids(&snapshot).unwrap();
         assert_eq!(
             invocation_ids,
-            vec!["rom-operation-17-bootstrap", "rom-operation-17-cleanup"]
+            vec![
+                "rom-operation-17-bootstrap",
+                "rom-operation-17-f000003",
+                "rom-operation-17-f000004",
+                "rom-operation-17-d000001",
+                "rom-operation-17-cleanup"
+            ]
         );
         let status = super::remote_journal_status_command(
             "rom-operation-17",
@@ -6565,6 +6639,98 @@ mod tests {
         assert!(cleanup.contains("writer_lock_disposition=retained"));
     }
 
+    #[test]
+    fn cleanup_refuses_to_run_without_completed_invocation_evidence() {
+        let operation_id = "rom-operation-17";
+        let transaction_digest = "a".repeat(64);
+        let command = super::cleanup_command(
+            "/data/local/tmp/remote",
+            "1:2",
+            operation_id,
+            "rom-operation-17-cleanup",
+            "/data/local/tmp/.emuchef-rom-journals/rom-operation-17",
+            super::ROM_WRITER_LOCK_PATH,
+            "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &[],
+            &transaction_digest,
+        );
+        let fail_closed = command
+            .find("exit 70; test ! -e")
+            .expect("empty invocation evidence must stop cleanup before mutation");
+        let remote_cleanup = command
+            .find("toybox rm -r")
+            .expect("cleanup command includes destination removal");
+        assert!(fail_closed < remote_cleanup);
+        #[cfg(unix)]
+        {
+            let syntax = std::process::Command::new("sh")
+                .args(["-n", "-c", &command])
+                .output()
+                .expect("system shell is available for cleanup syntax validation");
+            assert!(
+                syntax.status.success(),
+                "cleanup script has invalid shell syntax: {}",
+                String::from_utf8_lossy(&syntax.stderr)
+            );
+        }
+    }
+    #[test]
+    fn cleanup_service_frame_fits_with_completed_helper_invocations() {
+        let operation_id = "rom-0123456789abcdef0123456789abcdef";
+        let owner_id = "writer-0123456789abcdef0123456789abcdef";
+        let transaction_digest = "a".repeat(64);
+        let cleanup_id = format!("{operation_id}-cleanup");
+        let completed_invocations = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-f000001"),
+            format!("{operation_id}-d000000"),
+        ];
+        let command = super::cleanup_command(
+            &format!("/data/local/tmp/emuchef-rom-{operation_id}"),
+            "8:90",
+            operation_id,
+            &cleanup_id,
+            &format!("{}/{}", super::ROM_JOURNAL_PARENT_PATH, operation_id),
+            super::ROM_WRITER_LOCK_PATH,
+            owner_id,
+            &completed_invocations,
+            &transaction_digest,
+        );
+        let facts = DetectedDeviceFacts {
+            serial: Some("device-success".to_owned()),
+            manufacturer: Some("AYANEO".to_owned()),
+            brand: Some("AYANEO".to_owned()),
+            model: Some("AYANEO Pocket S mini".to_owned()),
+            product: Some("pocket_s_mini".to_owned()),
+            device: Some("pocket_s_mini".to_owned()),
+            board: Some("handheld".to_owned()),
+            hardware: Some("handheld".to_owned()),
+            abis: vec!["arm64-v8a".to_owned()],
+            android_version: Some(13),
+            android_api_level: Some(33),
+            firmware_build: Some("AYANEO/pocket_s_mini/test".to_owned()),
+            device_tags: Vec::new(),
+        };
+        let (encoded, _) =
+            super::mutation_service_command(&command, &cleanup_id, &facts, "arm64-v8a", None)
+                .expect("cleanup service command fits the bounded ADB frame");
+        assert!(encoded.len() <= super::super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES);
+        super::super::adb_protocol::host_service_frame(&format!("shell,v2,raw:{encoded}"))
+            .expect("cleanup service frame is valid");
+        #[cfg(unix)]
+        {
+            let syntax = std::process::Command::new("sh")
+                .args(["-n", "-c", &command])
+                .output()
+                .expect("system shell is available for cleanup syntax validation");
+            assert!(
+                syntax.status.success(),
+                "cleanup script has invalid shell syntax: {}",
+                String::from_utf8_lossy(&syntax.stderr)
+            );
+        }
+    }
     #[cfg(unix)]
     #[test]
     fn adb_service_command_encoding_preserves_shell_quotes_and_backslashes() {
@@ -6796,7 +6962,16 @@ printf '%s' 'literal\slash café'"#;
         assert!(cleanup.contains("QUIESCENT %s %s %s lock=%s"));
         assert!(!cleanup.contains("set -- $owner"));
         assert!(cleanup.contains("printf 'QUIESCENT %s %s %s lock=%s\\n' 'op-1' \"$owner\""));
-        assert!(cleanup.contains("invocation-op-1-f000000.terminal"));
+        assert!(cleanup.contains(
+            "for completed_invocation in 'op-1-bootstrap:bootstrap' 'op-1-f000000:publish-file';"
+        ));
+        assert!(cleanup.contains("invocation-\"$invocation_id\".terminal"));
+        assert!(cleanup.contains(
+        "DISPATCH $rom_operation_id $rom_owner_id $rom_transaction_digest $invocation_id $phase"
+    ));
+        assert!(cleanup.contains(
+            "TERMINAL $rom_operation_id $rom_owner_id $rom_transaction_digest $invocation_id 0"
+        ));
         assert!(cleanup.contains(
         "toybox mv '/data/local/tmp/.emuchef-rom-writer/owner-op-1' '/data/local/tmp/.emuchef-rom-writer.retired-owner-op-1'"
     ));
