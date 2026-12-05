@@ -340,6 +340,7 @@ mod legacy_state;
 mod platform_sync;
 mod reviewed;
 mod rom;
+mod rom_approval;
 mod root;
 mod safety_state;
 

@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::Value;
 
+/// Names the single controlled emulator fixture accepted for ROM qualification.
+pub(crate) const CONTROLLED_ROM_AVD_NAME: &str = "EmuChef-ARMSX1-Android16-ARM64";
+
 const RESTRICT_PRIVILEGED_EXECUTION_ARGUMENT: &str = "--restrict-privileged-execution";
 const QUALIFICATION_SOURCE_IDENTITY_ARGUMENT: &str = "--qualification-source-identity";
 const RUNTIME_GENERATION_ARGUMENT: &str = "--runtime-generation";

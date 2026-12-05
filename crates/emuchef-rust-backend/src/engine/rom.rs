@@ -18,6 +18,7 @@ use super::{
     adb_protocol::SelectedTransport,
     adb_server::DirectAdbServer,
     reviewed::{CompletionEvidence, ExecutionResult, VerifiedRomTerminal},
+    rom_approval::{current_approval_ineligibility_reason, current_executable_sha256},
     safety_state::{
         OperationObligation, RemoteArtifactCleanup, RemoteWriterLockDisposition,
         RomOperationDescriptor, RomPhase, SafetyState, SettledOutcome,
@@ -58,7 +59,27 @@ fn recovery_evidence_ineligibility_reason(encoded_bytes: usize) -> Option<String
     })
 }
 const DEVICE_PROPERTY_COMMAND: &str = "printf 'SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\nABIS=%s\\nRELEASE=%s\\nSDK=%s\\n' \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\" \"$(getprop ro.product.cpu.abilist)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.build.version.sdk)\"";
-const DEVICE_MUTATION_AUTHORITY_COMMAND: &str = "printf 'SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\n' \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\"";
+const DEVICE_AVD_IDENTITY_COMMAND: &str = "printf \"QEMU=%s\\nAVD_NAME=%s\\n\" \"$(getprop ro.kernel.qemu)\" \"$(getprop ro.boot.qemu.avd_name)\"";
+const DEVICE_READ_ONLY_AUTHORITY_COMMAND: &str = "printf 'SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\n' \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\"";
+const DEVICE_MUTATION_AUTHORITY_COMMAND: &str = "printf \"SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\nQEMU=%s\\nAVD_NAME=%s\\n\" \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\" \"$(getprop ro.kernel.qemu)\" \"$(getprop ro.boot.qemu.avd_name)\"";
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EmulatorIdentityObservation {
+    qemu_marker: String,
+    avd_name: String,
+}
+
+impl EmulatorIdentityObservation {
+    fn is_empty(&self) -> bool {
+        self.qemu_marker.is_empty() && self.avd_name.is_empty()
+    }
+
+    fn is_controlled_fixture(&self) -> bool {
+        self.qemu_marker == "1"
+            && self.avd_name == crate::qualification_build::CONTROLLED_ROM_AVD_NAME
+    }
+}
 
 fn device_identity_properties(facts: &DetectedDeviceFacts) -> String {
     format!(
@@ -77,6 +98,22 @@ fn device_identity_properties(facts: &DetectedDeviceFacts) -> String {
 
 fn stable_device_identity_digest(facts: &DetectedDeviceFacts) -> String {
     hex::encode(Sha256::digest(device_identity_properties(facts).as_bytes()))
+}
+
+fn stable_target_identity_digest(
+    facts: &DetectedDeviceFacts,
+    emulator_identity: &EmulatorIdentityObservation,
+    adb_serial: &str,
+) -> String {
+    if emulator_identity.qemu_marker != "1" {
+        return stable_device_identity_digest(facts);
+    }
+    let mut properties = device_identity_properties(facts);
+    properties.push_str(&format!(
+        "ADB_SERIAL={}\nQEMU={}\nAVD_NAME={}\n",
+        adb_serial, emulator_identity.qemu_marker, emulator_identity.avd_name
+    ));
+    hex::encode(Sha256::digest(properties.as_bytes()))
 }
 
 pub(super) fn service_authority_frame(
@@ -126,7 +163,11 @@ fn remote_transaction_record(
     helper_abi: &str,
     helper_sha256: &str,
 ) -> Result<String, String> {
-    let stable_identity_digest = stable_device_identity_digest(&snapshot.device_facts);
+    let stable_identity_digest = stable_target_identity_digest(
+        &snapshot.device_facts,
+        &snapshot.emulator_identity,
+        &snapshot.serial,
+    );
     let recovery_evidence_digest = digest_json(snapshot)?;
     serde_json::to_string(&serde_json::json!({
         "operationId": snapshot.operation_id,
@@ -169,7 +210,11 @@ fn android_writer_mutex_supported(api_level: Option<i64>) -> bool {
 fn target_authority_digest(snapshot: &ReviewSnapshot) -> Result<String, String> {
     let mut authority = serde_json::json!({
         "adbServerIdentitySha256": snapshot.server_identity_digest,
-        "stableDeviceIdentitySha256": stable_device_identity_digest(&snapshot.device_facts),
+        "stableDeviceIdentitySha256": stable_target_identity_digest(
+            &snapshot.device_facts,
+            &snapshot.emulator_identity,
+            &snapshot.serial,
+        ),
         "transportId": snapshot.transport_id,
         "selectedRoot": snapshot.selected_root,
         "selectedRootIdentity": snapshot.selected_root_identity,
@@ -1348,7 +1393,16 @@ fn authorized_service_command(
     if !valid_operation_id(operation_id) {
         return Err("mutation service operation identity is malformed".to_owned());
     }
-    let properties = device_identity_properties(facts);
+    let mut properties = device_identity_properties(facts);
+    let identity_command = if acquire_writer_mutex {
+        properties.push_str(&format!(
+            "QEMU=1\nAVD_NAME={}\n",
+            crate::qualification_build::CONTROLLED_ROM_AVD_NAME
+        ));
+        DEVICE_MUTATION_AUTHORITY_COMMAND
+    } else {
+        DEVICE_READ_ONLY_AUTHORITY_COMMAND
+    };
     let properties_without_final_newline = properties
         .strip_suffix('\n')
         .ok_or_else(|| "device identity observation is malformed".to_owned())?;
@@ -1399,7 +1453,7 @@ fn authorized_service_command(
         "uid=$(id -u) || exit 121; \
          context=$(cat /proc/self/attr/current) || exit 122; \
          abi=$(getprop ro.product.cpu.abi) || exit 123; \
-         identity=$({DEVICE_MUTATION_AUTHORITY_COMMAND}) || exit 124; \
+         identity=$({identity_command}) || exit 124; \
          [ \"$uid\" = '2000' ] && [ \"$context\" = 'u:r:shell:s0' ] && \
          [ \"$abi\" = {} ] && [ \"$identity\" = {} ] || exit 125; \
          {helper_probe} \
@@ -1590,6 +1644,8 @@ struct ReviewSnapshot {
     serial: String,
     transport_id: u64,
     device_facts: DetectedDeviceFacts,
+    #[serde(default, skip_serializing_if = "EmulatorIdentityObservation::is_empty")]
+    emulator_identity: EmulatorIdentityObservation,
     server_identity_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adb_executable_path: Option<String>,
@@ -2314,6 +2370,8 @@ impl RomEffect {
             .select_transport_for_serial(&request.serial)
             .map_err(|error| format!("selected transport is unavailable: {error}"))?;
         let device_facts = inspect_device(&server, &transport)?;
+        let emulator_identity =
+            inspect_emulator_identity(&server, &transport, None).unwrap_or_default();
         let profile_name = require_profile_match(&request.profile_id, &device_facts)?;
         let volumes = inspect_device_volumes(&server, &transport)?;
         let selected_volume =
@@ -2353,6 +2411,7 @@ impl RomEffect {
             serial: transport.serial,
             transport_id: transport.transport_id,
             device_facts,
+            emulator_identity,
             server_identity_digest: server.identity_digest(),
             adb_executable_path: Some(adb_executable_path),
             selected_volume_identity_token,
@@ -2385,7 +2444,11 @@ impl RomEffect {
         let recovery: RomRecoveryEvidence = serde_json::from_value(evidence)
             .map_err(|error| format!("stored ROM recovery evidence is malformed: {error}"))?;
         let snapshot = recovery.snapshot;
-        let stable_identity_digest = stable_device_identity_digest(&snapshot.device_facts);
+        let stable_identity_digest = stable_target_identity_digest(
+            &snapshot.device_facts,
+            &snapshot.emulator_identity,
+            &snapshot.serial,
+        );
         let source_manifest_matches =
             digest_json(&snapshot.source_entries)? == snapshot.source_manifest_digest;
         let target_authority_matches =
@@ -2445,6 +2508,13 @@ impl RomEffect {
         &self,
         _obligation: &OperationObligation,
     ) -> Result<Value, String> {
+        let cli_sha256 = current_executable_sha256()
+            .map_err(|error| format!("cannot identify the running CLI artifact: {error}"))?;
+        let target_stable_identity_sha256 = stable_target_identity_digest(
+            &self.snapshot.device_facts,
+            &self.snapshot.emulator_identity,
+            &self.snapshot.serial,
+        );
         let mut declarative_snapshot = serde_json::to_value(&self.snapshot)
             .map_err(|error| format!("cannot serialize ROM review snapshot: {error}"))?;
         super::reviewed::remove_invocation_specific_review_fields(&mut declarative_snapshot);
@@ -2479,6 +2549,7 @@ impl RomEffect {
                 "serial": self.snapshot.serial,
                 "transportId": self.snapshot.transport_id,
                 "facts": self.snapshot.device_facts,
+                "emulatorIdentity": self.snapshot.emulator_identity,
                 "adbServerIdentitySha256": self.snapshot.server_identity_digest,
                 "selectedVolumeIdentityToken": self.snapshot.selected_volume_identity_token,
                 "selectedVolumeContinuityToken": self.snapshot.selected_volume_continuity_token,
@@ -2487,13 +2558,20 @@ impl RomEffect {
             },
             "mutationEligible": mutation_ineligibility_reason.is_none(),
             "mutationIneligibilityReason": mutation_ineligibility_reason,
+            "candidateApproval": {
+                "cliSha256": cli_sha256,
+                "targetStableIdentitySha256": target_stable_identity_sha256,
+            },
         }))
     }
 
     pub(super) fn observe_identity(&self) -> Result<OperationObligation, EngineError> {
         self.revalidate().map_err(EngineError::review)?;
-        let stable_device_identity_digest =
-            stable_device_identity_digest(&self.snapshot.device_facts);
+        let stable_device_identity_digest = stable_target_identity_digest(
+            &self.snapshot.device_facts,
+            &self.snapshot.emulator_identity,
+            &self.snapshot.serial,
+        );
         let recovery = self.recovery_evidence().map_err(EngineError::review)?;
         let target_identity_digest = recovery.target_authority_digest.clone();
         let recovery_evidence =
@@ -2607,47 +2685,28 @@ impl RomEffect {
                 "ROM mutation requires a supported 64-bit native macOS or Linux target".to_owned(),
             );
         }
-        #[cfg(not(test))]
+        let identity = option_env!("EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY");
+        if !cfg!(restricted_execution_copy_commit_helper)
+            || !identity.is_some_and(Self::restricted_candidate_identity_is_valid)
         {
             return Some(
-            "ROM mutation is disabled until independent signed candidate approval is established"
-                .to_owned(),
-        );
+                "ROM mutation requires a binary bound to a restricted candidate identity"
+                    .to_owned(),
+            );
         }
-        #[cfg(test)]
-        {
-            let identity = option_env!("EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY");
-            if !cfg!(restricted_execution_copy_commit_helper)
-                || !identity.is_some_and(Self::restricted_candidate_identity_is_valid)
-            {
-                return Some(
-                    "ROM mutation requires a binary bound to a restricted candidate identity"
-                        .to_owned(),
-                );
-            }
-            None
-        }
+        None
     }
 
-    /// Keeps production builds review-only until an independent candidate approval authority exists.
-    ///
-    /// The embedded build identity identifies the source and build materials; it does not
-    /// authorize device changes. Unit-test harnesses use the test-only gate below.
-    #[cfg(not(test))]
-    pub(super) fn mutation_ineligibility_reason(&self) -> Option<String> {
-        let _ = self;
-        Some(
-            Self::mutation_build_ineligibility_reason().unwrap_or_else(|| {
-                "Independent candidate approval is not configured; ROM mutation is disabled"
-                    .to_owned()
-            }),
-        )
-    }
-
-    #[cfg(test)]
+    /// Requires build provenance, the owner approval record, and Engine admission independently.
     pub(super) fn mutation_ineligibility_reason(&self) -> Option<String> {
         if let Some(reason) = Self::mutation_build_ineligibility_reason() {
             return Some(reason);
+        }
+        if !self.snapshot.emulator_identity.is_controlled_fixture() {
+            return Some(
+                "ROM mutation requires the approved emulator identity on the selected ADB transport"
+                    .to_owned(),
+            );
         }
         if !android_writer_mutex_supported(self.snapshot.device_facts.android_api_level) {
             return Some(format!(
@@ -2669,10 +2728,36 @@ impl RomEffect {
             all(feature = "real-execution", feature = "android-copy-commit-helper"),
             restricted_execution_copy_commit_helper
         ))]
-        if crate::qualification_build::verified_android_helper(abi).is_none() {
-            return Some(
-                "this build has no verified Android mutation helper for the selected ABI"
-                    .to_owned(),
+        {
+            if crate::qualification_build::verified_android_helper(abi).is_none() {
+                return Some(
+                    "this build has no verified Android mutation helper for the selected ABI"
+                        .to_owned(),
+                );
+            }
+            match self.recovery_evidence_size() {
+                Ok(encoded_bytes) => {
+                    if let Some(reason) = recovery_evidence_ineligibility_reason(encoded_bytes) {
+                        return Some(reason);
+                    }
+                }
+                Err(reason) => {
+                    return Some(format!("ROM recovery evidence unavailable: {reason}"));
+                }
+            }
+            let cli_sha256 = match current_executable_sha256() {
+                Ok(digest) => digest,
+                Err(_) => return Some("cannot identify the running CLI artifact".to_owned()),
+            };
+            let target_sha256 = stable_target_identity_digest(
+                &self.snapshot.device_facts,
+                &self.snapshot.emulator_identity,
+                &self.snapshot.serial,
+            );
+            return current_approval_ineligibility_reason(
+                &cli_sha256,
+                &target_sha256,
+                operation_name(self.snapshot.operation),
             );
         }
         #[cfg(not(any(
@@ -2681,27 +2766,8 @@ impl RomEffect {
         )))]
         {
             let _ = abi;
-            return Some("this build does not embed a verified Android mutation helper".to_owned());
+            Some("this build does not embed a verified Android mutation helper".to_owned())
         }
-        #[cfg(any(
-            all(feature = "real-execution", feature = "android-copy-commit-helper"),
-            restricted_execution_copy_commit_helper
-        ))]
-        match self.recovery_evidence_size() {
-            Ok(encoded_bytes) => {
-                if let Some(reason) = recovery_evidence_ineligibility_reason(encoded_bytes) {
-                    return Some(reason);
-                }
-            }
-            Err(reason) => {
-                return Some(format!("ROM recovery evidence is unavailable: {reason}"));
-            }
-        }
-        #[cfg(any(
-            all(feature = "real-execution", feature = "android-copy-commit-helper"),
-            restricted_execution_copy_commit_helper
-        ))]
-        None
     }
 
     pub(super) fn execute(
@@ -3312,7 +3378,11 @@ impl RomEffect {
         {
             return Err("stored ROM recovery evidence is inconsistent".to_owned());
         }
-        let expected_stable_identity = stable_device_identity_digest(&self.snapshot.device_facts);
+        let expected_stable_identity = stable_target_identity_digest(
+            &self.snapshot.device_facts,
+            &self.snapshot.emulator_identity,
+            &self.snapshot.serial,
+        );
         let expected_target_authority = target_authority_digest(&self.snapshot)?;
         if digest_json(&self.snapshot.source_entries)? != self.snapshot.source_manifest_digest
             || !descriptor.matches_recovery_snapshot(
@@ -3377,7 +3447,20 @@ impl RomEffect {
                     return Ok(report);
                 }
             };
-        let current_stable_identity = stable_device_identity_digest(&current_facts);
+        let current_emulator_identity =
+            match inspect_emulator_identity(&self.server, &transport, Some(cancellation)) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    report["settlementReason"] =
+                        serde_json::json!("current emulator identity is unavailable");
+                    return Ok(report);
+                }
+            };
+        let current_stable_identity = stable_target_identity_digest(
+            &current_facts,
+            &current_emulator_identity,
+            &transport.serial,
+        );
         let identity_matches = current_stable_identity == expected_stable_identity;
         let current_server_identity = self.server.identity_digest();
         let server_authority_changed =
@@ -3391,6 +3474,8 @@ impl RomEffect {
             serde_json::json!(server_authority_changed || transport_authority_changed);
         report["currentServerIdentitySha256"] = serde_json::json!(current_server_identity);
         report["currentTransportId"] = serde_json::json!(transport.transport_id);
+        report["currentEmulatorIdentity"] =
+            serde_json::to_value(&current_emulator_identity).unwrap_or(Value::Null);
         if !identity_matches {
             report["settlementReason"] =
                 serde_json::json!("stable device identity does not match the admitted target");
@@ -3523,9 +3608,9 @@ impl RomEffect {
                 return Ok(report);
             }
         };
-        let identity_after_readback =
+        let facts_after_readback =
             match inspect_device_cancellable(&self.server, &transport, Some(cancellation)) {
-                Ok(facts) => stable_device_identity_digest(&facts),
+                Ok(facts) => facts,
                 Err(_) => {
                     report["settlementReason"] = serde_json::json!(
                         "device identity could not be rechecked after destination inspection"
@@ -3533,6 +3618,21 @@ impl RomEffect {
                     return Ok(report);
                 }
             };
+        let emulator_identity_after_readback =
+            match inspect_emulator_identity(&self.server, &transport, Some(cancellation)) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    report["settlementReason"] = serde_json::json!(
+                        "emulator identity could not be rechecked after destination inspection"
+                    );
+                    return Ok(report);
+                }
+            };
+        let identity_after_readback = stable_target_identity_digest(
+            &facts_after_readback,
+            &emulator_identity_after_readback,
+            &transport.serial,
+        );
         if identity_after_readback != expected_stable_identity {
             report["settlementReason"] =
                 serde_json::json!("device identity changed during reconciliation");
@@ -3822,6 +3922,10 @@ impl RomEffect {
             return Err("selected Setup Location mount root changed after review".to_owned());
         }
         let device_facts = inspect_device_cancellable(&self.server, &transport, cancellation)?;
+        let emulator_identity = inspect_emulator_identity(&self.server, &transport, cancellation)?;
+        if emulator_identity != self.snapshot.emulator_identity {
+            return Err("selected AVD identity changed after review".to_owned());
+        }
         let profile_name = require_profile_match(&self.request.profile_id, &device_facts)?;
         let destination =
             resolve_destination(&self.snapshot.selected_root, &self.request.setup_location)?;
@@ -3863,6 +3967,7 @@ impl RomEffect {
             serial: transport.serial,
             transport_id: transport.transport_id,
             device_facts,
+            emulator_identity,
             server_identity_digest: self.server.identity_digest(),
             adb_executable_path: self.snapshot.adb_executable_path.clone(),
             selected_volume_identity_token: self.snapshot.selected_volume_identity_token.clone(),
@@ -5032,6 +5137,48 @@ fn inspect_device_cancellable(
     device_facts_from_properties(values, &transport.serial)
 }
 
+fn inspect_emulator_identity(
+    server: &DirectAdbServer,
+    transport: &SelectedTransport,
+    cancellation: Option<&CancellationToken>,
+) -> Result<EmulatorIdentityObservation, String> {
+    let output = run_read_only_shell_bytes_cancellable(
+        server,
+        transport,
+        DEVICE_AVD_IDENTITY_COMMAND,
+        2048,
+        cancellation,
+    )?;
+    let output = std::str::from_utf8(&output)
+        .map_err(|_| "Android emulator identity was not valid UTF-8".to_owned())?;
+    let mut observation = EmulatorIdentityObservation::default();
+    let mut saw_qemu = false;
+    let mut saw_avd_name = false;
+    for line in output.lines() {
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| "Android emulator identity was malformed".to_owned())?;
+        if value.len() > 256 || value.chars().any(char::is_control) {
+            return Err("Android emulator identity exceeded its bound".to_owned());
+        }
+        match key {
+            "QEMU" if !saw_qemu => {
+                observation.qemu_marker = value.to_owned();
+                saw_qemu = true;
+            }
+            "AVD_NAME" if !saw_avd_name => {
+                observation.avd_name = value.to_owned();
+                saw_avd_name = true;
+            }
+            _ => return Err("Android emulator identity had duplicate or unknown fields".to_owned()),
+        }
+    }
+    if !saw_qemu || !saw_avd_name {
+        return Err("Android emulator identity was incomplete".to_owned());
+    }
+    Ok(observation)
+}
+
 fn trim_line(bytes: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(bytes)
         .map(|value| value.trim_end_matches(['\r', '\n']))
@@ -5877,6 +6024,61 @@ pub(super) fn run_revalidation_cancellation_test_child() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordinary_feature_builds_retain_the_restricted_candidate_gate() {
+        let reason = super::RomEffect::mutation_build_ineligibility_reason();
+        if cfg!(restricted_execution_copy_commit_helper) && !cfg!(target_os = "windows") {
+            assert!(
+                reason.is_none(),
+                "restricted candidate build gate: {reason:?}"
+            );
+        } else {
+            assert!(reason.is_some(), "ordinary build passed the candidate gate");
+        }
+    }
+
+    #[test]
+    fn mutation_service_authority_binds_the_controlled_avd_on_each_connection() {
+        let facts = crate::device_probe::DetectedDeviceFacts::default();
+        let operation_id = format!("rom-{}", "a".repeat(32));
+        let (command, authority) =
+            super::mutation_service_command("true", &operation_id, &facts, "arm64-v8a", None)
+                .expect("bounded mutation service command");
+        let authority = String::from_utf8(authority).unwrap();
+
+        assert!(command.contains("getprop ro.kernel.qemu"));
+        assert!(command.contains("getprop ro.boot.qemu.avd_name"));
+        assert!(authority.contains(&format!(
+            "\nQEMU=1\nAVD_NAME={}\n",
+            crate::qualification_build::CONTROLLED_ROM_AVD_NAME
+        )));
+    }
+
+    #[test]
+    fn stable_target_identity_binds_the_observed_controlled_avd_name() {
+        let facts = crate::device_probe::DetectedDeviceFacts::default();
+        let physical = super::EmulatorIdentityObservation::default();
+        let controlled = super::EmulatorIdentityObservation {
+            qemu_marker: "1".to_owned(),
+            avd_name: crate::qualification_build::CONTROLLED_ROM_AVD_NAME.to_owned(),
+        };
+        let substituted = super::EmulatorIdentityObservation {
+            avd_name: "another-avd".to_owned(),
+            ..controlled.clone()
+        };
+
+        assert_eq!(
+            super::stable_target_identity_digest(&facts, &physical, "emulator-test",),
+            super::stable_device_identity_digest(&facts)
+        );
+        assert!(controlled.is_controlled_fixture());
+        assert!(!substituted.is_controlled_fixture());
+        assert_ne!(
+            super::stable_target_identity_digest(&facts, &controlled, "emulator-test",),
+            super::stable_target_identity_digest(&facts, &substituted, "emulator-test",)
+        );
+    }
+
     #[cfg(restricted_execution_copy_commit_helper)]
     #[test]
     fn restricted_candidate_uses_its_embedded_android_helpers() {
@@ -5948,6 +6150,7 @@ mod tests {
             serial: String::new(),
             transport_id: 0,
             device_facts: crate::device_probe::DetectedDeviceFacts::default(),
+            emulator_identity: super::EmulatorIdentityObservation::default(),
             server_identity_digest: String::new(),
             adb_executable_path: None,
             selected_volume_identity_token: String::new(),
@@ -7403,9 +7606,45 @@ mod tests {
                 serde_json::json!(String::from_utf8_lossy(&process_output.stderr).into_owned());
             result
         }
+
+        fn install_owner_approval(&self, review: &Value, operation: RomOperation) {
+            let path = super::super::rom_approval::test_approval_path(&self.home).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let record = serde_json::json!({
+                "schemaVersion": 1,
+                "cliSha256": review["candidateApproval"]["cliSha256"],
+                "targetStableIdentitySha256": review["candidateApproval"]["targetStableIdentitySha256"],
+                "allowedOperations": [operation_name(operation)],
+            });
+            std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
     }
     fn run_isolated_cli(args: &[String]) -> Value {
         IsolatedCli::new().run(args, None)
+    }
+
+    fn approved_cli_review(
+        cli: &IsolatedCli,
+        args: &[String],
+        endpoint: std::net::SocketAddr,
+        input: Option<&str>,
+        operation: RomOperation,
+    ) -> Value {
+        let discovery_result = cli.run_with_input(args, Some(endpoint), input);
+        assert_eq!(
+            discovery_result["exitCode"], 0,
+            "read-only discovery failed: {discovery_result}"
+        );
+        let discovery: Value =
+            serde_json::from_str(discovery_result["stdout"].as_str().unwrap()).unwrap();
+        cli.install_owner_approval(&discovery, operation);
+
+        let review_result = cli.run_with_input(args, Some(endpoint), input);
+        assert_eq!(
+            review_result["exitCode"], 0,
+            "approved review failed: {review_result}"
+        );
+        serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap()
     }
 
     fn write_cli_request(
@@ -7447,14 +7686,11 @@ mod tests {
         let request = write_cli_request(cli, operation, serial, test_adb_path());
         let mut review_args = cli_rom_args(operation, &request);
         review_args.push("--review-only".to_owned());
-        let review_result = cli.run(&review_args, Some(server.endpoint()));
+        let review = approved_cli_review(cli, &review_args, server.endpoint(), None, operation);
         assert_eq!(
-            review_result["exitCode"], 0,
-            "review failed: {review_result}"
+            review["mutationEligible"],
+            cfg!(restricted_execution_copy_commit_helper)
         );
-        let review: Value =
-            serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
-        assert_eq!(review["mutationEligible"], true);
 
         let mut mutation_args = cli_rom_args(operation, &request);
         mutation_args.extend([
@@ -10070,13 +10306,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
         let mut review_args = cli_rom_args(RomOperation::Add, &request);
         review_args.push("--review-only".to_owned());
-        let review_result = cli.run(&review_args, Some(server.endpoint()));
-        assert_eq!(
-            review_result["exitCode"], 0,
-            "review failed: {review_result}"
+        let review = approved_cli_review(
+            &cli,
+            &review_args,
+            server.endpoint(),
+            None,
+            RomOperation::Add,
         );
-        let review: Value =
-            serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
 
         server.set_behavior(ServerBehavior::ChangeTransportAfterFirstListing);
         let mut execution_args = cli_rom_args(RomOperation::Add, &request);
@@ -10162,11 +10398,30 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
             let mut review_args = cli_rom_args(operation, &request);
             review_args.push("--review-only".to_owned());
+            let discovery_result = cli.run(&review_args, Some(server.endpoint()));
+            assert_eq!(
+                discovery_result["exitCode"],
+                0,
+                "read-only discovery failed: {discovery_result}; fake ADB: {:?}",
+                server.snapshot()
+            );
+            let discovery: Value =
+                serde_json::from_str(discovery_result["stdout"].as_str().unwrap()).unwrap();
+            assert_eq!(discovery["mutationEligible"], false);
+            assert!(discovery["candidateApproval"]["cliSha256"].is_string());
+            assert!(discovery["candidateApproval"]["targetStableIdentitySha256"].is_string());
+            assert_eq!(discovery["device"]["emulatorIdentity"]["qemuMarker"], "1");
+            assert_eq!(
+                discovery["device"]["emulatorIdentity"]["avdName"],
+                crate::qualification_build::CONTROLLED_ROM_AVD_NAME
+            );
+            cli.install_owner_approval(&discovery, operation);
+
             let review_result = cli.run(&review_args, Some(server.endpoint()));
             assert_eq!(
                 review_result["exitCode"],
                 0,
-                "review failed: {review_result}; fake ADB: {:?}",
+                "approved review failed: {review_result}; fake ADB: {:?}",
                 server.snapshot()
             );
             let review: Value =
@@ -10325,13 +10580,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             runtime_root.to_string_lossy().into_owned(),
             "--review-only".to_owned(),
         ]);
-        let review_result = cli.run(&review_args, Some(server.endpoint()));
-        assert_eq!(
-            review_result["exitCode"], 0,
-            "review failed: {review_result}"
+        let review = approved_cli_review(
+            &cli,
+            &review_args,
+            server.endpoint(),
+            None,
+            RomOperation::Add,
         );
-        let review: Value =
-            serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
         std::fs::write(&marker, b"retained legacy operation").unwrap();
 
         let mut execution_args = cli_rom_args(RomOperation::Add, &request);
@@ -10371,13 +10626,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
         let mut review_args = cli_rom_args(RomOperation::Add, &request);
         review_args.push("--review-only".to_owned());
-        let review_result = cli.run(&review_args, Some(server.endpoint()));
-        assert_eq!(
-            review_result["exitCode"], 0,
-            "review failed: {review_result}"
+        let review = approved_cli_review(
+            &cli,
+            &review_args,
+            server.endpoint(),
+            None,
+            RomOperation::Add,
         );
-        let review: Value =
-            serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
 
         let evidence_path = cli.root().join("cleanup-pending-evidence.json");
         let mut mutation_args = cli_rom_args(RomOperation::Add, &request);
@@ -10647,14 +10902,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
         let mut review_args = guided_args();
         review_args.push("--review-only".to_owned());
-        let review_result =
-            cli.run_with_input(&review_args, Some(server.endpoint()), Some(selections));
-        assert_eq!(
-            review_result["exitCode"], 0,
-            "review failed: {review_result}"
+        let review = approved_cli_review(
+            &cli,
+            &review_args,
+            server.endpoint(),
+            Some(selections),
+            RomOperation::Add,
         );
-        let review: Value =
-            serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
         let restricted_candidate = cfg!(restricted_execution_copy_commit_helper);
         assert_eq!(review["mutationEligible"], restricted_candidate);
 
@@ -10795,6 +11049,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     fn cli_refuses_mutation_when_service_authority_changes_at_each_stage() {
         for behavior in [
             ServerBehavior::DeviceIdentityChangesBeforeMutation,
+            ServerBehavior::AvdIdentityChangesBeforeMutation,
             ServerBehavior::ShellAuthorityChangesBeforeMutation,
             ServerBehavior::HelperChangesAfterReview,
             ServerBehavior::AbiChangesBeforeHelperExecution,
@@ -10811,13 +11066,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             std::fs::write(source.join("assets/subdir/art.bin"), b"reviewed asset").unwrap();
             let mut review_args = cli_rom_args(RomOperation::Add, &request);
             review_args.push("--review-only".to_owned());
-            let review_result = cli.run(&review_args, Some(server.endpoint()));
-            assert_eq!(
-                review_result["exitCode"], 0,
-                "review failed: {review_result}"
+            let review = approved_cli_review(
+                &cli,
+                &review_args,
+                server.endpoint(),
+                None,
+                RomOperation::Add,
             );
-            let review: Value =
-                serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
             assert_eq!(review["mutationEligible"], true, "review: {review}");
             let reviewed_operation_id = review["operationObligation"]["operationId"]
                 .as_str()
@@ -10870,6 +11125,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 assert!(observed.files.contains_key("EmuChef/assets/subdir/art.bin"));
             }
             if behavior == ServerBehavior::DeviceIdentityChangesBeforeMutation
+                || behavior == ServerBehavior::AvdIdentityChangesBeforeMutation
                 || behavior == ServerBehavior::ShellAuthorityChangesBeforeMutation
             {
                 assert_eq!(observed.helper_payload_bytes, 0, "behavior: {behavior:?}");
@@ -10884,6 +11140,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 !matches!(
                     behavior,
                     ServerBehavior::DeviceIdentityChangesBeforeMutation
+                        | ServerBehavior::AvdIdentityChangesBeforeMutation
                         | ServerBehavior::ShellAuthorityChangesBeforeMutation
                 ),
                 "behavior: {behavior:?}"
@@ -10919,15 +11176,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
         let mut review_args = cli_rom_args(RomOperation::Add, &request);
         review_args.push("--review-only".to_owned());
-        let review_result = cli.run(&review_args, Some(server.endpoint()));
-        assert_eq!(
-            review_result["exitCode"],
-            0,
-            "review failed: {review_result}; fake ADB: {:?}",
-            server.snapshot()
+        let review = approved_cli_review(
+            &cli,
+            &review_args,
+            server.endpoint(),
+            None,
+            RomOperation::Add,
         );
-        let review: Value =
-            serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
         let restricted_candidate = RomEffect::mutation_build_ineligibility_reason().is_none();
         assert_eq!(review["mutationEligible"], restricted_candidate);
         let reviewed_operation_id = review["operationObligation"]["operationId"]

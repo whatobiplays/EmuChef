@@ -264,6 +264,7 @@ pub(super) enum ServerBehavior {
     Stable,
     ChangeTransportAfterFirstListing,
     DeviceIdentityChangesBeforeMutation,
+    AvdIdentityChangesBeforeMutation,
     DeviceIdentityChangesBeforeDirectory,
     ShellAuthorityChangesBeforeMutation,
     ShellAuthorityChangesBeforeCleanup,
@@ -1660,7 +1661,15 @@ impl ServerState {
         } else {
             &self.serial
         };
-        let properties = test_device_identity_properties(serial);
+        let mut properties = test_device_identity_properties(serial);
+        if !matches!(operation, AuthorizedCommand::JournalStatus { .. }) {
+            let avd_name = if self.behavior == ServerBehavior::AvdIdentityChangesBeforeMutation {
+                "Substituted-AVD"
+            } else {
+                crate::qualification_build::CONTROLLED_ROM_AVD_NAME
+            };
+            properties.push_str(&format!("QEMU=1\nAVD_NAME={avd_name}\n"));
+        }
         let helper_required = matches!(
             operation,
             AuthorizedCommand::PublishStream { .. } | AuthorizedCommand::PublishDirectory { .. }
@@ -1696,6 +1705,13 @@ impl ServerState {
     }
 
     fn read_only_output(&mut self, command: &str) -> io::Result<Vec<u8>> {
+        if command == super::DEVICE_AVD_IDENTITY_COMMAND {
+            return Ok(format!(
+                "QEMU=1\nAVD_NAME={}\n",
+                crate::qualification_build::CONTROLLED_ROM_AVD_NAME
+            )
+            .into_bytes());
+        }
         if command == "dumpsys mount" {
             return Ok(TEST_STORAGE_MOUNT_REPORT.as_bytes().to_vec());
         }
