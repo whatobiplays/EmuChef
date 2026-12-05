@@ -1021,6 +1021,32 @@ fn handle_authorized_shell(
                         1,
                     );
                 }
+                let Some(transaction_digest) = state
+                    .remote_journals
+                    .get(&operation_id)
+                    .and_then(|journal| journal.transaction_digest.clone())
+                else {
+                    return write_shell_result(
+                        stream,
+                        b"",
+                        b"ROM transaction journal is incomplete",
+                        1,
+                    );
+                };
+                let acknowledged_owner_id = if behavior == ServerBehavior::CleanupOwnerMismatch {
+                    let mut replacement = owner_id.clone();
+                    let final_nibble = replacement.pop().expect("owner identity is non-empty");
+                    replacement.push(if final_nibble == '0' { '1' } else { '0' });
+                    replacement
+                } else {
+                    owner_id.clone()
+                };
+                assert!(super::valid_writer_owner_id(&acknowledged_owner_id));
+                if behavior == ServerBehavior::CleanupOwnerMismatch {
+                    assert_ne!(acknowledged_owner_id, owner_id);
+                }
+                let owner_record =
+                    format!("OWNER {operation_id} {acknowledged_owner_id} {transaction_digest}");
                 let disposition = if pending { "pending" } else { "cleaned" };
                 if behavior == ServerBehavior::TerminalEvidencePublicationFails {
                     state
@@ -1057,7 +1083,7 @@ fn handle_authorized_shell(
                     state.remote_writer_active = false;
                     return write_shell_result(
                         stream,
-                        format!("QUIESCENT {operation_id} {owner_id} pending lock=retained\n")
+                        format!("QUIESCENT {operation_id} {owner_record} pending lock=retained\n")
                             .as_bytes(),
                         &[],
                         0,
@@ -1081,12 +1107,7 @@ fn handle_authorized_shell(
                 state.remote_writer_active = false;
                 (
                     format!(
-                        "QUIESCENT {operation_id} {} {disposition} lock=released\n",
-                        if behavior == ServerBehavior::CleanupOwnerMismatch {
-                            format!("{owner_id}-mismatch")
-                        } else {
-                            owner_id.clone()
-                        }
+                        "QUIESCENT {operation_id} {owner_record} {disposition} lock=released\n"
                     )
                     .into_bytes(),
                     false,

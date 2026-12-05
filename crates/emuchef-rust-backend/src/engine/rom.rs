@@ -2269,6 +2269,8 @@ impl RomEffect {
         append_rom_phase(safety, obligation, RomPhase::DestinationVerified, &readback)?;
         let cleanup_id = format!("{operation_id}-cleanup");
         let cleanup_owner_id = writer_owner_id(&self.snapshot);
+        let cleanup_owner_record =
+            writer_owner_record(operation_id, &cleanup_owner_id, &transaction_digest);
         let cleanup_command = cleanup_command(
             &remote_root,
             &remote_root_identity,
@@ -2303,16 +2305,16 @@ impl RomEffect {
             )
             .map_err(|error| format!("ROM cleanup service failed: {error}"))?;
         let cleanup_cleaned_released = format!(
-            "READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_id} cleaned lock=released\n"
+"READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_record} cleaned lock=released\n"
         );
         let cleanup_cleaned_retained = format!(
-            "READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_id} cleaned lock=retained\n"
+"READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_record} cleaned lock=retained\n"
         );
         let cleanup_pending_released = format!(
-            "READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_id} pending lock=released\n"
+"READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_record} pending lock=released\n"
         );
         let cleanup_pending_retained = format!(
-            "READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_id} pending lock=retained\n"
+"READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_record} pending lock=retained\n"
         );
         if cleanup.exit_code != 0
             || !cleanup.stderr.is_empty()
@@ -3190,7 +3192,6 @@ fn cleanup_command(
     let transaction_digest_value = transaction_digest;
     let transaction_digest = shell_quote(transaction_digest_value);
     let operation = shell_quote(operation_id);
-    let owner_identity = shell_quote(owner_id);
     let expected_identity = shell_quote(expected_identity);
     let completed_invocation_checks = completed_invocations
         .iter()
@@ -3240,7 +3241,7 @@ fn cleanup_command(
          test -d {owner_dir} && test ! -L {owner_dir} || exit 64; \
          test -f {owner_path} && test ! -L {owner_path} || exit 65; \
          owner=$(cat {owner_path}) || exit 66; \
-         [ \"$owner\" = {owner_record} ] || exit 67; \
+[ \"$owner\" = {owner_record} ] || exit 67; \
          test -d {journal_root} && test ! -L {journal_root} || exit 68; \
          test -f {transaction_path} && test ! -L {transaction_path} || exit 69; \
          recorded_digest=$(sha256sum {transaction_path} | cut -d ' ' -f 1) || exit 70; \
@@ -3272,7 +3273,7 @@ fn cleanup_command(
          sync || exit 93; \\
          writer_lock_disposition=retained; \\
          if [ \"$cleanup\" = cleaned ]; then {release_script}; fi; \\
-         printf 'QUIESCENT %s %s %s lock=%s\\n' {operation} {owner_identity} \"$cleanup\" \"$writer_lock_disposition\""    )
+         printf 'QUIESCENT %s %s %s lock=%s\\n' {operation} \"$owner\" \"$cleanup\" \"$writer_lock_disposition\""    )
 }
 
 fn append_rom_phase(
@@ -6793,7 +6794,8 @@ printf '%s' 'literal\slash café'"#;
         assert!(cleanup.contains("[ \"$identity\" = '1:2' ]"));
         assert!(cleanup.contains("toybox rm -r '/tmp/remote'"));
         assert!(cleanup.contains("QUIESCENT %s %s %s lock=%s"));
-        assert!(cleanup.contains("printf 'QUIESCENT %s %s %s lock=%s\\n' 'op-1' 'op-1'"));
+        assert!(!cleanup.contains("set -- $owner"));
+        assert!(cleanup.contains("printf 'QUIESCENT %s %s %s lock=%s\\n' 'op-1' \"$owner\""));
         assert!(cleanup.contains("invocation-op-1-f000000.terminal"));
         assert!(cleanup.contains(
         "toybox mv '/data/local/tmp/.emuchef-rom-writer/owner-op-1' '/data/local/tmp/.emuchef-rom-writer.retired-owner-op-1'"
