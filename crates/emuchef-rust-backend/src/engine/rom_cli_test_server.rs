@@ -1091,12 +1091,14 @@ fn handle_authorized_shell(
                             .all(|status| *status == Some(0))
                     });
                 if !invocation_records_complete {
-                    return write_shell_result(
-                        stream,
-                        b"",
-                        b"ROM invocation journal is incomplete",
-                        1,
-                    );
+                    let invocation_statuses = state
+                        .remote_journals
+                        .get(&operation_id)
+                        .map(|journal| format!("{:?}", journal.invocations))
+                        .unwrap_or_else(|| "unavailable".to_owned());
+                    let message =
+                        format!("ROM invocation journal is incomplete: {invocation_statuses}");
+                    return write_shell_result(stream, b"", message.as_bytes(), 1);
                 }
                 let Some(transaction_digest) = state
                     .remote_journals
