@@ -220,7 +220,9 @@ pub(super) enum RomPhase {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// Records whether bootstrap published or removed the remote helper artifacts.
 pub(super) enum RemoteArtifactCleanup {
+    /// The operation stopped before the helper artifacts were published.
     NotCreated,
     Pending,
     Cleaned,
@@ -1198,11 +1200,7 @@ fn validate_rom_terminal(
             let expected_phase = match cleanup {
                 RemoteArtifactCleanup::Pending => RomPhase::RemoteQuiescent,
                 RemoteArtifactCleanup::Cleaned => RomPhase::RemoteArtifactsRemoved,
-                RemoteArtifactCleanup::NotCreated => {
-                    return Err(SafetyStateError::InvalidEvidence(
-                        "dispatched ROM work must record remote artifact cleanup status".to_owned(),
-                    ));
-                }
+                RemoteArtifactCleanup::NotCreated => RomPhase::RemoteQuiescent,
             };
             if chain.last() != Some(expected_phase) {
                 return Err(SafetyStateError::InvalidEvidence(

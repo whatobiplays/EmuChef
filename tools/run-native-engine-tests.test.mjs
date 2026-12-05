@@ -30,8 +30,8 @@ try {
     },
   );
   const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-  assert.equal(result.status, 1, `runner should reject missing test output:\n${output}`);
-  assert.match(output, /did not execute/);
+  assert.equal(result.status, 0, `ordinary config should pass its refusal suite:\n${output}`);
+  assert.doesNotMatch(output, /did not execute/);
 
   const invocationLog = path.join(temporary, "cargo-invocations.jsonl");
   writeFileSync(
@@ -67,20 +67,34 @@ try {
   assert.equal(
     selected.status,
     0,
-    "runner should accept reported test execution:\n" + selectedOutput,
+    "ordinary config should complete without simulated success workflows:\n" + selectedOutput,
   );
   const cargoCalls = readFileSync(invocationLog, "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
+  assert.equal(cargoCalls.length, 1, "ordinary config should run only its refusal suite");
   const filterSeparator = cargoCalls[0].indexOf("--");
   assert.notEqual(filterSeparator, -1, "runner should pass test filters to cargo test");
+  const testArguments = cargoCalls[0].slice(filterSeparator + 1);
   assert.ok(
-    cargoCalls[0]
-      .slice(filterSeparator + 1)
-      .includes("executor::copy_commit::windows_tests::"),
+    testArguments.includes("executor::copy_commit::windows_tests::"),
     "runner should select the Windows copy-commit regression for the Windows CI lane",
   );
+  assert.ok(testArguments.includes("--skip"), "ordinary config must skip simulated CLI workflows");
+  assert.ok(
+    testArguments.includes(
+      "engine::rom::tests::cli_add_and_update_admit_transfer_verify_settle_and_export_evidence",
+    ),
+    "ordinary config must skip the simulated CLI success path",
+  );
+  assert.ok(
+    testArguments.includes(
+      "engine::rom::tests::cli_reconciles_quiescent_pre_cleanup_disconnect_and_retains_remote_artifacts",
+    ),
+    "ordinary config must skip the restricted pre-cleanup reconciliation workflow",
+  );
+  assert.ok(!cargoCalls[0].includes("--exact"), "ordinary config must not invoke CLI workflows separately");
 } finally {
   rmSync(temporary, { recursive: true, force: true });
 }

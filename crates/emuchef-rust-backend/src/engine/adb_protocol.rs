@@ -328,6 +328,29 @@ pub(super) fn authorize_shell_v2_after_ready_with_payload(
     payload: &mut impl Read,
     payload_limit: u64,
 ) -> Result<ShellV2Output, AdbProtocolError> {
+    let mut ignore_progress = |_| {};
+    authorize_shell_v2_after_ready_with_payload_and_progress(
+        stream,
+        operation_id,
+        expected_authority_frame,
+        stdout_limit,
+        stderr_limit,
+        payload,
+        payload_limit,
+        &mut ignore_progress,
+    )
+}
+
+pub(super) fn authorize_shell_v2_after_ready_with_payload_and_progress(
+    stream: &mut (impl Read + Write),
+    operation_id: &str,
+    expected_authority_frame: &[u8],
+    stdout_limit: usize,
+    stderr_limit: usize,
+    payload: &mut impl Read,
+    payload_limit: u64,
+    on_payload_progress: &mut impl FnMut(u64),
+) -> Result<ShellV2Output, AdbProtocolError> {
     if operation_id.is_empty()
         || operation_id.len() > 128
         || !operation_id
@@ -396,6 +419,7 @@ pub(super) fn authorize_shell_v2_after_ready_with_payload(
                             return Err(AdbProtocolError::OutputLimitExceeded);
                         }
                         stream.write_all(&stdin_frame(&buffer[..count])?)?;
+                        on_payload_progress(sent);
                     }
                     stream.write_all(&close_stdin_frame())?;
                     break;

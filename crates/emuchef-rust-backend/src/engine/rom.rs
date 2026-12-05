@@ -1,11 +1,15 @@
 use std::{
-    collections::{hash_map::RandomState, BTreeMap},
+    collections::{hash_map::RandomState, BTreeMap, BTreeSet},
     hash::{BuildHasher, Hasher},
     io::{BufRead, Cursor, IsTerminal, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -113,6 +117,7 @@ pub(super) fn service_authority_frame(
 
 const ROM_WRITER_LOCK_PATH: &str = "/data/local/tmp/.emuchef-rom-writer";
 const ROM_WRITER_MUTEX_PATH: &str = "/data/local/tmp/.emuchef-rom-writer.mutex";
+const ROM_REMOTE_ROOT_PREFIX: &str = "/data/local/tmp/emuchef-rom-";
 const ANDROID_TOYBOX_FLOCK_MIN_API_LEVEL: u32 = 28;
 const ROM_JOURNAL_PARENT_PATH: &str = "/data/local/tmp/.emuchef-rom-journals";
 
@@ -219,7 +224,7 @@ fn journaled_mutation_command(
         return Err("remote ROM journal identity is malformed".to_owned());
     }
     let journal_root = format!("{ROM_JOURNAL_PARENT_PATH}/{top_operation_id}");
-    let owner_dir = writer_owner_directory(ROM_WRITER_LOCK_PATH, owner_id);
+    let owner_dir = format!("{ROM_WRITER_LOCK_PATH}/active");
     let owner_path = format!("{owner_dir}/owner.v1");
     let transaction_path = format!("{journal_root}/transaction.v1");
     let started_path = format!("{journal_root}/invocation-{invocation_id}.started");
@@ -359,8 +364,78 @@ fn invocation_phase(operation_id: &str, invocation_id: &str) -> Option<&'static 
     }
 }
 
+/// Compresses consecutive six digit invocation indexes without changing their order or identity.
+fn compact_invocation_suffixes(
+    operation_id: &str,
+    invocation_ids: &[String],
+) -> Result<String, String> {
+    let prefix = format!("{operation_id}-");
+    let mut suffixes = Vec::with_capacity(invocation_ids.len());
+    let mut unique_suffixes = BTreeSet::new();
+    for invocation_id in invocation_ids {
+        if invocation_phase(operation_id, invocation_id).is_none() {
+            return Err("remote ROM invocation identity is malformed".to_owned());
+        }
+        let suffix = invocation_id
+            .strip_prefix(&prefix)
+            .ok_or_else(|| "remote ROM invocation identity is malformed".to_owned())?;
+        if !unique_suffixes.insert(suffix.to_owned()) {
+            return Err("remote ROM invocation identity is duplicated".to_owned());
+        }
+        suffixes.push(suffix);
+    }
+
+    let mut compacted = Vec::with_capacity(suffixes.len());
+    let mut index = 0;
+    while index < suffixes.len() {
+        let suffix = suffixes[index];
+        let Some((kind, digits)) = indexed_invocation_suffix(suffix) else {
+            compacted.push(suffix.to_owned());
+            index += 1;
+            continue;
+        };
+        let mut end = index + 1;
+        let mut previous = digits.parse::<u32>().expect("six digits fit in u32");
+        while end < suffixes.len() {
+            let Some((next_kind, next_digits)) = indexed_invocation_suffix(suffixes[end]) else {
+                break;
+            };
+            let next = next_digits.parse::<u32>().expect("six digits fit in u32");
+            if next_kind != kind || next != previous + 1 {
+                break;
+            }
+            previous = next;
+            end += 1;
+        }
+        if end - index > 1 {
+            compacted.push(format!("{kind}{digits}-{:06}", previous));
+        } else {
+            compacted.push(suffix.to_owned());
+        }
+        index = end;
+    }
+
+    Ok(compacted
+        .iter()
+        .map(|suffix| shell_quote(suffix))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+fn indexed_invocation_suffix(suffix: &str) -> Option<(char, &str)> {
+    let (kind, digits) = suffix.split_at(1);
+    let kind = kind.chars().next()?;
+    if !matches!(kind, 'f' | 'd')
+        || digits.len() != 6
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((kind, digits))
+}
+
 fn writer_owner_directory(writer_lock: &str, owner_id: &str) -> String {
-    format!("{writer_lock}/owner-{owner_id}")
+    format!("{writer_lock}.staged-owner-{owner_id}")
 }
 
 fn writer_owner_record(operation_id: &str, owner_id: &str, transaction_digest: &str) -> String {
@@ -386,17 +461,16 @@ fn invocation_terminal_record(
     format!("TERMINAL {operation_id} {owner_id} {transaction_digest} {invocation_id} 0")
 }
 
-/// Releases an owner only after matching its record inside the shared lock directory.
+/// Moves the matching active owner record into its unique retired archive.
 fn writer_lock_release_script(
-    writer_lock: &str,
+    writer_lock_path: &str,
     operation_id: &str,
     owner_id: &str,
     transaction_digest: &str,
 ) -> String {
-    let writer_lock_path = writer_lock;
     let writer_lock = shell_quote(writer_lock_path);
-    let owner_dir = shell_quote(&writer_owner_directory(writer_lock_path, owner_id));
-    let owner_path = shell_quote(&format!("{writer_lock_path}/owner-{owner_id}/owner.v1"));
+    let active_owner_dir = shell_quote(&format!("{writer_lock_path}/active"));
+    let owner_path = shell_quote(&format!("{writer_lock_path}/active/owner.v1"));
     let owner_record = shell_quote(&writer_owner_record(
         operation_id,
         owner_id,
@@ -404,169 +478,337 @@ fn writer_lock_release_script(
     ));
     let retired_owner_dir = shell_quote(&format!("{writer_lock_path}.retired-owner-{owner_id}"));
     format!(
-        "writer_lock_disposition=retained; \
-         if test ! -e {writer_lock} && test ! -L {writer_lock}; then writer_lock_disposition=released; \
-         elif test -d {writer_lock} && test ! -L {writer_lock}; then \
-           owner_count=0; owner_match=0; \
-           for entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do \
-             test -e \"$entry\" || test -L \"$entry\" || continue; \
-             case \"$entry\" in {writer_lock}/owner-*) ;; *) owner_count=2; continue;; esac; \
-             test -d \"$entry\" && test ! -L \"$entry\" || {{ owner_count=2; continue; }}; \
-             owner_count=$((owner_count + 1)); \
-             if [ \"$entry\" = {owner_dir} ]; then owner_match=1; fi; \
-           done; \
-           if [ \"$owner_count\" = 1 ] && [ \"$owner_match\" = 1 ] && \
-              test -f {owner_path} && test ! -L {owner_path} && \
-              [ \"$(cat {owner_path})\" = {owner_record} ]; then \
-             owner_contents_valid=1; \
-             for owner_entry in {owner_dir}/* {owner_dir}/.[!.]* {owner_dir}/..?*; do \
-               test -e \"$owner_entry\" || test -L \"$owner_entry\" || continue; \
-               if [ \"$owner_entry\" != {owner_path} ]; then owner_contents_valid=0; fi; \
-             done; \
-             if [ \"$owner_contents_valid\" = 1 ] && \
-                test ! -e {retired_owner_dir} && test ! -L {retired_owner_dir} && \
-                toybox mv {owner_dir} {retired_owner_dir} && sync; then \
-               if toybox rmdir {writer_lock}; then writer_lock_disposition=released; fi; \
-             fi; \
-           fi; \
+        "writer_lock_disposition=retained; \\
+         if test ! -e {writer_lock} && test ! -L {writer_lock}; then writer_lock_disposition=released; \\
+         elif test -d {writer_lock} && test ! -L {writer_lock}; then \\
+           if test -d {active_owner_dir} && test ! -L {active_owner_dir} && \\
+             test -f {owner_path} && test ! -L {owner_path} && \\
+             [ \"$(cat {owner_path})\" = {owner_record} ]; then \\
+             owner_contents_valid=1; \\
+             for owner_entry in {active_owner_dir}/* {active_owner_dir}/.[!.]* {active_owner_dir}/..?*; do \\
+               test -e \"$owner_entry\" || test -L \"$owner_entry\" || continue; \\
+               if [ \"$owner_entry\" != {owner_path} ]; then owner_contents_valid=0; fi; \\
+             done; \\
+             if [ \"$owner_contents_valid\" = 1 ] && \\
+               test ! -e {retired_owner_dir} && test ! -L {retired_owner_dir} && \\
+               toybox mv {active_owner_dir} {retired_owner_dir} && sync; then \\
+               writer_lock_disposition=released; \\
+             fi; \\
+           elif test ! -e {active_owner_dir} && test ! -L {active_owner_dir}; then \\
+             lock_entries=0; \\
+             for lock_entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do \\
+               test -e \"$lock_entry\" || test -L \"$lock_entry\" || continue; \\
+               lock_entries=$((lock_entries + 1)); \\
+             done; \\
+             if [ \"$lock_entries\" = 0 ]; then writer_lock_disposition=released; fi; \\
+           fi; \\
          fi"
     )
 }
 
-/// Replaces a stale owner only while the remote writer mutex is held and its journal is complete.
+/// Builds a lock transition for a caller holding the device-wide writer mutex.
+/// It retires an owner after every dispatched invocation is terminal and cleanup is complete or not started.
 fn writer_lock_takeover_script(
-    writer_lock: &str,
-    remote_root: &str,
-    journal_parent: &str,
+    writer_lock_path: &str,
+    remote_root_prefix_path: &str,
+    journal_parent_path: &str,
+    new_operation_id: &str,
     new_owner_id: &str,
+    new_transaction_digest: &str,
 ) -> String {
-    let writer_lock = shell_quote(writer_lock);
-    let remote_root = shell_quote(remote_root);
-    let journal_parent = shell_quote(journal_parent);
-    let new_owner = shell_quote(new_owner_id);
-    let script = format!(
-        r#"if toybox mkdir {writer_lock} 2>/dev/null; then
-  :
-else
-  test -d {writer_lock} && test ! -L {writer_lock} || exit 110
-  owner_count=0
-  stale_owner=
-  stale_owner_dir=
-  for entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do
-    test -e "$entry" || test -L "$entry" || continue
-    case "$entry" in {writer_lock}/owner-*) ;; *) exit 111 ;; esac
-    test -d "$entry" && test ! -L "$entry" || exit 112
-    owner_count=$((owner_count + 1))
-    test "$owner_count" -eq 1 || exit 113
-    stale_owner=$(toybox basename "$entry" | sed 's/^owner-//') || exit 114
-    case "$stale_owner" in ''|.|..|*[!A-Za-z0-9._-]*) exit 115 ;; esac
-    test "$stale_owner" != {new_owner} || exit 116
-    stale_owner_dir="$entry"
+    let writer_lock = shell_quote(writer_lock_path);
+    let active_owner_dir = shell_quote(&format!("{writer_lock_path}/active"));
+    let staged_owner_dir = shell_quote(&writer_owner_directory(writer_lock_path, new_owner_id));
+    let remote_root_prefix = shell_quote(remote_root_prefix_path);
+    let journal_parent = shell_quote(journal_parent_path);
+    let new_journal = shell_quote(&format!("{journal_parent_path}/{new_operation_id}"));
+    let new_transaction_path = shell_quote(&format!(
+        "{journal_parent_path}/{new_operation_id}/transaction.v1"
+    ));
+    let new_bootstrap_id = format!("{new_operation_id}-bootstrap");
+    let new_bootstrap_started = shell_quote(&format!(
+        "{journal_parent_path}/{new_operation_id}/invocation-{new_bootstrap_id}.started"
+    ));
+    let new_owner_record = shell_quote(&writer_owner_record(
+        new_operation_id,
+        new_owner_id,
+        new_transaction_digest,
+    ));
+    let new_bootstrap_record = shell_quote(&invocation_started_record(
+        new_operation_id,
+        new_owner_id,
+        new_transaction_digest,
+        &new_bootstrap_id,
+        "bootstrap",
+    ));
+    let new_digest = shell_quote(new_transaction_digest);
+    let staged_owner_prefix = shell_quote(&format!("{writer_lock_path}.staged-owner-"));
+    let retired_owner_prefix = shell_quote(&format!("{writer_lock_path}.retired-owner-"));
+    let new_retired_owner_dir =
+        shell_quote(&format!("{writer_lock_path}.retired-owner-{new_owner_id}"));
+    format!(
+        r#"toybox mkdir -p {writer_lock} || exit 109
+test -d {writer_lock} && test ! -L {writer_lock} || exit 110
+for lock_entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do
+  test -e "$lock_entry" || test -L "$lock_entry" || continue
+  test "$lock_entry" = {active_owner_dir} || exit 110
+done
+test ! -e {new_retired_owner_dir} && test ! -L {new_retired_owner_dir} || exit 110
+test -d {staged_owner_dir} && test ! -L {staged_owner_dir} || exit 111
+test -f {staged_owner_dir}/owner.v1 && test ! -L {staged_owner_dir}/owner.v1 || exit 112
+staged_owner_record=$(cat {staged_owner_dir}/owner.v1) || exit 113
+test "$staged_owner_record" = {new_owner_record} || exit 114
+for staged_entry in {staged_owner_dir}/* {staged_owner_dir}/.[!.]* {staged_owner_dir}/..?*; do
+  test -e "$staged_entry" || test -L "$staged_entry" || continue
+  test "$staged_entry" = {staged_owner_dir}/owner.v1 || exit 115
+done
+test -d {new_journal} && test ! -L {new_journal} || exit 116
+test -f {new_transaction_path} && test ! -L {new_transaction_path} || exit 117
+new_recorded_digest=$(sha256sum {new_transaction_path} | cut -d ' ' -f 1) || exit 118
+test "$new_recorded_digest" = {new_digest} || exit 119
+toybox grep -Fq "\"operationId\":\"{new_operation_id}\"" {new_transaction_path} || exit 120
+toybox grep -Fq "\"writerOwnerId\":\"{new_owner_id}\"" {new_transaction_path} || exit 121
+test -f {new_bootstrap_started} && test ! -L {new_bootstrap_started} || exit 122
+test "$(cat {new_bootstrap_started})" = {new_bootstrap_record} || exit 123
+validated_foreign_staged_owners=
+for staged_entry in {writer_lock}.staged-owner-*; do
+  test -e "$staged_entry" || test -L "$staged_entry" || continue
+  test "$staged_entry" = {staged_owner_dir} && continue
+  test -d "$staged_entry" && test ! -L "$staged_entry" || exit 170
+  test -f "$staged_entry/owner.v1" && test ! -L "$staged_entry/owner.v1" || exit 171
+  candidate_owner_record=$(cat "$staged_entry/owner.v1") || exit 172
+  set -f
+  set -- $candidate_owner_record
+  test "$#" -eq 4 && test "$1" = OWNER || exit 173
+  candidate_operation_id=$2
+  candidate_owner_id=$3
+  candidate_digest=$4
+  test "$candidate_owner_record" = "OWNER $candidate_operation_id $candidate_owner_id $candidate_digest" || exit 174
+  case "$candidate_operation_id" in rom-????????????????????????????????) ;; *) exit 175 ;; esac
+  case "$candidate_operation_id" in rom-*[!0-9a-f]*) exit 175 ;; esac
+  case "$candidate_owner_id" in
+    writer-*) candidate_owner_token=$(printf '%s' "$candidate_owner_id" | sed 's/^writer-//'); writer_token=1 ;;
+    rom-*) candidate_owner_token=$(printf '%s' "$candidate_owner_id" | sed 's/^rom-//'); writer_token=0 ;;
+    *) exit 176 ;;
+  esac
+  case "$candidate_owner_token" in ''|*[!0-9a-f]*) exit 176 ;; esac
+  candidate_owner_token_length=$(printf '%s' "$candidate_owner_token" | wc -c)
+  if test "$writer_token" -eq 1; then
+    test "$candidate_owner_token_length" -eq 32 || test "$candidate_owner_token_length" -eq 64 || exit 176
+  else
+    test "$candidate_owner_token_length" -eq 32 || exit 176
+  fi
+  case "$candidate_digest" in ''|*[!0-9a-f]*) exit 177 ;; esac
+  test "$(printf '%s' "$candidate_digest" | wc -c)" -eq 64 || exit 177
+  test "$candidate_owner_id" != {new_owner_id} && test "$candidate_operation_id" != {new_operation_id} || exit 178
+  expected_staged_dir={staged_owner_prefix}$candidate_owner_id
+  test "$staged_entry" = "$expected_staged_dir" || exit 179
+  set +f
+  for owner_entry in "$staged_entry"/* "$staged_entry"/.[!.]* "$staged_entry"/..?*; do
+    test -e "$owner_entry" || test -L "$owner_entry" || continue
+    test "$owner_entry" = "$staged_entry/owner.v1" || exit 180
   done
-  test "$owner_count" -eq 1 || exit 117
-  test -f "$stale_owner_dir/owner.v1" && test ! -L "$stale_owner_dir/owner.v1" || exit 118
-  stale_owner_record=$(cat "$stale_owner_dir/owner.v1") || exit 119
+  candidate_journal={journal_parent}/$candidate_operation_id
+  test -d "$candidate_journal" && test ! -L "$candidate_journal" || exit 181
+  candidate_transaction_path="$candidate_journal/transaction.v1"
+  test -f "$candidate_transaction_path" && test ! -L "$candidate_transaction_path" || exit 182
+  candidate_recorded_digest=$(sha256sum "$candidate_transaction_path" | cut -d ' ' -f 1) || exit 183
+  test "$candidate_recorded_digest" = "$candidate_digest" || exit 184
+  toybox grep -Fq "\"operationId\":\"$candidate_operation_id\"" "$candidate_transaction_path" || exit 185
+  toybox grep -Fq "\"writerOwnerId\":\"$candidate_owner_id\"" "$candidate_transaction_path" || exit 186
+  candidate_bootstrap_id="$candidate_operation_id-bootstrap"
+  candidate_bootstrap_started="$candidate_journal/invocation-$candidate_bootstrap_id.started"
+  test -f "$candidate_bootstrap_started" && test ! -L "$candidate_bootstrap_started" || exit 187
+  candidate_bootstrap_record="DISPATCH $candidate_operation_id $candidate_owner_id $candidate_digest $candidate_bootstrap_id bootstrap"
+  test "$(cat "$candidate_bootstrap_started")" = "$candidate_bootstrap_record" || exit 188
+  for journal_entry in "$candidate_journal"/* "$candidate_journal"/.[!.]* "$candidate_journal"/..?*; do
+    test -e "$journal_entry" || test -L "$journal_entry" || continue
+    test -f "$journal_entry" && test ! -L "$journal_entry" || exit 189
+    test "$journal_entry" = "$candidate_transaction_path" || test "$journal_entry" = "$candidate_bootstrap_started" || exit 190
+  done
+  candidate_remote_root={remote_root_prefix}$candidate_operation_id
+  test ! -e "$candidate_remote_root" && test ! -L "$candidate_remote_root" || exit 191
+  if test -e {active_owner_dir} || test -L {active_owner_dir}; then
+    test -d {active_owner_dir} && test ! -L {active_owner_dir} || exit 192
+    test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1 || exit 193
+    active_owner_record=$(cat {active_owner_dir}/owner.v1) || exit 194
+    set -f
+    set -- $active_owner_record
+    test "$#" -eq 4 && test "$1" = OWNER || exit 195
+    test "$3" != "$candidate_owner_id" || exit 196
+    set +f
+  fi
+  candidate_retired_owner_dir={retired_owner_prefix}$candidate_owner_id
+  test ! -e "$candidate_retired_owner_dir" && test ! -L "$candidate_retired_owner_dir" || exit 197
+  validated_foreign_staged_owners="$validated_foreign_staged_owners $candidate_operation_id,$candidate_owner_id,$candidate_digest"
+done
+retire_validated_foreign_stages() {{
+  for staged_identity in $validated_foreign_staged_owners; do
+    candidate_operation_id=${{staged_identity%%,*}}
+    staged_identity=${{staged_identity#*,}}
+    candidate_owner_id=${{staged_identity%%,*}}
+    candidate_digest=${{staged_identity#*,}}
+    staged_entry={staged_owner_prefix}$candidate_owner_id
+    candidate_retired_owner_dir={retired_owner_prefix}$candidate_owner_id
+    expected_candidate_record="OWNER $candidate_operation_id $candidate_owner_id $candidate_digest"
+    test -d "$staged_entry" && test ! -L "$staged_entry" || exit 200
+    test -f "$staged_entry/owner.v1" && test ! -L "$staged_entry/owner.v1" || exit 201
+    test "$(cat "$staged_entry/owner.v1")" = "$expected_candidate_record" || exit 202
+    for owner_entry in "$staged_entry"/* "$staged_entry"/.[!.]* "$staged_entry"/..?*; do
+      test -e "$owner_entry" || test -L "$owner_entry" || continue
+      test "$owner_entry" = "$staged_entry/owner.v1" || exit 203
+    done
+    if test -e {active_owner_dir} || test -L {active_owner_dir}; then
+      test "$validated_active_owner_record" != none || exit 204
+      test -d {active_owner_dir} && test ! -L {active_owner_dir} || exit 205
+      test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1 || exit 206
+      active_record=$(cat {active_owner_dir}/owner.v1) || exit 207
+      test "$active_record" = "$validated_active_owner_record" || exit 208
+    else
+      test "$validated_active_owner_record" = none || exit 209
+    fi
+    test ! -e "$candidate_retired_owner_dir" && test ! -L "$candidate_retired_owner_dir" || exit 210
+    toybox mv "$staged_entry" "$candidate_retired_owner_dir" || exit 211
+    sync || exit 212
+  done
+}}
+validated_active_owner_record=none
+if test ! -e {active_owner_dir} && test ! -L {active_owner_dir}; then
+  retire_validated_foreign_stages
+  toybox mv {staged_owner_dir} {active_owner_dir} || exit 124
+  sync || exit 125
+else
+  test -d {active_owner_dir} && test ! -L {active_owner_dir} || exit 126
+  test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1 || exit 127
+  stale_owner_record=$(cat {active_owner_dir}/owner.v1) || exit 128
   set -f
   set -- $stale_owner_record
-  test "$#" -eq 4 && test "$1" = OWNER && test "$3" = "$stale_owner" || exit 120
+  test "$#" -eq 4 && test "$1" = OWNER || exit 129
   stale_operation_id=$2
-  case "$stale_operation_id" in rom-????????????????????????????????) ;; *) exit 120 ;; esac
-  case "${{stale_operation_id#rom-}}" in *[!0-9a-f]*) exit 120 ;; esac
-  case "$stale_owner" in
-writer-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^writer-//'); writer_token=1 ;;
-rom-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^rom-//'); writer_token=0 ;;
-    *) exit 120 ;;
-  esac
-  case "$stale_owner_token" in ''|*[!0-9a-f]*) exit 120 ;; esac
-stale_owner_token_length=${{#stale_owner_token}}
-if test "$writer_token" -eq 1; then
-test "$stale_owner_token_length" -eq 32 || test "$stale_owner_token_length" -eq 64 || exit 120
-else
-test "$stale_owner_token_length" -eq 32 || exit 120
-fi
+  stale_owner=$3
   stale_digest=$4
-  case "$stale_digest" in ''|*[!0-9a-f]*) exit 121 ;; esac
-  test "$(printf '%s' "$stale_digest" | wc -c)" -eq 64 || exit 122
-test "$stale_owner_record" = "OWNER $stale_operation_id $stale_owner $stale_digest" || exit 123
-set +f
-  for owner_entry in "$stale_owner_dir"/* "$stale_owner_dir"/.[!.]* "$stale_owner_dir"/..?*; do
-    test -e "$owner_entry" || test -L "$owner_entry" || continue
-    test "$owner_entry" = "$stale_owner_dir/owner.v1" || exit 124
+  case "$stale_operation_id" in rom-????????????????????????????????) ;; *) exit 130 ;; esac
+  case "$stale_operation_id" in rom-*[!0-9a-f]*) exit 130 ;; esac
+  case "$stale_owner" in
+    writer-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^writer-//'); writer_token=1 ;;
+    rom-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^rom-//'); writer_token=0 ;;
+    *) exit 130 ;;
+  esac
+  case "$stale_owner_token" in ''|*[!0-9a-f]*) exit 130 ;; esac
+  stale_owner_token_length=$(printf '%s' "$stale_owner_token" | wc -c)
+  if test "$writer_token" -eq 1; then
+    test "$stale_owner_token_length" -eq 32 || test "$stale_owner_token_length" -eq 64 || exit 130
+  else
+    test "$stale_owner_token_length" -eq 32 || exit 130
+  fi
+  case "$stale_digest" in ''|*[!0-9a-f]*) exit 131 ;; esac
+  test "$(printf '%s' "$stale_digest" | wc -c)" -eq 64 || exit 132
+  test "$stale_owner_record" = "OWNER $stale_operation_id $stale_owner $stale_digest" || exit 133
+  test "$stale_owner" != {new_owner_id} || exit 134
+  set +f
+  for active_entry in {active_owner_dir}/* {active_owner_dir}/.[!.]* {active_owner_dir}/..?*; do
+    test -e "$active_entry" || test -L "$active_entry" || continue
+    test "$active_entry" = {active_owner_dir}/owner.v1 || exit 135
   done
   stale_journal={journal_parent}/$stale_operation_id
-  test -d "$stale_journal" && test ! -L "$stale_journal" || exit 125
+stale_remote_root={remote_root_prefix}$stale_operation_id
+  test -d "$stale_journal" && test ! -L "$stale_journal" || exit 136
   transaction_path="$stale_journal/transaction.v1"
-  test -f "$transaction_path" && test ! -L "$transaction_path" || exit 126
-  recorded_digest=$(sha256sum "$transaction_path" | cut -d ' ' -f 1) || exit 127
-  test "$recorded_digest" = "$stale_digest" || exit 128
-  toybox grep -Fq "\"operationId\":\"$stale_operation_id\"" "$transaction_path" || exit 129
-  toybox grep -Fq "\"writerOwnerId\":\"$stale_owner\"" "$transaction_path" || exit 130
-  test ! -e {remote_root} && test ! -L {remote_root} || exit 130
-  test -f "$stale_journal/terminal.v1" && test ! -L "$stale_journal/terminal.v1" || exit 131
-  transaction_terminal=$(cat "$stale_journal/terminal.v1") || exit 132
-  test "$transaction_terminal" = "QUIESCENT $stale_operation_id $stale_owner $stale_digest cleaned" || exit 133
-  test -f "$stale_journal/cleanup.started" && test ! -L "$stale_journal/cleanup.started" || exit 134
-  cleanup_record=$(cat "$stale_journal/cleanup.started") || exit 135
-  test "$cleanup_record" = "CLEANUP_STARTED $stale_operation_id $stale_owner $stale_digest" || exit 136
-  for pending in "$stale_journal"/*.tmp "$stale_journal"/.[!.]*.tmp "$stale_journal"/..?*.tmp; do
-    test -e "$pending" || test -L "$pending" || continue
-    exit 137
+  test -f "$transaction_path" && test ! -L "$transaction_path" || exit 137
+  recorded_digest=$(sha256sum "$transaction_path" | cut -d ' ' -f 1) || exit 138
+  test "$recorded_digest" = "$stale_digest" || exit 139
+  toybox grep -Fq "\"operationId\":\"$stale_operation_id\"" "$transaction_path" || exit 140
+  toybox grep -Fq "\"writerOwnerId\":\"$stale_owner\"" "$transaction_path" || exit 141
+  cleanup_started=0
+  if test -e "$stale_journal/cleanup.started" || test -L "$stale_journal/cleanup.started"; then
+    test -f "$stale_journal/cleanup.started" && test ! -L "$stale_journal/cleanup.started" || exit 146
+    cleanup_record=$(cat "$stale_journal/cleanup.started") || exit 147
+    test "$cleanup_record" = "CLEANUP_STARTED $stale_operation_id $stale_owner $stale_digest" || exit 148
+    cleanup_started=1
+  fi
+  if test -e "$stale_journal/terminal.v1" || test -L "$stale_journal/terminal.v1"; then
+    test -f "$stale_journal/terminal.v1" && test ! -L "$stale_journal/terminal.v1" || exit 142
+    transaction_terminal=$(cat "$stale_journal/terminal.v1") || exit 143
+    case "$transaction_terminal" in
+      "QUIESCENT $stale_operation_id $stale_owner $stale_digest cleaned")
+        test ! -e "$stale_remote_root" && test ! -L "$stale_remote_root" || exit 144 ;;
+      "QUIESCENT $stale_operation_id $stale_owner $stale_digest pending") : ;;
+      *) exit 145 ;;
+    esac
+    test "$cleanup_started" -eq 1 || exit 149
+  else
+    test "$cleanup_started" -eq 0 || exit 149
+  fi
+  for journal_entry in "$stale_journal"/* "$stale_journal"/.[!.]* "$stale_journal"/..?*; do
+    test -e "$journal_entry" || test -L "$journal_entry" || continue
+    journal_name=${{journal_entry##*/}}
+    case "$journal_name" in
+      transaction.v1|terminal.v1|cleanup.started|invocation-*.started|invocation-*.terminal) ;;
+      *) exit 170 ;;
+    esac
   done
   bootstrap_complete=0
   cleanup_complete=0
   for started in "$stale_journal"/invocation-*.started; do
     test -e "$started" || test -L "$started" || continue
-    test -f "$started" && test ! -L "$started" || exit 138
-    invocation_id=$(toybox basename "$started" | sed -e 's/^invocation-//' -e 's/\.started$//') || exit 139
-    case "$invocation_id" in ''|*[!A-Za-z0-9._-]*) exit 140 ;; esac
-    started_record=$(cat "$started") || exit 141
+    test -f "$started" && test ! -L "$started" || exit 150
+    invocation_id=$(toybox basename "$started" | sed -e 's/^invocation-//' -e 's/\.started$//') || exit 151
+    case "$invocation_id" in ''|*[!A-Za-z0-9._-]*) exit 152 ;; esac
+    started_record=$(cat "$started") || exit 153
     set -- $started_record
-    test "$#" -eq 6 && test "$1" = DISPATCH && test "$2" = "$stale_operation_id" && test "$3" = "$stale_owner" && test "$4" = "$stale_digest" && test "$5" = "$invocation_id" || exit 142
+    test "$#" -eq 6 && test "$1" = DISPATCH && test "$2" = "$stale_operation_id" && test "$3" = "$stale_owner" && test "$4" = "$stale_digest" && test "$5" = "$invocation_id" || exit 154
     case "$invocation_id" in
       "$stale_operation_id"-bootstrap) expected_phase=bootstrap; bootstrap_complete=1 ;;
       "$stale_operation_id"-cleanup) expected_phase=cleanup ;;
       "$stale_operation_id"-f[0-9][0-9][0-9][0-9][0-9][0-9]) expected_phase=publish-file ;;
       "$stale_operation_id"-d[0-9][0-9][0-9][0-9][0-9][0-9]) expected_phase=publish-directory ;;
-      *) exit 143 ;;
+      *) exit 155 ;;
     esac
-    test "$6" = "$expected_phase" || exit 143
+    test "$6" = "$expected_phase" || exit 156
     invocation_terminal="$stale_journal/invocation-$invocation_id.terminal"
-    test -f "$invocation_terminal" && test ! -L "$invocation_terminal" || exit 144
-    terminal_record=$(cat "$invocation_terminal") || exit 144
+    test -f "$invocation_terminal" && test ! -L "$invocation_terminal" || exit 157
+    terminal_record=$(cat "$invocation_terminal") || exit 158
     if test "$expected_phase" = cleanup; then
       case "$terminal_record" in
         "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=released"|"TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=retained")
           cleanup_complete=1 ;;
-        *) exit 145 ;;
+        *) exit 159 ;;
       esac
     else
-      test "$terminal_record" = "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0" || exit 145
+      test "$terminal_record" = "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0" || exit 160
     fi
   done
-  test "$bootstrap_complete" -eq 1 && test "$cleanup_complete" -eq 1 || exit 147
+  test "$bootstrap_complete" -eq 1 || exit 161
+  if test "$cleanup_started" -eq 1; then
+    test "$cleanup_complete" -eq 1 || exit 161
+  else
+    test "$cleanup_complete" -eq 0 || exit 161
+  fi
   for terminal in "$stale_journal"/invocation-*.terminal; do
     test -e "$terminal" || test -L "$terminal" || continue
-    test -f "$terminal" && test ! -L "$terminal" || exit 148
-    invocation_id=$(toybox basename "$terminal" | sed -e 's/^invocation-//' -e 's/\.terminal$//') || exit 149
-    test -f "$stale_journal/invocation-$invocation_id.started" && test ! -L "$stale_journal/invocation-$invocation_id.started" || exit 150
+    test -f "$terminal" && test ! -L "$terminal" || exit 162
+    invocation_id=$(toybox basename "$terminal" | sed -e 's/^invocation-//' -e 's/\.terminal$//') || exit 163
+    test -f "$stale_journal/invocation-$invocation_id.started" && test ! -L "$stale_journal/invocation-$invocation_id.started" || exit 164
   done
+  validated_active_owner_record="$stale_owner_record"
+  retire_validated_foreign_stages
   retired_owner_dir={writer_lock}.retired-owner-$stale_owner
-  test ! -e "$retired_owner_dir" && test ! -L "$retired_owner_dir" || exit 151
-  toybox mv "$stale_owner_dir" "$retired_owner_dir" || exit 152
-  sync || exit 153
-  toybox rmdir {writer_lock} || exit 154
-  toybox mkdir {writer_lock} || exit 155
-  sync || exit 156
+  test ! -e "$retired_owner_dir" && test ! -L "$retired_owner_dir" || exit 165
+  toybox mv {active_owner_dir} "$retired_owner_dir" || exit 166
+  sync || exit 167
+  toybox mv {staged_owner_dir} {active_owner_dir} || exit 168
+  sync || exit 169
 fi"#
-    );
-    script
+    )
 }
 
+/// Builds a read-only query that checks journal ownership and retained helper artifacts.
 fn remote_journal_status_command(
     operation_id: &str,
     owner_id: &str,
     query_id: &str,
     expected_transaction_digest: &str,
+    expected_helper_digest: &str,
     journal_root: &str,
     remote_root: &str,
     invocation_ids: &[String],
@@ -575,6 +817,7 @@ fn remote_journal_status_command(
         || !valid_writer_owner_id(owner_id)
         || !valid_operation_id(query_id)
         || !is_sha256(expected_transaction_digest)
+        || !is_sha256(expected_helper_digest)
         || invocation_ids.is_empty()
         || invocation_ids
             .iter()
@@ -583,12 +826,20 @@ fn remote_journal_status_command(
         return Err("remote ROM journal query identity is malformed".to_owned());
     }
     let writer_lock = shell_quote(ROM_WRITER_LOCK_PATH);
+    let active_owner_dir = shell_quote(&format!("{ROM_WRITER_LOCK_PATH}/active"));
+    let staged_owner_dir = shell_quote(&writer_owner_directory(ROM_WRITER_LOCK_PATH, owner_id));
+    let retired_owner_dir =
+        shell_quote(&format!("{ROM_WRITER_LOCK_PATH}.retired-owner-{owner_id}"));
     let mutex_path = shell_quote(ROM_WRITER_MUTEX_PATH);
     let journal_root_path = journal_root;
     let journal_root = shell_quote(journal_root_path);
     let terminal_path = shell_quote(&format!("{journal_root_path}/terminal.v1"));
     let transaction_path = shell_quote(&format!("{journal_root_path}/transaction.v1"));
+    let cleanup_record_path = shell_quote(&format!("{journal_root_path}/cleanup.started"));
+    let helper_path = shell_quote(&format!("{remote_root}/copy-commit"));
+    let helper_journal_path = shell_quote(&format!("{remote_root}/journal"));
     let remote_root = shell_quote(remote_root);
+    let expected_helper_digest = shell_quote(expected_helper_digest);
     let expected_owner_record = shell_quote(&writer_owner_record(
         operation_id,
         owner_id,
@@ -600,97 +851,313 @@ fn remote_journal_status_command(
     let expected_quiescent_pending = shell_quote(&format!(
         "QUIESCENT {operation_id} {owner_id} {expected_transaction_digest} pending"
     ));
-    let mut invocation_checks = Vec::new();
-    for invocation_id in invocation_ids {
-        let phase = invocation_phase(operation_id, invocation_id)
-            .ok_or_else(|| "remote ROM invocation identity is malformed".to_owned())?;
-        let started = shell_quote(&format!(
-            "{journal_root_path}/invocation-{invocation_id}.started"
-        ));
-        let terminal = shell_quote(&format!(
-            "{journal_root_path}/invocation-{invocation_id}.terminal"
-        ));
-        let started_record = shell_quote(&invocation_started_record(
-            operation_id,
-            owner_id,
-            expected_transaction_digest,
-            invocation_id,
-            phase,
-        ));
-        if phase == "cleanup" {
-            let cleanup_released = shell_quote(&format!(
-                "{} lock=released",
-                invocation_terminal_record(
-                    operation_id,
-                    owner_id,
-                    expected_transaction_digest,
-                    invocation_id
-                )
-            ));
-            let cleanup_retained = shell_quote(&format!(
-                "{} lock=retained",
-                invocation_terminal_record(
-                    operation_id,
-                    owner_id,
-                    expected_transaction_digest,
-                    invocation_id
-                )
-            ));
-            invocation_checks.push(format!(
-                "if test -f {started} && test ! -L {started} && [ \"$(cat {started})\" = {started_record} ]; then :; else helpers=incomplete; fi; \
-                 cleanup_terminal_record=missing; if test -f {terminal} && test ! -L {terminal}; then cleanup_terminal_record=$(cat {terminal}) || cleanup_terminal_record=invalid; fi; \
-                 case \"$cleanup_terminal_record\" in {cleanup_released}) cleanupInvocation=complete; cleanupLock=released;; {cleanup_retained}) cleanupInvocation=complete; cleanupLock=retained;; *) cleanupInvocation=incomplete; cleanupLock=unknown;; esac"
-            ));
-        } else {
-            let terminal_record = shell_quote(&invocation_terminal_record(
-                operation_id,
-                owner_id,
-                expected_transaction_digest,
-                invocation_id,
-            ));
-            invocation_checks.push(format!(
-                "if test -f {started} && test ! -L {started} && [ \"$(cat {started})\" = {started_record} ] && \
-                 test -f {terminal} && test ! -L {terminal} && [ \"$(cat {terminal})\" = {terminal_record} ]; then :; else helpers=incomplete; fi"
-            ));
-        }
-    }
-    let invocation_checks = invocation_checks.join("; ");
+    let expected_cleanup_record = shell_quote(&format!(
+        "CLEANUP_STARTED {operation_id} {owner_id} {expected_transaction_digest}"
+    ));
+    let operation_id_value = shell_quote(operation_id);
+    let owner_id_value = shell_quote(owner_id);
+    let transaction_digest_value = shell_quote(expected_transaction_digest);
+    let invocation_suffixes = compact_invocation_suffixes(operation_id, invocation_ids)?;
     Ok(format!(
-        "printf 'READY {query_id}\\n'; IFS= read -r commit || exit 201; \
-         [ \"$commit\" = 'COMMIT {query_id}' ] || exit 202; \
-         : JOURNAL_STATUS {operation_id}; \
-         test -d {journal_root} && test ! -L {journal_root} || exit 203; \
-         transaction=missing; if test -f {transaction_path} && test ! -L {transaction_path}; then \
-           transaction=$(sha256sum {transaction_path} | cut -d ' ' -f 1) || exit 204; fi; \
-         terminal=missing; if test -f {terminal_path} && test ! -L {terminal_path}; then \
-           terminal_record=$(cat {terminal_path}) || exit 205; \
-           if [ \"$terminal_record\" = {expected_quiescent_cleaned} ]; then terminal=cleaned; \
-           elif [ \"$terminal_record\" = {expected_quiescent_pending} ]; then terminal=pending; else terminal=invalid; fi; fi; \
-         helpers=complete; cleanupInvocation=incomplete; cleanupLock=unknown; {invocation_checks}; \
-         helper_root=absent; if test -e {remote_root} || test -L {remote_root}; then helper_root=present; fi; \
-         owner=none; lock=absent; if test -e {writer_lock} || test -L {writer_lock}; then \
-           if test -d {writer_lock} && test ! -L {writer_lock}; then lock=empty; owner_count=0; \
-             for entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do \
-               test -e \"$entry\" || test -L \"$entry\" || continue; \
-               case \"$entry\" in {writer_lock}/owner-*) ;; *) lock=ambiguous; owner=invalid; break;; esac; \
-               test -d \"$entry\" && test ! -L \"$entry\" || {{ lock=ambiguous; owner=invalid; break; }}; \
-               candidate_owner=${{entry##*/owner-}}; owner_count=$((owner_count + 1)); \
-               if [ \"$candidate_owner\" = {owner_id} ]; then \
-                 owner_record=$(cat \"$entry/owner.v1\" 2>/dev/null) || owner_record=invalid; \
-                 if [ \"$owner_record\" = {expected_owner_record} ]; then owner=$candidate_owner; else owner=invalid; lock=ambiguous; fi; \
-               else owner=$candidate_owner; fi; \
-             done; \
-             if [ \"$lock\" != ambiguous ]; then if [ \"$owner_count\" -gt 1 ]; then lock=ambiguous; owner=invalid; \
-               elif [ \"$owner_count\" -eq 1 ]; then lock=owned; fi; fi; \
-           else lock=ambiguous; owner=invalid; fi; fi; \
-         test -f {mutex_path} && test ! -L {mutex_path} || exit 206; \
-         mutex_identity=$(toybox stat -c '%u:%a' {mutex_path}) || exit 207; \
-         test \"$mutex_identity\" = '2000:600' || exit 208; \
-         mutex_inode=$(toybox stat -c '%i' {mutex_path}) || exit 209; \
-         if toybox awk -v inode=\"$mutex_inode\" '$2 == \"FLOCK\" {{ n = split($6, item, \":\"); if (n == 3 && item[3] == inode) found = 1 }} END {{ exit found ? 0 : 1 }}' /proc/locks; then writer=busy; \
-         else awk_status=$?; if [ \"$awk_status\" = 1 ]; then writer=idle; else exit 210; fi; fi; \
-         printf 'JOURNAL %s owner=%s lock=%s writer=%s terminal=%s helpers=%s cleanupInvocation=%s cleanupLock=%s helperRoot=%s transaction=%s\\n' \
-           {operation_id} \"$owner\" \"$lock\" \"$writer\" \"$terminal\" \"$helpers\" \"$cleanupInvocation\" \"$cleanupLock\" \"$helper_root\" \"$transaction\""
+        r#"printf 'READY {query_id}\n'
+IFS= read -r commit || exit 201
+[ "$commit" = 'COMMIT {query_id}' ] || exit 202
+: JOURNAL_STATUS {operation_id}
+journal_root={journal_root}
+operation_id_value={operation_id_value}
+owner_id_value={owner_id_value}
+transaction_digest_value={transaction_digest_value}
+journal_entry_names='transaction.v1 terminal.v1'
+test -d {journal_root} && test ! -L {journal_root} || exit 203
+transaction=missing
+if test -f {transaction_path} && test ! -L {transaction_path}; then
+  transaction=$(sha256sum {transaction_path} | cut -d ' ' -f 1) || exit 204
+fi
+terminal=missing
+if test -e {terminal_path} || test -L {terminal_path}; then
+  if test -f {terminal_path} && test ! -L {terminal_path}; then
+    terminal_record=$(cat {terminal_path}) || exit 205
+    if [ "$terminal_record" = {expected_quiescent_cleaned} ]; then terminal=cleaned
+    elif [ "$terminal_record" = {expected_quiescent_pending} ]; then terminal=pending
+    else terminal=invalid
+    fi
+  else terminal=invalid
+  fi
+fi
+helpers=complete
+cleanup_record=missing
+if test -e {cleanup_record_path} || test -L {cleanup_record_path}; then
+if test -f {cleanup_record_path} && test ! -L {cleanup_record_path}; then
+cleanup_record_value=$(cat {cleanup_record_path}) || cleanup_record_value=invalid
+if [ "$cleanup_record_value" = {expected_cleanup_record} ]; then
+cleanup_record=valid
+journal_entry_names="$journal_entry_names cleanup.started"
+else helpers=incomplete
+cleanup_record=invalid
+fi
+else helpers=incomplete; cleanup_record=invalid
+fi
+fi
+if [ "$terminal" = cleaned ] || [ "$terminal" = pending ]; then
+if [ "$cleanup_record" != valid ]; then terminal=invalid; helpers=incomplete; fi
+fi
+cleanupInvocation=not_started
+cleanupLock=not_applicable
+expanded_invocation_suffixes=
+bootstrap_started_without_terminal=0
+nonbootstrap_invocation_record=0
+for invocation_token in {invocation_suffixes}; do
+case "$invocation_token" in
+bootstrap|cleanup|f[0-9][0-9][0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9][0-9])
+expanded_invocation_suffixes="$expanded_invocation_suffixes $invocation_token" ;;
+f[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]|d[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9])
+invocation_kind=${{invocation_token%??????-??????}}
+invocation_range=${{invocation_token#?}}
+range_start=${{invocation_range%-*}}
+range_end=${{invocation_range#*-}}
+while [ "${{range_start#0}}" != "$range_start" ]; do range_start=${{range_start#0}}; done
+while [ "${{range_end#0}}" != "$range_end" ]; do range_end=${{range_end#0}}; done
+[ -n "$range_start" ] || range_start=0
+[ -n "$range_end" ] || range_end=0
+if [ "$range_start" -gt "$range_end" ]; then helpers=incomplete; continue; fi
+range_index=$range_start
+while [ "$range_index" -le "$range_end" ]; do
+range_suffix=$(printf '%06d' "$range_index") || {{ helpers=incomplete; break; }}
+expanded_invocation_suffixes="$expanded_invocation_suffixes $invocation_kind$range_suffix"
+range_index=$((range_index + 1))
+done ;;
+*) helpers=incomplete ;;
+esac
+done
+for invocation_suffix in $expanded_invocation_suffixes; do
+  case "$invocation_suffix" in
+    bootstrap) phase=bootstrap ;;
+    cleanup) phase=cleanup ;;
+    f[0-9][0-9][0-9][0-9][0-9][0-9]) phase=publish-file ;;
+    d[0-9][0-9][0-9][0-9][0-9][0-9]) phase=publish-directory ;;
+    *) helpers=incomplete; continue ;;
+  esac
+  invocation_id="$operation_id_value-$invocation_suffix"
+  invocation_started_path="$journal_root/invocation-$invocation_id.started"
+  invocation_terminal_path="$journal_root/invocation-$invocation_id.terminal"
+  journal_entry_names="$journal_entry_names invocation-$invocation_id.started invocation-$invocation_id.terminal"
+  started_record="DISPATCH $operation_id_value $owner_id_value $transaction_digest_value $invocation_id $phase"
+  invocation_terminal_record="TERMINAL $operation_id_value $owner_id_value $transaction_digest_value $invocation_id 0"
+  if [ "$phase" = cleanup ]; then
+    if test ! -e "$invocation_started_path" && test ! -L "$invocation_started_path" && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then :
+    elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" && [ "$(cat "$invocation_started_path")" = "$started_record" ]; then
+      cleanup_terminal_record=missing
+      if test -e "$invocation_terminal_path" || test -L "$invocation_terminal_path"; then
+        if test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then cleanup_terminal_record=$(cat "$invocation_terminal_path") || cleanup_terminal_record=invalid
+        else cleanup_terminal_record=invalid
+        fi
+      fi
+      cleanup_released="$invocation_terminal_record lock=released"
+      cleanup_retained="$invocation_terminal_record lock=retained"
+      case "$cleanup_terminal_record" in
+        "$cleanup_released") cleanupInvocation=complete; cleanupLock=released ;;
+        "$cleanup_retained") cleanupInvocation=complete; cleanupLock=retained ;;
+        *) cleanupInvocation=incomplete; cleanupLock=unknown ;;
+      esac
+    else cleanupInvocation=incomplete; cleanupLock=unknown
+    fi
+  elif [ "$phase" = bootstrap ]; then
+    if test -f "$invocation_started_path" && test ! -L "$invocation_started_path" && [ "$(cat "$invocation_started_path")" = "$started_record" ] \
+      && test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path" \
+      && [ "$(cat "$invocation_terminal_path")" = "$invocation_terminal_record" ]; then :
+    elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" && [ "$(cat "$invocation_started_path")" = "$started_record" ] \
+      && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then
+      bootstrap_started_without_terminal=1
+      helpers=incomplete
+    else helpers=incomplete
+    fi
+  elif test ! -e "$invocation_started_path" && test ! -L "$invocation_started_path" && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then :
+  else
+    nonbootstrap_invocation_record=1
+    if test -f "$invocation_started_path" && test ! -L "$invocation_started_path" \
+      && [ "$(cat "$invocation_started_path")" = "$started_record" ] \
+      && test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path" \
+      && [ "$(cat "$invocation_terminal_path")" = "$invocation_terminal_record" ]; then :
+    else helpers=incomplete
+    fi
+  fi
+done
+if [ "$cleanup_record" = valid ] && [ "$cleanupInvocation" = not_started ]; then
+cleanupInvocation=incomplete
+cleanupLock=unknown
+helpers=incomplete
+fi
+if [ "$cleanupInvocation" = complete ] && [ "$cleanup_record" != valid ]; then
+cleanupInvocation=incomplete
+cleanupLock=unknown
+helpers=incomplete
+fi
+for journal_entry in "$journal_root"/* "$journal_root"/.[!.]* "$journal_root"/..?*; do
+  test -e "$journal_entry" || test -L "$journal_entry" || continue
+  journal_name=${{journal_entry##*/}}
+  case " $journal_entry_names " in *" $journal_name "*)
+    test ! -L "$journal_entry" || helpers=incomplete
+    ;;
+    *) helpers=incomplete ;;
+  esac
+done
+helper_root=absent
+helperArtifacts=absent
+if test -e {remote_root} || test -L {remote_root}; then
+  if test -d {remote_root} && test ! -L {remote_root}; then helper_root=present
+  else helper_root=invalid
+  fi
+fi
+if [ "$helper_root" = present ]; then
+  helperArtifacts=invalid
+  if test -f {helper_path} && test ! -L {helper_path} && test -x {helper_path} \
+    && test -d {helper_journal_path} && test ! -L {helper_journal_path}; then
+    helper_checksum=$(sha256sum {helper_path}) || helper_checksum=invalid
+    helper_digest=${{helper_checksum%% *}}
+    if [ "$helper_digest" = {expected_helper_digest} ]; then helperArtifacts=complete; fi
+  fi
+fi
+owner=none
+lock=absent
+bootstrap_owner_state=0
+validate_foreign_active_owner() {{
+  if test ! -e {writer_lock} && test ! -L {writer_lock}; then return 0; fi
+  test -d {writer_lock} && test ! -L {writer_lock} || exit 211
+  active_owner_present=0
+  for active_entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do
+    test -e "$active_entry" || test -L "$active_entry" || continue
+    if [ "$active_entry" = {active_owner_dir} ]; then active_owner_present=1
+    else exit 212
+    fi
+  done
+  if [ "$active_owner_present" = 1 ]; then
+    test -d {active_owner_dir} && test ! -L {active_owner_dir} || exit 213
+    test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1 || exit 214
+    active_record=$(cat {active_owner_dir}/owner.v1) || exit 215
+    set -f
+    set -- $active_record
+    test "$#" -eq 4 && test "$1" = OWNER || exit 216
+    active_operation_id=$2
+    active_owner_id=$3
+    active_digest=$4
+    case "$active_operation_id" in rom-????????????????????????????????) ;; *) exit 217 ;; esac
+    case "$active_operation_id" in rom-*[!0-9a-f]*) exit 217 ;; esac
+    case "$active_owner_id" in
+      writer-*) active_owner_token=${{active_owner_id#writer-}}; writer_token=1 ;;
+      rom-*) active_owner_token=${{active_owner_id#rom-}}; writer_token=0 ;;
+      *) exit 218 ;;
+    esac
+    case "$active_owner_token" in ''|*[!0-9a-f]*) exit 218 ;; esac
+    active_owner_token_length=$(printf '%s' "$active_owner_token" | wc -c)
+    if test "$writer_token" -eq 1; then
+      test "$active_owner_token_length" -eq 32 || test "$active_owner_token_length" -eq 64 || exit 218
+    else
+      test "$active_owner_token_length" -eq 32 || exit 218
+    fi
+    case "$active_digest" in ''|*[!0-9a-f]*) exit 219 ;; esac
+    test "$(printf '%s' "$active_digest" | wc -c)" -eq 64 || exit 219
+    test "$active_operation_id" != {operation_id} && test "$active_owner_id" != {owner_id} || exit 220
+    test "$active_record" = "OWNER $active_operation_id $active_owner_id $active_digest" || exit 221
+    set +f
+    for active_entry in {active_owner_dir}/* {active_owner_dir}/.[!.]* {active_owner_dir}/..?*; do
+      test -e "$active_entry" || test -L "$active_entry" || continue
+      test "$active_entry" = {active_owner_dir}/owner.v1 || exit 222
+    done
+  fi
+}}
+foreign_staged_owner=0
+for staged_entry in {writer_lock}.staged-owner-*; do
+  test -e "$staged_entry" || test -L "$staged_entry" || continue
+  if [ "$staged_entry" != {staged_owner_dir} ]; then foreign_staged_owner=1; fi
+done
+if (test -e {staged_owner_dir} || test -L {staged_owner_dir}) \
+  && (test -e {retired_owner_dir} || test -L {retired_owner_dir}); then
+  owner=invalid
+  lock=ambiguous
+elif [ "$foreign_staged_owner" = 1 ]; then
+  owner=invalid
+  lock=ambiguous
+elif test -e {staged_owner_dir} || test -L {staged_owner_dir}; then
+  if test -d {staged_owner_dir} && test ! -L {staged_owner_dir} && test -f {staged_owner_dir}/owner.v1 && test ! -L {staged_owner_dir}/owner.v1; then
+    staged_record=$(cat {staged_owner_dir}/owner.v1) || staged_record=invalid
+    if [ "$staged_record" = {expected_owner_record} ]; then owner={owner_id}; lock=staged
+    else owner=invalid; lock=ambiguous
+    fi
+    for staged_entry in {staged_owner_dir}/* {staged_owner_dir}/.[!.]* {staged_owner_dir}/..?*; do
+      test -e "$staged_entry" || test -L "$staged_entry" || continue
+      if [ "$staged_entry" != {staged_owner_dir}/owner.v1 ]; then owner=invalid; lock=ambiguous; fi
+    done
+    if [ "$lock" = staged ]; then
+      validate_foreign_active_owner
+      if [ "$active_owner_present" = 1 ]; then lock=staged_foreign; fi
+      bootstrap_owner_state=1
+    fi
+  else owner=invalid; lock=ambiguous
+  fi
+elif test -e {retired_owner_dir} || test -L {retired_owner_dir}; then
+  if test -d {retired_owner_dir} && test ! -L {retired_owner_dir} && test -f {retired_owner_dir}/owner.v1 && test ! -L {retired_owner_dir}/owner.v1; then
+    retired_record=$(cat {retired_owner_dir}/owner.v1) || retired_record=invalid
+    if [ "$retired_record" = {expected_owner_record} ]; then owner={owner_id}; lock=retired
+    else owner=invalid; lock=ambiguous
+    fi
+    for retired_entry in {retired_owner_dir}/* {retired_owner_dir}/.[!.]* {retired_owner_dir}/..?*; do
+      test -e "$retired_entry" || test -L "$retired_entry" || continue
+      if [ "$retired_entry" != {retired_owner_dir}/owner.v1 ]; then owner=invalid; lock=ambiguous; fi
+    done
+    if [ "$lock" = retired ]; then
+      validate_foreign_active_owner
+      if [ "$active_owner_present" = 1 ]; then lock=retired_foreign; fi
+      bootstrap_owner_state=1
+    fi
+  else owner=invalid; lock=ambiguous
+  fi
+elif test -e {writer_lock} || test -L {writer_lock}; then
+  if test -d {writer_lock} && test ! -L {writer_lock}; then
+    lock=empty
+    for entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do
+      test -e "$entry" || test -L "$entry" || continue
+      if [ "$entry" != {active_owner_dir} ]; then lock=ambiguous; owner=invalid; break; fi
+    done
+    if [ "$lock" != ambiguous ] && (test -e {active_owner_dir} || test -L {active_owner_dir}); then
+      if test -d {active_owner_dir} && test ! -L {active_owner_dir} && test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1; then
+        active_record=$(cat {active_owner_dir}/owner.v1) || active_record=invalid
+        if [ "$active_record" = {expected_owner_record} ]; then owner={owner_id}; lock=owned
+        else owner=invalid; lock=ambiguous
+        fi
+        for active_entry in {active_owner_dir}/* {active_owner_dir}/.[!.]* {active_owner_dir}/..?*; do
+          test -e "$active_entry" || test -L "$active_entry" || continue
+          if [ "$active_entry" != {active_owner_dir}/owner.v1 ]; then lock=ambiguous; owner=invalid; fi
+        done
+      else lock=ambiguous; owner=invalid
+      fi
+    fi
+  else lock=ambiguous; owner=invalid
+  fi
+fi
+test -f {mutex_path} && test ! -L {mutex_path} || exit 206
+mutex_identity=$(toybox stat -c '%u:%a' {mutex_path}) || exit 207
+test "$mutex_identity" = '2000:600' || exit 208
+mutex_inode=$(toybox stat -c '%i' {mutex_path}) || exit 209
+if toybox awk -v inode="$mutex_inode" '$2 == "FLOCK" {{ n = split($6, item, ":"); if (n == 3 && item[3] == inode) found = 1 }} END {{ exit found ? 0 : 1 }}' /proc/locks; then writer=busy
+else
+  awk_status=$?
+  if [ "$awk_status" = 1 ]; then writer=idle
+  else exit 210
+  fi
+fi
+if [ "$bootstrap_started_without_terminal" = 1 ] \
+  && [ "$nonbootstrap_invocation_record" = 0 ] \
+  && [ "$cleanup_record" = missing ] \
+  && [ "$cleanupInvocation" = not_started ] \
+  && [ "$cleanupLock" = not_applicable ] \
+  && [ "$terminal" = missing ] \
+  && [ "$helper_root" = absent ] \
+  && [ "$helperArtifacts" = absent ] \
+  && [ "$bootstrap_owner_state" = 1 ] \
+  && [ "$owner" = "$owner_id_value" ] \
+  && [ "$writer" = idle ]; then helpers=complete
+fi
+printf 'JOURNAL %s owner=%s lock=%s writer=%s terminal=%s helpers=%s cleanupInvocation=%s cleanupLock=%s helperRoot=%s helperArtifacts=%s transaction=%s\n' {operation_id} "$owner" "$lock" "$writer" "$terminal" "$helpers" "$cleanupInvocation" "$cleanupLock" "$helper_root" "$helperArtifacts" "$transaction""#
     ))
 }
 
@@ -720,7 +1187,7 @@ fn parse_remote_journal_status(
         return Err("remote ROM journal response contains extra records".to_owned());
     }
     let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-    if fields.len() != 11 || fields[0] != "JOURNAL" || fields[1] != operation_id {
+    if fields.len() != 12 || fields[0] != "JOURNAL" || fields[1] != operation_id {
         return Err("remote ROM journal response identity is malformed".to_owned());
     }
     let mut values = BTreeMap::new();
@@ -732,7 +1199,7 @@ fn parse_remote_journal_status(
             return Err("remote ROM journal response repeats a field".to_owned());
         }
     }
-    if values.len() != 9
+    if values.len() != 10
         || ![
             "owner",
             "lock",
@@ -742,6 +1209,7 @@ fn parse_remote_journal_status(
             "cleanupInvocation",
             "cleanupLock",
             "helperRoot",
+            "helperArtifacts",
             "transaction",
         ]
         .iter()
@@ -752,8 +1220,53 @@ fn parse_remote_journal_status(
     if values["transaction"] != expected_transaction_digest
         || values["writer"] != "idle"
         || values["helpers"] != "complete"
-        || !matches!(values["cleanupInvocation"], "complete" | "incomplete")
-        || !matches!(values["cleanupLock"], "released" | "retained" | "unknown")
+        || !matches!(values["helperArtifacts"], "complete" | "absent" | "invalid")
+    {
+        return Ok(None);
+    }
+    // A no-create settlement needs the exact staged or retired owner record,
+    // no competing staged owner or later dispatch, no helper root, and an idle
+    // writer mutex. Any active owner must have a valid identity for another operation.
+    let bootstrap_stopped_before_activation = values["terminal"] == "missing"
+        && values["cleanupInvocation"] == "not_started"
+        && values["cleanupLock"] == "not_applicable"
+        && values["helperRoot"] == "absent"
+        && values["helperArtifacts"] == "absent"
+        && matches!(
+            values["lock"],
+            "staged" | "retired" | "staged_foreign" | "retired_foreign"
+        )
+        && values["owner"] == expected_owner_id
+        && values["writer"] == "idle";
+    if bootstrap_stopped_before_activation {
+        return Ok(Some(RemoteJournalObservation {
+            artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+            writer_lock_disposition: RemoteWriterLockDisposition::Retained,
+        }));
+    }
+    // Pre-cleanup settlement requires complete mutation records and an idle
+    // writer. A retired owner is accepted only after no different owner is
+    // active, since that owner could change the destination during readback.
+    // Device and destination evidence are checked separately before settlement.
+    let cleanup_was_never_started = values["terminal"] == "missing"
+        && values["cleanupInvocation"] == "not_started"
+        && values["cleanupLock"] == "not_applicable"
+        && values["helperRoot"] == "present"
+        && values["helperArtifacts"] == "complete"
+        && matches!(values["lock"], "owned" | "retired")
+        && values["owner"] == expected_owner_id;
+    if cleanup_was_never_started {
+        return Ok(Some(RemoteJournalObservation {
+            artifact_cleanup: RemoteArtifactCleanup::Pending,
+            writer_lock_disposition: match values["lock"] {
+                "owned" => RemoteWriterLockDisposition::Retained,
+                "retired" => RemoteWriterLockDisposition::Released,
+                _ => return Ok(None),
+            },
+        }));
+    }
+    if values["cleanupInvocation"] != "complete"
+        || !matches!(values["cleanupLock"], "released" | "retained")
     {
         return Ok(None);
     }
@@ -765,17 +1278,17 @@ fn parse_remote_journal_status(
     let writer_lock_disposition = match (values["lock"], values["owner"], values["cleanupLock"]) {
         ("absent", "none", "retained") => RemoteWriterLockDisposition::Retained,
         ("empty", "none", "released") => RemoteWriterLockDisposition::Released,
-        ("empty", "none", "retained" | "unknown") => RemoteWriterLockDisposition::Retained,
-        ("absent", "none", "released" | "unknown") => RemoteWriterLockDisposition::Released,
-        ("owned", owner, "unknown") if owner == expected_owner_id => {
-            RemoteWriterLockDisposition::Retained
+        ("empty", "none", "retained") => RemoteWriterLockDisposition::Retained,
+        ("absent", "none", "released") => RemoteWriterLockDisposition::Released,
+        ("retired", owner, _) if owner == expected_owner_id => {
+            RemoteWriterLockDisposition::Released
         }
         ("owned", owner, "retained") if owner == expected_owner_id => {
             RemoteWriterLockDisposition::Retained
         }
         _ => return Ok(None),
     };
-    if !matches!(values["lock"], "absent" | "empty" | "owned")
+    if !matches!(values["lock"], "absent" | "empty" | "owned" | "retired")
         || (values["owner"] != "none" && values["owner"] != expected_owner_id)
     {
         return Ok(None);
@@ -784,6 +1297,24 @@ fn parse_remote_journal_status(
         artifact_cleanup,
         writer_lock_disposition,
     }))
+}
+
+/// Selects a settled outcome without treating an unchanged bootstrap as a transfer.
+fn reconciled_outcome(
+    artifact_cleanup: RemoteArtifactCleanup,
+    destination_matches_source: bool,
+    destination_matches_baseline: bool,
+) -> Option<SettledOutcome> {
+    if artifact_cleanup == RemoteArtifactCleanup::NotCreated {
+        return destination_matches_baseline.then_some(SettledOutcome::NoChange);
+    }
+    if destination_matches_source {
+        Some(SettledOutcome::Applied)
+    } else if destination_matches_baseline {
+        Some(SettledOutcome::NoChange)
+    } else {
+        None
+    }
 }
 
 fn mutation_service_command(
@@ -863,7 +1394,7 @@ fn authorized_service_command(
     } else {
         String::new()
     };
-    let wrapped = format!(
+    let wrapped_prefix = format!(
         "uid=$(id -u) || exit 121; \
          context=$(cat /proc/self/attr/current) || exit 122; \
          abi=$(getprop ro.product.cpu.abi) || exit 123; \
@@ -874,15 +1405,41 @@ fn authorized_service_command(
          printf 'AUTH %s uid=%s context=%s abi=%s helper=%s\\n' {} \"$uid\" \"$context\" \"$abi\" \"$helper_digest\"; \
          printf '%s\\n' \"$identity\"; \
          printf 'AUTH-END %s\\n' {}; \
-         {writer_mutex} \
-         {command}",
+         {writer_mutex} ",
         shell_quote(abi),
         shell_quote(properties_without_final_newline),
         shell_quote(operation_id),
         shell_quote(operation_id),
     );
-    let service_command = encode_adb_service_command(&wrapped)?;
+    let wrapped = format!("{wrapped_prefix}{command}");
+    let service_command = match encode_adb_service_command(&wrapped) {
+        Ok(service_command) => service_command,
+        Err(error) if error.starts_with("ADB shell command exceeds ") => {
+            let compressed_command = compressed_shell_command(command)?;
+            let compressed_wrapped = format!("{wrapped_prefix}{compressed_command}");
+            encode_adb_service_command(&compressed_wrapped)?
+        }
+        Err(error) => return Err(error),
+    };
     Ok((service_command, authority_frame))
+}
+
+/// Compresses long shell bodies while keeping their authorization wrapper in the ADB frame.
+fn compressed_shell_command(command: &str) -> Result<String, String> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder
+        .write_all(command.as_bytes())
+        .map_err(|error| format!("cannot compress ADB shell command: {error}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|error| format!("cannot finish compressed ADB shell command: {error}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(compressed);
+    let digest = hex::encode(Sha256::digest(command.as_bytes()));
+    Ok(format!(
+        ": EMUCHEF_COMPRESSED_SCRIPT_V1 {digest}; decoded_command=$(printf '%s' {} | toybox base64 -d | toybox gzip -dc; status=$?; printf '\\001'; exit \"$status\") || exit 130; decoded_command=${{decoded_command%?}}; decoded_digest=$(printf '%s' \"$decoded_command\" | sha256sum | cut -d ' ' -f 1) || exit 131; test \"$decoded_digest\" = {} || exit 132; eval \"$decoded_command\"",
+        shell_quote(&encoded),
+        shell_quote(&digest)
+    ))
 }
 
 /// Encodes a shell command as one bounded, newline-free ADB service command.
@@ -938,8 +1495,10 @@ fn encode_adb_service_command(command: &str) -> Result<String, String> {
     );
     if service_command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES {
         return Err(format!(
-            "ADB shell command exceeds the {} byte service limit after encoding",
-            super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
+            "ADB shell command exceeds the {} byte service limit after encoding ({} encoded bytes from {} source bytes)",
+            super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES,
+            service_command.len(),
+            command.len()
         ));
     }
     Ok(service_command)
@@ -1066,6 +1625,7 @@ pub(super) struct RomEffect {
     source: Option<ReviewedSourceTree>,
     server: DirectAdbServer,
     snapshot: ReviewSnapshot,
+    progress: Option<ProgressReporter>,
 }
 
 #[derive(Debug, Default)]
@@ -1081,6 +1641,58 @@ struct RomCliOptions {
     review_only: bool,
     approved_review: Option<String>,
     evidence_path: Option<PathBuf>,
+}
+
+/// Writes ordered JSON progress events to stderr while a ROM CLI operation runs.
+#[derive(Clone, Debug, Default)]
+struct ProgressReporter {
+    next_sequence: Arc<AtomicU64>,
+}
+
+impl ProgressReporter {
+    fn emit(&self, phase: &str, state: &str, details: Value) {
+        let mut event = serde_json::Map::new();
+        event.insert("phase".to_owned(), serde_json::json!(phase));
+        event.insert("state".to_owned(), serde_json::json!(state));
+        if let Value::Object(details) = details {
+            event.extend(details);
+        }
+        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        event.insert("sequence".to_owned(), serde_json::json!(sequence));
+
+        if let Ok(json) = serde_json::to_string(&Value::Object(event)) {
+            let _ = writeln!(std::io::stderr().lock(), "ROM_PROGRESS {json}");
+        }
+    }
+}
+
+/// Limits transfer events to roughly five percent increments and the final write.
+fn payload_progress_callback(
+    reporter: Option<ProgressReporter>,
+    operation_id: String,
+    relative_path: String,
+    total_bytes: u64,
+) -> impl FnMut(u64) {
+    let interval = (total_bytes / 20).max(64 * 1024);
+    let mut last_reported = 0_u64;
+    move |bytes_sent| {
+        if bytes_sent != total_bytes && bytes_sent.saturating_sub(last_reported) < interval {
+            return;
+        }
+        if let Some(reporter) = &reporter {
+            reporter.emit(
+                "payloadTransfer",
+                "progress",
+                serde_json::json!({
+                    "operationId": operation_id,
+                    "relativePath": relative_path,
+                    "bytesSent": bytes_sent,
+                    "totalBytes": total_bytes,
+                }),
+            );
+        }
+        last_reported = bytes_sent;
+    }
 }
 
 pub(super) fn run_cli(args: &[String]) -> crate::ProcessOutput {
@@ -1123,6 +1735,20 @@ fn run_cli_with_operation_id(
             2,
         );
     }
+    let mut legacy_roots = options.legacy_roots.clone();
+    legacy_roots.extend(options.runtime_root.iter().cloned());
+    legacy_roots.extend(options.cache_root.iter().cloned());
+    let mut engine = match Engine::open_with_legacy_roots(legacy_roots) {
+        Ok(engine) => engine,
+        Err(engine_error) => {
+            return error(
+                format!("cannot start Engine invocation: {engine_error:?}"),
+                2,
+            )
+        }
+    };
+    let cancellation = engine.cancellation_token();
+    let reporter = ProgressReporter::default();
     let mut progress = Vec::new();
     let request = if options.guided {
         if options.request.is_some() || options.operation_id.is_some() {
@@ -1136,9 +1762,17 @@ fn run_cli_with_operation_id(
             options.source.as_deref(),
             options.adb_path.clone(),
             &mut progress,
+            &reporter,
+            &cancellation,
         ) {
             Ok(request) => request,
-            Err(message) => return error(format!("emuchef engine rom {command}: {message}"), 2),
+            Err(message) => {
+                if cancellation.is_requested() {
+                    reporter.emit("terminal", "cancelled", serde_json::json!({}));
+                    return error(format!("emuchef engine rom {command}: {message}"), 130);
+                }
+                return error(format!("emuchef engine rom {command}: {message}"), 2);
+            }
         }
     } else {
         if options.source.is_some() || options.adb_path.is_some() {
@@ -1163,6 +1797,16 @@ fn run_cli_with_operation_id(
         "state": "completed",
         "operation": command,
     }));
+    reporter.emit(
+        "requestPreparation",
+        "completed",
+        serde_json::json!({ "operation": command }),
+    );
+    if cancellation.is_requested() {
+        reporter.emit("terminal", "cancelled", serde_json::json!({}));
+        return error("ROM CLI operation was cancelled".to_owned(), 130);
+    }
+    reporter.emit("sourceReview", "started", serde_json::json!({}));
     let source = match crate::executor::copy_commit::ReviewedSourceTree::open(&request.source) {
         Ok(source) => source,
         Err(message) => {
@@ -1177,16 +1821,37 @@ fn run_cli_with_operation_id(
         "phase": "sourceReview",
         "state": "completed",
     }));
+    if cancellation.is_requested() {
+        reporter.emit("terminal", "cancelled", serde_json::json!({}));
+        return error("ROM CLI operation was cancelled".to_owned(), 130);
+    }
+    reporter.emit("sourceReview", "completed", serde_json::json!({}));
+    if cancellation.is_requested() {
+        reporter.emit("terminal", "cancelled", serde_json::json!({}));
+        return error("ROM CLI operation was cancelled".to_owned(), 130);
+    }
     let operation_id = match operation_id() {
         Ok(operation_id) => operation_id,
         Err(message) => return error(format!("emuchef engine rom {command}: {message}"), 2),
     };
+    if cancellation.is_requested() {
+        reporter.emit("terminal", "cancelled", serde_json::json!({}));
+        return error("ROM CLI operation was cancelled".to_owned(), 130);
+    }
+    reporter.emit("targetPreparation", "started", serde_json::json!({}));
     let effect = match RomEffect::prepare_for_operation(request, source, operation_id) {
-        Ok(effect) => effect,
+        Ok(mut effect) => {
+            effect.progress = Some(reporter.clone());
+            effect
+        }
         Err(message) => {
             return error(format!("emuchef engine rom {command}: {message}"), 2);
         }
     };
+    if cancellation.is_requested() {
+        reporter.emit("terminal", "cancelled", serde_json::json!({}));
+        return error("ROM CLI operation was cancelled".to_owned(), 130);
+    }
     progress.push(serde_json::json!({
         "sequence": progress.len() + 1,
         "phase": "targetPreparation",
@@ -1194,22 +1859,27 @@ fn run_cli_with_operation_id(
         "volumeIdentityToken": &effect.snapshot.selected_volume_identity_token,
         "selectedRoot": &effect.snapshot.selected_root,
     }));
-    let mut legacy_roots = options.legacy_roots.clone();
-    legacy_roots.extend(options.runtime_root.iter().cloned());
-    legacy_roots.extend(options.cache_root.iter().cloned());
-    let mut engine = match Engine::open_with_legacy_roots(legacy_roots) {
-        Ok(engine) => engine,
-        Err(engine_error) => {
-            return error(
-                format!("cannot start Engine invocation: {engine_error:?}"),
-                2,
-            )
-        }
-    };
+    reporter.emit(
+        "targetPreparation",
+        "completed",
+        serde_json::json!({
+            "volumeIdentityToken": &effect.snapshot.selected_volume_identity_token,
+            "selectedRoot": &effect.snapshot.selected_root,
+        }),
+    );
+    if cancellation.is_requested() {
+        reporter.emit("terminal", "cancelled", serde_json::json!({}));
+        return error("ROM CLI operation was cancelled".to_owned(), 130);
+    }
+    reporter.emit("engineReview", "started", serde_json::json!({}));
     let review = match engine.review_effect(super::reviewed::Effect::Rom(effect)) {
         Ok(review) => review,
         Err(review_error) => return error(format!("ROM review failed: {review_error:?}"), 2),
     };
+    if cancellation.is_requested() {
+        reporter.emit("terminal", "cancelled", serde_json::json!({}));
+        return error("ROM CLI operation was cancelled".to_owned(), 130);
+    }
     let mut review_document = review.document().clone();
     let review_digest = review.digest().to_owned();
     progress.push(serde_json::json!({
@@ -1218,6 +1888,11 @@ fn run_cli_with_operation_id(
         "state": "completed",
         "reviewDigest": &review_digest,
     }));
+    reporter.emit(
+        "engineReview",
+        "completed",
+        serde_json::json!({ "reviewDigest": &review_digest }),
+    );
     review_document["outcome"] = serde_json::json!("reviewed");
     review_document["progress"] = serde_json::json!(progress);
     let review_json = match serde_json::to_string_pretty(&review_document) {
@@ -1230,6 +1905,7 @@ fn run_cli_with_operation_id(
             "phase": "terminal",
             "state": "reviewed",
         }));
+        reporter.emit("terminal", "reviewed", serde_json::json!({}));
         review_document["progress"] = serde_json::json!(progress);
         let review_json = serde_json::to_string_pretty(&review_document)
             .map(|json| format!("{json}\n"))
@@ -1250,6 +1926,11 @@ fn run_cli_with_operation_id(
             .and_then(Value::as_str)
             .unwrap_or("ROM mutation is not eligible on this host")
             .to_owned();
+        reporter.emit(
+            "terminal",
+            "mutationIneligible",
+            serde_json::json!({ "reason": reason }),
+        );
         return crate::ProcessOutput {
             exit_code: 1,
             stdout: review_json,
@@ -1257,6 +1938,11 @@ fn run_cli_with_operation_id(
         };
     }
     if let Err(message) = confirm_review(&review, options.approved_review.as_deref()) {
+        reporter.emit(
+            "terminal",
+            "reviewRefused",
+            serde_json::json!({ "reason": message }),
+        );
         return error(message, 2);
     }
     progress.push(serde_json::json!({
@@ -1264,17 +1950,36 @@ fn run_cli_with_operation_id(
         "phase": "operatorConsent",
         "state": "completed",
     }));
+    reporter.emit("operatorConsent", "completed", serde_json::json!({}));
+    if cancellation.is_requested() {
+        reporter.emit("terminal", "cancelled", serde_json::json!({}));
+        return error("ROM CLI operation was cancelled".to_owned(), 130);
+    }
     let mut consent = match engine.consent_to(review) {
         Ok(consent) => consent,
-        Err(consent_error) => return error(format!("ROM consent failed: {consent_error:?}"), 2),
+        Err(consent_error) => {
+            reporter.emit("terminal", "consentFailed", serde_json::json!({}));
+            return error(format!("ROM consent failed: {consent_error:?}"), 2);
+        }
     };
+    reporter.emit(
+        "engineExecution",
+        "started",
+        serde_json::json!({ "reviewDigest": &review_digest }),
+    );
     let finished = match engine.admit_reviewed(&mut consent) {
         Ok(finished) => finished,
         Err(admission_error) => {
+            reporter.emit(
+                "engineExecution",
+                "unresolved",
+                serde_json::json!({ "reason": format!("{admission_error:?}") }),
+            );
+            reporter.emit("terminal", "unresolved", serde_json::json!({}));
             return error(
                 format!("ROM operation could not be admitted or settled: {admission_error:?}"),
                 1,
-            )
+            );
         }
     };
     let operation_outcome = finished.outcome();
@@ -1286,12 +1991,26 @@ fn run_cli_with_operation_id(
         "state": "completed",
         "outcome": &operation_outcome,
     }));
+    reporter.emit(
+        "engineExecution",
+        "completed",
+        serde_json::json!({ "outcome": &operation_outcome }),
+    );
     progress.push(serde_json::json!({
     "sequence": progress.len() + 1,
     "phase": "transferVerification",
     "state": if transfer_outcome.is_some() { "verified" } else { "notEstablished" },
     "outcome": transfer_outcome,
     }));
+    reporter.emit(
+        "transferVerification",
+        if transfer_outcome.is_some() {
+            "verified"
+        } else {
+            "notEstablished"
+        },
+        serde_json::json!({ "outcome": transfer_outcome }),
+    );
     let cleanup_state = match remote_artifact_cleanup {
         Some(RemoteArtifactCleanup::Cleaned) => "cleaned",
         Some(RemoteArtifactCleanup::Pending) => "pending",
@@ -1303,6 +2022,20 @@ fn run_cli_with_operation_id(
     "phase": "remoteArtifactCleanup",
     "state": cleanup_state,
     }));
+    reporter.emit(
+        "remoteArtifactCleanup",
+        cleanup_state,
+        serde_json::json!({}),
+    );
+    reporter.emit(
+        "evidenceExport",
+        if options.evidence_path.is_none() {
+            "notRequested"
+        } else {
+            "started"
+        },
+        serde_json::json!({}),
+    );
     let export_error = options
         .evidence_path
         .as_deref()
@@ -1318,11 +2051,31 @@ fn run_cli_with_operation_id(
             "completed"
         },
     }));
+    reporter.emit(
+        "evidenceExport",
+        if options.evidence_path.is_none() {
+            "notRequested"
+        } else if export_error.is_some() {
+            "failed"
+        } else {
+            "completed"
+        },
+        serde_json::json!({}),
+    );
     progress.push(serde_json::json!({
         "sequence": progress.len() + 1,
         "phase": "terminal",
         "state": &operation_outcome,
     }));
+    reporter.emit(
+        "terminal",
+        match operation_outcome {
+            super::reviewed::ExecutionResult::Settled => "settled",
+            super::reviewed::ExecutionResult::Unresolved => "unresolved",
+            super::reviewed::ExecutionResult::NotDispatched => "notDispatched",
+        },
+        serde_json::json!({}),
+    );
     let result = serde_json::json!({
         "schemaVersion": 1,
         "reviewDigest": review_digest,
@@ -1616,6 +2369,7 @@ impl RomEffect {
             source: Some(source),
             server,
             snapshot,
+            progress: None,
         })
     }
 
@@ -1682,6 +2436,7 @@ impl RomEffect {
             source: None,
             server,
             snapshot,
+            progress: None,
         })
     }
 
@@ -1851,16 +2606,26 @@ impl RomEffect {
                 "ROM mutation requires a supported 64-bit native macOS or Linux target".to_owned(),
             );
         }
-        let identity = option_env!("EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY");
-        if !cfg!(restricted_execution_copy_commit_helper)
-            || !identity.is_some_and(Self::restricted_candidate_identity_is_valid)
+        #[cfg(not(test))]
         {
             return Some(
-                "ROM mutation requires a binary bound to a restricted candidate identity"
-                    .to_owned(),
-            );
+            "ROM mutation is disabled until independent signed candidate approval is established"
+                .to_owned(),
+        );
         }
-        None
+        #[cfg(test)]
+        {
+            let identity = option_env!("EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY");
+            if !cfg!(restricted_execution_copy_commit_helper)
+                || !identity.is_some_and(Self::restricted_candidate_identity_is_valid)
+            {
+                return Some(
+                    "ROM mutation requires a binary bound to a restricted candidate identity"
+                        .to_owned(),
+                );
+            }
+            None
+        }
     }
 
     pub(super) fn mutation_ineligibility_reason(&self) -> Option<String> {
@@ -1981,7 +2746,7 @@ impl RomEffect {
         let helper_digest = hex::encode(Sha256::digest(helper));
         let operation_id = &self.snapshot.operation_id;
         let bootstrap_id = format!("{operation_id}-bootstrap");
-        let remote_root = format!("/data/local/tmp/emuchef-rom-{operation_id}");
+        let remote_root = format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}");
         let helper_path = format!("{remote_root}/copy-commit");
         let stage_root = format!("{remote_root}/journal");
         let journal_root = format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}");
@@ -2021,13 +2786,59 @@ impl RomEffect {
             abi,
             None,
         )?;
+        let cleanup_id = format!("{operation_id}-cleanup");
+        let cleanup_owner_id = writer_owner_id(&self.snapshot);
+        let planned_cleanup_invocations = planned_cleanup_invocations(
+            operation_id,
+            &self.snapshot.source_entries,
+            &self.snapshot.destination_entries,
+        )?;
+        let cleanup_preflight = cleanup_command(
+            &remote_root,
+            MAX_FILESYSTEM_IDENTITY,
+            operation_id,
+            &cleanup_id,
+            &journal_root,
+            ROM_WRITER_LOCK_PATH,
+            cleanup_owner_id,
+            &planned_cleanup_invocations,
+            &transaction_digest,
+        );
+        preflight_cleanup_service_command(
+            &cleanup_preflight,
+            &cleanup_id,
+            &self.snapshot.device_facts,
+            abi,
+        )
+        .map_err(|error| {
+            format!("ROM cleanup command preflight failed before bootstrap: {error}")
+        })?;
+        let helper_payload_bytes = helper.len() as u64;
         let mut helper_payload = Cursor::new(helper);
         if cancellation.is_requested() {
             return Err("ROM mutation was cancelled before bootstrap dispatch".to_owned());
         }
+        if let Some(reporter) = &self.progress {
+            reporter.emit(
+                "payloadTransfer",
+                "started",
+                serde_json::json!({
+                    "operationId": &bootstrap_id,
+                    "relativePath": "copy-commit",
+                    "bytesSent": 0,
+                    "totalBytes": helper_payload_bytes,
+                }),
+            );
+        }
+        let mut bootstrap_progress = payload_progress_callback(
+            self.progress.clone(),
+            bootstrap_id.clone(),
+            "copy-commit".to_owned(),
+            helper_payload_bytes,
+        );
         let bootstrap = self
             .server
-            .shell_v2_authorized_with_payload_cancellable(
+            .shell_v2_authorized_with_payload_cancellable_and_progress(
                 self.snapshot.transport_id,
                 &bootstrap_command,
                 &bootstrap_id,
@@ -2035,14 +2846,27 @@ impl RomEffect {
                 1024,
                 1024,
                 &mut helper_payload,
-                helper.len() as u64,
+                helper_payload_bytes,
                 cancellation,
+                &mut bootstrap_progress,
             )
             .map_err(|error| format!("Android helper bootstrap failed: {error}"))?;
         if bootstrap.exit_code != 0 || !bootstrap.stderr.is_empty() {
             return Err("Android helper bootstrap failed".to_owned());
         }
         let remote_root_identity = parse_bootstrap_ack(&bootstrap.stdout, &bootstrap_id)?;
+        if let Some(reporter) = &self.progress {
+            reporter.emit(
+                "payloadTransfer",
+                "verified",
+                serde_json::json!({
+                    "operationId": &bootstrap_id,
+                    "relativePath": "copy-commit",
+                    "bytesSent": helper_payload_bytes,
+                    "totalBytes": helper_payload_bytes,
+                }),
+            );
+        }
         append_rom_phase(
             safety,
             obligation,
@@ -2120,9 +2944,27 @@ impl RomEffect {
                 .as_ref()
                 .ok_or_else(|| "ROM recovery effect cannot dispatch source files".to_owned())?;
             let mut source_file = source_tree.open_file(&source.relative_path)?;
+            if let Some(reporter) = &self.progress {
+                reporter.emit(
+                    "payloadTransfer",
+                    "started",
+                    serde_json::json!({
+                        "operationId": &helper_operation_id,
+                        "relativePath": &source.relative_path,
+                        "bytesSent": 0,
+                        "totalBytes": expected_length,
+                    }),
+                );
+            }
+            let mut file_progress = payload_progress_callback(
+                self.progress.clone(),
+                helper_operation_id.clone(),
+                source.relative_path.clone(),
+                expected_length,
+            );
             let output = self
                 .server
-                .shell_v2_authorized_with_payload_cancellable(
+                .shell_v2_authorized_with_payload_cancellable_and_progress(
                     self.snapshot.transport_id,
                     &command,
                     &helper_operation_id,
@@ -2132,6 +2974,7 @@ impl RomEffect {
                     &mut source_file,
                     expected_length,
                     cancellation,
+                    &mut file_progress,
                 )
                 .map_err(|error| format!("ROM file helper failed: {error}"))?;
             let expected_output = format!(
@@ -2145,6 +2988,18 @@ impl RomEffect {
                     "ROM helper did not acknowledge the reviewed file {}",
                     source.relative_path
                 ));
+            }
+            if let Some(reporter) = &self.progress {
+                reporter.emit(
+                    "payloadTransfer",
+                    "verified",
+                    serde_json::json!({
+                        "operationId": &helper_operation_id,
+                        "relativePath": &source.relative_path,
+                        "bytesSent": expected_length,
+                        "totalBytes": expected_length,
+                    }),
+                );
             }
             completed_invocations.push(helper_operation_id.clone());
             helper_terminals.push(serde_json::json!({
@@ -2279,8 +3134,9 @@ impl RomEffect {
             &readback,
         )?;
         append_rom_phase(safety, obligation, RomPhase::DestinationVerified, &readback)?;
-        let cleanup_id = format!("{operation_id}-cleanup");
-        let cleanup_owner_id = writer_owner_id(&self.snapshot);
+        if completed_invocations != planned_cleanup_invocations {
+            return Err("ROM cleanup invocation set differs from its preflight".to_owned());
+        }
         let cleanup_owner_record =
             writer_owner_record(operation_id, &cleanup_owner_id, &transaction_digest);
         let cleanup_command = cleanup_command(
@@ -2395,7 +3251,7 @@ impl RomEffect {
         ))
     }
 
-    /// Reconciles a stored operation while holding the device-wide ROM writer lock.
+    /// Reconciles a stored operation from read-only device observations and durable Engine evidence.
     pub(super) fn reconcile(
         &self,
         stored_obligation: &OperationObligation,
@@ -2529,13 +3385,6 @@ impl RomEffect {
             return Ok(report);
         }
 
-        if let Some(reason) = self.mutation_ineligibility_reason() {
-            report["settlementReason"] = serde_json::json!(format!(
-                "remote reconciliation requires a mutation-eligible restricted candidate: {reason}"
-            ));
-            return Ok(report);
-        }
-
         let invocation_ids = recovery_invocation_ids(&self.snapshot)?;
         let transaction_digest = remote_transaction_record_digest(
             &self.snapshot,
@@ -2543,13 +3392,14 @@ impl RomEffect {
             &recovery.helper_sha256,
         )?;
         let journal_root = format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}");
-        let remote_root = format!("/data/local/tmp/emuchef-rom-{operation_id}");
+        let remote_root = format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}");
         let observe_remote_journal = |query_id: &str| -> Result<String, String> {
             let command = remote_journal_status_command(
                 operation_id,
                 writer_owner_id(&self.snapshot),
                 query_id,
                 &transaction_digest,
+                &recovery.helper_sha256,
                 &journal_root,
                 &remote_root,
                 &invocation_ids,
@@ -2609,13 +3459,9 @@ impl RomEffect {
             }
         };
         let cleanup_name = match first_observation.artifact_cleanup {
+            RemoteArtifactCleanup::NotCreated => "not_created",
             RemoteArtifactCleanup::Cleaned => "cleaned",
             RemoteArtifactCleanup::Pending => "pending",
-            RemoteArtifactCleanup::NotCreated => {
-                report["settlementReason"] =
-                    serde_json::json!("remote journal has no cleanup disposition");
-                return Ok(report);
-            }
         };
         let lock_name = match first_observation.writer_lock_disposition {
             RemoteWriterLockDisposition::Released => "released",
@@ -2726,14 +3572,18 @@ impl RomEffect {
         report["destinationMatchesBaseline"] = serde_json::json!(destination_matches_baseline);
         report["currentDestination"] = serde_json::to_value(&readback)
             .map_err(|error| format!("cannot encode current ROM destination: {error}"))?;
-        let outcome = if destination_matches_source {
-            SettledOutcome::Applied
-        } else if destination_matches_baseline {
-            SettledOutcome::NoChange
-        } else {
-            report["settlementReason"] = serde_json::json!(
+        let Some(outcome) = reconciled_outcome(
+            first_observation.artifact_cleanup,
+            destination_matches_source,
+            destination_matches_baseline,
+        ) else {
+            let reason = if first_observation.artifact_cleanup == RemoteArtifactCleanup::NotCreated
+            {
+                "destination differs from the admitted baseline before helper publication"
+            } else {
                 "destination matches neither the admitted baseline nor the completed transfer"
-            );
+            };
+            report["settlementReason"] = serde_json::json!(reason);
             return Ok(report);
         };
         let outcome_name = match outcome {
@@ -2846,7 +3696,7 @@ impl RomEffect {
     /// Reads the operation-specific helper directory without changing it.
     fn inspect_remote_artifact_state(&self) -> Result<String, String> {
         let operation_id = &self.snapshot.operation_id;
-        let remote_root = format!("/data/local/tmp/emuchef-rom-{operation_id}");
+        let remote_root = format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}");
         let helper_path = format!("{remote_root}/copy-commit");
         let stage_root = format!("{remote_root}/journal");
         let root = shell_quote(&remote_root);
@@ -3042,8 +3892,14 @@ fn bootstrap_command(
     abi: &str,
 ) -> String {
     let transaction_digest = transaction_record_digest(transaction_record);
-    let lock_acquisition =
-        writer_lock_takeover_script(writer_lock, remote_root, ROM_JOURNAL_PARENT_PATH, owner_id);
+    let lock_acquisition = writer_lock_takeover_script(
+        writer_lock,
+        ROM_REMOTE_ROOT_PREFIX,
+        ROM_JOURNAL_PARENT_PATH,
+        top_operation_id,
+        owner_id,
+        &transaction_digest,
+    );
     let owner_dir = writer_owner_directory(writer_lock, owner_id);
     let owner_path = format!("{owner_dir}/owner.v1");
     let owner_temp = format!("{owner_path}.tmp");
@@ -3076,42 +3932,42 @@ fn bootstrap_command(
     let helper_digest = shell_quote(helper_digest);
     let abi = shell_quote(abi);
     format!(
-        "printf 'READY {operation_id}\\n'; \
-         IFS= read -r commit || exit 71; \
-         [ \"$commit\" = 'COMMIT {operation_id}' ] || exit 72; \
-         umask 077; \
-         : EMUCHEF_TRANSACTION_DIGEST {transaction_digest}; \
-         {lock_acquisition}; \
-         toybox mkdir {owner_dir} || exit 74; \
-         printf '%s\\n' {owner_record} > {owner_temp} || exit 75; \
-         sync || exit 76; \
-         toybox mv {owner_temp} {owner_path} || exit 77; \
-         sync || exit 78; \
-         toybox mkdir -p {ROM_JOURNAL_PARENT_PATH} || exit 79; \
-         toybox mkdir {journal_root} || exit 80; \
-         printf '%s\\n' {transaction_record} > {journal_root}/transaction.v1.tmp || exit 81; \
-         sync || exit 82; \
-         toybox mv {journal_root}/transaction.v1.tmp {journal_root}/transaction.v1 || exit 83; \
-         sync || exit 84; \
-         printf '%s\\n' {started_record} > {journal_root}/invocation-{operation_id}.started.tmp || exit 85; \
-         sync || exit 86; \
-         toybox mv {journal_root}/invocation-{operation_id}.started.tmp {journal_root}/invocation-{operation_id}.started || exit 87; \
-         sync || exit 88; \
-         toybox mkdir {remote_root} || exit 89; \
-         toybox mkdir {stage_root} || exit 90; \
-         toybox cat > {helper_path} || exit 91; \
-         toybox chmod 700 {helper_path} || exit 92; \
-         test ! -L {helper_path} || exit 93; \
-         helper_digest=$(sha256sum {helper_path} | cut -d ' ' -f 1) || exit 94; \
-         test \"$helper_digest\" = {helper_digest} || exit 95; \
-         abi=$(getprop ro.product.cpu.abi) || exit 96; \
-         test \"$abi\" = {abi} || exit 97; \
-         identity=$(toybox stat -c '%d:%i' {remote_root}) || exit 98; \
-         printf '%s\\n' {terminal_record} > {journal_root}/invocation-{operation_id}.terminal.tmp || exit 99; \
-         sync || exit 100; \
-         toybox mv {journal_root}/invocation-{operation_id}.terminal.tmp {journal_root}/invocation-{operation_id}.terminal || exit 101; \
-         sync || exit 102; \
-         printf 'BOOTSTRAP_OK {operation_id} %s\\n' \"$identity\""
+        r#"printf 'READY {operation_id}\n'
+IFS= read -r commit || exit 71
+[ "$commit" = 'COMMIT {operation_id}' ] || exit 72
+umask 077
+: EMUCHEF_TRANSACTION_DIGEST {transaction_digest}
+toybox mkdir -p {ROM_JOURNAL_PARENT_PATH} || exit 79
+toybox mkdir {journal_root} || exit 80
+printf '%s\\n' {transaction_record} > {journal_root}/transaction.v1.tmp || exit 81
+sync || exit 82
+toybox mv {journal_root}/transaction.v1.tmp {journal_root}/transaction.v1 || exit 83
+sync || exit 84
+printf '%s\\n' {started_record} > {journal_root}/invocation-{operation_id}.started.tmp || exit 85
+sync || exit 86
+toybox mv {journal_root}/invocation-{operation_id}.started.tmp {journal_root}/invocation-{operation_id}.started || exit 87
+sync || exit 88
+toybox mkdir {owner_dir} || exit 89
+printf '%s\\n' {owner_record} > {owner_temp} || exit 90
+sync || exit 91
+toybox mv {owner_temp} {owner_path} || exit 92
+sync || exit 93
+{lock_acquisition}
+toybox mkdir {remote_root} || exit 94
+toybox mkdir {stage_root} || exit 95
+toybox cat > {helper_path} || exit 96
+toybox chmod 700 {helper_path} || exit 97
+test ! -L {helper_path} || exit 98
+helper_digest=$(sha256sum {helper_path} | cut -d ' ' -f 1) || exit 99
+test "$helper_digest" = {helper_digest} || exit 100
+abi=$(getprop ro.product.cpu.abi) || exit 101
+test "$abi" = {abi} || exit 102
+identity=$(toybox stat -c '%d:%i' {remote_root}) || exit 103
+printf '%s\\n' {terminal_record} > {journal_root}/invocation-{operation_id}.terminal.tmp || exit 104
+sync || exit 105
+toybox mv {journal_root}/invocation-{operation_id}.terminal.tmp {journal_root}/invocation-{operation_id}.terminal || exit 106
+sync || exit 107
+printf 'BOOTSTRAP_OK {operation_id} %s\n' "$identity""#
     )
 }
 
@@ -3178,6 +4034,74 @@ fn helper_publish_directory_command(
 }
 
 /// Releases one operation's lock by atomically retiring its owned directory.
+fn planned_cleanup_invocations(
+    operation_id: &str,
+    source_entries: &[ReviewedSourceEntry],
+    destination_entries: &[ReviewedDestinationEntry],
+) -> Result<Vec<String>, String> {
+    if !valid_operation_id(operation_id)
+        || source_entries.len() != destination_entries.len()
+        || source_entries
+            .iter()
+            .zip(destination_entries)
+            .any(|(source, destination)| {
+                source.relative_path != destination.relative_path || source.kind != destination.kind
+            })
+    {
+        return Err("ROM cleanup preflight received inconsistent reviewed entries".to_owned());
+    }
+
+    let mut invocation_ids = vec![format!("{operation_id}-bootstrap")];
+    for (index, source) in source_entries.iter().enumerate() {
+        if source.kind == CopyEntryKind::File {
+            invocation_ids.push(format!("{operation_id}-f{index:06}"));
+        }
+    }
+    for (index, (source, destination)) in source_entries.iter().zip(destination_entries).enumerate()
+    {
+        if source.kind != CopyEntryKind::Directory {
+            continue;
+        }
+        let file_descendant = destination_entries.iter().any(|entry| {
+            entry.kind == CopyEntryKind::File
+                && entry
+                    .relative_path
+                    .strip_prefix(&destination.relative_path)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        });
+        if matches!(destination.state, DestinationEntryState::Absent) && !file_descendant {
+            invocation_ids.push(format!("{operation_id}-d{index:06}"));
+        }
+    }
+
+    if invocation_ids
+        .iter()
+        .any(|invocation_id| invocation_phase(operation_id, invocation_id).is_none())
+    {
+        return Err("ROM operation exceeds the bounded invocation identifier range".to_owned());
+    }
+    Ok(invocation_ids)
+}
+
+fn preflight_cleanup_service_command(
+    command: &str,
+    cleanup_id: &str,
+    device_facts: &DetectedDeviceFacts,
+    abi: &str,
+) -> Result<(), String> {
+    let (encoded, _) = mutation_service_command(command, cleanup_id, device_facts, abi, None)?;
+    if encoded
+        .len()
+        .saturating_add(CLEANUP_SERVICE_FRAME_HEADROOM_BYTES)
+        > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
+    {
+        return Err(
+            "ROM cleanup service command leaves insufficient ADB frame headroom".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn cleanup_command(
     remote_root: &str,
     expected_identity: &str,
@@ -3213,7 +4137,7 @@ fn cleanup_command(
     let cleanup_record_temp = shell_quote(&format!("{journal_root}/cleanup.started.tmp"));
     let journal_terminal_path = shell_quote(&format!("{journal_root}/terminal.v1"));
     let journal_terminal_temp = shell_quote(&format!("{journal_root}/terminal.v1.tmp"));
-    let owner_dir_path = writer_owner_directory(writer_lock, owner_id);
+    let owner_dir_path = format!("{writer_lock}/active");
     let owner_dir = shell_quote(&owner_dir_path);
     let owner_path = shell_quote(&format!("{owner_dir_path}/owner.v1"));
     let owner_record = shell_quote(&writer_owner_record(
@@ -3963,12 +4887,20 @@ fn parse_filesystem_identity(output: &str) -> Result<String, String> {
     }
 }
 
+/// Largest device and inode values accepted from Android's 64-bit `stat` fields.
+const MAX_FILESYSTEM_IDENTITY: &str = "18446744073709551615:18446744073709551615";
+
+/// Frame space reserved for the exact remote identity discovered after bootstrap.
+const CLEANUP_SERVICE_FRAME_HEADROOM_BYTES: usize = 128;
+
 fn valid_filesystem_identity(identity: &str) -> bool {
     let Some((device, inode)) = identity.split_once(':') else {
         return false;
     };
     !device.is_empty()
         && !inode.is_empty()
+        && device.len() <= 20
+        && inode.len() <= 20
         && device.bytes().all(|byte| byte.is_ascii_digit())
         && inode.bytes().all(|byte| byte.is_ascii_digit())
 }
@@ -4413,33 +5345,53 @@ fn build_guided_request(
     source: Option<&Path>,
     adb_path: Option<PathBuf>,
     progress: &mut Vec<Value>,
+    reporter: &ProgressReporter,
+    cancellation: &CancellationToken,
 ) -> Result<RomRequest, String> {
+    ensure_not_cancelled(cancellation)?;
     let source = source.ok_or_else(|| "guided setup requires --source PATH".to_owned())?;
     if !source.is_absolute() {
         return Err("ROM source directory must be an absolute path".to_owned());
     }
     let server = DirectAdbServer::connect(adb_path.as_deref())
         .map_err(|error| format!("cannot use pinned ADB server: {error}"))?;
-    let serials = online_device_serials(&server)?;
+    ensure_not_cancelled(cancellation)?;
+    reporter.emit("deviceDiscovery", "started", serde_json::json!({}));
+    let serials = online_device_serials_cancellable(&server, cancellation)?;
     progress.push(serde_json::json!({
         "sequence": progress.len() + 1,
         "phase": "deviceDiscovery",
         "state": "completed",
         "availableDevices": serials.len(),
     }));
-    let serial_index = choose_guided_choice("Choose a connected Android device", &serials)?;
+    reporter.emit(
+        "deviceDiscovery",
+        "completed",
+        serde_json::json!({ "availableDevices": serials.len() }),
+    );
+    reporter.emit("deviceSelection", "started", serde_json::json!({}));
+    let serial_index = choose_guided_choice_cancellable(
+        "Choose a connected Android device",
+        &serials,
+        cancellation,
+    )?;
     let serial = serials[serial_index].clone();
     let transport = server
-        .select_transport_for_serial(&serial)
+        .select_transport_for_serial_cancellable(&serial, cancellation)
         .map_err(|error| format!("selected transport is unavailable: {error}"))?;
-    let facts = inspect_device(&server, &transport)?;
+    reporter.emit("deviceSelection", "completed", serde_json::json!({}));
+    let facts = inspect_device_cancellable(&server, &transport, Some(cancellation))?;
     let profiles = eligible_guided_profiles(&facts)?;
     let profile_choices = profiles
         .iter()
         .map(|(profile_id, profile_name)| format!("{profile_name} ({profile_id})"))
         .collect::<Vec<_>>();
-    let profile_index =
-        choose_guided_choice("Choose an eligible Device Profile", &profile_choices)?;
+    reporter.emit("profileSelection", "started", serde_json::json!({}));
+    let profile_index = choose_guided_choice_cancellable(
+        "Choose an eligible Device Profile",
+        &profile_choices,
+        cancellation,
+    )?;
     let profile_id = profiles[profile_index].0.clone();
     progress.push(serde_json::json!({
         "sequence": progress.len() + 1,
@@ -4447,8 +5399,15 @@ fn build_guided_request(
         "state": "completed",
         "profileId": profile_id,
     }));
+    reporter.emit(
+        "profileSelection",
+        "completed",
+        serde_json::json!({ "profileId": profile_id }),
+    );
 
-    let volumes = inspect_device_volumes(&server, &transport)?;
+    reporter.emit("setupLocationDiscovery", "started", serde_json::json!({}));
+    let volumes = inspect_device_volumes_cancellable(&server, &transport, Some(cancellation))?;
+    reporter.emit("setupLocationDiscovery", "completed", serde_json::json!({}));
     let eligible_volumes = volumes
         .iter()
         .filter(|volume| {
@@ -4475,7 +5434,12 @@ fn build_guided_request(
             )
         })
         .collect::<Vec<_>>();
-    let volume_index = choose_guided_choice("Choose a Setup Location volume", &volume_choices)?;
+    reporter.emit("setupLocationSelection", "started", serde_json::json!({}));
+    let volume_index = choose_guided_choice_cancellable(
+        "Choose a Setup Location volume",
+        &volume_choices,
+        cancellation,
+    )?;
     let selected_volume = eligible_volumes[volume_index];
     let volume_identity_token = selected_volume.identity_token.clone();
     let volume_continuity_token = selected_volume.continuity_token.clone();
@@ -4495,7 +5459,7 @@ fn build_guided_request(
         ),
         _ => return Err("selected volume is not a supported Setup Location".to_owned()),
     };
-    let relative_path = prompt_setup_location_path()?;
+    let relative_path = prompt_setup_location_path_cancellable(cancellation)?;
     let setup_location = SetupLocationRequest {
         id: setup_id,
         name: setup_name,
@@ -4514,6 +5478,7 @@ fn build_guided_request(
         .as_deref()
         .ok_or_else(|| "selected Setup Location volume has no verified mount root".to_owned())?;
     let _ = resolve_destination(selected_root, &setup_location)?;
+    ensure_not_cancelled(cancellation)?;
     progress.push(serde_json::json!({
         "sequence": progress.len() + 1,
         "phase": "setupLocationSelection",
@@ -4521,6 +5486,14 @@ fn build_guided_request(
         "volumeIdentityToken": volume_identity_token,
         "mountRoot": selected_root,
     }));
+    reporter.emit(
+        "setupLocationSelection",
+        "completed",
+        serde_json::json!({
+            "volumeIdentityToken": volume_identity_token,
+            "mountRoot": selected_root,
+        }),
+    );
     Ok(RomRequest {
         schema_version: 1,
         operation,
@@ -4536,8 +5509,24 @@ fn online_device_serials(server: &DirectAdbServer) -> Result<Vec<String>, String
     let listing = server
         .devices()
         .map_err(|error| format!("cannot discover ADB transports: {error}"))?;
-    let listing =
-        String::from_utf8(listing).map_err(|_| "ADB device listing is not UTF-8".to_owned())?;
+    parse_online_device_serials(&listing)
+}
+
+fn online_device_serials_cancellable(
+    server: &DirectAdbServer,
+    cancellation: &CancellationToken,
+) -> Result<Vec<String>, String> {
+    ensure_not_cancelled(cancellation)?;
+    let listing = server
+        .devices_cancellable(cancellation)
+        .map_err(|error| format!("cannot discover ADB transports: {error}"))?;
+    ensure_not_cancelled(cancellation)?;
+    parse_online_device_serials(&listing)
+}
+
+fn parse_online_device_serials(listing: &[u8]) -> Result<Vec<String>, String> {
+    let listing = String::from_utf8(listing.to_vec())
+        .map_err(|_| "ADB device listing is not UTF-8".to_owned())?;
     let mut serials = Vec::new();
     for line in listing
         .lines()
@@ -4566,6 +5555,14 @@ fn online_device_serials(server: &DirectAdbServer) -> Result<Vec<String>, String
         return Err("no online Android devices are available".to_owned());
     }
     Ok(serials)
+}
+
+fn ensure_not_cancelled(cancellation: &CancellationToken) -> Result<(), String> {
+    if cancellation.is_requested() {
+        Err("ROM CLI operation was cancelled".to_owned())
+    } else {
+        Ok(())
+    }
 }
 
 fn eligible_guided_profiles(facts: &DetectedDeviceFacts) -> Result<Vec<(String, String)>, String> {
@@ -4634,6 +5631,17 @@ fn choose_guided_choice(prompt: &str, choices: &[String]) -> Result<usize, Strin
     Ok(selected - 1)
 }
 
+fn choose_guided_choice_cancellable(
+    prompt: &str,
+    choices: &[String],
+    cancellation: &CancellationToken,
+) -> Result<usize, String> {
+    ensure_not_cancelled(cancellation)?;
+    let selected = choose_guided_choice(prompt, choices)?;
+    ensure_not_cancelled(cancellation)?;
+    Ok(selected)
+}
+
 fn prompt_setup_location_path() -> Result<PathBuf, String> {
     eprintln!("Enter the Setup Location folder under the selected volume [EmuChef]:");
     let mut response = String::new();
@@ -4651,6 +5659,15 @@ fn prompt_setup_location_path() -> Result<PathBuf, String> {
     } else {
         response
     }))
+}
+
+fn prompt_setup_location_path_cancellable(
+    cancellation: &CancellationToken,
+) -> Result<PathBuf, String> {
+    ensure_not_cancelled(cancellation)?;
+    let path = prompt_setup_location_path()?;
+    ensure_not_cancelled(cancellation)?;
+    Ok(path)
 }
 
 fn parse_cli_options(args: &[String]) -> Result<RomCliOptions, String> {
@@ -4958,13 +5975,20 @@ mod tests {
             "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "reconcile-17",
             &"a".repeat(64),
+            &"b".repeat(64),
             "/data/local/tmp/.emuchef-rom-journals/rom-operation-17",
             "/data/local/tmp/emuchef-rom-rom-operation-17",
             &invocation_ids,
         )
         .unwrap();
-        assert!(status.contains("invocation-rom-operation-17-cleanup.started"));
-        assert!(status.contains("invocation-rom-operation-17-cleanup.terminal"));
+        assert!(status.contains("'cleanup'"));
+        assert!(status.contains("for invocation_suffix in $expanded_invocation_suffixes; do"));
+        assert!(status.contains(
+            r#"invocation_started_path="$journal_root/invocation-$invocation_id.started""#
+        ));
+        assert!(status.contains(
+            r#"invocation_terminal_path="$journal_root/invocation-$invocation_id.terminal""#
+        ));
     }
 
     #[test]
@@ -5107,6 +6131,243 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn prepared_owner_directory_is_published_as_one_lock_transition() {
+        let temporary = tempfile::tempdir().expect("create lock fixture");
+        let lock_root = temporary.path().join("writer-lock");
+        let journal_parent = temporary.path().join("journal");
+        let remote_root_prefix = temporary.path().join("remote-helper-");
+        let operation_id = format!("rom-{}", "a".repeat(32));
+        let owner_id = format!("writer-{}", "b".repeat(64));
+        let transaction = serde_json::json!({
+            "operationId": operation_id,
+            "writerOwnerId": owner_id,
+        })
+        .to_string();
+        let digest = super::transaction_record_digest(&transaction);
+        let journal = journal_parent.join(&operation_id);
+        std::fs::create_dir_all(&journal).expect("prepare operation journal");
+        std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
+            .expect("write admitted transaction");
+        let bootstrap_id = format!("{operation_id}-bootstrap");
+        std::fs::write(
+            journal.join(format!("invocation-{bootstrap_id}.started")),
+            super::invocation_started_record(
+                &operation_id,
+                &owner_id,
+                &digest,
+                &bootstrap_id,
+                "bootstrap",
+            ),
+        )
+        .expect("write bootstrap dispatch evidence");
+        let owner_dir = super::writer_owner_directory(&lock_root.to_string_lossy(), &owner_id);
+        std::fs::create_dir_all(&owner_dir).expect("prepare complete owner directory");
+        std::fs::write(
+            std::path::Path::new(&owner_dir).join("owner.v1"),
+            super::writer_owner_record(&operation_id, &owner_id, &digest),
+        )
+        .expect("write owner identity before publication");
+        let foreign_operation_id = format!("rom-{}", "c".repeat(32));
+        let foreign_owner_id = format!("writer-{}", "c".repeat(64));
+        let foreign_transaction = serde_json::json!({
+            "operationId": foreign_operation_id,
+            "writerOwnerId": foreign_owner_id,
+        })
+        .to_string();
+        let foreign_digest = super::transaction_record_digest(&foreign_transaction);
+        let foreign_owner_dir =
+            super::writer_owner_directory(&lock_root.to_string_lossy(), &foreign_owner_id);
+        std::fs::create_dir_all(&foreign_owner_dir).expect("prepare competing staged owner");
+        std::fs::write(
+            std::path::Path::new(&foreign_owner_dir).join("owner.v1"),
+            super::writer_owner_record(&foreign_operation_id, &foreign_owner_id, &foreign_digest),
+        )
+        .expect("write competing owner identity");
+
+        let script = super::writer_lock_takeover_script(
+            &lock_root.to_string_lossy(),
+            &remote_root_prefix.to_string_lossy(),
+            &journal_parent.to_string_lossy(),
+            &operation_id,
+            &owner_id,
+            &digest,
+        );
+        let command = format!(
+            "toybox() {{ if [ \"$1\" = sha256sum ]; then shift; command sha256sum \"$@\"; else command \"$@\"; fi; }}\n{script}"
+        );
+        let blocked = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .output()
+            .expect("run owner publication with competing staged owner");
+        assert!(
+            !blocked.status.success(),
+            "a foreign staged owner did not block lock acquisition"
+        );
+        assert!(!lock_root.join("active").exists());
+        assert!(std::path::Path::new(&owner_dir).exists());
+        assert!(std::path::Path::new(&foreign_owner_dir).exists());
+
+        let foreign_journal = journal_parent.join(&foreign_operation_id);
+        std::fs::create_dir_all(&foreign_journal).expect("prepare abandoned operation journal");
+        std::fs::write(
+            foreign_journal.join("transaction.v1"),
+            format!("{foreign_transaction}\n"),
+        )
+        .expect("write abandoned transaction");
+        let foreign_bootstrap_id = format!("{foreign_operation_id}-bootstrap");
+        std::fs::write(
+            foreign_journal.join(format!("invocation-{foreign_bootstrap_id}.started")),
+            super::invocation_started_record(
+                &foreign_operation_id,
+                &foreign_owner_id,
+                &foreign_digest,
+                &foreign_bootstrap_id,
+                "bootstrap",
+            ),
+        )
+        .expect("write abandoned bootstrap dispatch");
+        let active_owner_dir = lock_root.join("active");
+        let active_operation_id = format!("rom-{}", "d".repeat(32));
+        let active_owner_id = format!("writer-{}", "e".repeat(64));
+        let active_digest = "f".repeat(64);
+        std::fs::create_dir_all(&active_owner_dir).expect("prepare unvalidated active owner");
+        std::fs::write(
+            active_owner_dir.join("owner.v1"),
+            super::writer_owner_record(&active_operation_id, &active_owner_id, &active_digest),
+        )
+        .expect("write unvalidated active owner identity");
+
+        let failed_takeover = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .output()
+            .expect("run takeover with an unvalidated active owner");
+        assert!(!failed_takeover.status.success());
+        assert!(
+            std::path::Path::new(&foreign_owner_dir).exists(),
+            "failed takeover retired another owner's stage"
+        );
+        assert!(
+            !lock_root
+                .join(format!("retired-owner-{foreign_owner_id}"))
+                .exists(),
+            "failed takeover published a retired record before validating the active owner"
+        );
+        assert_eq!(
+            std::fs::read_to_string(active_owner_dir.join("owner.v1")).unwrap(),
+            super::writer_owner_record(&active_operation_id, &active_owner_id, &active_digest)
+        );
+
+        std::fs::remove_dir_all(&active_owner_dir).expect("remove invalid active owner fixture");
+        std::fs::remove_dir_all(&foreign_owner_dir).expect("remove isolated competing fixture");
+
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .output()
+            .expect("run prepared owner publication");
+
+        assert!(
+            output.status.success(),
+            "prepared owner was not published (status {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let active_owner = lock_root.join("active");
+        assert_eq!(
+            std::fs::read_to_string(active_owner.join("owner.v1"))
+                .expect("active owner identity is complete"),
+            super::writer_owner_record(&operation_id, &owner_id, &digest)
+        );
+        assert!(!std::path::Path::new(&owner_dir).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connection_loss_after_lock_publication_keeps_reconciliation_unresolved() {
+        let temporary = tempfile::tempdir().expect("create acquisition fixture");
+        let lock_root = temporary.path().join("writer-lock");
+        let journal_parent = temporary.path().join("journal");
+        let remote_root_prefix = temporary.path().join("remote-helper-");
+        let operation_id = format!("rom-{}", "e".repeat(32));
+        let owner_id = format!("writer-{}", "f".repeat(64));
+        let transaction = serde_json::json!({
+            "operationId": operation_id,
+            "writerOwnerId": owner_id,
+        })
+        .to_string();
+        let digest = super::transaction_record_digest(&transaction);
+        let journal = journal_parent.join(&operation_id);
+        std::fs::create_dir_all(&journal).expect("create operation journal");
+        std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
+            .expect("write transaction evidence");
+        let bootstrap_id = format!("{operation_id}-bootstrap");
+        std::fs::write(
+            journal.join(format!("invocation-{bootstrap_id}.started")),
+            super::invocation_started_record(
+                &operation_id,
+                &owner_id,
+                &digest,
+                &bootstrap_id,
+                "bootstrap",
+            ),
+        )
+        .expect("write dispatch evidence");
+        let staged_owner_dir =
+            super::writer_owner_directory(&lock_root.to_string_lossy(), &owner_id);
+        std::fs::create_dir_all(&staged_owner_dir).expect("prepare owner directory");
+        std::fs::write(
+            std::path::Path::new(&staged_owner_dir).join("owner.v1"),
+            super::writer_owner_record(&operation_id, &owner_id, &digest),
+        )
+        .expect("write owner identity");
+
+        let script = super::writer_lock_takeover_script(
+            &lock_root.to_string_lossy(),
+            &remote_root_prefix.to_string_lossy(),
+            &journal_parent.to_string_lossy(),
+            &operation_id,
+            &owner_id,
+            &digest,
+        );
+        let command = format!(
+        "toybox() {{ if [ \"$1\" = mv ]; then shift; command mv \"$@\"; return 1; else command \"$@\"; fi; }}\n{script}"
+    );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .output()
+            .expect("run acquisition with lost acknowledgment");
+
+        assert!(
+            !output.status.success(),
+            "lost acknowledgment looked successful"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lock_root.join("active/owner.v1"))
+                .expect("atomic publication leaves the complete owner record"),
+            super::writer_owner_record(&operation_id, &owner_id, &digest)
+        );
+        let uncertain_status = format!(
+        "READY query-1\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=incomplete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=absent helperArtifacts=absent transaction={digest}\n"
+    );
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &uncertain_status,
+                "query-1",
+                &operation_id,
+                &owner_id,
+                &digest,
+            )
+            .unwrap(),
+            None,
+            "publication without terminal evidence cannot settle the obligation"
+        );
+    }
+
     #[test]
     fn delayed_owner_release_preserves_a_replacement_owners_directory() {
         let temporary = tempfile::tempdir().expect("create lock fixture");
@@ -5117,8 +6378,7 @@ mod tests {
         let operation_b = "rom-operation-b";
         let digest_a = "a".repeat(64);
         let digest_b = "b".repeat(64);
-        let owner_b_directory =
-            super::writer_owner_directory(&lock_root.to_string_lossy(), owner_b);
+        let owner_b_directory = lock_root.join("active");
         std::fs::create_dir_all(&owner_b_directory).expect("create replacement owner");
         std::fs::write(
             std::path::Path::new(&owner_b_directory).join("owner.v1"),
@@ -5156,15 +6416,323 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn crash_after_release_rename_retains_interpretable_owner_evidence() {
+        let temporary = tempfile::tempdir().expect("create release fixture");
+        let lock_root = temporary.path().join("writer-lock");
+        let active_owner_dir = lock_root.join("active");
+        let owner_id = format!("writer-{}", "1".repeat(64));
+        let operation_id = format!("rom-{}", "2".repeat(32));
+        let digest = "a".repeat(64);
+        std::fs::create_dir_all(&active_owner_dir).expect("create active owner");
+        std::fs::write(
+            active_owner_dir.join("owner.v1"),
+            super::writer_owner_record(&operation_id, &owner_id, &digest),
+        )
+        .expect("write active owner record");
+
+        let journal = temporary.path().join("journal").join(&operation_id);
+        std::fs::create_dir_all(&journal).expect("create operation journal");
+        std::fs::write(
+            journal.join("terminal.v1"),
+            format!("QUIESCENT {operation_id} {owner_id} {digest} cleaned\n"),
+        )
+        .expect("write durable quiescence evidence");
+        let cleanup_id = format!("{operation_id}-cleanup");
+        std::fs::write(
+            journal.join(format!("invocation-{cleanup_id}.terminal")),
+            format!(
+                "{} lock=retained",
+                super::invocation_terminal_record(&operation_id, &owner_id, &digest, &cleanup_id)
+            ),
+        )
+        .expect("write durable cleanup evidence");
+
+        let script = super::writer_lock_release_script(
+            &lock_root.to_string_lossy(),
+            &operation_id,
+            &owner_id,
+            &digest,
+        );
+        let command = format!(
+        "toybox() {{ if [ \"$1\" = mv ]; then shift; command mv \"$@\"; return 1; else command \"$@\"; fi; }}\n{script}\nprintf '%s' \"$writer_lock_disposition\""
+    );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .output()
+            .expect("run release after simulated acknowledgment loss");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"retained");
+        assert!(!active_owner_dir.exists());
+
+        let retired_owner_dir = temporary
+            .path()
+            .join(format!("writer-lock.retired-owner-{owner_id}"));
+        assert_eq!(
+            std::fs::read_to_string(retired_owner_dir.join("owner.v1"))
+                .expect("retired owner record remains readable"),
+            super::writer_owner_record(&operation_id, &owner_id, &digest)
+        );
+        assert_eq!(
+            std::fs::read_to_string(journal.join("terminal.v1"))
+                .expect("quiescence evidence remains"),
+            format!("QUIESCENT {operation_id} {owner_id} {digest} cleaned\n")
+        );
+
+        let released_status = format!(
+        "READY query-2\nJOURNAL {operation_id} owner={owner_id} lock=retired writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent helperArtifacts=absent transaction={digest}\n"
+    );
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &released_status,
+                "query-2",
+                &operation_id,
+                &owner_id,
+                &digest,
+            )
+            .unwrap(),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::Cleaned,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quiescent_pre_cleanup_owner_takeover_preserves_remote_evidence() {
+        let temporary = tempfile::tempdir().expect("create local takeover fixture");
+        let lock_root = temporary.path().join("writer-lock");
+        let journal_parent = temporary.path().join("journal");
+        let remote_root_prefix = temporary.path().join("remote-helper-");
+        let operation_id = format!("rom-{}", "a".repeat(32));
+        let stale_owner_id = format!("writer-{}", "b".repeat(64));
+        let replacement_operation_id = format!("rom-{}", "d".repeat(32));
+        let replacement_owner_id = format!("writer-{}", "c".repeat(64));
+        let stale_remote_root = temporary
+            .path()
+            .join(format!("remote-helper-{operation_id}"));
+        let transaction = serde_json::json!({
+            "operationId": operation_id,
+            "writerOwnerId": stale_owner_id,
+        })
+        .to_string();
+        let digest = super::transaction_record_digest(&transaction);
+        let journal = journal_parent.join(&operation_id);
+        let active_owner_dir = lock_root.join("active");
+        let retired_owner_dir = temporary
+            .path()
+            .join(format!("writer-lock.retired-owner-{stale_owner_id}"));
+        std::fs::create_dir_all(&active_owner_dir).expect("create active stale owner");
+        std::fs::create_dir_all(&journal).expect("create stale owner journal");
+        std::fs::write(
+            active_owner_dir.join("owner.v1"),
+            super::writer_owner_record(&operation_id, &stale_owner_id, &digest),
+        )
+        .expect("write stale owner identity");
+        std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
+            .expect("write admitted transaction");
+
+        let bootstrap_id = format!("{operation_id}-bootstrap");
+        let publication_id = format!("{operation_id}-f000001");
+        for (invocation_id, phase) in [
+            (&bootstrap_id, "bootstrap"),
+            (&publication_id, "publish-file"),
+        ] {
+            std::fs::write(
+                journal.join(format!("invocation-{invocation_id}.started")),
+                super::invocation_started_record(
+                    &operation_id,
+                    &stale_owner_id,
+                    &digest,
+                    invocation_id,
+                    phase,
+                ),
+            )
+            .expect("write completed invocation dispatch evidence");
+            std::fs::write(
+                journal.join(format!("invocation-{invocation_id}.terminal")),
+                super::invocation_terminal_record(
+                    &operation_id,
+                    &stale_owner_id,
+                    &digest,
+                    invocation_id,
+                ),
+            )
+            .expect("write completed invocation terminal evidence");
+        }
+        let retained_artifact = stale_remote_root.join("published-file");
+        std::fs::create_dir_all(&stale_remote_root).expect("create retained helper root");
+        std::fs::write(&retained_artifact, b"retain until separate cleanup")
+            .expect("write retained remote artifact");
+
+        let abandoned_operation_id = format!("rom-{}", "e".repeat(32));
+        let abandoned_owner_id = format!("writer-{}", "f".repeat(64));
+        let abandoned_retired_owner_dir = temporary
+            .path()
+            .join(format!("writer-lock.retired-owner-{abandoned_owner_id}"));
+        let abandoned_transaction = serde_json::json!({
+            "operationId": abandoned_operation_id,
+            "writerOwnerId": abandoned_owner_id,
+        })
+        .to_string();
+        let abandoned_digest = super::transaction_record_digest(&abandoned_transaction);
+        let abandoned_journal = journal_parent.join(&abandoned_operation_id);
+        std::fs::create_dir_all(&abandoned_journal).expect("create interrupted takeover journal");
+        std::fs::write(
+            abandoned_journal.join("transaction.v1"),
+            format!("{abandoned_transaction}\n"),
+        )
+        .expect("write interrupted takeover transaction");
+        let abandoned_bootstrap_id = format!("{abandoned_operation_id}-bootstrap");
+        std::fs::write(
+            abandoned_journal.join(format!("invocation-{abandoned_bootstrap_id}.started")),
+            super::invocation_started_record(
+                &abandoned_operation_id,
+                &abandoned_owner_id,
+                &abandoned_digest,
+                &abandoned_bootstrap_id,
+                "bootstrap",
+            ),
+        )
+        .expect("write interrupted bootstrap dispatch evidence");
+        let abandoned_stage =
+            super::writer_owner_directory(&lock_root.to_string_lossy(), &abandoned_owner_id);
+        std::fs::create_dir_all(&abandoned_stage)
+            .expect("create staged owner left by failed takeover");
+        std::fs::write(
+            std::path::Path::new(&abandoned_stage).join("owner.v1"),
+            super::writer_owner_record(
+                &abandoned_operation_id,
+                &abandoned_owner_id,
+                &abandoned_digest,
+            ),
+        )
+        .expect("write interrupted staged owner identity");
+
+        let replacement_transaction = serde_json::json!({
+            "operationId": replacement_operation_id,
+            "writerOwnerId": replacement_owner_id,
+        })
+        .to_string();
+        let replacement_digest = super::transaction_record_digest(&replacement_transaction);
+        let replacement_journal = journal_parent.join(&replacement_operation_id);
+        std::fs::create_dir_all(&replacement_journal)
+            .expect("create replacement operation journal");
+        std::fs::write(
+            replacement_journal.join("transaction.v1"),
+            format!("{replacement_transaction}\n"),
+        )
+        .expect("write replacement transaction");
+        let replacement_bootstrap_id = format!("{replacement_operation_id}-bootstrap");
+        std::fs::write(
+            replacement_journal.join(format!("invocation-{replacement_bootstrap_id}.started")),
+            super::invocation_started_record(
+                &replacement_operation_id,
+                &replacement_owner_id,
+                &replacement_digest,
+                &replacement_bootstrap_id,
+                "bootstrap",
+            ),
+        )
+        .expect("write replacement bootstrap dispatch evidence");
+        let replacement_stage =
+            super::writer_owner_directory(&lock_root.to_string_lossy(), &replacement_owner_id);
+        std::fs::create_dir_all(&replacement_stage).expect("prepare replacement owner directory");
+        std::fs::write(
+            std::path::Path::new(&replacement_stage).join("owner.v1"),
+            super::writer_owner_record(
+                &replacement_operation_id,
+                &replacement_owner_id,
+                &replacement_digest,
+            ),
+        )
+        .expect("write replacement owner identity");
+
+        let script = super::writer_lock_takeover_script(
+            &lock_root.to_string_lossy(),
+            &remote_root_prefix.to_string_lossy(),
+            &journal_parent.to_string_lossy(),
+            &replacement_operation_id,
+            &replacement_owner_id,
+            &replacement_digest,
+        );
+        let command = format!(
+            "toybox() {{ if [ \"$1\" = sha256sum ]; then shift; command sha256sum \"$@\"; else command \"$@\"; fi; }}\n{script}"
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .output()
+            .expect("run owner transition under local fixture");
+
+        assert!(
+            output.status.success(),
+            "quiescent pre-cleanup owner was not retired (status {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(lock_root.join("active/owner.v1"))
+                .expect("replacement owner active"),
+            super::writer_owner_record(
+                &replacement_operation_id,
+                &replacement_owner_id,
+                &replacement_digest,
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(retired_owner_dir.join("owner.v1"))
+                .expect("stale owner evidence remains interpretable"),
+            super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
+        );
+        assert_eq!(
+            std::fs::read_to_string(abandoned_retired_owner_dir.join("owner.v1"))
+                .expect("abandoned stage evidence remains interpretable"),
+            super::writer_owner_record(
+                &abandoned_operation_id,
+                &abandoned_owner_id,
+                &abandoned_digest,
+            )
+        );
+        assert!(abandoned_journal
+            .join(format!("invocation-{abandoned_bootstrap_id}.started"))
+            .exists());
+        assert!(!abandoned_journal
+            .join(format!("invocation-{abandoned_bootstrap_id}.terminal"))
+            .exists());
+        assert!(!std::path::Path::new(&abandoned_stage).exists());
+        assert_eq!(
+            std::fs::read(&retained_artifact).expect("remote artifacts remain untouched"),
+            b"retain until separate cleanup"
+        );
+        assert!(!journal.join("terminal.v1").exists());
+        assert!(!journal.join("cleanup.started").exists());
+        assert!(!std::path::Path::new(&replacement_stage).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn stale_owner_takeover_requires_complete_evidence_and_moves_only_that_owner() {
-        for complete_evidence in [true, false] {
+        for (complete_evidence, artifact_outcome, stale_root_reappeared, unexpected_entry) in [
+            (true, "cleaned", false, false),
+            (true, "pending", false, false),
+            (false, "cleaned", false, false),
+            (false, "pending", false, false),
+            (true, "cleaned", true, false),
+            (true, "cleaned", false, true),
+        ] {
             let temporary = tempfile::tempdir().expect("create local takeover fixture");
             let lock_root = temporary.path().join("writer-lock");
             let journal_parent = temporary.path().join("journal");
-            let remote_root = temporary.path().join("remote-helper");
+            let remote_root_prefix = temporary.path().join("remote-helper-");
             let operation_id = format!("rom-{}", "a".repeat(32));
             let stale_owner_id = format!("writer-{}", "b".repeat(64));
+            let replacement_operation_id = format!("rom-{}", "d".repeat(32));
             let replacement_owner_id = format!("writer-{}", "c".repeat(64));
+            let stale_remote_root = temporary
+                .path()
+                .join(format!("remote-helper-{operation_id}"));
             let transaction = serde_json::json!({
                 "operationId": operation_id,
                 "writerOwnerId": stale_owner_id,
@@ -5172,21 +6740,28 @@ mod tests {
             .to_string();
             let digest = super::transaction_record_digest(&transaction);
             let journal = journal_parent.join(&operation_id);
-            let stale_owner_dir = lock_root.join(format!("owner-{stale_owner_id}"));
-            std::fs::create_dir_all(&stale_owner_dir).expect("create stale owner directory");
-            std::fs::create_dir_all(&journal).expect("create journal directory");
+            let active_owner_dir = lock_root.join("active");
+            std::fs::create_dir_all(&active_owner_dir).expect("create active stale owner");
+            std::fs::create_dir_all(&journal).expect("create stale owner journal");
             std::fs::write(
-                stale_owner_dir.join("owner.v1"),
+                active_owner_dir.join("owner.v1"),
                 super::writer_owner_record(&operation_id, &stale_owner_id, &digest),
             )
-            .expect("write owner identity");
+            .expect("write stale owner identity");
             std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
                 .expect("write admitted transaction");
             std::fs::write(
                 journal.join("terminal.v1"),
-                format!("QUIESCENT {operation_id} {stale_owner_id} {digest} cleaned\n"),
+                format!("QUIESCENT {operation_id} {stale_owner_id} {digest} {artifact_outcome}\n"),
             )
             .expect("write transaction terminal");
+            let retained_artifact = stale_remote_root.join("unresolved-publication");
+            if artifact_outcome == "pending" || stale_root_reappeared {
+                std::fs::create_dir_all(&stale_remote_root)
+                    .expect("create retained remote artifacts");
+                std::fs::write(&retained_artifact, b"preserve until separately reviewed")
+                    .expect("write retained remote artifact");
+            }
 
             let bootstrap_id = format!("{operation_id}-bootstrap");
             let cleanup_id = format!("{operation_id}-cleanup");
@@ -5244,11 +6819,60 @@ mod tests {
                 .expect("write cleanup terminal evidence");
             }
 
+            if unexpected_entry {
+                std::fs::write(
+                    journal.join("invocation-unexpected.temporary"),
+                    b"unrecognized",
+                )
+                .expect("write unexpected journal record");
+            }
+            let replacement_transaction = serde_json::json!({
+                "operationId": replacement_operation_id,
+                "writerOwnerId": replacement_owner_id,
+            })
+            .to_string();
+            let replacement_digest = super::transaction_record_digest(&replacement_transaction);
+            let replacement_journal = journal_parent.join(&replacement_operation_id);
+            std::fs::create_dir_all(&replacement_journal)
+                .expect("create replacement operation journal");
+            std::fs::write(
+                replacement_journal.join("transaction.v1"),
+                format!("{replacement_transaction}\n"),
+            )
+            .expect("write replacement transaction");
+            let replacement_bootstrap_id = format!("{replacement_operation_id}-bootstrap");
+            std::fs::write(
+                replacement_journal.join(format!("invocation-{replacement_bootstrap_id}.started")),
+                super::invocation_started_record(
+                    &replacement_operation_id,
+                    &replacement_owner_id,
+                    &replacement_digest,
+                    &replacement_bootstrap_id,
+                    "bootstrap",
+                ),
+            )
+            .expect("write replacement bootstrap dispatch evidence");
+            let replacement_stage =
+                super::writer_owner_directory(&lock_root.to_string_lossy(), &replacement_owner_id);
+            std::fs::create_dir_all(&replacement_stage)
+                .expect("prepare replacement owner directory");
+            std::fs::write(
+                std::path::Path::new(&replacement_stage).join("owner.v1"),
+                super::writer_owner_record(
+                    &replacement_operation_id,
+                    &replacement_owner_id,
+                    &replacement_digest,
+                ),
+            )
+            .expect("write replacement owner identity");
+
             let script = super::writer_lock_takeover_script(
                 &lock_root.to_string_lossy(),
-                &remote_root.to_string_lossy(),
+                &remote_root_prefix.to_string_lossy(),
                 &journal_parent.to_string_lossy(),
+                &replacement_operation_id,
                 &replacement_owner_id,
+                &replacement_digest,
             );
             let command = format!(
             "toybox() {{ if [ \"$1\" = sha256sum ]; then shift; if command -v sha256sum >/dev/null 2>&1; then command sha256sum \"$@\"; else shasum -a 256 \"$@\"; fi; else command \"$@\"; fi; }}\n{script}"
@@ -5257,29 +6881,77 @@ mod tests {
                 .arg("-c")
                 .arg(command)
                 .output()
-                .expect("run owner transition under the local fixture");
+                .expect("run owner transition under local fixture");
 
-            if complete_evidence {
+            let retired_owner_dir = temporary
+                .path()
+                .join(format!("writer-lock.retired-owner-{stale_owner_id}"));
+            if complete_evidence && !stale_root_reappeared && !unexpected_entry {
                 assert!(
                     output.status.success(),
                     "complete evidence did not permit owner transition (status {:?}): {}",
                     output.status.code(),
                     String::from_utf8_lossy(&output.stderr)
                 );
-                assert!(lock_root.is_dir(), "replacement lock root was not created");
                 assert_eq!(
-                    std::fs::read_dir(&lock_root)
-                        .expect("read replacement lock root")
-                        .count(),
-                    0,
-                    "takeover must leave a fresh root for the new owner"
+                    std::fs::read_to_string(lock_root.join("active/owner.v1"))
+                        .expect("replacement owner is active"),
+                    super::writer_owner_record(
+                        &replacement_operation_id,
+                        &replacement_owner_id,
+                        &replacement_digest,
+                    )
                 );
                 assert_eq!(
-                    std::fs::read_to_string(temporary.path().join(format!(
-                        "writer-lock.retired-owner-{stale_owner_id}/owner.v1"
-                    )))
-                    .expect("stale owner evidence remains interpretable"),
+                    std::fs::read_to_string(retired_owner_dir.join("owner.v1"))
+                        .expect("stale owner evidence remains interpretable"),
                     super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
+                );
+                assert!(!std::path::Path::new(&replacement_stage).exists());
+                if artifact_outcome == "pending" {
+                    assert_eq!(
+                        std::fs::read(&retained_artifact)
+                            .expect("stale artifact remains untouched"),
+                        b"preserve until separately reviewed"
+                    );
+                } else {
+                    assert!(
+                        !stale_remote_root.exists(),
+                        "cleaned outcome retains no stale helper root"
+                    );
+                }
+                let helper_root = if artifact_outcome == "pending" {
+                    "present"
+                } else {
+                    "absent"
+                };
+                let helper_artifacts = if helper_root == "present" {
+                    "complete"
+                } else {
+                    "absent"
+                };
+                let status = format!(
+            "READY query-stale\nJOURNAL {operation_id} owner={stale_owner_id} lock=retired writer=idle terminal={artifact_outcome} helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot={helper_root} helperArtifacts={helper_artifacts} transaction={digest}\n"
+        );
+                let artifact_cleanup = if artifact_outcome == "pending" {
+                    super::RemoteArtifactCleanup::Pending
+                } else {
+                    super::RemoteArtifactCleanup::Cleaned
+                };
+                assert_eq!(
+                    super::parse_remote_journal_status(
+                        &status,
+                        "query-stale",
+                        &operation_id,
+                        &stale_owner_id,
+                        &digest,
+                    )
+                    .unwrap(),
+                    Some(super::RemoteJournalObservation {
+                        artifact_cleanup,
+                        writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
+                    }),
+                    "settled device outcome and retained artifacts remain separate"
                 );
             } else {
                 assert!(
@@ -5287,14 +6959,19 @@ mod tests {
                     "incomplete journal authorized takeover"
                 );
                 assert_eq!(
-                    std::fs::read_to_string(stale_owner_dir.join("owner.v1"))
-                        .expect("stale owner is retained after rejected takeover"),
+                    std::fs::read_to_string(active_owner_dir.join("owner.v1"))
+                        .expect("stale owner remains active after rejected takeover"),
                     super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
                 );
-                assert!(!temporary
-                    .path()
-                    .join(format!("writer-lock.retired-owner-{stale_owner_id}"))
-                    .exists());
+                assert!(!retired_owner_dir.exists());
+                assert!(std::path::Path::new(&replacement_stage).exists());
+                if artifact_outcome == "pending" || stale_root_reappeared {
+                    assert_eq!(
+                        std::fs::read(&retained_artifact)
+                            .expect("rejected takeover preserves uncertain remote artifact"),
+                        b"preserve until separately reviewed"
+                    );
+                }
             }
         }
     }
@@ -5642,6 +7319,7 @@ mod tests {
                 &self.local_app_data,
                 &self.safety_state,
             );
+            child.stderr(std::process::Stdio::piped());
             child
                 .env(super::super::test_support::CHILD_MODE, "rom-cli")
                 .env(
@@ -5680,7 +7358,14 @@ mod tests {
                     .unwrap();
             }
             super::super::test_support::wait_for_exit(&mut child);
-            serde_json::from_slice(&std::fs::read(&self.result_path).unwrap()).unwrap()
+            let process_output = child
+                .wait_with_output()
+                .expect("collect ROM CLI process stderr");
+            let mut result: Value =
+                serde_json::from_slice(&std::fs::read(&self.result_path).unwrap()).unwrap();
+            result["processStderr"] =
+                serde_json::json!(String::from_utf8_lossy(&process_output.stderr).into_owned());
+            result
         }
     }
     fn run_isolated_cli(args: &[String]) -> Value {
@@ -6373,7 +8058,19 @@ mod tests {
     #[test]
     fn selected_root_identity_parser_requires_two_numeric_components() {
         assert_eq!(parse_filesystem_identity(" 12:34\n").unwrap(), "12:34");
-        for identity in ["", "12", "12:x", ":34", "12:34:56"] {
+        assert_eq!(
+            parse_filesystem_identity("18446744073709551615:18446744073709551615\n").unwrap(),
+            "18446744073709551615:18446744073709551615"
+        );
+        for identity in [
+            "",
+            "12",
+            "12:x",
+            ":34",
+            "12:34:56",
+            "123456789012345678901:1",
+            "1:123456789012345678901",
+        ] {
             assert!(parse_filesystem_identity(identity).is_err(), "{identity:?}");
         }
     }
@@ -6489,7 +8186,7 @@ mod tests {
         let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let transaction_digest = "a".repeat(64);
         let status = format!(
-        "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent transaction={transaction_digest}\n"
+        "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent helperArtifacts=absent transaction={transaction_digest}\n"
         );
 
         assert_eq!(
@@ -6575,8 +8272,9 @@ mod tests {
             owner_id,
             query_id,
             &transaction_digest,
+            &"c".repeat(64),
             &format!("{}/{}", super::ROM_JOURNAL_PARENT_PATH, operation_id),
-            &format!("/data/local/tmp/emuchef-rom-{operation_id}"),
+            &format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}"),
             &invocation_ids,
         )
         .unwrap();
@@ -6598,6 +8296,22 @@ mod tests {
         assert!(status.contains("/proc/locks"));
         assert!(status.contains("lock="));
         assert!(status.contains("writer="));
+        assert!(status.contains("foreign_staged_owner=0"));
+        assert!(status.contains("for staged_entry in "));
+        assert!(status.contains("for retired_entry in "));
+        #[cfg(unix)]
+        {
+            let syntax = std::process::Command::new("sh")
+                .args(["-n", "-c"])
+                .arg(&status)
+                .output()
+                .expect("system shell available for status syntax validation");
+            assert!(
+                syntax.status.success(),
+                "read-only journal status script has invalid shell syntax: {}",
+                String::from_utf8_lossy(&syntax.stderr)
+            );
+        }
     }
 
     #[test]
@@ -6605,11 +8319,17 @@ mod tests {
         let operation_id = "rom-operation-17";
         let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let lock_path = super::shell_quote(super::ROM_WRITER_LOCK_PATH);
-        let owner_dir =
-            super::shell_quote(&format!("{}/owner-{owner_id}", super::ROM_WRITER_LOCK_PATH));
-        let owner_path = super::shell_quote(&format!(
-            "{}/owner-{owner_id}/owner.v1",
-            super::ROM_WRITER_LOCK_PATH
+        let active_owner_dir =
+            super::shell_quote(&format!("{}/active", super::ROM_WRITER_LOCK_PATH));
+        let active_owner_path =
+            super::shell_quote(&format!("{}/active/owner.v1", super::ROM_WRITER_LOCK_PATH));
+        let staged_owner_dir = super::shell_quote(&super::writer_owner_directory(
+            super::ROM_WRITER_LOCK_PATH,
+            owner_id,
+        ));
+        let staged_owner_path = super::shell_quote(&format!(
+            "{}/owner.v1",
+            super::writer_owner_directory(super::ROM_WRITER_LOCK_PATH, owner_id)
         ));
         let helper_digest = "a".repeat(64);
         let transaction_record =
@@ -6621,10 +8341,39 @@ mod tests {
         ));
         let lock_script = super::writer_lock_takeover_script(
             super::ROM_WRITER_LOCK_PATH,
-            "/data/local/tmp/remote",
+            super::ROM_REMOTE_ROOT_PREFIX,
             super::ROM_JOURNAL_PARENT_PATH,
+            operation_id,
             owner_id,
+            &transaction_digest,
         );
+        assert!(lock_script.contains(&format!("toybox mkdir -p {lock_path}")));
+        assert!(lock_script.contains(&format!("toybox mv {staged_owner_dir} {active_owner_dir}")));
+        assert!(lock_script
+            .contains("QUIESCENT $stale_operation_id $stale_owner $stale_digest cleaned"));
+        assert!(lock_script
+            .contains("stale_remote_root='/data/local/tmp/emuchef-rom-'$stale_operation_id"));
+        assert!(lock_script
+            .contains("test ! -e \"$stale_remote_root\" && test ! -L \"$stale_remote_root\""));
+        assert!(lock_script.contains("invocation-*.started"));
+        assert!(lock_script.contains(&format!(
+            "toybox mv {active_owner_dir} \"$retired_owner_dir\""
+        )));
+        assert!(!lock_script.contains("toybox rmdir"));
+        #[cfg(unix)]
+        {
+            let syntax = std::process::Command::new("sh")
+                .args(["-n", "-c"])
+                .arg(&lock_script)
+                .output()
+                .expect("system shell is available for syntax validation");
+            assert!(
+                syntax.status.success(),
+                "stale owner script is invalid shell syntax: {}",
+                String::from_utf8_lossy(&syntax.stderr)
+            );
+        }
+
         let bootstrap = super::bootstrap_command(
             "/data/local/tmp/remote",
             "/data/local/tmp/remote/copy-commit",
@@ -6647,6 +8396,7 @@ mod tests {
         )
         .expect("bootstrap mutation command has valid service authority");
         let bootstrap_service = format!("shell,v2,raw:{bootstrap_service}");
+        assert!(bootstrap_service.contains("EMUCHEF_COMPRESSED_SCRIPT_V1"));
         assert!(bootstrap_service.is_ascii());
         assert!(
             bootstrap_service.len() <= 16 * 1024 + "shell,v2,raw:".len(),
@@ -6658,27 +8408,9 @@ mod tests {
             .any(|byte| matches!(byte, b'\r' | b'\n' | 0)));
         super::super::adb_protocol::host_service_frame(&bootstrap_service)
             .expect("bootstrap command fits an ADB service frame");
-        assert!(lock_script.contains(&format!("toybox mkdir {lock_path}")));
-        assert!(lock_script
-            .contains("QUIESCENT $stale_operation_id $stale_owner $stale_digest cleaned"));
-        assert!(lock_script.contains("invocation-*.started"));
-        assert!(lock_script.contains("toybox mv"));
-        assert!(lock_script.contains(".retired-owner-$stale_owner"));
-        #[cfg(unix)]
-        {
-            let syntax = std::process::Command::new("sh")
-                .args(["-n", "-c"])
-                .arg(&lock_script)
-                .output()
-                .expect("system shell is available for syntax validation");
-            assert!(
-                syntax.status.success(),
-                "stale owner script is invalid shell syntax: {}",
-                String::from_utf8_lossy(&syntax.stderr)
-            );
-        }
-        assert!(bootstrap.contains(&format!("toybox mkdir {owner_dir}")));
-        assert!(bootstrap.contains(&owner_path));
+        assert!(bootstrap.contains(&format!("toybox mkdir {staged_owner_dir}")));
+        assert!(bootstrap.contains(&staged_owner_path));
+        assert!(bootstrap.contains(&format!("{active_owner_dir}/owner.v1")));
         assert!(bootstrap.contains(&transaction_digest));
         assert!(!bootstrap.contains("toybox ln -T"));
 
@@ -6693,15 +8425,17 @@ mod tests {
             &["rom-operation-17-bootstrap".to_owned()],
             &transaction_digest,
         );
-        assert!(cleanup.contains(&format!("DISPATCH {operation_id} {owner_id} {transaction_digest} rom-operation-17-cleanup cleanup")));
+        assert!(cleanup.contains(&format!(
+        "DISPATCH {operation_id} {owner_id} {transaction_digest} rom-operation-17-cleanup cleanup"
+    )));
         assert!(cleanup.contains("invocation-rom-operation-17-cleanup.started"));
-        assert!(cleanup.contains(&format!("toybox mv {owner_dir} {retired_lock_path}")));
-        assert!(!cleanup.contains(&format!("toybox rm {owner_dir}/owner.v1")));
-        assert!(!cleanup.contains(&format!("toybox rmdir {owner_dir}")));
-        assert!(cleanup.contains(&format!("toybox rmdir {lock_path}")));
+        assert!(cleanup.contains(&format!("toybox mv {active_owner_dir} {retired_lock_path}")));
+        assert!(!cleanup.contains(&format!("toybox rm {active_owner_path}")));
+        assert!(!cleanup.contains(&format!("toybox rmdir {active_owner_dir}")));
+        assert!(!cleanup.contains(&format!("toybox rmdir {lock_path}")));
         assert!(!cleanup.contains(&format!("toybox rm -r {lock_path}")));
         let owner_release = cleanup
-            .find(&format!("toybox mv {owner_dir} {retired_lock_path}"))
+            .find(&format!("toybox mv {active_owner_dir} {retired_lock_path}"))
             .unwrap();
         let quiescence_publication = cleanup.find("terminal.v1.tmp").unwrap();
         let cleanup_terminal = cleanup
@@ -6749,6 +8483,70 @@ mod tests {
         }
     }
     #[test]
+    fn planned_cleanup_invocations_match_successful_mutation_phases() {
+        let sources = vec![
+            super::ReviewedSourceEntry {
+                relative_path: "parent/game.rom".to_owned(),
+                kind: super::CopyEntryKind::File,
+                sha256: Some("a".repeat(64)),
+                length: Some(1),
+            },
+            super::ReviewedSourceEntry {
+                relative_path: "parent".to_owned(),
+                kind: super::CopyEntryKind::Directory,
+                sha256: None,
+                length: None,
+            },
+            super::ReviewedSourceEntry {
+                relative_path: "standalone".to_owned(),
+                kind: super::CopyEntryKind::Directory,
+                sha256: None,
+                length: None,
+            },
+            super::ReviewedSourceEntry {
+                relative_path: "existing".to_owned(),
+                kind: super::CopyEntryKind::Directory,
+                sha256: None,
+                length: None,
+            },
+        ];
+        let destinations = vec![
+            super::ReviewedDestinationEntry {
+                relative_path: "parent/game.rom".to_owned(),
+                kind: super::CopyEntryKind::File,
+                state: super::DestinationEntryState::Absent,
+            },
+            super::ReviewedDestinationEntry {
+                relative_path: "parent".to_owned(),
+                kind: super::CopyEntryKind::Directory,
+                state: super::DestinationEntryState::Absent,
+            },
+            super::ReviewedDestinationEntry {
+                relative_path: "standalone".to_owned(),
+                kind: super::CopyEntryKind::Directory,
+                state: super::DestinationEntryState::Absent,
+            },
+            super::ReviewedDestinationEntry {
+                relative_path: "existing".to_owned(),
+                kind: super::CopyEntryKind::Directory,
+                state: super::DestinationEntryState::Directory {
+                    identity: "8:7".to_owned(),
+                },
+            },
+        ];
+
+        assert_eq!(
+            super::planned_cleanup_invocations("rom-operation", &sources, &destinations)
+                .expect("plan cleanup invocation evidence"),
+            vec![
+                "rom-operation-bootstrap",
+                "rom-operation-f000000",
+                "rom-operation-d000002",
+            ]
+        );
+    }
+
+    #[test]
     fn cleanup_service_frame_fits_with_completed_helper_invocations() {
         let operation_id = "rom-0123456789abcdef0123456789abcdef";
         let owner_id = "writer-0123456789abcdef0123456789abcdef";
@@ -6761,7 +8559,7 @@ mod tests {
             format!("{operation_id}-d000000"),
         ];
         let command = super::cleanup_command(
-            &format!("/data/local/tmp/emuchef-rom-{operation_id}"),
+            &format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}"),
             "8:90",
             operation_id,
             &cleanup_id,
@@ -6792,6 +8590,32 @@ mod tests {
         assert!(encoded.len() <= super::super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES);
         super::super::adb_protocol::host_service_frame(&format!("shell,v2,raw:{encoded}"))
             .expect("cleanup service frame is valid");
+        super::preflight_cleanup_service_command(&command, &cleanup_id, &facts, "arm64-v8a")
+            .expect("small cleanup frame passes preflight");
+
+        let mut oversized_invocations = vec![format!("{operation_id}-bootstrap")];
+        oversized_invocations.extend(
+            (0..8_192)
+                .map(|index| format!("{operation_id}-f{:06}", (index * 137 + 19) % 1_000_000)),
+        );
+        let oversized_command = super::cleanup_command(
+            &format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}"),
+            "8:90",
+            operation_id,
+            &cleanup_id,
+            &format!("{}/{}", super::ROM_JOURNAL_PARENT_PATH, operation_id),
+            super::ROM_WRITER_LOCK_PATH,
+            owner_id,
+            &oversized_invocations,
+            &transaction_digest,
+        );
+        assert!(super::preflight_cleanup_service_command(
+            &oversized_command,
+            &cleanup_id,
+            &facts,
+            "arm64-v8a",
+        )
+        .is_err());
         #[cfg(unix)]
         {
             let syntax = std::process::Command::new("sh")
@@ -6878,10 +8702,8 @@ printf '%s' 'literal\slash café'"#;
         )
         .unwrap();
         let lock_path = super::shell_quote(super::ROM_WRITER_LOCK_PATH);
-        let owner_record = super::shell_quote(&format!(
-            "{}/owner-{owner_id}/owner.v1",
-            super::ROM_WRITER_LOCK_PATH
-        ));
+        let owner_record =
+            super::shell_quote(&format!("{}/active/owner.v1", super::ROM_WRITER_LOCK_PATH));
         assert!(command.contains(&format!("test -d {lock_path} && test ! -L {lock_path}")));
         assert!(command.contains(&format!("cat {owner_record}")));
         assert!(command.contains(&transaction_digest));
@@ -6897,7 +8719,7 @@ printf '%s' 'literal\slash café'"#;
         let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let transaction_digest = "a".repeat(64);
         let cleaned = format!(
-        "READY {query_id}\nJOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent transaction={transaction_digest}\n"
+        "READY {query_id}\nJOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={transaction_digest}\n"
         );
         assert_eq!(
             super::parse_remote_journal_status(
@@ -6915,7 +8737,7 @@ printf '%s' 'literal\slash café'"#;
         );
 
         let pending = format!(
-        "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=present transaction={transaction_digest}\n"
+    "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
         );
         assert_eq!(
             super::parse_remote_journal_status(
@@ -6932,11 +8754,30 @@ printf '%s' 'literal\slash café'"#;
             })
         );
 
+        let quiescent_before_cleanup = format!(
+            "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=complete cleanupInvocation=not_started cleanupLock=not_applicable helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
+        );
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &quiescent_before_cleanup,
+                query_id,
+                operation_id,
+                owner_id,
+                &transaction_digest,
+            )
+            .expect("parse a quiescent transaction before cleanup dispatch"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
+            })
+        );
         for unresolved in [
-            format!("JOURNAL {operation_id} owner=other-operation lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=absent transaction={transaction_digest}"),
-            format!("JOURNAL {operation_id} owner=none lock=absent writer=busy terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent transaction={transaction_digest}"),
-            format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=incomplete cleanupInvocation=complete cleanupLock=released helperRoot=absent transaction={transaction_digest}"),
-            format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent transaction={}", "b".repeat(64)),
+            format!("JOURNAL {operation_id} owner=other-operation lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=absent helperArtifacts=absent transaction={transaction_digest}"),
+            format!("JOURNAL {operation_id} owner=none lock=absent writer=busy terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={transaction_digest}"),
+            format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=incomplete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={transaction_digest}"),
+format!("JOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=present helperArtifacts=complete transaction={transaction_digest}"),
+format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={transaction_digest}"),
+            format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={}", "b".repeat(64)),
         ] {
         let status = format!("READY {query_id}\n{unresolved}");
             assert_eq!(
@@ -6949,6 +8790,738 @@ printf '%s' 'literal\slash café'"#;
                 )
                     .expect("parse non-quiescent or mismatched journal status"),
                 None
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct RemoteJournalStatusFixtureOptions {
+        unexpected_entry: bool,
+        competing_owner: bool,
+        foreign_staged_owner: bool,
+        pre_cleanup: bool,
+        pre_cleanup_owner_retired: bool,
+        staged_bootstrap_failure: bool,
+        retired_staged_bootstrap_owner: bool,
+        staged_bootstrap_later_dispatch: bool,
+        writer_busy: bool,
+        helper_root_present: bool,
+        cleanup_record_invalid: bool,
+        cleanup_marker_without_invocation: bool,
+        terminal_symlink: bool,
+        helper_root_symlink: bool,
+        helper_root_file: bool,
+        helper_file_missing: bool,
+        helper_digest_mismatch: bool,
+        helper_journal_missing: bool,
+    }
+
+    #[cfg(unix)]
+    fn run_remote_journal_status_fixture(
+        query_id: &str,
+        operation_id: &str,
+        owner_id: &str,
+        transaction_digest: &str,
+        invocation_ids: &[String],
+        options: RemoteJournalStatusFixtureOptions,
+    ) -> String {
+        use std::{
+            io::Write,
+            os::unix::fs::{symlink, PermissionsExt},
+            path::Path,
+            process::{Command, Stdio},
+        };
+
+        let root = tempfile::tempdir().expect("create isolated journal fixture");
+        let journal_root = root.path().join("journal");
+        let remote_root = root.path().join("remote");
+        let helper_digest = "d".repeat(64);
+        let writer_lock = root.path().join("writer-lock");
+        let mutex_path = root.path().join("writer-lock.mutex");
+        let proc_locks = root.path().join("proc-locks");
+        std::fs::create_dir_all(&journal_root).expect("create journal root");
+        std::fs::write(journal_root.join("transaction.v1"), b"transaction")
+            .expect("write transaction evidence");
+        if options.terminal_symlink {
+            symlink("transaction.v1", journal_root.join("terminal.v1"))
+                .expect("write symlinked terminal evidence");
+        } else if !options.pre_cleanup && !options.staged_bootstrap_failure {
+            std::fs::write(
+                journal_root.join("terminal.v1"),
+                format!("QUIESCENT {operation_id} {owner_id} {transaction_digest} cleaned"),
+            )
+            .expect("write terminal evidence");
+        }
+        if (!options.pre_cleanup && !options.staged_bootstrap_failure)
+            || options.cleanup_marker_without_invocation
+        {
+            let cleanup_record = if options.cleanup_record_invalid {
+                format!("CLEANUP_STARTED {operation_id} other-owner {transaction_digest}")
+            } else {
+                format!("CLEANUP_STARTED {operation_id} {owner_id} {transaction_digest}")
+            };
+            std::fs::write(journal_root.join("cleanup.started"), cleanup_record)
+                .expect("write cleanup evidence");
+        }
+        for invocation_id in invocation_ids {
+            let phase = super::invocation_phase(operation_id, invocation_id)
+                .expect("fixture invocation has a known phase");
+            if options.pre_cleanup && phase == "cleanup" {
+                continue;
+            }
+            if options.staged_bootstrap_failure
+                && phase != "bootstrap"
+                && !options.staged_bootstrap_later_dispatch
+            {
+                continue;
+            }
+            std::fs::write(
+                journal_root.join(format!("invocation-{invocation_id}.started")),
+                super::invocation_started_record(
+                    operation_id,
+                    owner_id,
+                    transaction_digest,
+                    invocation_id,
+                    phase,
+                ),
+            )
+            .expect("write invocation start evidence");
+            if options.staged_bootstrap_failure {
+                continue;
+            }
+            let terminal = super::invocation_terminal_record(
+                operation_id,
+                owner_id,
+                transaction_digest,
+                invocation_id,
+            );
+            let terminal = if phase == "cleanup" {
+                format!("{terminal} lock=released")
+            } else {
+                terminal
+            };
+            std::fs::write(
+                journal_root.join(format!("invocation-{invocation_id}.terminal")),
+                terminal,
+            )
+            .expect("write invocation terminal evidence");
+        }
+        if options.unexpected_entry {
+            std::fs::write(
+                journal_root.join("invocation-unexpected.temporary"),
+                b"partial",
+            )
+            .expect("write unexpected temporary record");
+        }
+
+        if options.staged_bootstrap_failure {
+            let owner_artifact = if options.retired_staged_bootstrap_owner {
+                std::path::PathBuf::from(format!(
+                    "{}.retired-owner-{owner_id}",
+                    writer_lock.display()
+                ))
+            } else {
+                std::path::PathBuf::from(format!(
+                    "{}.staged-owner-{owner_id}",
+                    writer_lock.display()
+                ))
+            };
+            std::fs::create_dir_all(&owner_artifact).expect("create staged owner record");
+            std::fs::write(
+                owner_artifact.join("owner.v1"),
+                super::writer_owner_record(operation_id, owner_id, transaction_digest),
+            )
+            .expect("write staged owner identity");
+        } else if options.pre_cleanup && !options.pre_cleanup_owner_retired {
+            let active_owner = writer_lock.join("active");
+            std::fs::create_dir_all(&active_owner).expect("create active owner record");
+            std::fs::write(
+                active_owner.join("owner.v1"),
+                super::writer_owner_record(operation_id, owner_id, transaction_digest),
+            )
+            .expect("write active owner identity");
+        } else {
+            let retired_owner = std::path::PathBuf::from(format!(
+                "{}.retired-owner-{owner_id}",
+                writer_lock.display()
+            ));
+            std::fs::create_dir_all(&retired_owner).expect("create retired owner record");
+            std::fs::write(
+                retired_owner.join("owner.v1"),
+                super::writer_owner_record(operation_id, owner_id, transaction_digest),
+            )
+            .expect("write retired owner identity");
+        }
+        if options.competing_owner {
+            let other_operation_id = format!("rom-{}", "b".repeat(32));
+            let other_owner = format!("writer-{}", "b".repeat(64));
+            let active_owner = writer_lock.join("active");
+            std::fs::create_dir_all(&active_owner).expect("create competing active owner");
+            std::fs::write(
+                active_owner.join("owner.v1"),
+                super::writer_owner_record(&other_operation_id, &other_owner, &"c".repeat(64)),
+            )
+            .expect("write competing owner identity");
+        }
+        let foreign_staged_owner_id = format!("writer-{}", "d".repeat(64));
+        let foreign_staged_owner_dir = std::path::PathBuf::from(format!(
+            "{}.staged-owner-{foreign_staged_owner_id}",
+            writer_lock.display()
+        ));
+        if options.foreign_staged_owner {
+            std::fs::create_dir_all(&foreign_staged_owner_dir)
+                .expect("create another staged owner");
+            std::fs::write(
+                foreign_staged_owner_dir.join("owner.v1"),
+                super::writer_owner_record(
+                    &format!("rom-{}", "d".repeat(32)),
+                    &foreign_staged_owner_id,
+                    &"e".repeat(64),
+                ),
+            )
+            .expect("write another staged owner identity");
+        }
+        if options.helper_root_symlink {
+            let target = root.path().join("helper-root-target");
+            std::fs::create_dir_all(&target).expect("create helper-root target");
+            symlink(target, &remote_root).expect("create helper-root symlink");
+        } else if options.helper_root_file {
+            std::fs::write(&remote_root, b"not a directory").expect("create helper-root file");
+        } else if options.pre_cleanup || options.helper_root_present {
+            std::fs::create_dir_all(&remote_root).expect("create helper root");
+            if !options.helper_file_missing {
+                let helper = remote_root.join("copy-commit");
+                std::fs::write(&helper, b"fixture helper").expect("write fixture helper");
+                let mut permissions = std::fs::metadata(&helper)
+                    .expect("read fixture helper permissions")
+                    .permissions();
+                permissions.set_mode(0o755);
+                std::fs::set_permissions(&helper, permissions)
+                    .expect("make fixture helper executable");
+            }
+            if !options.helper_journal_missing {
+                let helper_journal = remote_root.join("journal");
+                std::fs::create_dir(&helper_journal).expect("create helper journal");
+                if options.pre_cleanup_owner_retired {
+                    let source_sha256 =
+                        "5c61932dc2faccf73281674e8894719a170129799be5a15a69e3531759bf8a57";
+                    for invocation_id in invocation_ids {
+                        if super::invocation_phase(operation_id, invocation_id)
+                            == Some("publish-file")
+                        {
+                            let status = format!(
+                                "STATUS 1 {invocation_id} publish roms/fixture.rom {source_sha256} 11 absent 0 {source_sha256} 11 complete complete\n"
+                            );
+                            std::fs::write(
+                                helper_journal.join(format!(".operation-{invocation_id}.v1")),
+                                status,
+                            )
+                            .expect("write completed helper invocation status");
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::write(&mutex_path, b"mutex").expect("create isolated writer mutex");
+        std::fs::write(
+            &proc_locks,
+            if options.writer_busy {
+                b"1: FLOCK ADVISORY WRITE 1 00:00:4242 0 EOF\n".as_slice()
+            } else {
+                b"".as_slice()
+            },
+        )
+        .expect("create isolated lock table");
+
+        let staged_owner_dir =
+            std::path::PathBuf::from(format!("{}.staged-owner-{owner_id}", writer_lock.display()));
+        let retired_owner_dir = std::path::PathBuf::from(format!(
+            "{}.retired-owner-{owner_id}",
+            writer_lock.display()
+        ));
+        let owner_artifact_dir =
+            if options.retired_staged_bootstrap_owner || options.pre_cleanup_owner_retired {
+                &retired_owner_dir
+            } else {
+                &staged_owner_dir
+            };
+        let owner_evidence_before = (options.staged_bootstrap_failure
+            || options.pre_cleanup_owner_retired)
+            .then(|| std::fs::read(owner_artifact_dir.join("owner.v1")).unwrap());
+        let active_owner_path = writer_lock.join("active/owner.v1");
+        let active_owner_before = options
+            .competing_owner
+            .then(|| std::fs::read(&active_owner_path).unwrap());
+        let foreign_staged_owner_before = options
+            .foreign_staged_owner
+            .then(|| std::fs::read(foreign_staged_owner_dir.join("owner.v1")).unwrap());
+        let writer_lock_root_existed_before = writer_lock.exists();
+        let helper_root_existed_before = remote_root.exists();
+        let helper_artifacts_before = options.pre_cleanup_owner_retired.then(|| {
+            let helper = std::fs::read(remote_root.join("copy-commit"))
+                .expect("read fixture helper before status query");
+            let mut journal = std::fs::read_dir(remote_root.join("journal"))
+                .expect("read helper journal before status query")
+                .map(|entry| {
+                    let entry = entry.expect("read helper journal entry");
+                    (
+                        entry.file_name(),
+                        std::fs::read(entry.path()).expect("read helper journal record"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            journal.sort_by_key(|(name, _)| name.clone());
+            assert!(
+                journal
+                    .iter()
+                    .any(|(_, record)| record.ends_with(b"complete complete\n")),
+                "pre-cleanup fixture must contain a completed helper journal record"
+            );
+            (helper, journal)
+        });
+        let journal_before =
+            if options.staged_bootstrap_failure || options.pre_cleanup_owner_retired {
+                let mut entries = std::fs::read_dir(&journal_root)
+                    .expect("read journal fixture before status query")
+                    .map(|entry| {
+                        let entry = entry.expect("read journal fixture entry");
+                        (
+                            entry.file_name(),
+                            std::fs::read(entry.path()).expect("read journal fixture record"),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                entries.sort_by_key(|(name, _)| name.clone());
+                Some(entries)
+            } else {
+                None
+            };
+
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("create fake command directory");
+        let write_executable = |path: &Path, contents: &str| {
+            std::fs::write(path, contents).expect("write fake command");
+            let mut permissions = std::fs::metadata(path)
+                .expect("read fake command permissions")
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).expect("make fake command executable");
+        };
+        write_executable(
+            &bin.join("toybox"),
+            "#!/bin/sh\nif [ \"$1\" = stat ]; then\n  case \"$3\" in\n    '%u:%a') printf '2000:600\\n' ;;\n    '%i') printf '4242\\n' ;;\n    *) exit 2 ;;\n  esac\nelif [ \"$1\" = awk ]; then\n  shift\n  exec awk \"$@\"\nelse\n  exit 2\nfi\n",
+        );
+        write_executable(
+            &bin.join("sha256sum"),
+            "#!/bin/sh\ncase \"$1\" in\n  */copy-commit)\n    if [ \"$TEST_HELPER_DIGEST_MISMATCH\" = 1 ]; then printf '%s  %s\\n' \"$TEST_MISMATCH_DIGEST\" \"$1\"; else printf '%s  %s\\n' \"$TEST_HELPER_DIGEST\" \"$1\"; fi\n    ;;\n  *) printf '%s  %s\\n' \"$TEST_TRANSACTION_DIGEST\" \"$1\" ;;\nesac\n",
+        );
+
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
+        let path = std::env::join_paths(path).expect("build isolated command path");
+        let mut command = super::remote_journal_status_command(
+            operation_id,
+            owner_id,
+            query_id,
+            transaction_digest,
+            &helper_digest,
+            &journal_root.to_string_lossy(),
+            &remote_root.to_string_lossy(),
+            invocation_ids,
+        )
+        .expect("build remote status command");
+        command = command
+            .replace(super::ROM_WRITER_LOCK_PATH, &writer_lock.to_string_lossy())
+            .replace(super::ROM_WRITER_MUTEX_PATH, &mutex_path.to_string_lossy())
+            .replace("/proc/locks", &proc_locks.to_string_lossy());
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .env("PATH", path)
+            .env("TEST_TRANSACTION_DIGEST", transaction_digest)
+            .env("TEST_HELPER_DIGEST", &helper_digest)
+            .env(
+                "TEST_HELPER_DIGEST_MISMATCH",
+                if options.helper_digest_mismatch {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env("TEST_MISMATCH_DIGEST", "e".repeat(64))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run generated status command");
+        writeln!(
+            child.stdin.as_mut().expect("open status command input"),
+            "COMMIT {query_id}"
+        )
+        .expect("send status command commit");
+        let output = child.wait_with_output().expect("wait for status command");
+        assert!(
+            output.status.success(),
+            "status command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if let Some(owner_record) = owner_evidence_before {
+            assert_eq!(
+                std::fs::read(owner_artifact_dir.join("owner.v1"))
+                    .expect("read owner evidence after status query"),
+                owner_record,
+                "read-only reconciliation changed owner evidence"
+            );
+            if let Some(active_record) = active_owner_before {
+                assert_eq!(
+                    std::fs::read(&active_owner_path)
+                        .expect("read active owner after status query"),
+                    active_record,
+                    "read-only reconciliation changed active ownership"
+                );
+            } else {
+                assert!(
+                    !writer_lock.join("active").exists(),
+                    "read-only reconciliation created active ownership"
+                );
+            }
+            assert_eq!(
+                writer_lock.exists(),
+                writer_lock_root_existed_before,
+                "read-only reconciliation changed writer-lock root presence"
+            );
+            let mut entries = std::fs::read_dir(&journal_root)
+                .expect("read journal fixture after status query")
+                .map(|entry| {
+                    let entry = entry.expect("read journal fixture entry");
+                    (
+                        entry.file_name(),
+                        std::fs::read(entry.path()).expect("read journal fixture record"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|(name, _)| name.clone());
+            assert_eq!(
+                Some(entries),
+                journal_before,
+                "read-only reconciliation changed durable journal evidence"
+            );
+            if options.retired_staged_bootstrap_owner || options.pre_cleanup_owner_retired {
+                assert!(
+                    !staged_owner_dir.exists(),
+                    "read-only reconciliation recreated a staged owner"
+                );
+            } else {
+                assert!(
+                    !retired_owner_dir.exists(),
+                    "read-only reconciliation retired the staged owner"
+                );
+            }
+            assert_eq!(
+                remote_root.exists(),
+                helper_root_existed_before,
+                "read-only reconciliation changed helper-root presence"
+            );
+            if let Some((helper_before, journal_before)) = helper_artifacts_before {
+                assert_eq!(
+                    std::fs::read(remote_root.join("copy-commit"))
+                        .expect("read fixture helper after status query"),
+                    helper_before,
+                    "read-only reconciliation changed the helper binary"
+                );
+                let mut journal_after = std::fs::read_dir(remote_root.join("journal"))
+                    .expect("read helper journal after status query")
+                    .map(|entry| {
+                        let entry = entry.expect("read helper journal entry");
+                        (
+                            entry.file_name(),
+                            std::fs::read(entry.path()).expect("read helper journal record"),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                journal_after.sort_by_key(|(name, _)| name.clone());
+                assert_eq!(
+                    journal_after, journal_before,
+                    "read-only reconciliation changed helper journal contents"
+                );
+            }
+        }
+        if let Some(owner_record) = foreign_staged_owner_before {
+            assert_eq!(
+                std::fs::read(foreign_staged_owner_dir.join("owner.v1"))
+                    .expect("read other staged owner after status query"),
+                owner_record,
+                "read-only reconciliation changed another owner's staged record"
+            );
+        }
+        String::from_utf8(output.stdout).expect("status command output is UTF-8")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_expands_compact_index_range() {
+        let query_id = "reconcile-query-21";
+        let operation_id = "rom-operation-21";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let mut invocation_ids = vec![format!("{operation_id}-bootstrap")];
+        invocation_ids.extend((0..254).map(|index| format!("{operation_id}-f{index:06}")));
+        invocation_ids.push(format!("{operation_id}-cleanup"));
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions::default(),
+        );
+        assert!(output.contains("helpers=complete"), "{output}");
+        assert!(
+            output.contains("cleanupInvocation=complete cleanupLock=released"),
+            "{output}"
+        );
+        assert!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse status after expanding compact range")
+            .is_some(),
+            "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_unexpected_journal_records() {
+        let query_id = "reconcile-query-18";
+        let operation_id = "rom-operation-18";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "a".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                unexpected_entry: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(output.contains("helpers=incomplete"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse journal status with an unexpected record"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_mismatched_cleanup_record() {
+        let query_id = "reconcile-query-cleanup";
+        let operation_id = "rom-operation-cleanup";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "a".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                cleanup_record_invalid: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+        assert!(output.contains("terminal=invalid"), "{output}");
+        assert!(output.contains("helpers=incomplete"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse status with mismatched cleanup record"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_cleanup_marker_without_invocation_records() {
+        let query_id = "reconcile-query-cleanup-marker";
+        let operation_id = "rom-operation-cleanup-marker";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "a".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                pre_cleanup: true,
+                cleanup_marker_without_invocation: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(output.contains("helpers=incomplete"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse status with a cleanup marker but no invocation record"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_retired_owner_while_another_is_active() {
+        let query_id = "reconcile-query-19";
+        let operation_id = "rom-operation-19";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "a".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                competing_owner: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse journal status with a newer active owner"),
+            None,
+            "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_symlinked_terminal_evidence() {
+        let query_id = "reconcile-query-20";
+        let operation_id = "rom-operation-20";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "a".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                pre_cleanup: true,
+                terminal_symlink: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(output.contains("terminal=invalid"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse journal status with a symlinked terminal record"),
+            None,
+            "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_non_directory_helper_roots() {
+        let query_id = "reconcile-query-21";
+        let operation_id = "rom-operation-21";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "a".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-cleanup"),
+        ];
+
+        for (helper_root_symlink, helper_root_file) in [(true, false), (false, true)] {
+            let output = run_remote_journal_status_fixture(
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+                &invocation_ids,
+                RemoteJournalStatusFixtureOptions {
+                    pre_cleanup: true,
+                    helper_root_symlink,
+                    helper_root_file,
+                    ..RemoteJournalStatusFixtureOptions::default()
+                },
+            );
+            assert!(output.contains("helperRoot=invalid"), "{output}");
+            assert_eq!(
+                super::parse_remote_journal_status(
+                    &output,
+                    query_id,
+                    operation_id,
+                    &owner_id,
+                    &transaction_digest,
+                )
+                .expect("parse journal status with invalid helper-root type"),
+                None,
+                "{output}"
             );
         }
     }
@@ -7052,11 +9625,12 @@ printf '%s' 'literal\slash café'"#;
             "TERMINAL $rom_operation_id $rom_owner_id $rom_transaction_digest $invocation_id 0"
         ));
         assert!(cleanup.contains(
-        "toybox mv '/data/local/tmp/.emuchef-rom-writer/owner-op-1' '/data/local/tmp/.emuchef-rom-writer.retired-owner-op-1'"
+        "toybox mv '/data/local/tmp/.emuchef-rom-writer/active' '/data/local/tmp/.emuchef-rom-writer.retired-owner-op-1'"
     ));
-        assert!(!cleanup
-            .contains("toybox rm '/data/local/tmp/.emuchef-rom-writer/owner-op-1/owner.v1'"));
-        assert!(cleanup.contains("toybox rmdir '/data/local/tmp/.emuchef-rom-writer'"));
+        assert!(
+            !cleanup.contains("toybox rm '/data/local/tmp/.emuchef-rom-writer/active/owner.v1'")
+        );
+        assert!(!cleanup.contains("toybox rmdir '/data/local/tmp/.emuchef-rom-writer'"));
         assert!(!cleanup.contains("toybox rm -r '/data/local/tmp/.emuchef-rom-writer'"));
     }
 
@@ -7527,6 +10101,19 @@ printf '%s' 'literal\slash café'"#;
                 evidence_path.to_string_lossy().into_owned(),
             ]);
             let mutation_result = cli.run(&mutation_args, Some(server.endpoint()));
+            let progress_events = mutation_result["processStderr"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("ROM_PROGRESS "))
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert!(
+                progress_events.iter().any(|event| {
+                    event["phase"] == "engineReview" && event["state"] == "started"
+                }),
+                "CLI subprocess omitted live Engine review progress: {mutation_result}"
+            );
             if !restricted_candidate {
                 assert_ne!(
                     mutation_result["exitCode"], 0,
@@ -7544,6 +10131,19 @@ printf '%s' 'literal\slash café'"#;
             );
             let outcome: Value =
                 serde_json::from_str(mutation_result["stdout"].as_str().unwrap()).unwrap();
+            assert!(
+                progress_events
+                    .iter()
+                    .any(|event| event["phase"] == "engineExecution" && event["state"] == "started"),
+                "the CLI must report execution before Engine admission returns: {progress_events:?}"
+            );
+            assert!(
+                progress_events
+                    .iter()
+                    .any(|event| event["phase"] == "payloadTransfer"
+                        && event["bytesSent"].as_u64().is_some()),
+                "the CLI must report bytes while transferring a payload: {progress_events:?}"
+            );
             assert_eq!(outcome["outcome"], "settled");
             assert_eq!(outcome["transferOutcome"], "applied");
             assert_eq!(outcome["remoteArtifactCleanup"], "cleaned");
@@ -7746,6 +10346,90 @@ printf '%s' 'literal\slash café'"#;
 
     #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
     #[test]
+    fn cli_reconciles_quiescent_pre_cleanup_disconnect_and_retains_remote_artifacts() {
+        let cli = IsolatedCli::new();
+        let serial = "device-pre-cleanup-disconnect";
+        let server = FakeAdbServer::start(
+            serial,
+            ServerBehavior::DisconnectBeforeCleanupJournalStart,
+            Vec::new(),
+        );
+        let (mutation, outcome) =
+            run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
+        assert_eq!(
+            mutation["exitCode"], 1,
+            "disconnect before cleanup evidence was treated as settled: {mutation}"
+        );
+        assert_eq!(outcome["outcome"], "unresolved");
+        let operation_id = outcome["operation"]["operationId"]
+            .as_str()
+            .expect("unresolved operation identity is recorded")
+            .to_owned();
+        let after_mutation = server.snapshot();
+        assert_eq!(
+            after_mutation
+                .files
+                .get("EmuChef/game.rom")
+                .map(Vec::as_slice),
+            Some(b"reviewed ROM bytes".as_slice())
+        );
+        assert!(!after_mutation.remote_writer_active);
+        assert!(after_mutation.remote_writer_lock_root_exists);
+        assert!(after_mutation.remote_writer_lock_owner.is_some());
+        assert!(after_mutation.helper_root_exists);
+        assert!(!after_mutation
+            .remote_journal_terminals
+            .contains_key(&operation_id));
+
+        let source = cli.root().join("rom-source");
+        std::fs::remove_dir_all(&source).expect("remove original source tree");
+        assert!(!source.exists());
+
+        let command_count_before_reconciliation = after_mutation.shell_commands.len();
+        let reconciliation = cli.run(
+            &[
+                "rom".to_owned(),
+                "reconcile".to_owned(),
+                "--operation-id".to_owned(),
+                operation_id.clone(),
+            ],
+            Some(server.endpoint()),
+        );
+        assert_eq!(
+            reconciliation["exitCode"], 1,
+            "pending remote artifacts should remain visible in the exit status: {reconciliation}"
+        );
+        let report: Value =
+            serde_json::from_str(reconciliation["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(report["settlementCompleted"], true);
+        assert_eq!(report["settlementOutcome"], "applied");
+        assert_eq!(report["destinationMatchesSource"], true);
+        assert_eq!(report["remoteArtifactCleanup"], "pending");
+        assert_eq!(report["remoteWriterLockDisposition"], "retained");
+        let status = report["remoteJournalStatus"].as_str().unwrap();
+        assert!(status.contains("writer=idle"));
+        assert!(status.contains("terminal=missing"));
+        assert!(status.contains("helpers=complete"));
+        assert!(status.contains("cleanupInvocation=not_started"));
+
+        let after_reconciliation = server.snapshot();
+        assert!(!after_reconciliation.remote_writer_active);
+        assert!(after_reconciliation.remote_writer_lock_root_exists);
+        assert!(after_reconciliation.remote_writer_lock_owner.is_some());
+        assert!(after_reconciliation.helper_root_exists);
+        assert!(!after_reconciliation
+            .remote_journal_terminals
+            .contains_key(&operation_id));
+        let reconciliation_commands =
+            after_reconciliation.shell_commands[command_count_before_reconciliation..].join("\n");
+        assert!(!reconciliation_commands.contains("toybox mkdir"));
+        assert!(!reconciliation_commands.contains("toybox mv"));
+        assert!(!reconciliation_commands.contains("rm -"));
+        assert!(!reconciliation_commands.contains("rmdir "));
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
     fn cli_rejects_cleanup_acknowledgment_from_another_owner() {
         let cli = IsolatedCli::new();
         let serial = "device-cleanup-owner-mismatch";
@@ -7812,6 +10496,28 @@ printf '%s' 'literal\slash café'"#;
         assert!(shell_commands
             .iter()
             .any(|command| command == "sm list-volumes all"));
+    }
+
+    #[test]
+    fn guided_preflight_stops_before_device_discovery_after_cancellation() {
+        let cancellation = CancellationToken::new();
+        cancellation.request();
+        let progress = super::ProgressReporter::default();
+        let mut recorded_progress = Vec::new();
+        let source = std::env::temp_dir();
+
+        let error = super::build_guided_request(
+            RomOperation::Add,
+            Some(&source),
+            None,
+            &mut recorded_progress,
+            &progress,
+            &cancellation,
+        )
+        .expect_err("cancelled guided preflight must stop before connecting to ADB");
+
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(recorded_progress.is_empty());
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -8676,5 +11382,382 @@ printf '%s' 'literal\slash café'"#;
         assert_eq!(right_review["device"]["serial"], "device-concurrent-right");
         assert!(left_server.snapshot().failures.is_empty());
         assert!(right_server.snapshot().failures.is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_requires_verified_helper_artifacts_before_cleanup() {
+        let query_id = "reconcile-query-helper";
+        let operation_id = "rom-operation-helper";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![format!("{operation_id}-bootstrap")];
+        let cases = [
+            RemoteJournalStatusFixtureOptions {
+                pre_cleanup: true,
+                helper_file_missing: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                pre_cleanup: true,
+                helper_digest_mismatch: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                pre_cleanup: true,
+                helper_journal_missing: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        ];
+
+        for options in cases {
+            let output = run_remote_journal_status_fixture(
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+                &invocation_ids,
+                options,
+            );
+            let observation = super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse remote journal status");
+            assert_eq!(
+                observation, None,
+                "pre-cleanup settlement must require the reviewed helper and journal: {output}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_quiescent_staged_bootstrap_failure() {
+        let query_id = "reconcile-query-staged-bootstrap";
+        let operation_id = "rom-operation-staged-bootstrap";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains(&format!("owner={owner_id} lock=staged")),
+            "{output}"
+        );
+        assert!(output.contains("writer=idle"), "{output}");
+        assert!(output.contains("terminal=missing"), "{output}");
+        assert!(output.contains("helperRoot=absent"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse staged bootstrap status"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
+            }),
+            "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_staged_bootstrap_with_quiescent_foreign_owner() {
+        let query_id = "reconcile-query-staged-bootstrap-foreign-owner";
+        let operation_id = "rom-operation-staged-bootstrap-foreign-owner";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                competing_owner: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains(&format!("owner={owner_id} lock=staged_foreign")),
+            "{output}"
+        );
+        assert!(output.contains("writer=idle"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse staged bootstrap status with a foreign owner"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
+            }),
+            "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_retired_bootstrap_with_quiescent_foreign_owner() {
+        let query_id = "reconcile-query-retired-bootstrap-foreign-owner";
+        let operation_id = "rom-operation-retired-bootstrap-foreign-owner";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                retired_staged_bootstrap_owner: true,
+                competing_owner: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains(&format!("owner={owner_id} lock=retired_foreign")),
+            "{output}"
+        );
+        assert!(output.contains("writer=idle"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse retired bootstrap status with a foreign owner"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
+            }),
+            "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_pre_cleanup_retired_owner() {
+        let query_id = "reconcile-query-pre-cleanup-retired-owner";
+        let operation_id = "rom-operation-pre-cleanup-retired-owner";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                pre_cleanup: true,
+                pre_cleanup_owner_retired: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains(&format!("owner={owner_id} lock=retired")),
+            "{output}"
+        );
+        assert!(output.contains("writer=idle"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse pre-cleanup status for a retired owner"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
+            }),
+            "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_pre_cleanup_retired_owner_with_active_foreign_owner() {
+        let query_id = "reconcile-query-pre-cleanup-retired-active-foreign-owner";
+        let operation_id = "rom-operation-pre-cleanup-retired-active-foreign-owner";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                pre_cleanup: true,
+                pre_cleanup_owner_retired: true,
+                competing_owner: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains(&format!("owner={owner_id} lock=retired_foreign")),
+            "{output}"
+        );
+        assert!(output.contains("writer=idle"), "{output}");
+        assert!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse pre-cleanup status with a foreign active owner")
+            .is_none(),
+            "pre-cleanup settlement must be refused while another owner can mutate: {output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_ambiguous_staged_bootstrap_failures() {
+        let query_id = "reconcile-query-staged-bootstrap-unsafe";
+        let operation_id = "rom-operation-staged-bootstrap-unsafe";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let cases = [
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                writer_busy: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                competing_owner: true,
+                writer_busy: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                foreign_staged_owner: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                staged_bootstrap_later_dispatch: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                helper_root_present: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                cleanup_marker_without_invocation: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        ];
+
+        for options in cases {
+            let output = run_remote_journal_status_fixture(
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+                &invocation_ids,
+                options,
+            );
+            assert_eq!(
+                super::parse_remote_journal_status(
+                    &output,
+                    query_id,
+                    operation_id,
+                    &owner_id,
+                    &transaction_digest,
+                )
+                .expect("parse ambiguous staged bootstrap status"),
+                None,
+                "ambiguous staged bootstrap must remain unresolved: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconciliation_does_not_claim_transfer_before_helper_publication() {
+        assert_eq!(
+            super::reconciled_outcome(super::RemoteArtifactCleanup::NotCreated, true, false,),
+            None,
+            "matching source bytes alone cannot prove a transfer before bootstrap completed"
+        );
+        assert_eq!(
+            super::reconciled_outcome(super::RemoteArtifactCleanup::NotCreated, true, true,),
+            Some(super::SettledOutcome::NoChange),
+            "an unchanged destination settles as no change even if it matches the source"
+        );
+        assert_eq!(
+            super::reconciled_outcome(super::RemoteArtifactCleanup::Cleaned, true, false,),
+            Some(super::SettledOutcome::Applied)
+        );
     }
 }

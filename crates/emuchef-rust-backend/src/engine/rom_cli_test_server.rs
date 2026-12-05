@@ -5,6 +5,7 @@
 //! contacting a device or the host ADB server.
 
 use super::CancellationToken;
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -49,7 +50,75 @@ fn decode_service_command(command: &str) -> io::Result<String> {
     })?;
     let (format, arguments) = parse_encoded_printf_words(encoded)?;
     let decoded = decode_encoded_printf(&format, &arguments)?;
-    String::from_utf8(decoded).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    let decoded = String::from_utf8(decoded)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    expand_compressed_shell_command(&decoded)
+}
+
+fn expand_compressed_shell_command(command: &str) -> io::Result<String> {
+    let Some((prefix, compressed)) = command.split_once(": EMUCHEF_COMPRESSED_SCRIPT_V1 ") else {
+        return Ok(command.to_owned());
+    };
+    let (digest, encoded_command) = compressed.split_once(';').ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "compressed shell marker malformed",
+        )
+    })?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "compressed shell digest malformed",
+        ));
+    }
+    let encoded_command = encoded_command
+        .trim_start()
+        .strip_prefix("decoded_command=$(printf '%s' ")
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compressed shell payload missing",
+            )
+        })?;
+    let (encoded, remaining) = parse_single_quoted_word(encoded_command)?;
+    if !remaining.starts_with(" | toybox base64 -d | toybox gzip -dc;") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "compressed shell decoder malformed",
+        ));
+    }
+    let compressed = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+    let mut script = Vec::new();
+    decoder.read_to_end(&mut script)?;
+    if hex::encode(Sha256::digest(&script)) != digest {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "compressed shell digest mismatch",
+        ));
+    }
+    let script = String::from_utf8(script)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(format!("{prefix}{script}"))
+}
+
+#[test]
+fn compressed_service_script_round_trips_through_test_server() {
+    let script = "printf '%s' 'quote \\\\ path café';\n".repeat(700);
+    let compressed = super::compressed_shell_command(&script).expect("compress script body");
+    let wrapped = format!("AUTH\n{compressed}");
+    let service_command = super::encode_adb_service_command(&wrapped).expect("encode service");
+
+    assert_eq!(
+        decode_service_command(&service_command).expect("decode compressed service"),
+        wrapped.replace(&compressed, &script)
+    );
 }
 
 fn parse_encoded_printf_words(encoded: &str) -> io::Result<(String, Vec<String>)> {
@@ -200,6 +269,7 @@ pub(super) enum ServerBehavior {
     ShellAuthorityChangesBeforeCleanup,
     AbiChangesBeforeHelperExecution,
     HelperChangesAfterReview,
+    DisconnectBeforeCleanupJournalStart,
     DisconnectAfterPublishDispatch,
     ConnectionLossDuringLockAcquisition,
     RemoteWriterContinuesAfterHostDisconnect,
@@ -709,6 +779,13 @@ fn handle_authorized_shell(
         Err(error) => return Err(error),
     };
 
+    if matches!(&operation, AuthorizedCommand::Cleanup { .. })
+        && shared_state.lock().expect("lock fake ADB state").behavior
+            == ServerBehavior::DisconnectBeforeCleanupJournalStart
+    {
+        return Ok(());
+    }
+
     let (stdout, disconnect) = {
         let mut state = shared_state.lock().expect("lock fake ADB state");
         match operation {
@@ -1123,12 +1200,16 @@ fn handle_authorized_shell(
                 let terminal = journal
                     .and_then(|journal| journal.terminal.as_deref())
                     .unwrap_or("missing");
+                let cleanup_id = format!("{operation_id}-cleanup");
                 let helpers = if journal.is_some_and(|journal| {
                     journal.owner_id.as_deref() == Some(owner_id.as_str())
-                        && invocation_ids.iter().all(|invocation_id| {
-                            journal.started_invocations.contains(invocation_id)
-                                && journal.invocations.get(invocation_id) == Some(&Some(0))
-                        })
+                        && invocation_ids
+                            .iter()
+                            .filter(|invocation_id| invocation_id.as_str() != cleanup_id.as_str())
+                            .all(|invocation_id| {
+                                journal.started_invocations.contains(invocation_id)
+                                    && journal.invocations.get(invocation_id) == Some(&Some(0))
+                            })
                 }) {
                     "complete"
                 } else {
@@ -1159,17 +1240,32 @@ fn handle_authorized_shell(
                 let transaction = journal
                     .and_then(|journal| journal.transaction_digest.as_deref())
                     .unwrap_or("missing");
-                let cleanup_id = format!("{operation_id}-cleanup");
-                let cleanup_invocation = if journal
-                    .is_some_and(|journal| journal.invocations.get(&cleanup_id) == Some(&Some(0)))
-                {
+                let cleanup_started = journal.is_some_and(|journal| {
+                    journal.started_invocations.contains(&cleanup_id)
+                        || journal.invocations.contains_key(&cleanup_id)
+                });
+                let cleanup_complete = journal.is_some_and(|journal| {
+                    journal.started_invocations.contains(&cleanup_id)
+                        && journal.invocations.get(&cleanup_id) == Some(&Some(0))
+                        && matches!(
+                            journal.cleanup_lock_disposition.as_deref(),
+                            Some("released" | "retained")
+                        )
+                });
+                let cleanup_invocation = if cleanup_complete {
                     "complete"
-                } else {
+                } else if cleanup_started {
                     "incomplete"
+                } else {
+                    "not_started"
                 };
-                let cleanup_lock = journal
-                    .and_then(|journal| journal.cleanup_lock_disposition.as_deref())
-                    .unwrap_or("unknown");
+                let cleanup_lock = if cleanup_invocation == "not_started" {
+                    "not_applicable"
+                } else {
+                    journal
+                        .and_then(|journal| journal.cleanup_lock_disposition.as_deref())
+                        .unwrap_or("unknown")
+                };
                 (
                     format!(
                         "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} transaction={transaction}\n"
@@ -1380,7 +1476,12 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
         });
     }
     if let Some((_, status_tail)) = command.split_once(": JOURNAL_STATUS ") {
-        let operation_id = status_tail.split(';').next()?.trim().to_owned();
+        let operation_id = status_tail
+            .lines()
+            .next()?
+            .trim_end_matches(';')
+            .trim()
+            .to_owned();
         let owner_id = owner_id_from_journal_record(command, &operation_id)?;
         let query_id = command
             .strip_prefix("printf 'READY ")?
@@ -1388,19 +1489,48 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
             .next()?
             .to_owned();
         let mut invocation_ids = Vec::new();
-        for (marker_index, _) in command.match_indices("/invocation-") {
-            let filename = command[marker_index + "/invocation-".len()..]
-                .split('\'')
-                .next()?;
-            let Some(invocation_id) = filename.strip_suffix(".terminal") else {
+        let invocation_suffixes = command
+            .split_once("for invocation_token in ")?
+            .1
+            .split_once("; do")?
+            .0;
+        for token in invocation_suffixes.split_ascii_whitespace() {
+            let token = token.strip_prefix('\'')?.strip_suffix('\'')?;
+            if matches!(token, "bootstrap" | "cleanup") {
+                invocation_ids.push(format!("{operation_id}-{token}"));
                 continue;
-            };
-            if super::valid_operation_id(invocation_id)
-                && super::invocation_phase(&operation_id, invocation_id).is_some()
-                && !invocation_ids.iter().any(|id| id == invocation_id)
-            {
-                invocation_ids.push(invocation_id.to_owned());
             }
+            let (kind, digits) = token.split_at(1);
+            if !matches!(kind, "f" | "d") {
+                return None;
+            }
+            if let Some((start, end)) = digits.split_once('-') {
+                if start.len() != 6
+                    || end.len() != 6
+                    || !start.bytes().all(|byte| byte.is_ascii_digit())
+                    || !end.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return None;
+                }
+                let start = start.parse::<u32>().ok()?;
+                let end = end.parse::<u32>().ok()?;
+                if start > end {
+                    return None;
+                }
+                for index in start..=end {
+                    invocation_ids.push(format!("{operation_id}-{kind}{index:06}"));
+                }
+            } else {
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                invocation_ids.push(format!("{operation_id}-{token}"));
+            }
+        }
+        if invocation_ids.iter().any(|id| {
+            !super::valid_operation_id(id) || super::invocation_phase(&operation_id, id).is_none()
+        }) {
+            return None;
         }
         return Some(AuthorizedCommand::JournalStatus {
             operation_id,
@@ -1969,21 +2099,20 @@ mod authorized_command_tests {
     }
 
     #[test]
-    fn journal_status_parser_extracts_invocation_ids_from_started_and_terminal_paths() {
+    fn journal_status_parser_extracts_bounded_invocation_ids_from_suffix_list() {
         let operation_id = "rom-operation-17";
         let owner_id = format!("writer-{}", "a".repeat(32));
         let query_id = "reconcile-17";
         let transaction_digest = "b".repeat(64);
-        let invocation_ids = vec![
-            format!("{operation_id}-bootstrap"),
-            format!("{operation_id}-f000000"),
-            format!("{operation_id}-cleanup"),
-        ];
+        let mut invocation_ids = vec![format!("{operation_id}-bootstrap")];
+        invocation_ids.extend((0..254).map(|index| format!("{operation_id}-f{index:06}")));
+        invocation_ids.push(format!("{operation_id}-cleanup"));
         let command = super::super::remote_journal_status_command(
             operation_id,
             &owner_id,
             query_id,
             &transaction_digest,
+            &"c".repeat(64),
             &format!("/data/local/tmp/.emuchef-rom-journals/{operation_id}"),
             &format!("/data/local/tmp/emuchef-rom-{operation_id}"),
             &invocation_ids,
@@ -2004,7 +2133,7 @@ mod authorized_command_tests {
             owner_id: parsed_owner_id,
         }) = parse_authorized_command(&decoded_command)
         else {
-            panic!("journal status command was not recognized");
+            panic!("journal status command was not recognized: {decoded_command}");
         };
         assert_eq!(parsed_operation_id, operation_id);
         assert_eq!(parsed_query_id, query_id);

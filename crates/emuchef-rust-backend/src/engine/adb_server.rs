@@ -13,8 +13,9 @@ use super::{
     adb_identity::ExecutableIdentity,
     adb_protocol::{
         authorize_shell_v2_after_ready, authorize_shell_v2_after_ready_with_payload,
-        close_stdin_frame, decode_shell_v2_output, host_service_frame, require_shell_v2,
-        select_transport_for_serial, AdbProtocolError, SelectedTransport, ShellV2Output,
+        authorize_shell_v2_after_ready_with_payload_and_progress, close_stdin_frame,
+        decode_shell_v2_output, host_service_frame, require_shell_v2, select_transport_for_serial,
+        AdbProtocolError, SelectedTransport, ShellV2Output,
     },
 };
 
@@ -138,6 +139,14 @@ impl DirectAdbServer {
     /// Returns the current transport listing from the pinned server process.
     pub(super) fn devices(&self) -> Result<Vec<u8>, AdbProtocolError> {
         self.host_query("host:devices-l", MAX_HOST_RESPONSE_BYTES)
+    }
+
+    /// Returns the device list and stops when Engine requests cancellation.
+    pub(super) fn devices_cancellable(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, AdbProtocolError> {
+        self.host_query_cancellable("host:devices-l", MAX_HOST_RESPONSE_BYTES, cancellation)
     }
 
     /// Rechecks one selected serial and transport ID against the server listing.
@@ -402,6 +411,35 @@ impl DirectAdbServer {
         payload_limit: u64,
         cancellation: &CancellationToken,
     ) -> Result<ShellV2Output, AdbProtocolError> {
+        let mut ignore_progress = |_| {};
+        self.shell_v2_authorized_with_payload_cancellable_and_progress(
+            transport_id,
+            command,
+            operation_id,
+            expected_authority_frame,
+            stdout_limit,
+            stderr_limit,
+            payload,
+            payload_limit,
+            cancellation,
+            &mut ignore_progress,
+        )
+    }
+
+    /// Sends an authorized payload and reports bytes after each completed socket write.
+    pub(super) fn shell_v2_authorized_with_payload_cancellable_and_progress(
+        &self,
+        transport_id: u64,
+        command: &str,
+        operation_id: &str,
+        expected_authority_frame: &[u8],
+        stdout_limit: usize,
+        stderr_limit: usize,
+        payload: &mut impl Read,
+        payload_limit: u64,
+        cancellation: &CancellationToken,
+        on_payload_progress: &mut impl FnMut(u64),
+    ) -> Result<ShellV2Output, AdbProtocolError> {
         if command.is_empty()
             || command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
             || command.as_bytes().contains(&0)
@@ -423,7 +461,7 @@ impl DirectAdbServer {
         };
         send_service_request(&mut stream, &format!("host:transport-id:{transport_id}"))?;
         send_service_request(&mut stream, &format!("shell,v2,raw:{command}"))?;
-        authorize_shell_v2_after_ready_with_payload(
+        authorize_shell_v2_after_ready_with_payload_and_progress(
             &mut stream,
             operation_id,
             expected_authority_frame,
@@ -431,6 +469,7 @@ impl DirectAdbServer {
             stderr_limit,
             payload,
             payload_limit,
+            on_payload_progress,
         )
     }
 

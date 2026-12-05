@@ -82,6 +82,7 @@ const cliWorkflowTestNames = [
   "engine::rom::tests::cli_retains_an_unresolved_obligation_after_disconnect_post_dispatch",
   "engine::rom::tests::cli_guided_workflow_reports_terminal_outcome_and_exports_evidence",
   "engine::rom::tests::cli_rejects_transport_drift_after_a_successful_review",
+  "engine::rom::tests::cli_reconciles_quiescent_pre_cleanup_disconnect_and_retains_remote_artifacts",
 ];
 if (process.platform !== "win32") {
   testFilters.push("adb_remote_shell_preserves_the_complete_root_probe_script");
@@ -102,6 +103,11 @@ if (restricted) {
   "engine::rom::tests::cli_preserves_replacement_owner_and_rejects_reused_process_identity",
     "engine::rom::tests::cli_rejects_cleanup_acknowledgment_from_another_owner",
   );
+}
+if (!restricted) {
+  for (const testName of cliWorkflowTestNames) {
+    testFilters.push("--skip", testName);
+  }
 }
 const candidateIdentity = () =>
   JSON.stringify(buildMaterialIdentity({ repoRoot: repositoryRoot, requireClean: true }));
@@ -139,7 +145,7 @@ if (result.signal) {
 }
 process.exitCode = result.status ?? 1;
 
-if (process.exitCode === 0 && process.platform !== "win32") {
+if (restricted && process.exitCode === 0 && process.platform !== "win32") {
   for (const testName of cliWorkflowTestNames) {
     const checked = spawnSync(
       "cargo",

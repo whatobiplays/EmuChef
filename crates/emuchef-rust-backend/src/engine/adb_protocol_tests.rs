@@ -1,7 +1,8 @@
 use std::io::{self, Cursor, Read, Write};
 
 use super::{
-    authorize_shell_v2_after_ready, authorize_shell_v2_after_ready_with_payload, close_stdin_frame,
+    authorize_shell_v2_after_ready, authorize_shell_v2_after_ready_with_payload,
+    authorize_shell_v2_after_ready_with_payload_and_progress, close_stdin_frame,
     decode_shell_v2_output, host_service_frame, require_shell_v2, select_transport,
     select_transport_for_serial, stdin_frame, AdbProtocolError,
 };
@@ -245,4 +246,34 @@ fn binary_payload_follows_commit_and_is_closed_only_after_transfer() {
         ]
         .concat()
     );
+}
+
+#[test]
+fn authorized_payload_reports_each_completed_write() {
+    let mut authority_and_ready = service_authority("op-progress");
+    authority_and_ready.extend_from_slice(b"READY op-progress\n");
+    let mut input = shell_packet(1, &authority_and_ready);
+    input.extend(shell_packet(1, b"APPLIED\n"));
+    input.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    let mut stream = MemoryDuplex {
+        input: Cursor::new(input),
+        output: Vec::new(),
+    };
+    let mut payload = Cursor::new(vec![0x5a; 150_000]);
+    let mut progress = Vec::new();
+
+    let result = authorize_shell_v2_after_ready_with_payload_and_progress(
+        &mut stream,
+        "op-progress",
+        &service_authority("op-progress"),
+        64,
+        64,
+        &mut payload,
+        150_000,
+        &mut |bytes_sent| progress.push(bytes_sent),
+    )
+    .expect("authorized payload should complete");
+
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(progress, vec![64 * 1024, 128 * 1024, 150_000]);
 }
