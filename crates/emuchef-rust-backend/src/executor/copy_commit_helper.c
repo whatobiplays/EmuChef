@@ -331,6 +331,15 @@ static int open_relative_parent_optional(int root_fd, const struct path_parts *p
                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (child < 0) {
             int saved_errno = errno;
+            if (saved_errno == ENOENT) {
+                struct stat component_status;
+                if (fstatat(parent, path->items[index], &component_status,
+                            AT_SYMLINK_NOFOLLOW) == 0) {
+                    saved_errno = ENOTDIR;
+                } else if (errno != ENOENT) {
+                    saved_errno = errno;
+                }
+            }
             close(parent);
             errno = saved_errno;
             return -1;
@@ -652,27 +661,55 @@ static void verify_entry_precondition(int parent_fd, const char *name,
     }
 }
 
-static void ensure_directory(int root_fd, const char *relative, const char *expected) {
-    struct path_parts path = split_relative(relative);
-    int parent = open_relative_parent(root_fd, &path);
+/* Ensures a directory entry beneath an already-open parent. */
+static void ensure_directory_entry(int parent, const char *leaf, const char *expected) {
     if (strcmp(expected, "absent") == 0) {
-        verify_entry_precondition(parent, path.items[path.count - 1], expected);
-        if (mkdirat(parent, path.items[path.count - 1], 0755) < 0) {
+        verify_entry_precondition(parent, leaf, expected);
+        if (mkdirat(parent, leaf, 0755) < 0) {
             fail("create selected-root directory");
         }
         sync_directory(parent, "flush selected-root parent after directory creation");
     } else if (strncmp(expected, "directory|", 10) == 0) {
-        verify_entry_precondition(parent, path.items[path.count - 1], expected);
+        verify_entry_precondition(parent, leaf, expected);
     } else {
         errno = EINVAL;
         fail("selected-root directory precondition validation");
     }
-    int directory = openat(parent, path.items[path.count - 1],
+    int directory = openat(parent, leaf,
                            DIRECTORY_OPEN_FLAGS | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (directory < 0) {
         fail("open selected-root directory after validation");
     }
     close(directory);
+}
+
+static void ensure_directory(int root_fd, const char *relative, const char *expected) {
+    struct path_parts path = split_relative(relative);
+    int parent = open_relative_parent(root_fd, &path);
+    ensure_directory_entry(parent, path.items[path.count - 1], expected);
+    close(parent);
+    free(path.items);
+    free(path.storage);
+}
+
+/* Creates missing ancestors for a directory publication after its matching COMMIT. */
+static void publish_directory_with_missing_parents(int root_fd, const char *relative,
+                                                    const char *expected) {
+    if (strcmp(expected, "absent") != 0) {
+        errno = EINVAL;
+        fail("directory publication requires an absent target");
+    }
+    struct path_parts path = split_relative(relative);
+    /* Check existing path components before creating any missing parent. */
+    int existing_parent = open_relative_parent_optional(root_fd, &path);
+    if (existing_parent >= 0) {
+        verify_entry_precondition(existing_parent, path.items[path.count - 1], expected);
+        close(existing_parent);
+    } else if (errno != ENOENT) {
+        fail("inspect no-follow selected-root directory parent");
+    }
+    int parent = open_relative_parent_create(root_fd, &path);
+    ensure_directory_entry(parent, path.items[path.count - 1], expected);
     close(parent);
     free(path.items);
     free(path.storage);
@@ -1286,6 +1323,7 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
     mark_operation_commit_pending();
     mark_operation_mutation_started();
 
+    /* Missing parents are part of this file publication and are created after COMMIT. */
     int destination_parent = open_relative_parent_create(root_fd, &path);
     if (parent_was_present) {
         struct stat current_parent_status;
@@ -1421,6 +1459,27 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
     verify_entry_precondition(destination_parent, leaf, expected);
 
 #ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
+    const char *absent_target_race =
+        getenv("EMU_CHEF_TEST_PUBLISH_STREAM_ABSENT_TARGET_RACE");
+    if (strcmp(expected, "absent") == 0 && absent_target_race != NULL) {
+        static const unsigned char raced_payload[] = "concurrent ROM bytes";
+        int raced = openat(destination_parent, leaf,
+                           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                           0644);
+        if (raced < 0) {
+            fail("create test ROM target after precondition");
+        }
+        write_fd_all(raced, raced_payload, sizeof(raced_payload) - 1);
+        if (fsync(raced) < 0) {
+            int saved_errno = errno;
+            close(raced);
+            errno = saved_errno;
+            fail("flush test ROM target after precondition");
+        }
+        if (close(raced) < 0) {
+            fail("close test ROM target after precondition");
+        }
+    }
 const char *rollback_race =
     getenv("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE");
 if (rollback_race != NULL) {
@@ -1446,6 +1505,7 @@ if (rollback_race != NULL) {
 
     int publish_result;
     if (strcmp(expected, "absent") == 0) {
+        /* linkat creates the leaf only if it is still absent. */
         publish_result = linkat(destination_parent, temporary, destination_parent, leaf, 0);
         if (publish_result == 0) {
             publish_result = unlinkat(destination_parent, temporary, 0);
@@ -1786,7 +1846,7 @@ static void publish_directory(int root_fd, const char *relative,
                               const char *expected,
                               const char *operation_id) {
     await_operation_commit(operation_id);
-    ensure_directory(root_fd, relative, expected);
+    publish_directory_with_missing_parents(root_fd, relative, expected);
     printf("DIRECTORY_CREATED %s\n", operation_id);
     if (fflush(stdout) != 0) {
         fail("flush selected-root directory acknowledgement");

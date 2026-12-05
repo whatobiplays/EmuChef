@@ -287,12 +287,14 @@ enum AuthorizedCommand {
     },
     PublishStream {
         path: String,
+        precondition: String,
         digest: String,
         operation_id: String,
         top_operation_id: String,
         length: u64,
     },
     PublishDirectory {
+        path: String,
         operation_id: String,
         top_operation_id: String,
     },
@@ -768,6 +770,7 @@ fn handle_authorized_shell(
             }
             AuthorizedCommand::PublishStream {
                 path,
+                precondition,
                 digest,
                 operation_id,
                 top_operation_id,
@@ -790,19 +793,45 @@ fn handle_authorized_shell(
                         1,
                     );
                 }
+                if !publication_target_matches_precondition(
+                    &path,
+                    &precondition,
+                    &state.files,
+                    &state.file_identities,
+                    &state.directories,
+                ) {
+                    state
+                        .failures
+                        .push("file publication target precondition changed".to_owned());
+                    return write_shell_result(
+                        stream,
+                        b"",
+                        b"file publication target precondition changed",
+                        1,
+                    );
+                }
+                let Some(missing_parents) =
+                    publication_parent_plan(&path, &state.files, &state.directories)
+                else {
+                    state
+                        .failures
+                        .push("file publication parent was not a directory".to_owned());
+                    return write_shell_result(
+                        stream,
+                        b"",
+                        b"file publication parent was not a directory",
+                        1,
+                    );
+                };
                 state.publish_dispatches += 1;
                 state.published_payloads.push(payload.clone());
-                state.directories.insert(
-                    SETUP_LOCATION.to_owned(),
-                    TEST_SETUP_LOCATION_IDENTITY.to_owned(),
-                );
-                if !state.file_identities.contains_key(&path) {
-                    let inode = state.next_inode;
-                    state.next_inode += 1;
-                    state
-                        .file_identities
-                        .insert(path.clone(), format!("8:{inode}"));
-                }
+                materialize_publication_parents(&mut state, missing_parents);
+                let inode = state.next_inode;
+                state.next_inode += 1;
+                state
+                    .file_identities
+                    .insert(path.clone(), format!("8:{inode}"));
+                state.directories.remove(&path);
                 state.files.insert(path, payload);
                 let writer_continues = matches!(
                     state.behavior,
@@ -829,6 +858,7 @@ fn handle_authorized_shell(
                 )
             }
             AuthorizedCommand::PublishDirectory {
+                path,
                 operation_id,
                 top_operation_id,
             } => {
@@ -840,10 +870,38 @@ fn handle_authorized_shell(
                     );
                     return write_shell_result(stream, b"", b"ROM writer lock owner mismatch", 1);
                 }
+                if state.directories.contains_key(&path) || state.files.contains_key(&path) {
+                    state
+                        .failures
+                        .push("directory publication target was not absent".to_owned());
+                    return write_shell_result(
+                        stream,
+                        b"",
+                        b"directory publication target was not absent",
+                        1,
+                    );
+                }
+                let Some(missing_parents) =
+                    publication_parent_plan(&path, &state.files, &state.directories)
+                else {
+                    state
+                        .failures
+                        .push("directory publication parent was not a directory".to_owned());
+                    return write_shell_result(
+                        stream,
+                        b"",
+                        b"directory publication parent was not a directory",
+                        1,
+                    );
+                };
                 if let Some(journal) = state.remote_journals.get_mut(&top_operation_id) {
                     journal.started_invocations.insert(operation_id.clone());
                     journal.invocations.insert(operation_id.clone(), Some(0));
                 }
+                materialize_publication_parents(&mut state, missing_parents);
+                let identity = format!("8:{}", state.next_inode);
+                state.next_inode += 1;
+                state.directories.insert(path, identity);
                 state.remote_writer_active = false;
                 state.directory_dispatches += 1;
                 (
@@ -1081,6 +1139,117 @@ fn read_committed_payload(stream: &mut TcpStream, operation_id: &str) -> io::Res
     }
 }
 
+fn valid_helper_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains("//")
+        && !path
+            .split('/')
+            .any(|component| component.is_empty() || matches!(component, "." | ".."))
+        && !path.bytes().any(|byte| byte < b' ' || byte == 0x7f)
+}
+
+/// Returns missing parents in root-to-leaf order, or `None` when a file blocks the path.
+fn publication_parent_plan(
+    path: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    directories: &BTreeMap<String, String>,
+) -> Option<Vec<String>> {
+    let Some((parent_path, _)) = path.rsplit_once('/') else {
+        return Some(Vec::new());
+    };
+    let mut missing_parents = Vec::new();
+    let mut parent = String::new();
+    for (index, component) in parent_path.split('/').enumerate() {
+        if index > 0 {
+            parent.push('/');
+        }
+        parent.push_str(component);
+        if files.contains_key(&parent) {
+            return None;
+        }
+        if !directories.contains_key(&parent) {
+            missing_parents.push(parent.clone());
+        }
+    }
+    Some(missing_parents)
+}
+
+/// Checks the file target against the identity and content captured during review.
+fn publication_target_matches_precondition(
+    path: &str,
+    precondition: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    file_identities: &BTreeMap<String, String>,
+    directories: &BTreeMap<String, String>,
+) -> bool {
+    let mut fields = precondition.split('|');
+    match fields.next() {
+        Some("absent") => {
+            fields.next().is_none() && !files.contains_key(path) && !directories.contains_key(path)
+        }
+        Some("file") => {
+            let (Some(expected_identity), Some(expected_digest), None) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return false;
+            };
+            let Some(contents) = files.get(path) else {
+                return false;
+            };
+            file_identities.get(path).is_some_and(|identity| {
+                identity == expected_identity
+                    && hex::encode(Sha256::digest(contents)) == expected_digest
+            })
+        }
+        Some("directory") => {
+            let (Some(expected_identity), None) = (fields.next(), fields.next()) else {
+                return false;
+            };
+            directories
+                .get(path)
+                .is_some_and(|identity| identity == expected_identity)
+        }
+        _ => false,
+    }
+}
+
+/// Adds planned parents with consistent identities for file and directory publication.
+fn materialize_publication_parents(state: &mut ServerState, parents: Vec<String>) {
+    for parent in parents {
+        if state.directories.contains_key(&parent) {
+            continue;
+        }
+        let identity = if parent == SETUP_LOCATION {
+            TEST_SETUP_LOCATION_IDENTITY.to_owned()
+        } else {
+            let identity = format!("8:{}", state.next_inode);
+            state.next_inode += 1;
+            identity
+        };
+        state.directories.insert(parent, identity);
+    }
+}
+
+/// Reports whether another file, directory, or cleanup mutation follows the first file publish.
+pub(super) fn later_mutation_dispatched_after_first_file(commands: &[String]) -> bool {
+    let mut first_file_seen = false;
+    for command in commands {
+        match parse_authorized_command(command) {
+            Some(AuthorizedCommand::PublishStream { .. }) if first_file_seen => return true,
+            Some(AuthorizedCommand::PublishStream { .. }) => first_file_seen = true,
+            Some(
+                AuthorizedCommand::PublishDirectory { .. } | AuthorizedCommand::Cleanup { .. },
+            ) if first_file_seen => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
     let (_, suffix) = command.rsplit_once("AUTH-END")?;
     let (_, after_authority) = suffix.split_once(';')?;
@@ -1149,7 +1318,10 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
     if let Some((_, rest)) = command.split_once(" publish-stream ") {
         let mut fields = rest.split_ascii_whitespace();
         let path = fields.next()?.trim_matches('\'').to_owned();
-        let _precondition = fields.next()?;
+        if !valid_helper_relative_path(&path) {
+            return None;
+        }
+        let precondition = fields.next()?.trim_matches('\'').to_owned();
         let digest = fields.next()?.to_owned();
         let operation_id = fields.next()?.to_owned();
         let length_token = fields.next()?;
@@ -1161,6 +1333,7 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
         let top_operation_id = top_operation_id_from_journal(command)?;
         return Some(AuthorizedCommand::PublishStream {
             path,
+            precondition,
             digest,
             operation_id,
             top_operation_id,
@@ -1169,10 +1342,21 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
     }
     if let Some((_, rest)) = command.split_once(" publish-directory ") {
         let mut fields = rest.split_ascii_whitespace();
-        let _precondition = fields.next()?;
-        let operation_id = fields.next()?.to_owned();
+        let path = fields.next()?.trim_matches('\'').to_owned();
+        if !valid_helper_relative_path(&path) {
+            return None;
+        }
+        if fields.next()? != "absent" {
+            return None;
+        }
+        let operation_field = fields.next()?;
+        let operation_id = operation_field
+            .strip_suffix(';')
+            .unwrap_or(operation_field)
+            .to_owned();
         let top_operation_id = top_operation_id_from_journal(command)?;
         return Some(AuthorizedCommand::PublishDirectory {
+            path,
             operation_id,
             top_operation_id,
         });
@@ -1451,8 +1635,13 @@ fn write_shell_result(
 
 #[cfg(test)]
 mod authorized_command_tests {
-    use super::{decode_service_command, parse_authorized_command, AuthorizedCommand};
+    use super::{
+        decode_service_command, parse_authorized_command, publication_parent_plan,
+        publication_target_matches_precondition, AuthorizedCommand,
+    };
     use crate::device_probe::DetectedDeviceFacts;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
 
     #[test]
     fn compact_encoded_journaled_publish_is_classified_as_a_mutation() {
@@ -1501,9 +1690,165 @@ mod authorized_command_tests {
                 operation_id,
                 top_operation_id: parsed_top_operation_id,
                 length: 18,
+                precondition,
                 ..
             }) if operation_id == invocation_id
                 && parsed_top_operation_id == top_operation_id
+                && precondition == "absent"
         ));
+    }
+
+    #[test]
+    fn file_publication_requires_the_reviewed_target_identity_and_content() {
+        let path = "EmuChef/game.rom";
+        let contents = b"old ROM bytes".to_vec();
+        let digest = hex::encode(Sha256::digest(&contents));
+        let files = BTreeMap::from([(path.to_owned(), contents)]);
+        let identities = BTreeMap::from([(path.to_owned(), "8:42".to_owned())]);
+        let directories = BTreeMap::new();
+
+        assert!(!publication_target_matches_precondition(
+            path,
+            "absent",
+            &files,
+            &identities,
+            &directories,
+        ));
+        assert!(publication_target_matches_precondition(
+            path,
+            &format!("file|8:42|{digest}"),
+            &files,
+            &identities,
+            &directories,
+        ));
+        assert!(!publication_target_matches_precondition(
+            path,
+            &format!("file|8:43|{digest}"),
+            &files,
+            &identities,
+            &directories,
+        ));
+        assert!(!publication_target_matches_precondition(
+            path,
+            &format!("file|8:42|{}", "0".repeat(64)),
+            &files,
+            &identities,
+            &directories,
+        ));
+    }
+
+    #[test]
+    fn compact_encoded_journaled_directory_publish_keeps_its_invocation_identity() {
+        let top_operation_id = "rom-test-operation";
+        let invocation_id = "rom-test-directory-invocation";
+        let transaction_digest = "a".repeat(64);
+        let helper_digest = "c".repeat(64);
+        let helper_path = "/data/local/tmp/.emuchef-rom/copy-commit";
+        let helper_command = super::super::helper_publish_directory_command(
+            helper_path,
+            "/storage/emulated/0",
+            "8:90",
+            "/data/local/tmp/.emuchef-rom/stage",
+            "EmuChef/empty",
+            invocation_id,
+        );
+        let journaled_command = super::super::journaled_mutation_command(
+            &helper_command,
+            top_operation_id,
+            invocation_id,
+            "publish-directory",
+            &transaction_digest,
+        )
+        .unwrap();
+        let facts = DetectedDeviceFacts {
+            serial: Some("device-test".to_owned()),
+            ..DetectedDeviceFacts::default()
+        };
+        let (service_command, _) = super::super::mutation_service_command(
+            &journaled_command,
+            top_operation_id,
+            &facts,
+            "arm64-v8a",
+            Some((helper_path, &helper_digest)),
+        )
+        .unwrap();
+        let decoded_command = decode_service_command(&service_command).unwrap();
+
+        assert!(matches!(
+            parse_authorized_command(&decoded_command),
+            Some(AuthorizedCommand::PublishDirectory {
+                path,
+                operation_id,
+                top_operation_id: parsed_top_operation_id,
+            }) if operation_id == invocation_id
+                && path == "EmuChef/empty"
+                && parsed_top_operation_id == top_operation_id
+        ));
+    }
+
+    #[test]
+    fn authorized_directory_publish_rejects_an_absolute_target() {
+        let top_operation_id = "rom-test-operation";
+        let invocation_id = "rom-test-absolute-directory";
+        let transaction_digest = "a".repeat(64);
+        let helper_digest = "c".repeat(64);
+        let helper_path = "/data/local/tmp/.emuchef-rom/copy-commit";
+        let helper_command = super::super::helper_publish_directory_command(
+            helper_path,
+            "/storage/emulated/0",
+            "8:90",
+            "/data/local/tmp/.emuchef-rom/stage",
+            "/EmuChef/empty",
+            invocation_id,
+        );
+        let journaled_command = super::super::journaled_mutation_command(
+            &helper_command,
+            top_operation_id,
+            invocation_id,
+            "publish-directory",
+            &transaction_digest,
+        )
+        .unwrap();
+        let facts = DetectedDeviceFacts {
+            serial: Some("device-test".to_owned()),
+            ..DetectedDeviceFacts::default()
+        };
+        let (service_command, _) = super::super::mutation_service_command(
+            &journaled_command,
+            top_operation_id,
+            &facts,
+            "arm64-v8a",
+            Some((helper_path, &helper_digest)),
+        )
+        .unwrap();
+        let decoded_command = decode_service_command(&service_command).unwrap();
+
+        assert!(parse_authorized_command(&decoded_command).is_none());
+    }
+
+    #[test]
+    fn publication_parent_plan_lists_missing_directory_ancestors() {
+        let files = BTreeMap::new();
+        let directories = BTreeMap::new();
+
+        assert_eq!(
+            publication_parent_plan("EmuChef/assets/empty", &files, &directories),
+            Some(vec!["EmuChef".to_owned(), "EmuChef/assets".to_owned()]),
+        );
+        assert!(files.is_empty());
+        assert!(directories.is_empty());
+    }
+
+    #[test]
+    fn publication_parent_plan_rejects_file_ancestors_without_changing_state() {
+        let files = BTreeMap::from([("EmuChef/assets".to_owned(), b"file".to_vec())]);
+        let directories = BTreeMap::new();
+
+        assert!(
+            publication_parent_plan("EmuChef/assets/empty/game.rom", &files, &directories,)
+                .is_none()
+        );
+        assert_eq!(files["EmuChef/assets"], b"file");
+        assert!(directories.is_empty());
     }
 }

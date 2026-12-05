@@ -5260,10 +5260,10 @@ mod tests {
             .iter()
             .filter(|command| command.contains("publish-stream"))
             .count();
-        let later_mutation_dispatched = file_service_connections > 1
-            || observed.shell_commands.iter().any(|command| {
-                command.contains("publish-directory") || command.contains("QUIESCENT")
-            });
+        let later_mutation_dispatched =
+            super::cli_test_server::later_mutation_dispatched_after_first_file(
+                &observed.shell_commands,
+            );
         assert_eq!(observed.publish_dispatches, 1);
         assert_eq!(file_service_connections, 1);
         assert!(observed.remote_writer_lock_owner.is_some());

@@ -124,6 +124,7 @@ impl HelperHarness {
         precondition: &str,
         payload: &[u8],
         replace_destination_before_publish: bool,
+        insert_absent_target_after_precondition: bool,
         rollback_race: Option<&str>,
     ) -> Output {
         let metadata = fs::metadata(&self.selected_root).unwrap();
@@ -132,9 +133,13 @@ impl HelperHarness {
         let mut command = Command::new(&self.executable);
         command
             .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_DESTINATION_RACE")
+            .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_ABSENT_TARGET_RACE")
             .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE");
         if replace_destination_before_publish {
             command.env("EMU_CHEF_TEST_PUBLISH_STREAM_DESTINATION_RACE", "1");
+        }
+        if insert_absent_target_after_precondition {
+            command.env("EMU_CHEF_TEST_PUBLISH_STREAM_ABSENT_TARGET_RACE", "1");
         }
         if let Some(rollback_race) = rollback_race {
             command.env("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE", rollback_race);
@@ -612,6 +617,54 @@ fn selected_root_helper_creates_a_directory_only_after_matching_commit() {
 }
 
 #[test]
+fn selected_root_helper_creates_missing_directory_parents_after_matching_commit() {
+    let harness = HelperHarness::new();
+    let target = harness.selected_root.join("new/location/empty");
+
+    let rejected = harness.invoke_directory(
+        "rom-directory-parent-1",
+        "wrong-operation",
+        "new/location/empty",
+        "absent",
+    );
+    assert!(!rejected.status.success());
+    assert!(!harness.selected_root.join("new").exists());
+
+    let applied = harness.invoke_directory(
+        "rom-directory-parent-2",
+        "rom-directory-parent-2",
+        "new/location/empty",
+        "absent",
+    );
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(target.is_dir());
+    assert!(harness.selected_root.join("new/location").is_dir());
+}
+
+#[test]
+fn selected_root_helper_does_not_create_directory_parents_beneath_a_symlink() {
+    let harness = HelperHarness::new();
+    let outside = harness._directory.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let link = harness.selected_root.join("linked");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    let result = harness.invoke_directory(
+        "rom-directory-link",
+        "rom-directory-link",
+        "linked/new/empty",
+        "absent",
+    );
+    assert!(!result.status.success());
+    assert!(!outside.join("new").exists());
+    assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+}
+
+#[test]
 fn selected_root_helper_streams_and_journals_one_rom_after_matching_commit() {
     let harness = HelperHarness::new();
     fs::write(
@@ -625,6 +678,7 @@ fn selected_root_helper_streams_and_journals_one_rom_after_matching_commit() {
         "nested/game.rom",
         "absent",
         payload,
+        false,
         false,
         None,
     );
@@ -684,6 +738,7 @@ fn selected_root_helper_updates_only_the_reviewed_existing_rom() {
         &precondition,
         replacement,
         false,
+        false,
         None,
     );
 
@@ -719,6 +774,7 @@ fn selected_root_helper_preserves_destination_changed_after_final_precondition()
         &precondition,
         replacement,
         true,
+        false,
         None,
     );
 
@@ -730,6 +786,33 @@ fn selected_root_helper_preserves_destination_changed_after_final_precondition()
     assert!(
         !String::from_utf8_lossy(&output.stdout).contains("APPLIED "),
         "a stale destination must not receive a success receipt"
+    );
+}
+
+#[test]
+fn selected_root_helper_does_not_replace_absent_target_that_appears_before_publication() {
+    let harness = HelperHarness::new();
+    let payload = b"candidate ROM bytes";
+    let target = harness.selected_root.join("nested/game.rom");
+
+    let output = harness.invoke_stream(
+        "rom-add-raced-absent",
+        "nested/game.rom",
+        "absent",
+        payload,
+        false,
+        true,
+        None,
+    );
+
+    assert!(
+        !output.status.success(),
+        "a target created after the final precondition must remain untouched"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"concurrent ROM bytes");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("APPLIED "),
+        "a raced target must not receive a success receipt"
     );
 }
 
@@ -757,6 +840,7 @@ fn selected_root_helper_preserves_destination_changed_during_rollback() {
         "library/game.rom",
         &precondition,
         replacement,
+        false,
         false,
         Some("during"),
     );
@@ -802,6 +886,7 @@ fn selected_root_helper_restores_destination_changed_before_exchange() {
         "library/game.rom",
         &precondition,
         replacement,
+        false,
         false,
         Some("before"),
     );

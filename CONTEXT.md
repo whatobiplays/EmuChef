@@ -14,6 +14,8 @@ The active all-tag ruleset `28427619` is a tag control, and active ruleset `2842
 
 ## Native Engine and device-mutation authority
 
+File and directory publications create missing parent directories beneath the reviewed root after their matching per-invocation COMMIT. Traversal refuses links and syncs each created directory before success.
+
 One in-process Rust Engine owns invocation state. The operator can review a retained operation and respond without holding the mutation lock. Admission acquires the per-account lock, checks outstanding obligations and legacy markers, and revalidates the retained operation. It then synchronizes an immutable obligation, consumes consent once, and dispatches the retained effect. A restart never restores review or consent authority.
 
 The Engine derives its fixed account locations from the OS rather than invocation environment variables. Linux uses the account anchor to bind the applicable XDG state root. First use refuses existing safety state in either known candidate root when initialization intent is absent. An established binding can only be restored to the witnessed directory. Missing, malformed, and unresolved state blocks admission.
