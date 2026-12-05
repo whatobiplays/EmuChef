@@ -125,7 +125,7 @@ fn remote_transaction_record(
     let recovery_evidence_digest = digest_json(snapshot)?;
     serde_json::to_string(&serde_json::json!({
         "operationId": snapshot.operation_id,
-        "writerOwnerId": snapshot.operation_id,
+        "writerOwnerId": writer_owner_id(snapshot),
         "profileId": snapshot.profile_id,
         "stableDeviceIdentitySha256": stable_identity_digest,
         "adbServerIdentitySha256": snapshot.server_identity_digest,
@@ -205,11 +205,13 @@ fn transaction_record_digest(record: &str) -> String {
 fn journaled_mutation_command(
     command: &str,
     top_operation_id: &str,
+    owner_id: &str,
     invocation_id: &str,
     phase: &str,
     transaction_digest: &str,
 ) -> Result<String, String> {
     if !valid_operation_id(top_operation_id)
+        || !valid_writer_owner_id(owner_id)
         || !valid_operation_id(invocation_id)
         || !is_sha256(transaction_digest)
         || !matches!(phase, "publish-file" | "publish-directory")
@@ -217,7 +219,7 @@ fn journaled_mutation_command(
         return Err("remote ROM journal identity is malformed".to_owned());
     }
     let journal_root = format!("{ROM_JOURNAL_PARENT_PATH}/{top_operation_id}");
-    let owner_dir = writer_owner_directory(ROM_WRITER_LOCK_PATH, top_operation_id);
+    let owner_dir = writer_owner_directory(ROM_WRITER_LOCK_PATH, owner_id);
     let owner_path = format!("{owner_dir}/owner.v1");
     let transaction_path = format!("{journal_root}/transaction.v1");
     let started_path = format!("{journal_root}/invocation-{invocation_id}.started");
@@ -227,17 +229,23 @@ fn journaled_mutation_command(
     let writer_lock = shell_quote(ROM_WRITER_LOCK_PATH);
     let owner_dir = shell_quote(&owner_dir);
     let owner_path = shell_quote(&owner_path);
-    let owner_record = shell_quote(&writer_owner_record(top_operation_id, transaction_digest));
+    let owner_record = shell_quote(&writer_owner_record(
+        top_operation_id,
+        owner_id,
+        transaction_digest,
+    ));
     let transaction_path = shell_quote(&transaction_path);
     let started_path = shell_quote(&started_path);
     let started_temp_path = shell_quote(&started_temp_path);
     let terminal_path = shell_quote(&terminal_path);
     let terminal_temp_path = shell_quote(&terminal_temp_path);
     let operation = shell_quote(top_operation_id);
+    let owner = shell_quote(owner_id);
     let digest = shell_quote(transaction_digest);
     let invocation = shell_quote(invocation_id);
     let started_record = shell_quote(&invocation_started_record(
         top_operation_id,
+        owner_id,
         transaction_digest,
         invocation_id,
         phase,
@@ -259,7 +267,7 @@ fn journaled_mutation_command(
          mv {started_temp_path} {started_path} || exit 101; \
          sync || exit 102; \
          {command}; status=$?; \
-         printf 'TERMINAL %s %s %s %s %s\\n' {operation} {operation} {digest} {invocation} \"$status\" > {terminal_temp_path} || exit 103; \
+         printf 'TERMINAL %s %s %s %s %s\\n' {operation} {owner} {digest} {invocation} \"$status\" > {terminal_temp_path} || exit 103; \
          sync || exit 104; \
          mv {terminal_temp_path} {terminal_path} || exit 105; \
          sync || exit 106; \
@@ -337,36 +345,87 @@ fn writer_owner_directory(writer_lock: &str, owner_id: &str) -> String {
     format!("{writer_lock}/owner-{owner_id}")
 }
 
-fn writer_owner_record(operation_id: &str, transaction_digest: &str) -> String {
-    format!("OWNER {operation_id} {operation_id} {transaction_digest}")
+fn writer_owner_record(operation_id: &str, owner_id: &str, transaction_digest: &str) -> String {
+    format!("OWNER {operation_id} {owner_id} {transaction_digest}")
 }
 
 fn invocation_started_record(
     operation_id: &str,
+    owner_id: &str,
     transaction_digest: &str,
     invocation_id: &str,
     phase: &str,
 ) -> String {
-    format!("DISPATCH {operation_id} {operation_id} {transaction_digest} {invocation_id} {phase}")
+    format!("DISPATCH {operation_id} {owner_id} {transaction_digest} {invocation_id} {phase}")
 }
 
 fn invocation_terminal_record(
     operation_id: &str,
+    owner_id: &str,
     transaction_digest: &str,
     invocation_id: &str,
 ) -> String {
-    format!("TERMINAL {operation_id} {operation_id} {transaction_digest} {invocation_id} 0")
+    format!("TERMINAL {operation_id} {owner_id} {transaction_digest} {invocation_id} 0")
 }
 
-/// Retires a stale lock only after its transaction has durable quiescence evidence.
-/// The caller must hold the remote writer mutex for the entire check-and-move sequence.
-/// Builds the evidence checks required before replacing a stale owner directory.
-fn writer_lock_takeover_script(writer_lock: &str, new_operation_id: &str) -> String {
-    let retired_path = format!("{writer_lock}.retired-before-{new_operation_id}");
+/// Releases an owner only after matching its record inside the shared lock directory.
+fn writer_lock_release_script(
+    writer_lock: &str,
+    operation_id: &str,
+    owner_id: &str,
+    transaction_digest: &str,
+) -> String {
+    let writer_lock_path = writer_lock;
+    let writer_lock = shell_quote(writer_lock_path);
+    let owner_dir = shell_quote(&writer_owner_directory(writer_lock_path, owner_id));
+    let owner_path = shell_quote(&format!("{writer_lock_path}/owner-{owner_id}/owner.v1"));
+    let owner_record = shell_quote(&writer_owner_record(
+        operation_id,
+        owner_id,
+        transaction_digest,
+    ));
+    let retired_owner_dir = shell_quote(&format!("{writer_lock_path}.retired-owner-{owner_id}"));
+    format!(
+        "writer_lock_disposition=retained; \
+         if test ! -e {writer_lock} && test ! -L {writer_lock}; then writer_lock_disposition=released; \
+         elif test -d {writer_lock} && test ! -L {writer_lock}; then \
+           owner_count=0; owner_match=0; \
+           for entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do \
+             test -e \"$entry\" || test -L \"$entry\" || continue; \
+             case \"$entry\" in {writer_lock}/owner-*) ;; *) owner_count=2; continue;; esac; \
+             test -d \"$entry\" && test ! -L \"$entry\" || {{ owner_count=2; continue; }}; \
+             owner_count=$((owner_count + 1)); \
+             if [ \"$entry\" = {owner_dir} ]; then owner_match=1; fi; \
+           done; \
+           if [ \"$owner_count\" = 1 ] && [ \"$owner_match\" = 1 ] && \
+              test -f {owner_path} && test ! -L {owner_path} && \
+              [ \"$(cat {owner_path})\" = {owner_record} ]; then \
+             owner_contents_valid=1; \
+             for owner_entry in {owner_dir}/* {owner_dir}/.[!.]* {owner_dir}/..?*; do \
+               test -e \"$owner_entry\" || test -L \"$owner_entry\" || continue; \
+               if [ \"$owner_entry\" != {owner_path} ]; then owner_contents_valid=0; fi; \
+             done; \
+             if [ \"$owner_contents_valid\" = 1 ] && \
+                test ! -e {retired_owner_dir} && test ! -L {retired_owner_dir} && \
+                toybox mv {owner_dir} {retired_owner_dir} && sync; then \
+               if toybox rmdir {writer_lock}; then writer_lock_disposition=released; fi; \
+             fi; \
+           fi; \
+         fi"
+    )
+}
+
+/// Replaces a stale owner only while the remote writer mutex is held and its journal is complete.
+fn writer_lock_takeover_script(
+    writer_lock: &str,
+    remote_root: &str,
+    journal_parent: &str,
+    new_owner_id: &str,
+) -> String {
     let writer_lock = shell_quote(writer_lock);
-    let retired_lock = shell_quote(&retired_path);
-    let journal_parent = shell_quote(ROM_JOURNAL_PARENT_PATH);
-    let new_owner = shell_quote(new_operation_id);
+    let remote_root = shell_quote(remote_root);
+    let journal_parent = shell_quote(journal_parent);
+    let new_owner = shell_quote(new_owner_id);
     let script = format!(
         r#"if toybox mkdir {writer_lock} 2>/dev/null; then
   :
@@ -391,37 +450,47 @@ else
   stale_owner_record=$(cat "$stale_owner_dir/owner.v1") || exit 119
   set -f
   set -- $stale_owner_record
-  test "$#" -eq 4 && test "$1" = OWNER && test "$2" = "$stale_owner" && test "$3" = "$stale_owner" || exit 120
+  test "$#" -eq 4 && test "$1" = OWNER && test "$3" = "$stale_owner" || exit 120
+  stale_operation_id=$2
+  case "$stale_operation_id" in rom-????????????????????????????????) ;; *) exit 120 ;; esac
+  case "${{stale_operation_id#rom-}}" in *[!0-9a-f]*) exit 120 ;; esac
+  case "$stale_owner" in
+    writer-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^writer-//'); expected_owner_length=64 ;;
+    rom-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^rom-//'); expected_owner_length=32 ;;
+    *) exit 120 ;;
+  esac
+  case "$stale_owner_token" in ''|*[!0-9a-f]*) exit 120 ;; esac
+  test "$(printf '%s' "$stale_owner_token" | wc -c)" -eq "$expected_owner_length" || exit 120
   stale_digest=$4
   case "$stale_digest" in ''|*[!0-9a-f]*) exit 121 ;; esac
   test "$(printf '%s' "$stale_digest" | wc -c)" -eq 64 || exit 122
-  test "$stale_owner_record" = "OWNER $stale_owner $stale_owner $stale_digest" || exit 123
+test "$stale_owner_record" = "OWNER $stale_operation_id $stale_owner $stale_digest" || exit 123
+set +f
   for owner_entry in "$stale_owner_dir"/* "$stale_owner_dir"/.[!.]* "$stale_owner_dir"/..?*; do
     test -e "$owner_entry" || test -L "$owner_entry" || continue
     test "$owner_entry" = "$stale_owner_dir/owner.v1" || exit 124
   done
-  stale_journal={journal_parent}/$stale_owner
+  stale_journal={journal_parent}/$stale_operation_id
   test -d "$stale_journal" && test ! -L "$stale_journal" || exit 125
   transaction_path="$stale_journal/transaction.v1"
   test -f "$transaction_path" && test ! -L "$transaction_path" || exit 126
   recorded_digest=$(sha256sum "$transaction_path" | cut -d ' ' -f 1) || exit 127
   test "$recorded_digest" = "$stale_digest" || exit 128
-  toybox grep -Fq "\"operationId\":\"$stale_owner\"" "$transaction_path" || exit 129
+  toybox grep -Fq "\"operationId\":\"$stale_operation_id\"" "$transaction_path" || exit 129
   toybox grep -Fq "\"writerOwnerId\":\"$stale_owner\"" "$transaction_path" || exit 130
+  test ! -e {remote_root} && test ! -L {remote_root} || exit 130
   test -f "$stale_journal/terminal.v1" && test ! -L "$stale_journal/terminal.v1" || exit 131
   transaction_terminal=$(cat "$stale_journal/terminal.v1") || exit 132
-  case "$transaction_terminal" in
-    "QUIESCENT $stale_owner $stale_owner $stale_digest cleaned"|"QUIESCENT $stale_owner $stale_owner $stale_digest pending") ;;
-    *) exit 133 ;;
-  esac
+  test "$transaction_terminal" = "QUIESCENT $stale_operation_id $stale_owner $stale_digest cleaned" || exit 133
   test -f "$stale_journal/cleanup.started" && test ! -L "$stale_journal/cleanup.started" || exit 134
   cleanup_record=$(cat "$stale_journal/cleanup.started") || exit 135
-  test "$cleanup_record" = "CLEANUP_STARTED $stale_owner $stale_owner $stale_digest" || exit 136
+  test "$cleanup_record" = "CLEANUP_STARTED $stale_operation_id $stale_owner $stale_digest" || exit 136
   for pending in "$stale_journal"/*.tmp "$stale_journal"/.[!.]*.tmp "$stale_journal"/..?*.tmp; do
     test -e "$pending" || test -L "$pending" || continue
     exit 137
   done
-  cleanup_started=0
+  bootstrap_complete=0
+  cleanup_complete=0
   for started in "$stale_journal"/invocation-*.started; do
     test -e "$started" || test -L "$started" || continue
     test -f "$started" && test ! -L "$started" || exit 138
@@ -429,44 +498,42 @@ else
     case "$invocation_id" in ''|*[!A-Za-z0-9._-]*) exit 140 ;; esac
     started_record=$(cat "$started") || exit 141
     set -- $started_record
-    test "$#" -eq 6 && test "$1" = DISPATCH && test "$2" = "$stale_owner" && test "$3" = "$stale_owner" && test "$4" = "$stale_digest" && test "$5" = "$invocation_id" || exit 142
-    case "$6" in ''|*[!A-Za-z0-9_-]*) exit 143 ;; esac
+    test "$#" -eq 6 && test "$1" = DISPATCH && test "$2" = "$stale_operation_id" && test "$3" = "$stale_owner" && test "$4" = "$stale_digest" && test "$5" = "$invocation_id" || exit 142
+    case "$invocation_id" in
+      "$stale_operation_id"-bootstrap) expected_phase=bootstrap; bootstrap_complete=1 ;;
+      "$stale_operation_id"-cleanup) expected_phase=cleanup ;;
+      "$stale_operation_id"-f[0-9][0-9][0-9][0-9][0-9][0-9]) expected_phase=publish-file ;;
+      "$stale_operation_id"-d[0-9][0-9][0-9][0-9][0-9][0-9]) expected_phase=publish-directory ;;
+      *) exit 143 ;;
+    esac
+    test "$6" = "$expected_phase" || exit 143
     invocation_terminal="$stale_journal/invocation-$invocation_id.terminal"
-    if test -f "$invocation_terminal" && test ! -L "$invocation_terminal"; then
-      terminal_record=$(cat "$invocation_terminal") || exit 144
+    test -f "$invocation_terminal" && test ! -L "$invocation_terminal" || exit 144
+    terminal_record=$(cat "$invocation_terminal") || exit 144
+    if test "$expected_phase" = cleanup; then
       case "$terminal_record" in
-        "TERMINAL $stale_owner $stale_owner $stale_digest $invocation_id 0"|"TERMINAL $stale_owner $stale_owner $stale_digest $invocation_id 0 lock=released"|"TERMINAL $stale_owner $stale_owner $stale_digest $invocation_id 0 lock=retained") ;;
+        "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=released"|"TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=retained")
+          cleanup_complete=1 ;;
         *) exit 145 ;;
       esac
-    elif test "$invocation_id" = "$stale_owner-cleanup" && test "$6" = cleanup; then
-      cleanup_started=1
     else
-      exit 146
+      test "$terminal_record" = "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0" || exit 145
     fi
-    test "$invocation_id" = "$stale_owner-cleanup" && cleanup_started=1
   done
-  test "$cleanup_started" -eq 1 || exit 147
+  test "$bootstrap_complete" -eq 1 && test "$cleanup_complete" -eq 1 || exit 147
   for terminal in "$stale_journal"/invocation-*.terminal; do
     test -e "$terminal" || test -L "$terminal" || continue
     test -f "$terminal" && test ! -L "$terminal" || exit 148
     invocation_id=$(toybox basename "$terminal" | sed -e 's/^invocation-//' -e 's/\.terminal$//') || exit 149
     test -f "$stale_journal/invocation-$invocation_id.started" && test ! -L "$stale_journal/invocation-$invocation_id.started" || exit 150
   done
-  cleanup_terminal_path="$stale_journal/invocation-$stale_owner-cleanup.terminal"
-  if test -e "$cleanup_terminal_path" || test -L "$cleanup_terminal_path"; then
-    test -f "$cleanup_terminal_path" && test ! -L "$cleanup_terminal_path" || exit 151
-    cleanup_terminal_record=$(cat "$cleanup_terminal_path") || exit 152
-    test "$cleanup_terminal_record" = "TERMINAL $stale_owner $stale_owner $stale_digest $stale_owner-cleanup 0 lock=retained" || exit 153
-  else
-    cleanup_terminal_temp="$cleanup_terminal_path.tmp"
-    printf 'TERMINAL %s %s %s %s 0 lock=retained\n' "$stale_owner" "$stale_owner" "$stale_digest" "$stale_owner-cleanup" > "$cleanup_terminal_temp" || exit 154
-    sync || exit 155
-    toybox mv "$cleanup_terminal_temp" "$cleanup_terminal_path" || exit 156
-    sync || exit 157
-  fi
-  test ! -e {retired_lock} && test ! -L {retired_lock} || exit 151
-  toybox mv {writer_lock} {retired_lock} || exit 152
-  toybox mkdir {writer_lock} || exit 153
+  retired_owner_dir={writer_lock}.retired-owner-$stale_owner
+  test ! -e "$retired_owner_dir" && test ! -L "$retired_owner_dir" || exit 151
+  toybox mv "$stale_owner_dir" "$retired_owner_dir" || exit 152
+  sync || exit 153
+  toybox rmdir {writer_lock} || exit 154
+  toybox mkdir {writer_lock} || exit 155
+  sync || exit 156
 fi"#
     );
     script
@@ -474,6 +541,7 @@ fi"#
 
 fn remote_journal_status_command(
     operation_id: &str,
+    owner_id: &str,
     query_id: &str,
     expected_transaction_digest: &str,
     journal_root: &str,
@@ -481,6 +549,7 @@ fn remote_journal_status_command(
     invocation_ids: &[String],
 ) -> Result<String, String> {
     if !valid_operation_id(operation_id)
+        || !valid_writer_owner_id(owner_id)
         || !valid_operation_id(query_id)
         || !is_sha256(expected_transaction_digest)
         || invocation_ids.is_empty()
@@ -499,13 +568,14 @@ fn remote_journal_status_command(
     let remote_root = shell_quote(remote_root);
     let expected_owner_record = shell_quote(&writer_owner_record(
         operation_id,
+        owner_id,
         expected_transaction_digest,
     ));
     let expected_quiescent_cleaned = shell_quote(&format!(
-        "QUIESCENT {operation_id} {operation_id} {expected_transaction_digest} cleaned"
+        "QUIESCENT {operation_id} {owner_id} {expected_transaction_digest} cleaned"
     ));
     let expected_quiescent_pending = shell_quote(&format!(
-        "QUIESCENT {operation_id} {operation_id} {expected_transaction_digest} pending"
+        "QUIESCENT {operation_id} {owner_id} {expected_transaction_digest} pending"
     ));
     let mut invocation_checks = Vec::new();
     for invocation_id in invocation_ids {
@@ -519,6 +589,7 @@ fn remote_journal_status_command(
         ));
         let started_record = shell_quote(&invocation_started_record(
             operation_id,
+            owner_id,
             expected_transaction_digest,
             invocation_id,
             phase,
@@ -528,6 +599,7 @@ fn remote_journal_status_command(
                 "{} lock=released",
                 invocation_terminal_record(
                     operation_id,
+                    owner_id,
                     expected_transaction_digest,
                     invocation_id
                 )
@@ -536,6 +608,7 @@ fn remote_journal_status_command(
                 "{} lock=retained",
                 invocation_terminal_record(
                     operation_id,
+                    owner_id,
                     expected_transaction_digest,
                     invocation_id
                 )
@@ -548,6 +621,7 @@ fn remote_journal_status_command(
         } else {
             let terminal_record = shell_quote(&invocation_terminal_record(
                 operation_id,
+                owner_id,
                 expected_transaction_digest,
                 invocation_id,
             ));
@@ -578,7 +652,7 @@ fn remote_journal_status_command(
                case \"$entry\" in {writer_lock}/owner-*) ;; *) lock=ambiguous; owner=invalid; break;; esac; \
                test -d \"$entry\" && test ! -L \"$entry\" || {{ lock=ambiguous; owner=invalid; break; }}; \
                candidate_owner=${{entry##*/owner-}}; owner_count=$((owner_count + 1)); \
-               if [ \"$candidate_owner\" = {operation_id} ]; then \
+               if [ \"$candidate_owner\" = {owner_id} ]; then \
                  owner_record=$(cat \"$entry/owner.v1\" 2>/dev/null) || owner_record=invalid; \
                  if [ \"$owner_record\" = {expected_owner_record} ]; then owner=$candidate_owner; else owner=invalid; lock=ambiguous; fi; \
                else owner=$candidate_owner; fi; \
@@ -600,9 +674,13 @@ fn remote_journal_status_command(
 fn parse_remote_journal_status(
     output: &str,
     operation_id: &str,
+    expected_owner_id: &str,
     expected_transaction_digest: &str,
 ) -> Result<Option<RemoteJournalObservation>, String> {
-    if !valid_operation_id(operation_id) || !is_sha256(expected_transaction_digest) {
+    if !valid_operation_id(operation_id)
+        || !valid_writer_owner_id(expected_owner_id)
+        || !is_sha256(expected_transaction_digest)
+    {
         return Err("expected remote ROM journal identity is malformed".to_owned());
     }
     let mut lines = output.lines().filter(|line| !line.trim().is_empty());
@@ -660,16 +738,16 @@ fn parse_remote_journal_status(
         ("empty", "none", "released") => RemoteWriterLockDisposition::Released,
         ("empty", "none", "retained" | "unknown") => RemoteWriterLockDisposition::Retained,
         ("absent", "none", "released" | "unknown") => RemoteWriterLockDisposition::Released,
-        ("owned", owner, "unknown") if owner == operation_id => {
+        ("owned", owner, "unknown") if owner == expected_owner_id => {
             RemoteWriterLockDisposition::Retained
         }
-        ("owned", owner, "retained") if owner == operation_id => {
+        ("owned", owner, "retained") if owner == expected_owner_id => {
             RemoteWriterLockDisposition::Retained
         }
         _ => return Ok(None),
     };
     if !matches!(values["lock"], "absent" | "empty" | "owned")
-        || (values["owner"] != "none" && values["owner"] != operation_id)
+        || (values["owner"] != "none" && values["owner"] != expected_owner_id)
     {
         return Ok(None);
     }
@@ -910,6 +988,9 @@ struct ReviewedDestinationEntry {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct ReviewSnapshot {
     operation_id: String,
+    /// Fresh remote lock identity, retained with the evidence needed for recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer_owner_id: Option<String>,
     operation: RomOperation,
     source_root: String,
     source_manifest_digest: String,
@@ -933,6 +1014,13 @@ struct ReviewSnapshot {
     destination: String,
     destination_entries: Vec<ReviewedDestinationEntry>,
     destination_manifest: Vec<ReviewedDestinationEntry>,
+}
+
+fn writer_owner_id(snapshot: &ReviewSnapshot) -> &str {
+    snapshot
+        .writer_owner_id
+        .as_deref()
+        .unwrap_or(&snapshot.operation_id)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1471,6 +1559,7 @@ impl RomEffect {
         )?;
         let snapshot = ReviewSnapshot {
             operation_id,
+            writer_owner_id: Some(next_writer_owner_id()?),
             operation: request.operation,
             source_root: source.root().to_string_lossy().into_owned(),
             source_manifest_digest,
@@ -1882,6 +1971,7 @@ impl RomEffect {
             &helper_path,
             &stage_root,
             ROM_WRITER_LOCK_PATH,
+            writer_owner_id(&self.snapshot),
             &journal_root,
             operation_id,
             &bootstrap_id,
@@ -1978,6 +2068,7 @@ impl RomEffect {
             let journaled_command = journaled_mutation_command(
                 &command,
                 operation_id,
+                writer_owner_id(&self.snapshot),
                 &helper_operation_id,
                 "publish-file",
                 &transaction_digest,
@@ -2095,6 +2186,7 @@ impl RomEffect {
             let journaled_command = journaled_mutation_command(
                 &command,
                 operation_id,
+                writer_owner_id(&self.snapshot),
                 &helper_operation_id,
                 "publish-directory",
                 &transaction_digest,
@@ -2172,6 +2264,7 @@ impl RomEffect {
             &cleanup_id,
             &journal_root,
             ROM_WRITER_LOCK_PATH,
+            writer_owner_id(&self.snapshot),
             &completed_invocations,
             &transaction_digest,
         );
@@ -2424,6 +2517,7 @@ impl RomEffect {
         let observe_remote_journal = |query_id: &str| -> Result<String, String> {
             let command = remote_journal_status_command(
                 operation_id,
+                writer_owner_id(&self.snapshot),
                 query_id,
                 &transaction_digest,
                 &journal_root,
@@ -2469,16 +2563,20 @@ impl RomEffect {
         };
         report["remoteJournalStatus"] = serde_json::json!(first_status.trim());
         report["remoteTransactionSha256"] = serde_json::json!(transaction_digest);
-        let first_observation =
-            match parse_remote_journal_status(&first_status, operation_id, &transaction_digest) {
-                Ok(Some(observation)) => observation,
-                Ok(None) | Err(_) => {
-                    report["settlementReason"] = serde_json::json!(
-                        "remote journal does not prove quiescence or an active writer remains"
-                    );
-                    return Ok(report);
-                }
-            };
+        let first_observation = match parse_remote_journal_status(
+            &first_status,
+            operation_id,
+            writer_owner_id(&self.snapshot),
+            &transaction_digest,
+        ) {
+            Ok(Some(observation)) => observation,
+            Ok(None) | Err(_) => {
+                report["settlementReason"] = serde_json::json!(
+                    "remote journal does not prove quiescence or an active writer remains"
+                );
+                return Ok(report);
+            }
+        };
         let cleanup_name = match first_observation.artifact_cleanup {
             RemoteArtifactCleanup::Cleaned => "cleaned",
             RemoteArtifactCleanup::Pending => "pending",
@@ -2562,16 +2660,20 @@ impl RomEffect {
             }
         };
         report["remoteJournalStatusAfterReadback"] = serde_json::json!(second_status.trim());
-        let second_observation =
-            match parse_remote_journal_status(&second_status, operation_id, &transaction_digest) {
-                Ok(Some(observation)) => observation,
-                Ok(None) | Err(_) => {
-                    report["settlementReason"] = serde_json::json!(
-                        "remote writer activity or journal evidence changed during reconciliation"
-                    );
-                    return Ok(report);
-                }
-            };
+        let second_observation = match parse_remote_journal_status(
+            &second_status,
+            operation_id,
+            writer_owner_id(&self.snapshot),
+            &transaction_digest,
+        ) {
+            Ok(Some(observation)) => observation,
+            Ok(None) | Err(_) => {
+                report["settlementReason"] = serde_json::json!(
+                    "remote writer activity or journal evidence changed during reconciliation"
+                );
+                return Ok(report);
+            }
+        };
         if second_observation != first_observation {
             report["settlementReason"] = serde_json::json!(
                 "remote journal or writer-lock disposition changed during reconciliation"
@@ -2810,6 +2912,7 @@ impl RomEffect {
         )?;
         let current = ReviewSnapshot {
             operation_id: self.snapshot.operation_id.clone(),
+            writer_owner_id: self.snapshot.writer_owner_id.clone(),
             operation: self.request.operation,
             source_root: source.root().to_string_lossy().into_owned(),
             source_manifest_digest,
@@ -2867,6 +2970,7 @@ fn bootstrap_command(
     helper_path: &str,
     stage_root: &str,
     writer_lock: &str,
+    owner_id: &str,
     journal_root: &str,
     top_operation_id: &str,
     operation_id: &str,
@@ -2875,22 +2979,29 @@ fn bootstrap_command(
     abi: &str,
 ) -> String {
     let transaction_digest = transaction_record_digest(transaction_record);
-    let lock_acquisition = writer_lock_takeover_script(writer_lock, top_operation_id);
-    let owner_dir = writer_owner_directory(writer_lock, top_operation_id);
+    let lock_acquisition =
+        writer_lock_takeover_script(writer_lock, remote_root, ROM_JOURNAL_PARENT_PATH, owner_id);
+    let owner_dir = writer_owner_directory(writer_lock, owner_id);
     let owner_path = format!("{owner_dir}/owner.v1");
     let owner_temp = format!("{owner_path}.tmp");
     let owner_dir = shell_quote(&owner_dir);
     let owner_path = shell_quote(&owner_path);
     let owner_temp = shell_quote(&owner_temp);
-    let owner_record = shell_quote(&writer_owner_record(top_operation_id, &transaction_digest));
+    let owner_record = shell_quote(&writer_owner_record(
+        top_operation_id,
+        owner_id,
+        &transaction_digest,
+    ));
     let started_record = shell_quote(&invocation_started_record(
         top_operation_id,
+        owner_id,
         &transaction_digest,
         operation_id,
         "bootstrap",
     ));
     let terminal_record = shell_quote(&invocation_terminal_record(
         top_operation_id,
+        owner_id,
         &transaction_digest,
         operation_id,
     ));
@@ -3011,11 +3122,13 @@ fn cleanup_command(
     cleanup_id: &str,
     journal_root: &str,
     writer_lock: &str,
+    owner_id: &str,
     completed_invocations: &[String],
     transaction_digest: &str,
 ) -> String {
     let cleanup_started_record = shell_quote(&invocation_started_record(
         operation_id,
+        owner_id,
         transaction_digest,
         cleanup_id,
         "cleanup",
@@ -3031,17 +3144,22 @@ fn cleanup_command(
         "{journal_root}/invocation-{cleanup_id}.terminal.tmp"
     ));
     let cleanup_record = shell_quote(&format!(
-        "CLEANUP_STARTED {operation_id} {operation_id} {transaction_digest}"
+        "CLEANUP_STARTED {operation_id} {owner_id} {transaction_digest}"
     ));
     let cleanup_record_path = shell_quote(&format!("{journal_root}/cleanup.started"));
     let cleanup_record_temp = shell_quote(&format!("{journal_root}/cleanup.started.tmp"));
     let journal_terminal_path = shell_quote(&format!("{journal_root}/terminal.v1"));
     let journal_terminal_temp = shell_quote(&format!("{journal_root}/terminal.v1.tmp"));
-    let owner_dir_path = writer_owner_directory(writer_lock, operation_id);
+    let owner_dir_path = writer_owner_directory(writer_lock, owner_id);
     let owner_dir = shell_quote(&owner_dir_path);
     let owner_path = shell_quote(&format!("{owner_dir_path}/owner.v1"));
-    let owner_record = shell_quote(&writer_owner_record(operation_id, transaction_digest));
-    let retired_lock_path = shell_quote(&format!("{writer_lock}.retired-{operation_id}"));
+    let owner_record = shell_quote(&writer_owner_record(
+        operation_id,
+        owner_id,
+        transaction_digest,
+    ));
+    let release_script =
+        writer_lock_release_script(writer_lock, operation_id, owner_id, transaction_digest);
     let transaction_path = shell_quote(&format!("{journal_root}/transaction.v1"));
     let remote_root = shell_quote(remote_root);
     let journal_root = shell_quote(journal_root);
@@ -3062,12 +3180,14 @@ fn cleanup_command(
                 shell_quote(&format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}/invocation-{id}.terminal"));
             let started_record = shell_quote(&invocation_started_record(
                 operation_id,
+                owner_id,
                 transaction_digest_value,
                 id,
                 phase,
             ));
             let terminal_record = shell_quote(&invocation_terminal_record(
                 operation_id,
+                owner_id,
                 transaction_digest_value,
                 id,
             ));
@@ -3079,13 +3199,14 @@ fn cleanup_command(
         .collect::<Vec<_>>()
         .join(" ");
     let quiescent_cleaned = shell_quote(&format!(
-        "QUIESCENT {operation_id} {operation_id} {transaction_digest_value} cleaned"
+        "QUIESCENT {operation_id} {owner_id} {transaction_digest_value} cleaned"
     ));
     let quiescent_pending = shell_quote(&format!(
-        "QUIESCENT {operation_id} {operation_id} {transaction_digest_value} pending"
+        "QUIESCENT {operation_id} {owner_id} {transaction_digest_value} pending"
     ));
-    let cleanup_terminal_prefix = shell_quote(&format!(
-        "TERMINAL {operation_id} {operation_id} {transaction_digest_value} {cleanup_id} 0"
+    let cleanup_terminal_record = shell_quote(&format!(
+        "{} lock=retained",
+        invocation_terminal_record(operation_id, owner_id, transaction_digest_value, cleanup_id)
     ));
     format!(
         "printf 'READY {cleanup_id}\\n'; \
@@ -3121,20 +3242,13 @@ fn cleanup_command(
          sync || exit 87; \
          toybox mv {journal_terminal_temp} {journal_terminal_path} || exit 88; \
          sync || exit 89; \
-         test ! -e {retired_lock_path} && test ! -L {retired_lock_path} || exit 90; \
-         if toybox mv {writer_lock} {retired_lock_path}; then writer_lock_disposition=released; \
-         else \
-           test -d {writer_lock} && test ! -L {writer_lock} || exit 94; \
-           test -f {owner_path} && test ! -L {owner_path} || exit 95; \
-           test \"$(cat {owner_path})\" = {owner_record} || exit 96; \
-           writer_lock_disposition=retained; \
-         fi; \
-         printf '%s\\\\n' \"{cleanup_terminal_prefix} lock=$writer_lock_disposition\" > {cleanup_terminal_temp} || exit 96; \
-         sync || exit 97; \
-         toybox mv {cleanup_terminal_temp} {cleanup_terminal_path} || exit 98; \
-         sync || exit 99; \
-         printf 'QUIESCENT %s %s lock=%s\\\\n' {operation} \"$cleanup\" \"$writer_lock_disposition\""
-    )
+         printf '%s\\n' {cleanup_terminal_record} > {cleanup_terminal_temp} || exit 90; \\
+         sync || exit 91; \\
+         toybox mv {cleanup_terminal_temp} {cleanup_terminal_path} || exit 92; \\
+         sync || exit 93; \\
+         writer_lock_disposition=retained; \\
+         if [ \"$cleanup\" = cleaned ]; then {release_script}; fi; \\
+         printf 'QUIESCENT %s %s lock=%s\\n' {operation} \"$cleanup\" \"$writer_lock_disposition\""    )
 }
 
 fn append_rom_phase(
@@ -3805,6 +3919,31 @@ fn next_operation_id() -> Result<String, String> {
         first.finish(),
         second.finish()
     ))
+}
+
+/// Creates a fresh owner token in a separate namespace from the Engine operation ID.
+fn next_writer_owner_id() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    let mut token = [0_u8; 32];
+    SystemRandom::new()
+        .fill(&mut token)
+        .map_err(|_| "cannot generate a ROM writer owner identity".to_owned())?;
+    Ok(format!("writer-{}", hex::encode(token)))
+}
+
+fn valid_writer_owner_id(value: &str) -> bool {
+    let (token, length) = if let Some(token) = value.strip_prefix("writer-") {
+        (token, 64)
+    } else if let Some(token) = value.strip_prefix("rom-") {
+        (token, 32)
+    } else {
+        return false;
+    };
+    token.len() == length
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn digest_json(value: &impl Serialize) -> Result<String, String> {
@@ -4629,6 +4768,7 @@ mod tests {
     fn recovery_invocation_ids_include_cleanup_after_all_mutations() {
         let snapshot = super::ReviewSnapshot {
             operation_id: "rom-operation-17".to_owned(),
+            writer_owner_id: None,
             operation: super::RomOperation::Add,
             source_root: String::new(),
             source_manifest_digest: String::new(),
@@ -4664,6 +4804,7 @@ mod tests {
         );
         let status = super::remote_journal_status_command(
             "rom-operation-17",
+            "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "reconcile-17",
             &"a".repeat(64),
             "/data/local/tmp/.emuchef-rom-journals/rom-operation-17",
@@ -4767,6 +4908,243 @@ mod tests {
                 .expect("operation identity uses its fixed prefix");
             assert_eq!(token.len(), 32);
             assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn writer_owner_identity_is_fresh_and_independent_of_operation_and_process_ids() {
+        let first_operation = super::next_operation_id().expect("generate operation identity");
+        let second_operation = super::next_operation_id().expect("generate operation identity");
+        let first_owner = super::next_writer_owner_id().expect("generate writer owner identity");
+        let second_owner = super::next_writer_owner_id().expect("generate writer owner identity");
+
+        assert_ne!(first_owner, second_owner);
+        assert_ne!(first_owner, first_operation);
+        assert_ne!(second_owner, second_operation);
+        assert!(super::valid_writer_owner_id(&first_owner));
+        assert!(super::valid_writer_owner_id(&second_owner));
+        assert!(!super::valid_writer_owner_id(&format!(
+            "writer-pid-{}",
+            std::process::id()
+        )));
+    }
+
+    #[test]
+    fn writer_records_bind_operation_owner_invocation_and_terminal_identity() {
+        let operation_id = "rom-operation-a";
+        let owner_id = "writer-owner-a";
+        let digest = "a".repeat(64);
+        let invocation_id = "rom-operation-a-cleanup";
+
+        assert_eq!(
+            super::writer_owner_record(operation_id, owner_id, &digest),
+            format!("OWNER {operation_id} {owner_id} {digest}")
+        );
+        assert_eq!(
+            super::invocation_started_record(
+                operation_id,
+                owner_id,
+                &digest,
+                invocation_id,
+                "cleanup"
+            ),
+            format!("DISPATCH {operation_id} {owner_id} {digest} {invocation_id} cleanup")
+        );
+        assert_eq!(
+            super::invocation_terminal_record(operation_id, owner_id, &digest, invocation_id),
+            format!("TERMINAL {operation_id} {owner_id} {digest} {invocation_id} 0")
+        );
+    }
+
+    #[test]
+    fn delayed_owner_release_preserves_a_replacement_owners_directory() {
+        let temporary = tempfile::tempdir().expect("create lock fixture");
+        let lock_root = temporary.path().join("writer-lock");
+        let owner_a = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let owner_b = "writer-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let operation_a = "rom-operation-a";
+        let operation_b = "rom-operation-b";
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        let owner_b_directory =
+            super::writer_owner_directory(&lock_root.to_string_lossy(), owner_b);
+        std::fs::create_dir_all(&owner_b_directory).expect("create replacement owner");
+        std::fs::write(
+            std::path::Path::new(&owner_b_directory).join("owner.v1"),
+            super::writer_owner_record(operation_b, owner_b, &digest_b),
+        )
+        .expect("write replacement owner record");
+
+        let script = super::writer_lock_release_script(
+            &lock_root.to_string_lossy(),
+            operation_a,
+            owner_a,
+            &digest_a,
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("toybox() {{ command \"$@\"; }}\n{script}"))
+            .output()
+            .expect("run owner-scoped release script");
+
+        assert!(
+            output.status.success(),
+            "release failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&owner_b_directory).join("owner.v1"))
+                .expect("replacement owner remains present"),
+            super::writer_owner_record(operation_b, owner_b, &digest_b)
+        );
+        assert!(!temporary
+            .path()
+            .join("writer-lock.retired-owner-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_owner_takeover_requires_complete_evidence_and_moves_only_that_owner() {
+        for complete_evidence in [true, false] {
+            let temporary = tempfile::tempdir().expect("create local takeover fixture");
+            let lock_root = temporary.path().join("writer-lock");
+            let journal_parent = temporary.path().join("journal");
+            let remote_root = temporary.path().join("remote-helper");
+            let operation_id = format!("rom-{}", "a".repeat(32));
+            let stale_owner_id = format!("writer-{}", "b".repeat(64));
+            let replacement_owner_id = format!("writer-{}", "c".repeat(64));
+            let transaction = serde_json::json!({
+                "operationId": operation_id,
+                "writerOwnerId": stale_owner_id,
+            })
+            .to_string();
+            let digest = super::transaction_record_digest(&transaction);
+            let journal = journal_parent.join(&operation_id);
+            let stale_owner_dir = lock_root.join(format!("owner-{stale_owner_id}"));
+            std::fs::create_dir_all(&stale_owner_dir).expect("create stale owner directory");
+            std::fs::create_dir_all(&journal).expect("create journal directory");
+            std::fs::write(
+                stale_owner_dir.join("owner.v1"),
+                super::writer_owner_record(&operation_id, &stale_owner_id, &digest),
+            )
+            .expect("write owner identity");
+            std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
+                .expect("write admitted transaction");
+            std::fs::write(
+                journal.join("terminal.v1"),
+                format!("QUIESCENT {operation_id} {stale_owner_id} {digest} cleaned\n"),
+            )
+            .expect("write transaction terminal");
+
+            let bootstrap_id = format!("{operation_id}-bootstrap");
+            let cleanup_id = format!("{operation_id}-cleanup");
+            std::fs::write(
+                journal.join(format!("invocation-{bootstrap_id}.started")),
+                super::invocation_started_record(
+                    &operation_id,
+                    &stale_owner_id,
+                    &digest,
+                    &bootstrap_id,
+                    "bootstrap",
+                ),
+            )
+            .expect("write bootstrap dispatch evidence");
+            std::fs::write(
+                journal.join(format!("invocation-{bootstrap_id}.terminal")),
+                super::invocation_terminal_record(
+                    &operation_id,
+                    &stale_owner_id,
+                    &digest,
+                    &bootstrap_id,
+                ),
+            )
+            .expect("write bootstrap terminal evidence");
+
+            if complete_evidence {
+                std::fs::write(
+                    journal.join("cleanup.started"),
+                    format!("CLEANUP_STARTED {operation_id} {stale_owner_id} {digest}\n"),
+                )
+                .expect("write cleanup evidence");
+                std::fs::write(
+                    journal.join(format!("invocation-{cleanup_id}.started")),
+                    super::invocation_started_record(
+                        &operation_id,
+                        &stale_owner_id,
+                        &digest,
+                        &cleanup_id,
+                        "cleanup",
+                    ),
+                )
+                .expect("write cleanup dispatch evidence");
+                std::fs::write(
+                    journal.join(format!("invocation-{cleanup_id}.terminal")),
+                    format!(
+                        "{} lock=released",
+                        super::invocation_terminal_record(
+                            &operation_id,
+                            &stale_owner_id,
+                            &digest,
+                            &cleanup_id,
+                        )
+                    ),
+                )
+                .expect("write cleanup terminal evidence");
+            }
+
+            let script = super::writer_lock_takeover_script(
+                &lock_root.to_string_lossy(),
+                &remote_root.to_string_lossy(),
+                &journal_parent.to_string_lossy(),
+                &replacement_owner_id,
+            );
+            let command = format!(
+            "toybox() {{ if [ \"$1\" = sha256sum ]; then shift; if command -v sha256sum >/dev/null 2>&1; then command sha256sum \"$@\"; else shasum -a 256 \"$@\"; fi; else command \"$@\"; fi; }}\n{script}"
+        );
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(command)
+                .output()
+                .expect("run owner transition under the local fixture");
+
+            if complete_evidence {
+                assert!(
+                    output.status.success(),
+                    "complete evidence did not permit owner transition (status {:?}): {}",
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(lock_root.is_dir(), "replacement lock root was not created");
+                assert_eq!(
+                    std::fs::read_dir(&lock_root)
+                        .expect("read replacement lock root")
+                        .count(),
+                    0,
+                    "takeover must leave a fresh root for the new owner"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(temporary.path().join(format!(
+                        "writer-lock.retired-owner-{stale_owner_id}/owner.v1"
+                    )))
+                    .expect("stale owner evidence remains interpretable"),
+                    super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
+                );
+            } else {
+                assert!(
+                    !output.status.success(),
+                    "incomplete journal authorized takeover"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(stale_owner_dir.join("owner.v1"))
+                        .expect("stale owner is retained after rejected takeover"),
+                    super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
+                );
+                assert!(!temporary
+                    .path()
+                    .join(format!("writer-lock.retired-owner-{stale_owner_id}"))
+                    .exists());
+            }
         }
     }
 
@@ -4944,6 +5322,7 @@ mod tests {
             "/data/local/tmp/emuchef-rom-op/copy-commit",
             "/data/local/tmp/emuchef-rom-op/journal",
             ROM_WRITER_LOCK_PATH,
+            "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "/data/local/tmp/.emuchef-rom-journals/op",
             "op",
             "op-bootstrap",
@@ -5955,14 +6334,20 @@ mod tests {
     #[test]
     fn reconciliation_journal_status_requires_quiescent_owner_bound_evidence() {
         let operation_id = "rom-operation-1";
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let transaction_digest = "a".repeat(64);
         let status = format!(
-            "JOURNAL {operation_id} owner={operation_id} lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent transaction={transaction_digest}\n"
+            "JOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent transaction={transaction_digest}\n"
         );
 
         assert_eq!(
-            super::parse_remote_journal_status(&status, operation_id, &transaction_digest,)
-                .unwrap(),
+            super::parse_remote_journal_status(
+                &status,
+                operation_id,
+                owner_id,
+                &transaction_digest,
+            )
+            .unwrap(),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Cleaned,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
@@ -5970,8 +6355,9 @@ mod tests {
         );
         assert_eq!(
             super::parse_remote_journal_status(
-                &status.replace(&format!("owner={operation_id}"), "owner=other-operation"),
+                &status.replace(&format!("owner={owner_id}"), "owner=other-operation"),
                 operation_id,
+                owner_id,
                 &transaction_digest,
             )
             .unwrap(),
@@ -5981,10 +6367,11 @@ mod tests {
         assert_eq!(
             super::parse_remote_journal_status(
                 &status.replace(
-                    &format!("owner={operation_id}"),
+                    &format!("owner={owner_id}"),
                     &format!("owner={reused_process_owner}"),
                 ),
                 operation_id,
+                owner_id,
                 &transaction_digest,
             )
             .unwrap(),
@@ -5995,6 +6382,7 @@ mod tests {
             super::parse_remote_journal_status(
                 &status.replace("writer=idle", "writer=busy"),
                 operation_id,
+                owner_id,
                 &transaction_digest,
             )
             .unwrap(),
@@ -6005,11 +6393,13 @@ mod tests {
     #[test]
     fn reconciliation_status_is_read_only_and_never_takes_over_a_lock() {
         let operation_id = "rom-operation-17";
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let query_id = "reconciliation-atomic";
         let invocation_ids = vec!["rom-operation-17-bootstrap".to_owned()];
         let transaction_digest = "a".repeat(64);
         let status = super::remote_journal_status_command(
             operation_id,
+            owner_id,
             query_id,
             &transaction_digest,
             &format!("{}/{}", super::ROM_JOURNAL_PARENT_PATH, operation_id),
@@ -6040,30 +6430,34 @@ mod tests {
     #[test]
     fn bootstrap_and_cleanup_use_owner_scoped_directory_lock() {
         let operation_id = "rom-operation-17";
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let lock_path = super::shell_quote(super::ROM_WRITER_LOCK_PATH);
-        let owner_dir = super::shell_quote(&format!(
-            "{}/owner-{operation_id}",
-            super::ROM_WRITER_LOCK_PATH
-        ));
+        let owner_dir =
+            super::shell_quote(&format!("{}/owner-{owner_id}", super::ROM_WRITER_LOCK_PATH));
         let owner_path = super::shell_quote(&format!(
-            "{}/owner-{operation_id}/owner.v1",
+            "{}/owner-{owner_id}/owner.v1",
             super::ROM_WRITER_LOCK_PATH
         ));
         let helper_digest = "a".repeat(64);
         let transaction_record =
-            format!("{{\"operationId\":\"{operation_id}\",\"writerOwnerId\":\"{operation_id}\"}}");
+            format!("{{\"operationId\":\"{operation_id}\",\"writerOwnerId\":\"{owner_id}\"}}");
         let transaction_digest = super::transaction_record_digest(&transaction_record);
         let retired_lock_path = super::shell_quote(&format!(
-            "{}.retired-{operation_id}",
+            "{}.retired-owner-{owner_id}",
             super::ROM_WRITER_LOCK_PATH
         ));
-        let lock_script =
-            super::writer_lock_takeover_script(super::ROM_WRITER_LOCK_PATH, operation_id);
+        let lock_script = super::writer_lock_takeover_script(
+            super::ROM_WRITER_LOCK_PATH,
+            "/data/local/tmp/remote",
+            super::ROM_JOURNAL_PARENT_PATH,
+            owner_id,
+        );
         let bootstrap = super::bootstrap_command(
             "/data/local/tmp/remote",
             "/data/local/tmp/remote/copy-commit",
             "/data/local/tmp/remote/stage",
             super::ROM_WRITER_LOCK_PATH,
+            owner_id,
             "/data/local/tmp/.emuchef-rom-journal/rom-operation-17",
             operation_id,
             "rom-operation-17-bootstrap",
@@ -6092,10 +6486,11 @@ mod tests {
         super::super::adb_protocol::host_service_frame(&bootstrap_service)
             .expect("bootstrap command fits an ADB service frame");
         assert!(lock_script.contains(&format!("toybox mkdir {lock_path}")));
-        assert!(lock_script.contains("QUIESCENT $stale_owner $stale_owner $stale_digest cleaned"));
+        assert!(lock_script
+            .contains("QUIESCENT $stale_operation_id $stale_owner $stale_digest cleaned"));
         assert!(lock_script.contains("invocation-*.started"));
         assert!(lock_script.contains("toybox mv"));
-        assert!(lock_script.contains(".retired-before-rom-operation-17"));
+        assert!(lock_script.contains(".retired-owner-$stale_owner"));
         #[cfg(unix)]
         {
             let syntax = std::process::Command::new("sh")
@@ -6121,25 +6516,27 @@ mod tests {
             "rom-operation-17-cleanup",
             "/data/local/tmp/.emuchef-rom-journal/rom-operation-17",
             super::ROM_WRITER_LOCK_PATH,
+            owner_id,
             &["rom-operation-17-bootstrap".to_owned()],
             &transaction_digest,
         );
-        assert!(cleanup.contains(&format!("DISPATCH {operation_id} {operation_id} {transaction_digest} rom-operation-17-cleanup cleanup")));
+        assert!(cleanup.contains(&format!("DISPATCH {operation_id} {owner_id} {transaction_digest} rom-operation-17-cleanup cleanup")));
         assert!(cleanup.contains("invocation-rom-operation-17-cleanup.started"));
-        assert!(cleanup.contains(&format!("toybox mv {lock_path} {retired_lock_path}")));
+        assert!(cleanup.contains(&format!("toybox mv {owner_dir} {retired_lock_path}")));
         assert!(!cleanup.contains(&format!("toybox rm {owner_dir}/owner.v1")));
         assert!(!cleanup.contains(&format!("toybox rmdir {owner_dir}")));
-        assert!(!cleanup.contains(&format!("toybox rmdir {lock_path}")));
+        assert!(cleanup.contains(&format!("toybox rmdir {lock_path}")));
         assert!(!cleanup.contains(&format!("toybox rm -r {lock_path}")));
-        let lock_release = cleanup
-            .find(&format!("toybox mv {lock_path} {retired_lock_path}"))
+        let owner_release = cleanup
+            .find(&format!("toybox mv {owner_dir} {retired_lock_path}"))
             .unwrap();
         let quiescence_publication = cleanup.find("terminal.v1.tmp").unwrap();
         let cleanup_terminal = cleanup
             .find("invocation-rom-operation-17-cleanup.terminal.tmp")
             .unwrap();
-        assert!(quiescence_publication < lock_release);
-        assert!(lock_release < cleanup_terminal);
+        assert!(quiescence_publication < cleanup_terminal);
+        assert!(cleanup_terminal < owner_release);
+        assert!(!cleanup.contains(&format!("toybox mv {lock_path}")));
         assert!(cleanup.contains("writer_lock_disposition=retained"));
     }
 
@@ -6205,9 +6602,11 @@ printf '%s' 'literal\slash café'"#;
     #[test]
     fn journaled_mutation_requires_the_exact_operation_owner_and_transaction() {
         let transaction_digest = "b".repeat(64);
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let command = super::journaled_mutation_command(
             "true",
             "rom-operation-17",
+            owner_id,
             "rom-operation-17-file-1",
             "publish-file",
             &transaction_digest,
@@ -6215,27 +6614,33 @@ printf '%s' 'literal\slash café'"#;
         .unwrap();
         let lock_path = super::shell_quote(super::ROM_WRITER_LOCK_PATH);
         let owner_record = super::shell_quote(&format!(
-            "{}/owner-rom-operation-17/owner.v1",
+            "{}/owner-{owner_id}/owner.v1",
             super::ROM_WRITER_LOCK_PATH
         ));
         assert!(command.contains(&format!("test -d {lock_path} && test ! -L {lock_path}")));
         assert!(command.contains(&format!("cat {owner_record}")));
         assert!(command.contains(&transaction_digest));
         assert!(command.contains("printf 'TERMINAL %s %s %s %s %s\\n'"));
-        assert!(command.contains("'rom-operation-17' 'rom-operation-17'"));
+        assert!(command.contains(&format!("'rom-operation-17' '{owner_id}'")));
         assert!(command.contains("'rom-operation-17-file-1'"));
     }
 
     #[test]
     fn remote_journal_status_requires_quiescence_and_matching_transaction() {
         let operation_id = "rom-operation-17";
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let transaction_digest = "a".repeat(64);
         let cleaned = format!(
             "JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent transaction={transaction_digest}\n"
         );
         assert_eq!(
-            super::parse_remote_journal_status(&cleaned, operation_id, &transaction_digest)
-                .expect("parse complete remote journal status"),
+            super::parse_remote_journal_status(
+                &cleaned,
+                operation_id,
+                owner_id,
+                &transaction_digest
+            )
+            .expect("parse complete remote journal status"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Cleaned,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
@@ -6243,11 +6648,16 @@ printf '%s' 'literal\slash café'"#;
         );
 
         let pending = format!(
-            "JOURNAL {operation_id} owner={operation_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=present transaction={transaction_digest}\n"
+            "JOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=present transaction={transaction_digest}\n"
         );
         assert_eq!(
-            super::parse_remote_journal_status(&pending, operation_id, &transaction_digest)
-                .expect("parse quiescent journal with retained artifacts"),
+            super::parse_remote_journal_status(
+                &pending,
+                operation_id,
+                owner_id,
+                &transaction_digest,
+            )
+            .expect("parse quiescent journal with retained artifacts"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Pending,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
@@ -6264,6 +6674,7 @@ printf '%s' 'literal\slash café'"#;
                 super::parse_remote_journal_status(
                     &unresolved,
                     operation_id,
+                    owner_id,
                     &transaction_digest,
                 )
                     .expect("parse non-quiescent or mismatched journal status"),
@@ -6346,6 +6757,7 @@ printf '%s' 'literal\slash café'"#;
             "op-1-cleanup",
             "/data/local/tmp/.emuchef-rom-journals/op-1",
             ROM_WRITER_LOCK_PATH,
+            "op-1",
             &completed_invocations,
             &transaction_digest,
         );
@@ -6359,11 +6771,12 @@ printf '%s' 'literal\slash café'"#;
         assert!(cleanup.contains("QUIESCENT %s %s lock=%s"));
         assert!(cleanup.contains("invocation-op-1-f000000.terminal"));
         assert!(cleanup.contains(
-        "toybox mv '/data/local/tmp/.emuchef-rom-writer' '/data/local/tmp/.emuchef-rom-writer.retired-op-1'"
+        "toybox mv '/data/local/tmp/.emuchef-rom-writer/owner-op-1' '/data/local/tmp/.emuchef-rom-writer.retired-owner-op-1'"
     ));
         assert!(!cleanup
             .contains("toybox rm '/data/local/tmp/.emuchef-rom-writer/owner-op-1/owner.v1'"));
-        assert!(!cleanup.contains("toybox rmdir '/data/local/tmp/.emuchef-rom-writer'"));
+        assert!(cleanup.contains("toybox rmdir '/data/local/tmp/.emuchef-rom-writer'"));
+        assert!(!cleanup.contains("toybox rm -r '/data/local/tmp/.emuchef-rom-writer'"));
     }
 
     #[cfg(unix)]
@@ -7602,9 +8015,14 @@ printf '%s' 'literal\slash café'"#;
             .expect("first operation identity is recorded")
             .to_owned();
         let after_crash = server.snapshot();
+        let first_owner_id = after_crash
+            .remote_writer_lock_owner
+            .clone()
+            .expect("crashed release retains its owner identity");
+        assert_ne!(first_owner_id, first_operation_id);
         assert_eq!(
             after_crash.remote_writer_lock_owner.as_deref(),
-            Some(first_operation_id.as_str())
+            Some(first_owner_id.as_str())
         );
         assert!(after_crash.remote_writer_lock_root_exists);
         assert!(!after_crash.remote_writer_active);
@@ -7647,7 +8065,7 @@ printf '%s' 'literal\slash café'"#;
         let after_reconciliation = server.snapshot();
         assert_eq!(
             after_reconciliation.remote_writer_lock_owner.as_deref(),
-            Some(first_operation_id.as_str())
+            Some(first_owner_id.as_str())
         );
         assert!(after_reconciliation.remote_writer_lock_root_exists);
         assert!(!after_reconciliation.remote_writer_active);
@@ -7701,14 +8119,18 @@ printf '%s' 'literal\slash café'"#;
         let second_operation_id = second_outcome["operation"]["operationId"]
             .as_str()
             .expect("second operation identity is recorded");
-        assert_ne!(first_operation_id, second_operation_id);
         let final_remote_state = server.snapshot();
+        let second_owner_id = final_remote_state
+            .remote_journal_owner_ids
+            .get(second_operation_id)
+            .expect("second journal binds its owner identity");
+        assert_ne!(first_operation_id, second_operation_id);
         assert!(final_remote_state
             .retired_writer_lock_owners
-            .contains(&first_operation_id));
+            .contains(&first_owner_id));
         assert!(final_remote_state
             .retired_writer_lock_owners
-            .contains(&second_operation_id.to_owned()));
+            .contains(second_owner_id));
         assert!(!final_remote_state.remote_writer_lock_root_exists);
         assert_eq!(final_remote_state.remote_writer_lock_owner, None);
         assert!(retained_reports
@@ -7755,7 +8177,7 @@ printf '%s' 'literal\slash café'"#;
                         before_reconciliation.remote_writer_lock_owner.as_deref(),
                         Some(operation_id.as_str())
                     );
-                    assert!(!before_reconciliation.remote_writer_active);
+                    assert!(before_reconciliation.remote_writer_active);
                     assert!(!before_reconciliation
                         .remote_journal_terminals
                         .contains_key(&operation_id));
@@ -7799,19 +8221,31 @@ printf '%s' 'literal\slash café'"#;
         let (first_mutation, first_outcome) =
             run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
         assert_eq!(first_mutation["exitCode"], 0);
-        let first_owner = first_outcome["operation"]["operationId"]
+        let first_operation_id = first_outcome["operation"]["operationId"]
             .as_str()
             .unwrap()
             .to_owned();
+        let first_owner = server
+            .snapshot()
+            .remote_journal_owner_ids
+            .get(&first_operation_id)
+            .cloned()
+            .expect("first journal binds its distinct owner identity");
 
         server.set_behavior(ServerBehavior::DelayedReleaseAfterOwnershipChanges);
         let (replacement_mutation, replacement_outcome) =
             run_reviewed_cli_mutation(&cli, &server, RomOperation::Update, serial);
         assert_eq!(replacement_mutation["exitCode"], 0);
-        let replacement_owner = replacement_outcome["operation"]["operationId"]
+        let replacement_operation_id = replacement_outcome["operation"]["operationId"]
             .as_str()
             .unwrap()
             .to_owned();
+        let replacement_owner = server
+            .snapshot()
+            .remote_journal_owner_ids
+            .get(&replacement_operation_id)
+            .cloned()
+            .expect("replacement journal binds its distinct owner identity");
         assert_ne!(first_owner, replacement_owner);
         let delayed_release = server.snapshot();
         assert_eq!(
@@ -7829,10 +8263,16 @@ printf '%s' 'literal\slash café'"#;
         let (first_mutation, first_outcome) =
             run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
         assert_eq!(first_mutation["exitCode"], 0);
-        let prior_owner = first_outcome["operation"]["operationId"]
+        let prior_operation_id = first_outcome["operation"]["operationId"]
             .as_str()
             .unwrap()
             .to_owned();
+        let prior_owner = server
+            .snapshot()
+            .remote_journal_owner_ids
+            .get(&prior_operation_id)
+            .cloned()
+            .expect("previous journal binds its distinct owner identity");
         let previous_dispatches = server.snapshot().publish_dispatches;
         server.set_behavior(ServerBehavior::ProcessIdReusedByNewOwner);
         let (mutation, outcome) =

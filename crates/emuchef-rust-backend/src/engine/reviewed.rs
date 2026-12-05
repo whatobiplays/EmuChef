@@ -429,6 +429,8 @@ pub(super) fn remove_invocation_specific_review_fields(value: &mut Value) {
         Value::Object(object) => {
             object.remove("operationId");
             object.remove("operation_id");
+            object.remove("writerOwnerId");
+            object.remove("writer_owner_id");
             object.remove("reviewedInputDigest");
             for value in object.values_mut() {
                 remove_invocation_specific_review_fields(value);
@@ -451,8 +453,10 @@ mod review_bounds_tests {
     fn review_bounds_digest_ignores_invocation_identity_and_binds_declared_bounds() {
         let first = serde_json::json!({
             "operationId": "rom-1",
+            "writerOwnerId": "writer-a",
             "operationObligation": {
                 "operation_id": "rom-1",
+                "writer_owner_id": "writer-a",
                 "reviewedInputDigest": "digest-1",
                 "target": "device-a",
                 "recoveryEvidence": { "operationId": "rom-1", "source": "catalog-a" }
@@ -461,8 +465,10 @@ mod review_bounds_tests {
         });
         let second = serde_json::json!({
             "operationId": "rom-2",
+            "writerOwnerId": "writer-b",
             "operationObligation": {
                 "operation_id": "rom-2",
+                "writer_owner_id": "writer-b",
                 "reviewedInputDigest": "digest-2",
                 "target": "device-a",
                 "recoveryEvidence": { "operationId": "rom-2", "source": "catalog-a" }

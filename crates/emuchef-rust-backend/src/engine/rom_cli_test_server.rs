@@ -232,6 +232,7 @@ pub(super) struct ServerSnapshot {
     pub(super) delayed_release_attempted_owner: Option<String>,
     pub(super) delayed_release_preserved_owner: Option<String>,
     pub(super) remote_journal_terminals: BTreeMap<String, String>,
+    pub(super) remote_journal_owner_ids: BTreeMap<String, String>,
     pub(super) helper_root_exists: bool,
 }
 
@@ -274,6 +275,7 @@ struct ServerState {
 
 #[derive(Clone, Debug, Default)]
 struct FakeRemoteJournal {
+    owner_id: Option<String>,
     invocations: BTreeMap<String, Option<i32>>,
     started_invocations: std::collections::BTreeSet<String>,
     transaction_digest: Option<String>,
@@ -285,6 +287,7 @@ enum AuthorizedCommand {
     Bootstrap {
         operation_id: String,
         top_operation_id: String,
+        owner_id: String,
     },
     PublishStream {
         path: String,
@@ -292,21 +295,25 @@ enum AuthorizedCommand {
         digest: String,
         operation_id: String,
         top_operation_id: String,
+        owner_id: String,
         length: u64,
     },
     PublishDirectory {
         path: String,
         operation_id: String,
         top_operation_id: String,
+        owner_id: String,
     },
     Cleanup {
         operation_id: String,
         cleanup_id: String,
+        owner_id: String,
     },
     JournalStatus {
         operation_id: String,
         query_id: String,
         invocation_ids: Vec<String>,
+        owner_id: String,
     },
 }
 
@@ -458,6 +465,16 @@ impl FakeAdbServer {
                         .terminal
                         .as_ref()
                         .map(|terminal| (operation_id.clone(), terminal.clone()))
+                })
+                .collect(),
+            remote_journal_owner_ids: state
+                .remote_journals
+                .iter()
+                .filter_map(|(operation_id, journal)| {
+                    journal
+                        .owner_id
+                        .as_ref()
+                        .map(|owner_id| (operation_id.clone(), owner_id.clone()))
                 })
                 .collect(),
             helper_root_exists: state.helper_root_exists,
@@ -697,6 +714,7 @@ fn handle_authorized_shell(
             AuthorizedCommand::Bootstrap {
                 operation_id,
                 top_operation_id,
+                owner_id,
             } => {
                 if state.behavior == ServerBehavior::ProcessIdReusedByNewOwner
                     && !state.remote_writer_lock_root_exists
@@ -710,24 +728,29 @@ fn handle_authorized_shell(
                     let previous_quiescent = previous_owner
                         .as_deref()
                         .and_then(|owner| {
-                            state.remote_journals.get(owner).map(|journal| {
-                                let cleanup_id = format!("{owner}-cleanup");
-                                journal.transaction_digest.is_some()
-                                    && matches!(
-                                        journal.terminal.as_deref(),
-                                        Some("cleaned" | "pending")
-                                    )
-                                    && journal.started_invocations.contains(&cleanup_id)
-                                    && journal.started_invocations.iter().all(|invocation| {
-                                        invocation == &cleanup_id
-                                            || journal.invocations.get(invocation) == Some(&Some(0))
-                                    })
-                            })
+                            state
+                                .remote_journals
+                                .iter()
+                                .find(|(_, journal)| journal.owner_id.as_deref() == Some(owner))
+                                .map(|(operation, journal)| {
+                                    let cleanup_id = format!("{operation}-cleanup");
+                                    journal.transaction_digest.is_some()
+                                        && matches!(
+                                            journal.terminal.as_deref(),
+                                            Some("cleaned" | "pending")
+                                        )
+                                        && journal.started_invocations.contains(&cleanup_id)
+                                        && journal.started_invocations.iter().all(|invocation| {
+                                            invocation == &cleanup_id
+                                                || journal.invocations.get(invocation)
+                                                    == Some(&Some(0))
+                                        })
+                                })
                         })
                         .unwrap_or(false);
                     if state.remote_writer_active
                         || !previous_quiescent
-                        || previous_owner.as_deref() == Some(top_operation_id.as_str())
+                        || previous_owner.as_deref() == Some(owner_id.as_str())
                     {
                         state
                             .failures
@@ -749,8 +772,9 @@ fn handle_authorized_shell(
                     state.remote_writer_active = true;
                     return Ok(());
                 }
-                state.remote_writer_lock_owner = Some(top_operation_id.clone());
+                state.remote_writer_lock_owner = Some(owner_id.clone());
                 let mut journal = FakeRemoteJournal::default();
+                journal.owner_id = Some(owner_id);
                 journal.transaction_digest = command
                     .split_once(": EMUCHEF_TRANSACTION_DIGEST ")
                     .and_then(|(_, record)| record.split(';').next())
@@ -776,10 +800,11 @@ fn handle_authorized_shell(
                 digest,
                 operation_id,
                 top_operation_id,
+                owner_id,
                 length,
             } => {
                 if !state.remote_writer_lock_root_exists
-                    || state.remote_writer_lock_owner.as_deref() != Some(top_operation_id.as_str())
+                    || state.remote_writer_lock_owner.as_deref() != Some(owner_id.as_str())
                 {
                     state
                         .failures
@@ -863,9 +888,10 @@ fn handle_authorized_shell(
                 path,
                 operation_id,
                 top_operation_id,
+                owner_id,
             } => {
                 if !state.remote_writer_lock_root_exists
-                    || state.remote_writer_lock_owner.as_deref() != Some(top_operation_id.as_str())
+                    || state.remote_writer_lock_owner.as_deref() != Some(owner_id.as_str())
                 {
                     state.failures.push(
                         "directory publication lacked transaction writer ownership".to_owned(),
@@ -911,9 +937,18 @@ fn handle_authorized_shell(
                     false,
                 )
             }
-            AuthorizedCommand::Cleanup { operation_id, .. } => {
+            AuthorizedCommand::Cleanup {
+                operation_id,
+                cleanup_id,
+                owner_id,
+            } => {
                 if !state.remote_writer_lock_root_exists
-                    || state.remote_writer_lock_owner.as_deref() != Some(operation_id.as_str())
+                    || state.remote_writer_lock_owner.as_deref() != Some(owner_id.as_str())
+                    || state
+                        .remote_journals
+                        .get(&operation_id)
+                        .and_then(|journal| journal.owner_id.as_deref())
+                        != Some(owner_id.as_str())
                 {
                     state
                         .failures
@@ -933,8 +968,8 @@ fn handle_authorized_shell(
                             1,
                         );
                     };
-                    if delayed_owner == operation_id
-                        || state.remote_writer_lock_owner.as_deref() != Some(operation_id.as_str())
+                    if delayed_owner == owner_id
+                        || state.remote_writer_lock_owner.as_deref() != Some(owner_id.as_str())
                     {
                         state
                             .failures
@@ -954,9 +989,7 @@ fn handle_authorized_shell(
                         state.remote_writer_lock_root_exists = false;
                     }
                     state.delayed_release_preserved_owner = state.remote_writer_lock_owner.clone();
-                    if state.delayed_release_preserved_owner.as_deref()
-                        != Some(operation_id.as_str())
-                    {
+                    if state.delayed_release_preserved_owner.as_deref() != Some(owner_id.as_str()) {
                         state
                             .failures
                             .push("stale owner release changed the current lock owner".to_owned());
@@ -988,7 +1021,6 @@ fn handle_authorized_shell(
                     );
                 }
                 let disposition = if pending { "pending" } else { "cleaned" };
-                let cleanup_id = format!("{operation_id}-cleanup");
                 if behavior == ServerBehavior::TerminalEvidencePublicationFails {
                     state
                         .remote_journals
@@ -996,7 +1028,7 @@ fn handle_authorized_shell(
                         .expect("validated fake journal")
                         .started_invocations
                         .insert(cleanup_id);
-                    state.remote_writer_active = false;
+                    state.remote_writer_active = true;
                     return write_shell_result(
                         stream,
                         b"",
@@ -1013,19 +1045,28 @@ fn handle_authorized_shell(
                     journal.terminal = Some(disposition.to_owned());
                 }
                 state.helper_root_exists = pending;
-                if behavior == ServerBehavior::CrashDuringLockRelease {
-                    state.remote_writer_active = false;
-                    return Ok(());
+                if pending {
+                    let journal = state
+                        .remote_journals
+                        .get_mut(&operation_id)
+                        .expect("validated fake journal");
+                    journal.cleanup_lock_disposition = Some("retained".to_owned());
+                    state.remote_writer_active = true;
+                    return write_shell_result(stream, b"", b"ROM cleanup remains pending", 1);
                 }
                 {
                     let journal = state
                         .remote_journals
                         .get_mut(&operation_id)
                         .expect("validated fake journal");
-                    journal.cleanup_lock_disposition = Some("released".to_owned());
                     journal.invocations.insert(cleanup_id, Some(0));
+                    journal.cleanup_lock_disposition = Some("retained".to_owned());
                 }
-                state.retired_writer_lock_owners.push(operation_id.clone());
+                if behavior == ServerBehavior::CrashDuringLockRelease {
+                    state.remote_writer_active = false;
+                    return Ok(());
+                }
+                state.retired_writer_lock_owners.push(owner_id.clone());
                 state.remote_writer_lock_owner = None;
                 state.remote_writer_lock_root_exists = false;
                 state.remote_writer_active = false;
@@ -1037,6 +1078,7 @@ fn handle_authorized_shell(
             AuthorizedCommand::JournalStatus {
                 operation_id,
                 invocation_ids,
+                owner_id,
                 ..
             } => {
                 let journal = state.remote_journals.get(&operation_id);
@@ -1044,11 +1086,11 @@ fn handle_authorized_shell(
                     .and_then(|journal| journal.terminal.as_deref())
                     .unwrap_or("missing");
                 let helpers = if journal.is_some_and(|journal| {
-                    invocation_ids.iter().all(|invocation_id| {
-                        journal.started_invocations.contains(invocation_id)
-                            && (invocation_id.ends_with("-cleanup")
-                                || journal.invocations.get(invocation_id) == Some(&Some(0)))
-                    })
+                    journal.owner_id.as_deref() == Some(owner_id.as_str())
+                        && invocation_ids.iter().all(|invocation_id| {
+                            journal.started_invocations.contains(invocation_id)
+                                && journal.invocations.get(invocation_id) == Some(&Some(0))
+                        })
                 }) {
                     "complete"
                 } else {
@@ -1252,6 +1294,17 @@ pub(super) fn later_mutation_dispatched_after_first_file(commands: &[String]) ->
     false
 }
 
+fn owner_id_from_journal_record(command: &str, operation_id: &str) -> Option<String> {
+    command.split("OWNER ").skip(1).find_map(|record| {
+        let mut fields = record.split_ascii_whitespace();
+        if fields.next()? == operation_id {
+            fields.next().map(|owner_id| owner_id.to_owned())
+        } else {
+            None
+        }
+    })
+}
+
 fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
     let (_, suffix) = command.rsplit_once("AUTH-END")?;
     let (_, after_authority) = suffix.split_once(';')?;
@@ -1281,13 +1334,16 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
             .next()?
             .to_owned();
         let operation_id = cleanup_id.strip_suffix("-cleanup")?.to_owned();
+        let owner_id = owner_id_from_journal_record(command, &operation_id)?;
         return Some(AuthorizedCommand::Cleanup {
             operation_id,
             cleanup_id,
+            owner_id,
         });
     }
     if let Some((_, status_tail)) = command.split_once(": JOURNAL_STATUS ") {
         let operation_id = status_tail.split(';').next()?.trim().to_owned();
+        let owner_id = owner_id_from_journal_record(command, &operation_id)?;
         let query_id = command
             .strip_prefix("printf 'READY ")?
             .split("\\n'")
@@ -1307,14 +1363,17 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
             operation_id,
             query_id,
             invocation_ids,
+            owner_id,
         });
     }
     if let Some(rest) = command.strip_prefix("printf 'READY ") {
         let operation_id = rest.split("\\n'").next()?.to_owned();
         let top_operation_id = top_operation_id_from_journal(command)?;
+        let owner_id = owner_id_from_journal_record(command, &top_operation_id)?;
         return Some(AuthorizedCommand::Bootstrap {
             operation_id,
             top_operation_id,
+            owner_id,
         });
     }
     if let Some((_, rest)) = command.split_once(" publish-stream ") {
@@ -1333,12 +1392,14 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
             .parse()
             .ok()?;
         let top_operation_id = top_operation_id_from_journal(command)?;
+        let owner_id = owner_id_from_journal_record(command, &top_operation_id)?;
         return Some(AuthorizedCommand::PublishStream {
             path,
             precondition,
             digest,
             operation_id,
             top_operation_id,
+            owner_id,
             length,
         });
     }
@@ -1357,10 +1418,12 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
             .unwrap_or(operation_field)
             .to_owned();
         let top_operation_id = top_operation_id_from_journal(command)?;
+        let owner_id = owner_id_from_journal_record(command, &top_operation_id)?;
         return Some(AuthorizedCommand::PublishDirectory {
             path,
             operation_id,
             top_operation_id,
+            owner_id,
         });
     }
     None
@@ -1648,6 +1711,7 @@ mod authorized_command_tests {
     #[test]
     fn compact_encoded_journaled_publish_is_classified_as_a_mutation() {
         let top_operation_id = "rom-test-operation";
+        let owner_id = format!("writer-{}", "a".repeat(64));
         let invocation_id = "rom-test-invocation";
         let transaction_digest = "a".repeat(64);
         let source_digest = "b".repeat(64);
@@ -1667,6 +1731,7 @@ mod authorized_command_tests {
         let journaled_command = super::super::journaled_mutation_command(
             &helper_command,
             top_operation_id,
+            &owner_id,
             invocation_id,
             "publish-file",
             &transaction_digest,
@@ -1742,6 +1807,7 @@ mod authorized_command_tests {
     #[test]
     fn compact_encoded_journaled_directory_publish_keeps_its_invocation_identity() {
         let top_operation_id = "rom-test-operation";
+        let owner_id = format!("writer-{}", "a".repeat(64));
         let invocation_id = "rom-test-directory-invocation";
         let transaction_digest = "a".repeat(64);
         let helper_digest = "c".repeat(64);
@@ -1757,6 +1823,7 @@ mod authorized_command_tests {
         let journaled_command = super::super::journaled_mutation_command(
             &helper_command,
             top_operation_id,
+            &owner_id,
             invocation_id,
             "publish-directory",
             &transaction_digest,
@@ -1782,15 +1849,18 @@ mod authorized_command_tests {
                 path,
                 operation_id,
                 top_operation_id: parsed_top_operation_id,
+                owner_id: parsed_owner_id,
             }) if operation_id == invocation_id
                 && path == "EmuChef/empty"
                 && parsed_top_operation_id == top_operation_id
+                && parsed_owner_id == owner_id
         ));
     }
 
     #[test]
     fn authorized_directory_publish_rejects_an_absolute_target() {
         let top_operation_id = "rom-test-operation";
+        let owner_id = format!("writer-{}", "a".repeat(64));
         let invocation_id = "rom-test-absolute-directory";
         let transaction_digest = "a".repeat(64);
         let helper_digest = "c".repeat(64);
@@ -1806,6 +1876,7 @@ mod authorized_command_tests {
         let journaled_command = super::super::journaled_mutation_command(
             &helper_command,
             top_operation_id,
+            &owner_id,
             invocation_id,
             "publish-directory",
             &transaction_digest,
