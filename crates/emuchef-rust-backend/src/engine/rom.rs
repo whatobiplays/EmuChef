@@ -9091,7 +9091,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                             == Some("publish-file")
                         {
                             let status = format!(
-                                "STATUS 1 {invocation_id} complete publish roms/fixture.rom {source_sha256} 11 absent 0 {source_sha256} 11 complete complete\n"
+                                "STATUS 1 {invocation_id} publish complete roms/fixture.rom {source_sha256} 11 absent 0 {source_sha256} 11 complete complete\n"
                             );
                             std::fs::write(
                                 helper_journal.join(format!(".operation-{invocation_id}.v1")),
@@ -9160,8 +9160,8 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                         && fields[0] == "STATUS"
                         && fields[1] == "1"
                         && invocation_ids.iter().any(|id| id == fields[2])
-                        && fields[3] == "complete"
-                        && fields[4] == "publish"
+                        && fields[3] == "publish"
+                        && fields[4] == "complete"
                         && fields[5] == "roms/fixture.rom"
                         && super::is_sha256(fields[6])
                         && fields[7] == "11"
