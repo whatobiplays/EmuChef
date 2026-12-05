@@ -1804,9 +1804,7 @@ impl RomEffect {
         if cancellation.is_requested() {
             return self.not_dispatched(obligation);
         }
-        if let Some(reason) = self.mutation_ineligibility_reason() {
-            #[cfg(test)]
-            eprintln!("ROM_MUTATION_INELIGIBLE={reason}");
+        if self.mutation_ineligibility_reason().is_some() {
             return (ExecutionResult::Unresolved, None);
         }
         match self.execute_rom(obligation, safety, cancellation) {
@@ -1822,11 +1820,7 @@ impl RomEffect {
             {
                 self.not_dispatched(obligation)
             }
-            Err(failure) => {
-                #[cfg(test)]
-                eprintln!("ROM_EXECUTION_FAILURE={failure}");
-                (ExecutionResult::Unresolved, None)
-            }
+            Err(_) => (ExecutionResult::Unresolved, None),
         }
     }
 

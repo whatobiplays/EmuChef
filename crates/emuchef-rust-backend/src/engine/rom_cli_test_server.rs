@@ -1152,7 +1152,12 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
         let _precondition = fields.next()?;
         let digest = fields.next()?.to_owned();
         let operation_id = fields.next()?.to_owned();
-        let length = fields.next()?.parse().ok()?;
+        let length_token = fields.next()?;
+        let length = length_token
+            .strip_suffix(';')
+            .unwrap_or(length_token)
+            .parse()
+            .ok()?;
         let top_operation_id = top_operation_id_from_journal(command)?;
         return Some(AuthorizedCommand::PublishStream {
             path,
@@ -1442,4 +1447,63 @@ fn write_shell_result(
         write_shell_frame(stream, 2, stderr)?;
     }
     write_shell_frame(stream, 3, &exit_code.to_le_bytes())
+}
+
+#[cfg(test)]
+mod authorized_command_tests {
+    use super::{decode_service_command, parse_authorized_command, AuthorizedCommand};
+    use crate::device_probe::DetectedDeviceFacts;
+
+    #[test]
+    fn compact_encoded_journaled_publish_is_classified_as_a_mutation() {
+        let top_operation_id = "rom-test-operation";
+        let invocation_id = "rom-test-invocation";
+        let transaction_digest = "a".repeat(64);
+        let source_digest = "b".repeat(64);
+        let helper_digest = "c".repeat(64);
+        let helper_path = "/data/local/tmp/.emuchef-rom/copy-commit";
+        let helper_command = super::super::helper_publish_stream_command(
+            helper_path,
+            "/storage/emulated/0",
+            "8:90",
+            "/data/local/tmp/.emuchef-rom/stage",
+            "game.rom",
+            "absent",
+            &source_digest,
+            invocation_id,
+            18,
+        );
+        let journaled_command = super::super::journaled_mutation_command(
+            &helper_command,
+            top_operation_id,
+            invocation_id,
+            "publish-file",
+            &transaction_digest,
+        )
+        .unwrap();
+        let facts = DetectedDeviceFacts {
+            serial: Some("device-test".to_owned()),
+            ..DetectedDeviceFacts::default()
+        };
+        let (service_command, _) = super::super::mutation_service_command(
+            &journaled_command,
+            top_operation_id,
+            &facts,
+            "arm64-v8a",
+            Some((helper_path, &helper_digest)),
+        )
+        .unwrap();
+        let decoded_command = decode_service_command(&service_command).unwrap();
+
+        assert!(matches!(
+            parse_authorized_command(&decoded_command),
+            Some(AuthorizedCommand::PublishStream {
+                operation_id,
+                top_operation_id: parsed_top_operation_id,
+                length: 18,
+                ..
+            }) if operation_id == invocation_id
+                && parsed_top_operation_id == top_operation_id
+        ));
+    }
 }
