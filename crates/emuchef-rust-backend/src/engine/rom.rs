@@ -6781,6 +6781,7 @@ printf '%s' 'literal\slash café'"#;
             let request = write_cli_request(&cli, operation, serial, test_adb_path());
             let source = cli.root().join("rom-source");
             std::fs::create_dir_all(source.join("assets/subdir")).unwrap();
+            std::fs::create_dir_all(source.join("assets/empty")).unwrap();
             std::fs::write(source.join("assets/subdir/art.bin"), b"reviewed asset").unwrap();
 
             let mut review_args = cli_rom_args(operation, &request);
@@ -6865,7 +6866,9 @@ printf '%s' 'literal\slash café'"#;
             let observed = server.snapshot();
             assert!(observed.failures.is_empty(), "{:?}", observed.failures);
             assert_eq!(observed.publish_dispatches, 2);
-            assert_eq!(observed.directory_dispatches, 2);
+            assert_eq!(observed.directory_dispatches, 1);
+            assert!(observed.directories.contains_key("EmuChef/assets/subdir"));
+            assert!(observed.directories.contains_key("EmuChef/assets/empty"));
             assert_eq!(observed.published_payloads.len(), 2);
             assert!(observed
                 .published_payloads
@@ -6987,9 +6990,17 @@ printf '%s' 'literal\slash café'"#;
         assert_eq!(outcome["transferOutcome"], "applied");
         assert_eq!(outcome["remoteArtifactCleanup"], "pending");
         assert_eq!(outcome["evidenceExported"], true);
-        assert_eq!(outcome["progress"][1]["phase"], "transferVerification");
-        assert_eq!(outcome["progress"][2]["phase"], "remoteArtifactCleanup");
-        assert_eq!(outcome["progress"][2]["state"], "pending");
+        let progress = outcome["progress"].as_array().unwrap();
+        let transfer_verification = progress
+            .iter()
+            .find(|event| event["phase"] == "transferVerification")
+            .expect("transfer verification progress is reported");
+        assert_eq!(transfer_verification["state"], "verified");
+        let cleanup = progress
+            .iter()
+            .find(|event| event["phase"] == "remoteArtifactCleanup")
+            .expect("remote cleanup progress is reported");
+        assert_eq!(cleanup["state"], "pending");
 
         let evidence: Value =
             serde_json::from_slice(&std::fs::read(&evidence_path).unwrap()).unwrap();
@@ -7063,6 +7074,7 @@ printf '%s' 'literal\slash café'"#;
         let cli = IsolatedCli::new();
         let source = cli.root().join("guided-source");
         std::fs::create_dir_all(source.join("assets/subdir")).unwrap();
+        std::fs::create_dir_all(source.join("assets/empty")).unwrap();
         std::fs::write(source.join("game.rom"), b"guided ROM bytes").unwrap();
         std::fs::write(source.join("assets/subdir/art.bin"), b"guided asset").unwrap();
         let server = FakeAdbServer::start(
@@ -7145,7 +7157,9 @@ printf '%s' 'literal\slash café'"#;
         let observed = server.snapshot();
         assert!(observed.failures.is_empty(), "{:?}", observed.failures);
         assert_eq!(observed.publish_dispatches, 2);
-        assert_eq!(observed.directory_dispatches, 2);
+        assert_eq!(observed.directory_dispatches, 1);
+        assert!(observed.directories.contains_key("EmuChef/assets/subdir"));
+        assert!(observed.directories.contains_key("EmuChef/assets/empty"));
         assert!(observed.helper_payload_bytes > 0);
         assert!(observed.files.contains_key("EmuChef/game.rom"));
         assert!(observed.files.contains_key("EmuChef/assets/subdir/art.bin"));
@@ -7243,6 +7257,7 @@ printf '%s' 'literal\slash café'"#;
             let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
             let source = cli.root().join("rom-source");
             std::fs::create_dir_all(source.join("assets/subdir")).unwrap();
+            std::fs::create_dir_all(source.join("assets/empty")).unwrap();
             std::fs::write(source.join("assets/subdir/art.bin"), b"reviewed asset").unwrap();
             let mut review_args = cli_rom_args(RomOperation::Add, &request);
             review_args.push("--review-only".to_owned());
@@ -7267,7 +7282,7 @@ printf '%s' 'literal\slash café'"#;
             let mutation_result = cli.run(&mutation_args, Some(server.endpoint()));
             assert_eq!(
                 mutation_result["exitCode"], 1,
-                "mutation result: {mutation_result}"
+                "mutation result for {behavior:?}: {mutation_result}"
             );
             let outcome: Value =
                 serde_json::from_str(mutation_result["stdout"].as_str().unwrap()).unwrap();
@@ -7286,7 +7301,7 @@ printf '%s' 'literal\slash café'"#;
             };
             let expected_directory_dispatches =
                 if behavior == ServerBehavior::ShellAuthorityChangesBeforeCleanup {
-                    2
+                    1
                 } else {
                     0
                 };
@@ -7437,8 +7452,12 @@ printf '%s' 'literal\slash café'"#;
             Some(server.endpoint()),
         );
         assert_eq!(identity_only["exitCode"], 1, "result: {identity_only}");
-        let identity_only: Value =
-            serde_json::from_str(identity_only["stdout"].as_str().unwrap()).unwrap();
+        let identity_output = identity_only["stdout"].as_str().unwrap_or_default();
+        assert!(
+            !identity_output.is_empty(),
+            "reconciliation omitted its structured result: {identity_only}"
+        );
+        let identity_only: Value = serde_json::from_str(identity_output).unwrap();
         assert_eq!(identity_only["stableDeviceIdentityMatches"], true);
         assert_eq!(identity_only["transportAuthorityChanged"], true);
         assert_eq!(identity_only["authorityChanged"], true);
@@ -7595,7 +7614,12 @@ printf '%s' 'literal\slash café'"#;
         let mut retained_reports = Vec::new();
         for result in [&first_reconciliation, &second_reconciliation] {
             assert_eq!(result["exitCode"], 1, "retained lock was hidden: {result}");
-            let report: Value = serde_json::from_str(result["stdout"].as_str().unwrap()).unwrap();
+            let stdout = result["stdout"].as_str().unwrap_or_default();
+            assert!(
+                !stdout.is_empty(),
+                "reconciliation result missing: {result}"
+            );
+            let report: Value = serde_json::from_str(stdout).unwrap();
             assert_eq!(report["settlementCompleted"], true);
             assert_eq!(report["settlementOutcome"], "applied");
             assert_eq!(report["remoteArtifactCleanup"], "cleaned");
@@ -7732,8 +7756,12 @@ printf '%s' 'literal\slash café'"#;
                 Some(server.endpoint()),
             );
             assert_eq!(reconciliation["exitCode"], 1);
-            let report: Value =
-                serde_json::from_str(reconciliation["stdout"].as_str().unwrap()).unwrap();
+            let stdout = reconciliation["stdout"].as_str().unwrap_or_default();
+            assert!(
+                !stdout.is_empty(),
+                "reconciliation result missing: {reconciliation}"
+            );
+            let report: Value = serde_json::from_str(stdout).unwrap();
             assert_eq!(report["settlementCompleted"], false);
             let after_reconciliation = server.snapshot();
             let commands = after_reconciliation.shell_commands[command_count..].join("\n");
