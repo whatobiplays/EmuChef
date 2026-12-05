@@ -696,17 +696,23 @@ fn remote_journal_status_command(
 
 fn parse_remote_journal_status(
     output: &str,
+    query_id: &str,
     operation_id: &str,
     expected_owner_id: &str,
     expected_transaction_digest: &str,
 ) -> Result<Option<RemoteJournalObservation>, String> {
-    if !valid_operation_id(operation_id)
+    if !valid_operation_id(query_id)
+        || !valid_operation_id(operation_id)
         || !valid_writer_owner_id(expected_owner_id)
         || !is_sha256(expected_transaction_digest)
     {
         return Err("expected remote ROM journal identity is malformed".to_owned());
     }
-    let mut lines = output.lines().filter(|line| !line.trim().is_empty());
+    let mut lines = output.lines();
+    let expected_ready = format!("READY {query_id}");
+    if lines.next() != Some(expected_ready.as_str()) {
+        return Err("remote ROM journal readiness identity is malformed".to_owned());
+    }
     let line = lines
         .next()
         .ok_or_else(|| "remote ROM journal response is empty".to_owned())?;
@@ -2589,6 +2595,7 @@ impl RomEffect {
         report["remoteTransactionSha256"] = serde_json::json!(transaction_digest);
         let first_observation = match parse_remote_journal_status(
             &first_status,
+            &first_query_id,
             operation_id,
             writer_owner_id(&self.snapshot),
             &transaction_digest,
@@ -2686,6 +2693,7 @@ impl RomEffect {
         report["remoteJournalStatusAfterReadback"] = serde_json::json!(second_status.trim());
         let second_observation = match parse_remote_journal_status(
             &second_status,
+            &second_query_id,
             operation_id,
             writer_owner_id(&self.snapshot),
             &transaction_digest,
@@ -6432,16 +6440,18 @@ mod tests {
 
     #[test]
     fn reconciliation_journal_status_requires_quiescent_owner_bound_evidence() {
+        let query_id = "reconcile-query-1";
         let operation_id = "rom-operation-1";
         let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let transaction_digest = "a".repeat(64);
         let status = format!(
-            "JOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent transaction={transaction_digest}\n"
+        "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent transaction={transaction_digest}\n"
         );
 
         assert_eq!(
             super::parse_remote_journal_status(
                 &status,
+                query_id,
                 operation_id,
                 owner_id,
                 &transaction_digest,
@@ -6455,6 +6465,7 @@ mod tests {
         assert_eq!(
             super::parse_remote_journal_status(
                 &status.replace(&format!("owner={owner_id}"), "owner=other-operation"),
+                query_id,
                 operation_id,
                 owner_id,
                 &transaction_digest,
@@ -6462,6 +6473,23 @@ mod tests {
             .unwrap(),
             None
         );
+        assert!(super::parse_remote_journal_status(
+            &status,
+            "reconcile-other-query",
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .unwrap_err()
+        .contains("readiness identity"));
+        assert!(super::parse_remote_journal_status(
+            &status.replacen("JOURNAL", "\nJOURNAL", 1),
+            query_id,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .is_err());
         let reused_process_owner = format!("stale-owner-pid-{}", std::process::id());
         assert_eq!(
             super::parse_remote_journal_status(
@@ -6469,6 +6497,7 @@ mod tests {
                     &format!("owner={owner_id}"),
                     &format!("owner={reused_process_owner}"),
                 ),
+                query_id,
                 operation_id,
                 owner_id,
                 &transaction_digest,
@@ -6480,6 +6509,7 @@ mod tests {
         assert_eq!(
             super::parse_remote_journal_status(
                 &status.replace("writer=idle", "writer=busy"),
+                query_id,
                 operation_id,
                 owner_id,
                 &transaction_digest,
@@ -6818,15 +6848,17 @@ printf '%s' 'literal\slash café'"#;
 
     #[test]
     fn remote_journal_status_requires_quiescence_and_matching_transaction() {
+        let query_id = "reconcile-query-17";
         let operation_id = "rom-operation-17";
         let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let transaction_digest = "a".repeat(64);
         let cleaned = format!(
-            "JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent transaction={transaction_digest}\n"
+        "READY {query_id}\nJOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent transaction={transaction_digest}\n"
         );
         assert_eq!(
             super::parse_remote_journal_status(
                 &cleaned,
+                query_id,
                 operation_id,
                 owner_id,
                 &transaction_digest
@@ -6839,11 +6871,12 @@ printf '%s' 'literal\slash café'"#;
         );
 
         let pending = format!(
-            "JOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=present transaction={transaction_digest}\n"
+        "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=present transaction={transaction_digest}\n"
         );
         assert_eq!(
             super::parse_remote_journal_status(
                 &pending,
+                query_id,
                 operation_id,
                 owner_id,
                 &transaction_digest,
@@ -6861,9 +6894,11 @@ printf '%s' 'literal\slash café'"#;
             format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=incomplete cleanupInvocation=complete cleanupLock=released helperRoot=absent transaction={transaction_digest}"),
             format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent transaction={}", "b".repeat(64)),
         ] {
+        let status = format!("READY {query_id}\n{unresolved}");
             assert_eq!(
                 super::parse_remote_journal_status(
-                    &unresolved,
+                &status,
+                query_id,
                     operation_id,
                     owner_id,
                     &transaction_digest,
