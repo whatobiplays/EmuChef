@@ -173,6 +173,9 @@ fn target_authority_digest(snapshot: &ReviewSnapshot) -> Result<String, String> 
         "destinationEntries": snapshot.destination_entries,
         "destinationManifest": snapshot.destination_manifest,
     });
+    if let Some(adb_executable_path) = &snapshot.adb_executable_path {
+        authority["adbExecutablePath"] = serde_json::json!(adb_executable_path);
+    }
     if !snapshot.selected_volume_identity_token.is_empty()
         || !snapshot.selected_volume_continuity_token.is_empty()
     {
@@ -918,6 +921,8 @@ struct ReviewSnapshot {
     transport_id: u64,
     device_facts: DetectedDeviceFacts,
     server_identity_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adb_executable_path: Option<String>,
     #[serde(default)]
     selected_volume_identity_token: String,
     #[serde(default)]
@@ -1432,6 +1437,8 @@ impl RomEffect {
     ) -> Result<Self, String> {
         let server = DirectAdbServer::connect(request.adb_path.as_deref())
             .map_err(|error| format!("cannot use pinned ADB server: {error}"))?;
+        let adb_executable_path = server.executable_path().to_string_lossy().into_owned();
+        request.adb_path = Some(PathBuf::from(&adb_executable_path));
         let transport = server
             .select_transport_for_serial(&request.serial)
             .map_err(|error| format!("selected transport is unavailable: {error}"))?;
@@ -1475,6 +1482,7 @@ impl RomEffect {
             transport_id: transport.transport_id,
             device_facts,
             server_identity_digest: server.identity_digest(),
+            adb_executable_path: Some(adb_executable_path),
             selected_volume_identity_token,
             selected_volume_continuity_token,
             selected_root,
@@ -1539,6 +1547,7 @@ impl RomEffect {
         {
             return Err("stored ROM recovery evidence does not match its obligation".to_owned());
         }
+        let adb_path = snapshot.adb_executable_path.as_ref().map(PathBuf::from);
         let request = RomRequest {
             schema_version: 1,
             operation: snapshot.operation,
@@ -1546,9 +1555,9 @@ impl RomEffect {
             serial: snapshot.serial.clone(),
             profile_id: snapshot.profile_id.clone(),
             setup_location: snapshot.setup_location.clone(),
-            adb_path: None,
+            adb_path: adb_path.clone(),
         };
-        let server = DirectAdbServer::connect(None)
+        let server = DirectAdbServer::connect(adb_path.as_deref())
             .map_err(|error| format!("cannot use pinned ADB server: {error}"))?;
         Ok(Self {
             request,
@@ -2812,6 +2821,7 @@ impl RomEffect {
             transport_id: transport.transport_id,
             device_facts,
             server_identity_digest: self.server.identity_digest(),
+            adb_executable_path: self.snapshot.adb_executable_path.clone(),
             selected_volume_identity_token: self.snapshot.selected_volume_identity_token.clone(),
             selected_volume_continuity_token: self
                 .snapshot
@@ -4630,6 +4640,7 @@ mod tests {
             transport_id: 0,
             device_facts: crate::device_probe::DetectedDeviceFacts::default(),
             server_identity_digest: String::new(),
+            adb_executable_path: None,
             selected_volume_identity_token: String::new(),
             selected_volume_continuity_token: String::new(),
             selected_root: String::new(),
@@ -6795,6 +6806,13 @@ printf '%s' 'literal\slash café'"#;
             );
             let review: Value =
                 serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
+            let expected_adb_path = std::fs::canonicalize(test_adb_path()).unwrap();
+            assert_eq!(
+                review["operationObligation"]["rom"]["recoveryEvidence"]["snapshot"]
+                    ["adb_executable_path"]
+                    .as_str(),
+                Some(expected_adb_path.to_string_lossy().as_ref())
+            );
             let reviewed_operation_id = review["operationObligation"]["operationId"]
                 .as_str()
                 .unwrap()

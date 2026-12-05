@@ -117,6 +117,11 @@ impl DirectAdbServer {
         self.protocol_version
     }
 
+    /// Returns the canonical executable path whose identity was verified.
+    pub(super) fn executable_path(&self) -> &Path {
+        &self.executable.path
+    }
+
     /// Hashes the executable and process generation pinned by this connection.
     pub(super) fn identity_digest(&self) -> String {
         let mut digest = Sha256::new();
