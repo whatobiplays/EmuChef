@@ -385,6 +385,7 @@ enum AuthorizedCommand {
         query_id: String,
         invocation_ids: Vec<String>,
         owner_id: String,
+        expected_helper_digest: String,
     },
 }
 
@@ -1196,6 +1197,7 @@ fn handle_authorized_shell(
                 operation_id,
                 invocation_ids,
                 owner_id,
+                expected_helper_digest,
                 ..
             } => {
                 let journal = state.remote_journals.get(&operation_id);
@@ -1219,6 +1221,15 @@ fn handle_authorized_shell(
                 };
                 let helper_root = if state.helper_root_exists {
                     "present"
+                } else {
+                    "absent"
+                };
+                let helper_artifacts = if state.helper_root_exists {
+                    if state.helper_digest.as_deref() == Some(expected_helper_digest.as_str()) {
+                        "complete"
+                    } else {
+                        "invalid"
+                    }
                 } else {
                     "absent"
                 };
@@ -1270,7 +1281,7 @@ fn handle_authorized_shell(
                 };
                 (
                     format!(
-                        "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} transaction={transaction}\n"
+                        "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} helperArtifacts={helper_artifacts} transaction={transaction}\n"
                     )
                     .into_bytes(),
                     false,
@@ -1490,6 +1501,17 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
             .split("\\n'")
             .next()?
             .to_owned();
+        let expected_helper_digest = command
+            .split_once("if [ \"$helper_digest\" = ")?
+            .1
+            .split_once(" ]; then helperArtifacts=complete")?
+            .0
+            .strip_prefix('\'')?
+            .strip_suffix('\'')?
+            .to_owned();
+        if !super::is_sha256(&expected_helper_digest) {
+            return None;
+        }
         let mut invocation_ids = Vec::new();
         let invocation_suffixes = command
             .split_once("for invocation_token in ")?
@@ -1539,6 +1561,7 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
             query_id,
             invocation_ids,
             owner_id,
+            expected_helper_digest,
         });
     }
     if let Some(rest) = command.strip_prefix("printf 'READY ") {
@@ -2133,6 +2156,7 @@ mod authorized_command_tests {
             query_id: parsed_query_id,
             invocation_ids: parsed_invocation_ids,
             owner_id: parsed_owner_id,
+            expected_helper_digest: parsed_helper_digest,
         }) = parse_authorized_command(&decoded_command)
         else {
             panic!("journal status command was not recognized: {decoded_command}");
@@ -2140,6 +2164,7 @@ mod authorized_command_tests {
         assert_eq!(parsed_operation_id, operation_id);
         assert_eq!(parsed_query_id, query_id);
         assert_eq!(parsed_owner_id, owner_id);
+        assert_eq!(parsed_helper_digest, "c".repeat(64));
         assert_eq!(parsed_invocation_ids, invocation_ids);
     }
 }
