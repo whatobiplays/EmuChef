@@ -11514,13 +11514,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let second_request = write_cli_request(&cli, RomOperation::Update, serial, test_adb_path());
         let mut second_review_args = cli_rom_args(RomOperation::Update, &second_request);
         second_review_args.push("--review-only".to_owned());
-        let second_review_result = cli.run(&second_review_args, Some(server.endpoint()));
-        assert_eq!(
-            second_review_result["exitCode"], 0,
-            "second review failed: {second_review_result}"
+        let second_review = approved_cli_review(
+            &cli,
+            &second_review_args,
+            server.endpoint(),
+            None,
+            RomOperation::Update,
         );
-        let second_review: Value =
-            serde_json::from_str(second_review_result["stdout"].as_str().unwrap()).unwrap();
         let mut second_mutation_args = cli_rom_args(RomOperation::Update, &second_request);
         second_mutation_args.extend([
             "--approve-review".to_owned(),
