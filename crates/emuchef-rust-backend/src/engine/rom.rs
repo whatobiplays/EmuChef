@@ -1910,15 +1910,21 @@ impl RomEffect {
                 ExecutionResult::Settled,
                 Some(CompletionEvidence::Rom(proof)),
             ),
-            Err(_failure)
+            Err(failure)
                 if cancellation.is_requested()
                     && safety
                         .last_rom_phase(obligation.operation_id())
                         .is_ok_and(|phase| phase.is_none()) =>
             {
+                #[cfg(test)]
+                trace_rom_execution_failure(&failure);
                 self.not_dispatched(obligation)
             }
-            Err(_) => (ExecutionResult::Unresolved, None),
+            Err(failure) => {
+                #[cfg(test)]
+                trace_rom_execution_failure(&failure);
+                (ExecutionResult::Unresolved, None)
+            }
         }
     }
 
@@ -2944,6 +2950,13 @@ impl RomEffect {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+fn trace_rom_execution_failure(failure: &str) {
+    if std::env::var_os("EMUCHEF_TEST_TRACE_ROM_FAILURES").is_some() {
+        eprintln!("ROM_EXEC_FAILURE: {failure}");
     }
 }
 
