@@ -1567,12 +1567,19 @@ fn sync_directory(path: &Path) -> Result<(), SafetyStateError> {
 mod tests {
     use super::{valid_identifier, valid_profile_identifier, RomOperationDescriptor, RomPhase};
 
+    fn test_source_root() -> String {
+        std::env::temp_dir()
+            .join("EmuChef-reviewed-source")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[test]
     fn reconciliation_identity_uses_stable_device_identity_not_transport_authority() {
         let stored = RomOperationDescriptor::new(
             "add",
             "ayaneo.pocket_s_mini",
-            "/reviewed/source",
+            test_source_root(),
             "a".repeat(64),
             "/storage/EmuChef",
             "b".repeat(64),
@@ -1583,7 +1590,7 @@ mod tests {
         let observed = RomOperationDescriptor::new(
             "add",
             "ayaneo.pocket_s_mini",
-            "/reviewed/source",
+            test_source_root(),
             "a".repeat(64),
             "/storage/EmuChef",
             "d".repeat(64),
@@ -1597,7 +1604,7 @@ mod tests {
         let different_device = RomOperationDescriptor::new(
             "add",
             "ayaneo.pocket_s_mini",
-            "/reviewed/source",
+            test_source_root(),
             "a".repeat(64),
             "/storage/EmuChef",
             "e".repeat(64),
@@ -1613,7 +1620,7 @@ mod tests {
         let descriptor = RomOperationDescriptor::new(
             "add",
             "ayaneo.pocket_s_mini",
-            "/reviewed/source",
+            test_source_root(),
             "a".repeat(64),
             "/storage/EmuChef",
             "b".repeat(64),
@@ -1645,7 +1652,7 @@ mod tests {
         let descriptor = RomOperationDescriptor::new(
             "add",
             "ayaneo.pocket_s_mini",
-            "/reviewed/source",
+            test_source_root(),
             "a".repeat(64),
             "/storage/EmuChef",
             "b".repeat(64),
@@ -1658,7 +1665,7 @@ mod tests {
             "../rom-operation-17",
             "add",
             "ayaneo.pocket_s_mini",
-            "/reviewed/source",
+            &test_source_root(),
             &"a".repeat(64),
             "/storage/EmuChef",
             &"b".repeat(64),

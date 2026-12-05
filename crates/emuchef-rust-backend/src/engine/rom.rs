@@ -6403,6 +6403,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn delayed_owner_release_preserves_a_replacement_owners_directory() {
         let temporary = tempfile::tempdir().expect("create lock fixture");
@@ -10557,6 +10558,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn cli_guided_review_discovers_device_profile_and_setup_location() {
         let cli = IsolatedCli::new();

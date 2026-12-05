@@ -20,18 +20,21 @@ fn source_traversal_rejects_directory_junctions() {
 }
 
 fn create_junction(junction: &Path, target: &Path) {
-    let command = format!(
-        "mklink /J \"{}\" \"{}\"",
-        junction.display(),
-        target.display()
-    );
-    let result = Command::new("cmd.exe")
-        .args(["/D", "/C", &command])
+    let result = Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "New-Item -ItemType Junction -Path $env:EMU_TEST_JUNCTION -Target $env:EMU_TEST_JUNCTION_TARGET -ErrorAction Stop | Out-Null",
+        ])
+        .env("EMU_TEST_JUNCTION", junction)
+        .env("EMU_TEST_JUNCTION_TARGET", target)
         .output()
-        .expect("create test junction with cmd.exe");
+        .expect("create test junction with PowerShell");
     assert!(
         result.status.success(),
-        "mklink /J failed: {}",
-        String::from_utf8_lossy(&result.stderr)
+        "PowerShell failed to create test junction: {}",
+        String::from_utf8_lossy(&result.stderr),
     );
 }

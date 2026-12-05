@@ -1123,6 +1123,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-primitives",
  "ctrlc",
+ "flate2",
  "futures-lite",
  "hex",
  "indexmap 2.14.0",
