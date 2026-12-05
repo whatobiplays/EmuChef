@@ -2755,10 +2755,34 @@ impl RomEffect {
             "remoteWriterLockDisposition": lock_name,
         }))?;
 
-        match safety
+        let phase_before_reconciliation = safety
             .last_rom_phase(operation_id)
-            .map_err(|error| format!("cannot read ROM phase journal: {error}"))?
+            .map_err(|error| format!("cannot read ROM phase journal: {error}"))?;
+        if phase_before_reconciliation == Some(RomPhase::RemoteArtifactsRemoved)
+            && first_observation.artifact_cleanup == RemoteArtifactCleanup::Pending
         {
+            report["settlementReason"] =
+                serde_json::json!("local cleanup evidence conflicts with remote journal");
+            return Ok(report);
+        }
+        if outcome == SettledOutcome::Applied {
+            append_reconciled_destination_verification(
+                safety,
+                stored_obligation,
+                phase_before_reconciliation,
+                &evidence_digest,
+            )?;
+        }
+
+        let phase_after_readback = safety
+            .last_rom_phase(operation_id)
+            .map_err(|error| format!("cannot read ROM phase journal: {error}"))?;
+        if outcome == SettledOutcome::Applied
+            && phase_after_readback != Some(RomPhase::DestinationVerified)
+        {
+            return Err("reconciled ROM destination verification was not recorded".to_owned());
+        }
+        match phase_after_readback {
             Some(RomPhase::RemoteArtifactsRemoved)
                 if first_observation.artifact_cleanup == RemoteArtifactCleanup::Pending =>
             {
@@ -3303,6 +3327,26 @@ fn append_rom_phase(
     safety
         .append_rom_phase(obligation, phase, digest)
         .map_err(|error| format!("cannot persist ROM transaction phase: {error:?}"))
+}
+
+/// Records current destination readback without inferring earlier operation phases.
+fn append_reconciled_destination_verification(
+    safety: &SafetyState,
+    obligation: &OperationObligation,
+    last_phase: Option<RomPhase>,
+    evidence_digest: &str,
+) -> Result<(), String> {
+    if last_phase == Some(RomPhase::DestinationVerified) {
+        return Ok(());
+    }
+    if last_phase.is_none() {
+        return Err("reconciled ROM application has no durable dispatch phase".to_owned());
+    }
+    let evidence = serde_json::json!({
+        "phase": "destination_verified",
+        "reconciliationEvidenceSha256": evidence_digest,
+    });
+    append_rom_phase(safety, obligation, RomPhase::DestinationVerified, &evidence)
 }
 
 fn destination_precondition(state: &DestinationEntryState) -> Result<String, String> {

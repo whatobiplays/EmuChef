@@ -1143,7 +1143,8 @@ fn validate_phase_transition(
                 Some(RomPhase::TransactionStarted),
                 RomPhase::RemoteQuiescent
             )
-            | (
+        // Destination verification is recorded from current readback, including in recovery.
+        | (
                 Some(RomPhase::PayloadApplied),
                 RomPhase::DestinationVerified
             )
@@ -1152,10 +1153,26 @@ fn validate_phase_transition(
                 Some(RomPhase::DestinationVerified),
                 RomPhase::RemoteQuiescent
             )
-            | (
-                Some(RomPhase::RemoteQuiescent),
-                RomPhase::RemoteArtifactsRemoved
-            )
+        | (
+            Some(RomPhase::RemoteQuiescent),
+            RomPhase::RemoteArtifactsRemoved
+        )
+        | (
+            Some(RomPhase::RemoteQuiescent),
+            RomPhase::DestinationVerified
+        )
+        | (
+            Some(RomPhase::RemoteArtifactsRemoved),
+            RomPhase::DestinationVerified
+        )
+        | (
+            Some(
+                RomPhase::BootstrapStarted
+                | RomPhase::HelperReady
+                | RomPhase::TransactionStarted
+            ),
+            RomPhase::DestinationVerified
+        )
     );
     if allowed {
         Ok(())
@@ -1550,7 +1567,7 @@ fn sync_directory(path: &Path) -> Result<(), SafetyStateError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{valid_identifier, valid_profile_identifier, RomOperationDescriptor};
+    use super::{valid_identifier, valid_profile_identifier, RomOperationDescriptor, RomPhase};
 
     #[test]
     fn reconciliation_identity_uses_stable_device_identity_not_transport_authority() {
@@ -1660,6 +1677,46 @@ mod tests {
         assert!(!valid_profile_identifier("../pocket_s_mini"));
         assert!(!valid_identifier("rom.operation"));
         assert!(valid_identifier("rom-operation"));
+    }
+
+    #[test]
+    fn reconciliation_can_record_destination_verification_from_durable_phases() {
+        assert!(super::validate_phase_transition(None, RomPhase::DestinationVerified).is_err());
+        assert!(super::validate_phase_transition(
+            Some(RomPhase::BootstrapStarted),
+            RomPhase::DestinationVerified,
+        )
+        .is_ok());
+        assert!(super::validate_phase_transition(
+            Some(RomPhase::HelperReady),
+            RomPhase::DestinationVerified,
+        )
+        .is_ok());
+        assert!(super::validate_phase_transition(
+            Some(RomPhase::TransactionStarted),
+            RomPhase::DestinationVerified,
+        )
+        .is_ok());
+        assert!(super::validate_phase_transition(
+            Some(RomPhase::PayloadApplied),
+            RomPhase::DestinationVerified,
+        )
+        .is_ok());
+        assert!(super::validate_phase_transition(
+            Some(RomPhase::RemoteQuiescent),
+            RomPhase::DestinationVerified,
+        )
+        .is_ok());
+        assert!(super::validate_phase_transition(
+            Some(RomPhase::RemoteArtifactsRemoved),
+            RomPhase::DestinationVerified,
+        )
+        .is_ok());
+        assert!(super::validate_phase_transition(
+            Some(RomPhase::DestinationVerified),
+            RomPhase::RemoteQuiescent,
+        )
+        .is_ok());
     }
 }
 
