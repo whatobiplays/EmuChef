@@ -3201,6 +3201,13 @@ impl RomEffect {
             ]
             .contains(&cleanup.stdout.as_slice())
         {
+            #[cfg(test)]
+            if std::env::var_os("EMUCHEF_TEST_TRACE_ROM_FAILURES").is_some() {
+                eprintln!(
+                    "ROM_CLEANUP_RESPONSE: exit={} stdout={:?} stderr={:?}",
+                    cleanup.exit_code, cleanup.stdout, cleanup.stderr
+                );
+            }
             return Err("remote ROM cleanup did not prove a terminal journal state".to_owned());
         }
         let cleanup_disposition = if cleanup.stdout == cleanup_cleaned_released.as_bytes()
