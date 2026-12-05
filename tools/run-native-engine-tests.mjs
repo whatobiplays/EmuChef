@@ -106,10 +106,6 @@ if (restricted) {
 }
 if (!restricted) {
   for (const testName of cliWorkflowTestNames) {
-    // This workflow verifies refusal in every ordinary feature configuration.
-    if (testName === "engine::rom::tests::cli_add_and_update_admit_transfer_verify_settle_and_export_evidence") {
-      continue;
-    }
     testFilters.push("--skip", testName);
   }
 }
