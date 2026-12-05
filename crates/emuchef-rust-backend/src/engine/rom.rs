@@ -14,11 +14,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+#[cfg(any(
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
+use super::rom_approval::current_approval_ineligibility_reason;
 use super::{
     adb_protocol::SelectedTransport,
     adb_server::DirectAdbServer,
     reviewed::{CompletionEvidence, ExecutionResult, VerifiedRomTerminal},
-    rom_approval::{current_approval_ineligibility_reason, current_executable_sha256},
+    rom_approval::current_executable_sha256,
     safety_state::{
         OperationObligation, RemoteArtifactCleanup, RemoteWriterLockDisposition,
         RomOperationDescriptor, RomPhase, SafetyState, SettledOutcome,
@@ -7738,6 +7743,7 @@ mod tests {
             next_operation_id().unwrap(),
         )
         .unwrap();
+        install_test_approval_for_effect(&effect);
 
         let mut engine = Engine::open().unwrap();
         let cancellation = engine.cancellation_token();
@@ -7806,6 +7812,7 @@ mod tests {
             next_operation_id().unwrap(),
         )
         .unwrap();
+        install_test_approval_for_effect(&effect);
         let mut engine = Engine::open().unwrap();
         let cancellation = engine.cancellation_token();
         server.set_cancellation_token(cancellation.clone());
@@ -7831,6 +7838,33 @@ mod tests {
             serde_json::to_vec(&result).unwrap(),
         )
         .unwrap();
+    }
+
+    /// Installs isolated approval so child-process fixtures exercise real Engine admission.
+    #[cfg(test)]
+    fn install_test_approval_for_effect(effect: &RomEffect) {
+        let home = std::env::var_os("EMUCHEF_ENGINE_TEST_ACCOUNT_HOME")
+            .map(PathBuf::from)
+            .expect("child fixture supplies an isolated Engine account home");
+        let path = super::super::rom_approval::test_approval_path(&home)
+            .expect("resolve isolated test approval path");
+        std::fs::create_dir_all(path.parent().expect("approval path parent"))
+            .expect("create isolated approval directory");
+        let record = serde_json::json!({
+            "schemaVersion": 1,
+            "cliSha256": current_executable_sha256().expect("hash test harness executable"),
+            "targetStableIdentitySha256": stable_target_identity_digest(
+                &effect.snapshot.device_facts,
+                &effect.snapshot.emulator_identity,
+                &effect.snapshot.serial,
+            ),
+            "allowedOperations": [operation_name(effect.snapshot.operation)],
+        });
+        std::fs::write(
+            path,
+            serde_json::to_vec(&record).expect("encode test approval"),
+        )
+        .expect("write isolated test approval");
     }
 
     fn create_mismatched_adb_path(cli: &IsolatedCli) -> PathBuf {
@@ -11363,13 +11397,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let first_request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
         let mut first_review_args = cli_rom_args(RomOperation::Add, &first_request);
         first_review_args.push("--review-only".to_owned());
-        let first_review_result = cli.run(&first_review_args, Some(server.endpoint()));
-        assert_eq!(
-            first_review_result["exitCode"], 0,
-            "review failed: {first_review_result}"
+        let first_review = approved_cli_review(
+            &cli,
+            &first_review_args,
+            server.endpoint(),
+            None,
+            RomOperation::Add,
         );
-        let first_review: Value =
-            serde_json::from_str(first_review_result["stdout"].as_str().unwrap()).unwrap();
 
         let mut first_mutation_args = cli_rom_args(RomOperation::Add, &first_request);
         first_mutation_args.extend([
