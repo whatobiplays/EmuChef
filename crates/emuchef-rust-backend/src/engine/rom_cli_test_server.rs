@@ -208,7 +208,8 @@ pub(super) enum ServerBehavior {
     CrashDuringLockRelease,
     TerminalEvidencePublicationFails,
     CancelAfterFirstFilePayload,
-    CleanupFails,
+    CleanupRemainsPending,
+    CleanupOwnerMismatch,
 }
 
 #[derive(Clone, Debug)]
@@ -1002,7 +1003,7 @@ fn handle_authorized_shell(
                     }
                 }
                 let behavior = state.behavior;
-                let pending = behavior == ServerBehavior::CleanupFails;
+                let pending = behavior == ServerBehavior::CleanupRemainsPending;
                 let invocation_records_complete = state
                     .remote_journals
                     .get(&operation_id)
@@ -1046,13 +1047,21 @@ fn handle_authorized_shell(
                 }
                 state.helper_root_exists = pending;
                 if pending {
+                    // Cleanup can finish quiescently while reporting that helper artifacts remain.
                     let journal = state
                         .remote_journals
                         .get_mut(&operation_id)
                         .expect("validated fake journal");
                     journal.cleanup_lock_disposition = Some("retained".to_owned());
-                    state.remote_writer_active = true;
-                    return write_shell_result(stream, b"", b"ROM cleanup remains pending", 1);
+                    journal.invocations.insert(cleanup_id, Some(0));
+                    state.remote_writer_active = false;
+                    return write_shell_result(
+                        stream,
+                        format!("QUIESCENT {operation_id} {owner_id} pending lock=retained\n")
+                            .as_bytes(),
+                        &[],
+                        0,
+                    );
                 }
                 {
                     let journal = state
@@ -1071,7 +1080,15 @@ fn handle_authorized_shell(
                 state.remote_writer_lock_root_exists = false;
                 state.remote_writer_active = false;
                 (
-                    format!("QUIESCENT {operation_id} {disposition} lock=released\n").into_bytes(),
+                    format!(
+                        "QUIESCENT {operation_id} {} {disposition} lock=released\n",
+                        if behavior == ServerBehavior::CleanupOwnerMismatch {
+                            format!("{owner_id}-mismatch")
+                        } else {
+                            owner_id.clone()
+                        }
+                    )
+                    .into_bytes(),
                     false,
                 )
             }

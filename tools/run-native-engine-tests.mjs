@@ -97,9 +97,10 @@ if (restricted) {
     "engine::rom::tests::engine_cancellation_during_file_transfer_stops_later_mutation_dispatch",
     "engine::rom::tests::cli_refuses_mutation_when_service_authority_changes_at_each_stage",
     "engine::rom::tests::cli_blocks_mutation_when_configured_runtime_root_has_a_legacy_marker",
-  "engine::rom::tests::cli_serializes_concurrent_reconciliation_and_recovers_a_quiescent_stale_owner",
+    "engine::rom::tests::cli_excludes_competing_reconciliation_and_recovers_a_quiescent_stale_owner",
   "engine::rom::tests::cli_keeps_obligations_unresolved_when_lock_or_terminal_evidence_is_ambiguous",
   "engine::rom::tests::cli_preserves_replacement_owner_and_rejects_reused_process_identity",
+    "engine::rom::tests::cli_rejects_cleanup_acknowledgment_from_another_owner",
   );
 }
 const candidateIdentity = () =>

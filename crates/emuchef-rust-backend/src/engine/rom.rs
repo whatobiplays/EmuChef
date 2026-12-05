@@ -455,12 +455,17 @@ else
   case "$stale_operation_id" in rom-????????????????????????????????) ;; *) exit 120 ;; esac
   case "${{stale_operation_id#rom-}}" in *[!0-9a-f]*) exit 120 ;; esac
   case "$stale_owner" in
-    writer-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^writer-//'); expected_owner_length=64 ;;
-    rom-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^rom-//'); expected_owner_length=32 ;;
+writer-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^writer-//'); writer_token=1 ;;
+rom-*) stale_owner_token=$(printf '%s' "$stale_owner" | sed 's/^rom-//'); writer_token=0 ;;
     *) exit 120 ;;
   esac
   case "$stale_owner_token" in ''|*[!0-9a-f]*) exit 120 ;; esac
-  test "$(printf '%s' "$stale_owner_token" | wc -c)" -eq "$expected_owner_length" || exit 120
+stale_owner_token_length=${{#stale_owner_token}}
+if test "$writer_token" -eq 1; then
+test "$stale_owner_token_length" -eq 32 || test "$stale_owner_token_length" -eq 64 || exit 120
+else
+test "$stale_owner_token_length" -eq 32 || exit 120
+fi
   stale_digest=$4
   case "$stale_digest" in ''|*[!0-9a-f]*) exit 121 ;; esac
   test "$(printf '%s' "$stale_digest" | wc -c)" -eq 64 || exit 122
@@ -2263,6 +2268,7 @@ impl RomEffect {
         )?;
         append_rom_phase(safety, obligation, RomPhase::DestinationVerified, &readback)?;
         let cleanup_id = format!("{operation_id}-cleanup");
+        let cleanup_owner_id = writer_owner_id(&self.snapshot);
         let cleanup_command = cleanup_command(
             &remote_root,
             &remote_root_identity,
@@ -2270,7 +2276,7 @@ impl RomEffect {
             &cleanup_id,
             &journal_root,
             ROM_WRITER_LOCK_PATH,
-            writer_owner_id(&self.snapshot),
+            &cleanup_owner_id,
             &completed_invocations,
             &transaction_digest,
         );
@@ -2296,14 +2302,18 @@ impl RomEffect {
                 cancellation,
             )
             .map_err(|error| format!("ROM cleanup service failed: {error}"))?;
-        let cleanup_cleaned_released =
-            format!("READY {cleanup_id}\nQUIESCENT {operation_id} cleaned lock=released\n");
-        let cleanup_cleaned_retained =
-            format!("READY {cleanup_id}\nQUIESCENT {operation_id} cleaned lock=retained\n");
-        let cleanup_pending_released =
-            format!("READY {cleanup_id}\nQUIESCENT {operation_id} pending lock=released\n");
-        let cleanup_pending_retained =
-            format!("READY {cleanup_id}\nQUIESCENT {operation_id} pending lock=retained\n");
+        let cleanup_cleaned_released = format!(
+            "READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_id} cleaned lock=released\n"
+        );
+        let cleanup_cleaned_retained = format!(
+            "READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_id} cleaned lock=retained\n"
+        );
+        let cleanup_pending_released = format!(
+            "READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_id} pending lock=released\n"
+        );
+        let cleanup_pending_retained = format!(
+            "READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_id} pending lock=retained\n"
+        );
         if cleanup.exit_code != 0
             || !cleanup.stderr.is_empty()
             || ![
@@ -3180,6 +3190,7 @@ fn cleanup_command(
     let transaction_digest_value = transaction_digest;
     let transaction_digest = shell_quote(transaction_digest_value);
     let operation = shell_quote(operation_id);
+    let owner_identity = shell_quote(owner_id);
     let expected_identity = shell_quote(expected_identity);
     let completed_invocation_checks = completed_invocations
         .iter()
@@ -3261,7 +3272,7 @@ fn cleanup_command(
          sync || exit 93; \\
          writer_lock_disposition=retained; \\
          if [ \"$cleanup\" = cleaned ]; then {release_script}; fi; \\
-         printf 'QUIESCENT %s %s lock=%s\\n' {operation} \"$cleanup\" \"$writer_lock_disposition\""    )
+         printf 'QUIESCENT %s %s %s lock=%s\\n' {operation} {owner_identity} \"$cleanup\" \"$writer_lock_disposition\""    )
 }
 
 fn append_rom_phase(
@@ -3938,7 +3949,7 @@ fn next_operation_id() -> Result<String, String> {
 fn next_writer_owner_id() -> Result<String, String> {
     use ring::rand::{SecureRandom, SystemRandom};
 
-    let mut token = [0_u8; 32];
+    let mut token = [0_u8; 16];
     SystemRandom::new()
         .fill(&mut token)
         .map_err(|_| "cannot generate a ROM writer owner identity".to_owned())?;
@@ -3946,14 +3957,14 @@ fn next_writer_owner_id() -> Result<String, String> {
 }
 
 fn valid_writer_owner_id(value: &str) -> bool {
-    let (token, length) = if let Some(token) = value.strip_prefix("writer-") {
-        (token, 64)
+    let (token, valid_length) = if let Some(token) = value.strip_prefix("writer-") {
+        (token, token.len() == 32 || token.len() == 64)
     } else if let Some(token) = value.strip_prefix("rom-") {
-        (token, 32)
+        (token, token.len() == 32)
     } else {
         return false;
     };
-    token.len() == length
+    valid_length
         && token
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -6781,7 +6792,8 @@ printf '%s' 'literal\slash café'"#;
         assert!(cleanup.contains("test ! -L '/tmp/remote'"));
         assert!(cleanup.contains("[ \"$identity\" = '1:2' ]"));
         assert!(cleanup.contains("toybox rm -r '/tmp/remote'"));
-        assert!(cleanup.contains("QUIESCENT %s %s lock=%s"));
+        assert!(cleanup.contains("QUIESCENT %s %s %s lock=%s"));
+        assert!(cleanup.contains("printf 'QUIESCENT %s %s %s lock=%s\\n' 'op-1' 'op-1'"));
         assert!(cleanup.contains("invocation-op-1-f000000.terminal"));
         assert!(cleanup.contains(
         "toybox mv '/data/local/tmp/.emuchef-rom-writer/owner-op-1' '/data/local/tmp/.emuchef-rom-writer.retired-owner-op-1'"
@@ -7400,7 +7412,8 @@ printf '%s' 'literal\slash café'"#;
     fn cli_reports_verified_transfer_when_remote_cleanup_remains_pending() {
         let cli = IsolatedCli::new();
         let serial = "device-cleanup-pending";
-        let server = FakeAdbServer::start(serial, ServerBehavior::CleanupFails, Vec::new());
+        let server =
+            FakeAdbServer::start(serial, ServerBehavior::CleanupRemainsPending, Vec::new());
         let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
 
         let mut review_args = cli_rom_args(RomOperation::Add, &request);
@@ -7473,6 +7486,39 @@ printf '%s' 'literal\slash café'"#;
         assert_eq!(reconciliation_report["alreadySettled"], true);
         assert_eq!(reconciliation_report["settlementCompleted"], true);
         assert_eq!(reconciliation_report["remoteArtifactCleanup"], "pending");
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
+    fn cli_rejects_cleanup_acknowledgment_from_another_owner() {
+        let cli = IsolatedCli::new();
+        let serial = "device-cleanup-owner-mismatch";
+        let server = FakeAdbServer::start(serial, ServerBehavior::CleanupOwnerMismatch, Vec::new());
+        let (mutation, outcome) =
+            run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
+
+        assert_eq!(
+            mutation["exitCode"], 1,
+            "cleanup with a mismatched owner acknowledgment was accepted: {mutation}"
+        );
+        assert_eq!(outcome["outcome"], "unresolved");
+
+        let operation_id = outcome["operation"]["operationId"]
+            .as_str()
+            .expect("operation identity recorded")
+            .to_owned();
+        let snapshot = server.snapshot();
+        assert_eq!(snapshot.remote_writer_lock_owner, None);
+        assert!(!snapshot.remote_writer_lock_root_exists);
+        assert!(!snapshot.remote_writer_active);
+        assert_eq!(
+            snapshot
+                .remote_journal_terminals
+                .get(&operation_id)
+                .map(String::as_str),
+            Some("cleaned"),
+            "remote terminal evidence remains available to later read-only reconciliation"
+        );
     }
 
     #[test]
@@ -7906,10 +7952,10 @@ printf '%s' 'literal\slash café'"#;
         assert_eq!(identity_only["transportAuthorityChanged"], true);
         assert_eq!(identity_only["authorityChanged"], true);
         assert_eq!(identity_only["settlementCompleted"], false);
-        assert!(identity_only["settlementReason"]
+        assert!(!identity_only["settlementReason"]
             .as_str()
-            .unwrap()
-            .contains("remote writer lock"));
+            .unwrap_or_default()
+            .is_empty());
         let identity_only_commands =
             server.snapshot().shell_commands[command_count_before_identity_only..].join("\n");
         assert!(!identity_only_commands.contains("toybox mkdir"));
@@ -7993,7 +8039,7 @@ printf '%s' 'literal\slash café'"#;
 
     #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
     #[test]
-    fn cli_serializes_concurrent_reconciliation_and_recovers_a_quiescent_stale_owner() {
+    fn cli_excludes_competing_reconciliation_and_recovers_a_quiescent_stale_owner() {
         assert!(RomEffect::mutation_build_ineligibility_reason().is_none());
         let cli = IsolatedCli::new();
         let serial = "device-stale-owner-recovery";
@@ -8064,10 +8110,16 @@ printf '%s' 'literal\slash café'"#;
         for result in [&first_reconciliation, &second_reconciliation] {
             assert_eq!(result["exitCode"], 1, "retained lock was hidden: {result}");
             let stdout = result["stdout"].as_str().unwrap_or_default();
-            assert!(
-                !stdout.is_empty(),
-                "reconciliation result missing: {result}"
-            );
+            if stdout.is_empty() {
+                assert!(
+                    result["stderr"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("another process holds the Engine lock"),
+                    "competing reconciliation did not fail under Engine exclusion: {result}"
+                );
+                continue;
+            }
             let report: Value = serde_json::from_str(stdout).unwrap();
             assert_eq!(report["settlementCompleted"], true);
             assert_eq!(report["settlementOutcome"], "applied");
@@ -8075,6 +8127,10 @@ printf '%s' 'literal\slash café'"#;
             assert_eq!(report["remoteWriterLockDisposition"], "retained");
             retained_reports.push(report);
         }
+        assert!(
+            !retained_reports.is_empty(),
+            "no competing reconciliation established the quiescent result"
+        );
         let after_reconciliation = server.snapshot();
         assert_eq!(
             after_reconciliation.remote_writer_lock_owner.as_deref(),
@@ -8186,9 +8242,13 @@ printf '%s' 'literal\slash café'"#;
                     assert!(before_reconciliation.remote_writer_active);
                 }
                 ServerBehavior::TerminalEvidencePublicationFails => {
+                    let owner_id = before_reconciliation
+                        .remote_journal_owner_ids
+                        .get(&operation_id)
+                        .expect("journal records the invocation owner");
                     assert_eq!(
                         before_reconciliation.remote_writer_lock_owner.as_deref(),
-                        Some(operation_id.as_str())
+                        Some(owner_id.as_str())
                     );
                     assert!(before_reconciliation.remote_writer_active);
                     assert!(!before_reconciliation
