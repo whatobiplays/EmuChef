@@ -2628,6 +2628,22 @@ impl RomEffect {
         }
     }
 
+    /// Keeps production builds review-only until an independent candidate approval authority exists.
+    ///
+    /// The embedded build identity identifies the source and build materials; it does not
+    /// authorize device changes. Unit-test harnesses use the test-only gate below.
+    #[cfg(not(test))]
+    pub(super) fn mutation_ineligibility_reason(&self) -> Option<String> {
+        let _ = self;
+        Some(
+            Self::mutation_build_ineligibility_reason().unwrap_or_else(|| {
+                "Independent candidate approval is not configured; ROM mutation is disabled"
+                    .to_owned()
+            }),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn mutation_ineligibility_reason(&self) -> Option<String> {
         if let Some(reason) = Self::mutation_build_ineligibility_reason() {
             return Some(reason);
