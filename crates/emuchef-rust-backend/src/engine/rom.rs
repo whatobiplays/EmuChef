@@ -3136,7 +3136,6 @@ impl RomEffect {
             Some(cancellation),
         )?;
         verify_destination_union_readback(
-            destination_root_relative_path,
             &self.snapshot.destination_manifest,
             &self.snapshot.source_entries,
             &readback,
@@ -3568,11 +3567,6 @@ impl RomEffect {
         }
 
         let destination_matches_source = verify_destination_union_readback(
-            self.snapshot
-                .setup_location
-                .relative_path
-                .to_str()
-                .ok_or_else(|| "stored ROM destination root is not valid UTF-8".to_owned())?,
             &self.snapshot.destination_manifest,
             &self.snapshot.source_entries,
             &readback,
@@ -4338,7 +4332,6 @@ fn verify_destination_readback(
 }
 
 fn verify_destination_union_readback(
-    destination_root_relative_path: &str,
     baseline: &[ReviewedDestinationEntry],
     source_entries: &[ReviewedSourceEntry],
     readback: &[ReviewedDestinationEntry],
@@ -4372,15 +4365,13 @@ fn verify_destination_union_readback(
                 (Some(length), Some(sha256.clone()))
             }
         };
-        let destination_relative_path =
-            format!("{destination_root_relative_path}/{}", source.relative_path);
         if expected
-            .get(&destination_relative_path)
+            .get(&source.relative_path)
             .is_some_and(|(kind, _, _)| *kind != source.kind)
         {
             return Err("reviewed ROM source conflicts with destination entry type".to_owned());
         }
-        expected.insert(destination_relative_path, (source.kind, length, sha256));
+        expected.insert(source.relative_path.clone(), (source.kind, length, sha256));
     }
 
     if expected.len() != readback.len() {
@@ -4540,9 +4531,9 @@ fn inspect_destination_entries(
         if relative_path.len() >= 256 {
             return Err("ROM destination path exceeds the helper's 255-byte limit".to_owned());
         }
-        let parent_components = relative_path.split('/').count().saturating_sub(1);
+        let parent_components = source.relative_path.split('/').count().saturating_sub(1);
         let mut parent = String::new();
-        for component in relative_path.split('/').take(parent_components) {
+        for component in source.relative_path.split('/').take(parent_components) {
             if !parent.is_empty() {
                 parent.push('/');
             }
@@ -4551,11 +4542,13 @@ fn inspect_destination_entries(
                 .get(parent.as_str())
                 .is_some_and(|entry| entry.kind == CopyEntryKind::File)
             {
-                return Err(format!("ROM destination parent is a file: {parent}"));
+                return Err(format!(
+                    "ROM destination parent is a file: {location_relative}/{parent}"
+                ));
             }
         }
         let state = destination_by_path
-            .get(relative_path.as_str())
+            .get(source.relative_path.as_str())
             .map(|entry| entry.state.clone())
             .unwrap_or(DestinationEntryState::Absent);
         match (&source.kind, &state) {
@@ -7866,24 +7859,22 @@ mod tests {
         let retained_digest = "c".repeat(64);
         let sources = vec![reviewed_source_file(42, &source_digest)];
         let mut baseline_replacement = reviewed_destination_file(17, &baseline_digest);
-        baseline_replacement.relative_path = "EmuChef/game.rom".to_owned();
+        baseline_replacement.relative_path = "game.rom".to_owned();
         let mut destination_only = reviewed_destination_file(8, &retained_digest);
-        destination_only.relative_path = "EmuChef/old.rom".to_owned();
+        destination_only.relative_path = "old.rom".to_owned();
         let baseline = vec![baseline_replacement, destination_only.clone()];
         let mut source_result = reviewed_destination_file(42, &source_digest);
-        source_result.relative_path = "EmuChef/game.rom".to_owned();
+        source_result.relative_path = "game.rom".to_owned();
         let readback = vec![source_result, destination_only];
 
-        verify_destination_union_readback("EmuChef", &baseline, &sources, &readback).unwrap();
+        verify_destination_union_readback(&baseline, &sources, &readback).unwrap();
     }
 
     #[test]
     fn destination_preconditions_come_from_the_reviewed_tree_manifest() {
         let digest = "a".repeat(64);
         let source = reviewed_source_file(42, &digest);
-        let mut existing = reviewed_destination_file(42, &digest);
-        existing.relative_path = "EmuChef/game.rom".to_owned();
-        let baseline = vec![existing];
+        let baseline = vec![reviewed_destination_file(42, &digest)];
         let location = valid_request().setup_location;
 
         let entries = inspect_destination_entries(&location, &[source], &baseline).unwrap();
@@ -7905,7 +7896,7 @@ mod tests {
         let mut source = reviewed_source_file(42, &"a".repeat(64));
         source.relative_path = "nested/game.rom".to_owned();
         let mut parent = reviewed_destination_file(1, &"b".repeat(64));
-        parent.relative_path = "EmuChef/nested".to_owned();
+        parent.relative_path = "nested".to_owned();
         let location = valid_request().setup_location;
 
         let error = inspect_destination_entries(&location, &[source], &[parent]).unwrap_err();
@@ -7919,13 +7910,11 @@ mod tests {
         let retained_digest = "c".repeat(64);
         let sources = vec![reviewed_source_file(42, &source_digest)];
         let mut retained = reviewed_destination_file(8, &retained_digest);
-        retained.relative_path = "EmuChef/old.rom".to_owned();
+        retained.relative_path = "old.rom".to_owned();
         let baseline = vec![retained.clone()];
-        let mut source_result = reviewed_destination_file(42, &source_digest);
-        source_result.relative_path = "EmuChef/game.rom".to_owned();
+        let source_result = reviewed_destination_file(42, &source_digest);
 
         assert!(verify_destination_union_readback(
-            "EmuChef",
             &baseline,
             &sources,
             std::slice::from_ref(&source_result),
@@ -7933,11 +7922,9 @@ mod tests {
         .is_err());
 
         let mut unexpected = reviewed_destination_file(5, &"d".repeat(64));
-        unexpected.relative_path = "EmuChef/unexpected.rom".to_owned();
+        unexpected.relative_path = "unexpected.rom".to_owned();
         let readback = vec![source_result, retained, unexpected];
-        assert!(
-            verify_destination_union_readback("EmuChef", &baseline, &sources, &readback).is_err()
-        );
+        assert!(verify_destination_union_readback(&baseline, &sources, &readback).is_err());
     }
 
     #[test]
@@ -7946,17 +7933,14 @@ mod tests {
         let retained_digest = "c".repeat(64);
         let sources = vec![reviewed_source_file(42, &source_digest)];
         let mut baseline_retained = reviewed_destination_file(8, &retained_digest);
-        baseline_retained.relative_path = "EmuChef/old.rom".to_owned();
+        baseline_retained.relative_path = "old.rom".to_owned();
         let baseline = vec![baseline_retained];
         let mut actual_retained = reviewed_destination_file(8, &"d".repeat(64));
-        actual_retained.relative_path = "EmuChef/old.rom".to_owned();
-        let mut source_result = reviewed_destination_file(42, &source_digest);
-        source_result.relative_path = "EmuChef/game.rom".to_owned();
+        actual_retained.relative_path = "old.rom".to_owned();
+        let source_result = reviewed_destination_file(42, &source_digest);
         let readback = vec![source_result, actual_retained];
 
-        assert!(
-            verify_destination_union_readback("EmuChef", &baseline, &sources, &readback).is_err()
-        );
+        assert!(verify_destination_union_readback(&baseline, &sources, &readback).is_err());
     }
 
     #[test]
