@@ -272,10 +272,10 @@ impl Engine {
             .safety
             .inspect_rom_operation(operation_id)
             .map_err(EngineError::safety_state)?;
-        let obligation: OperationObligation =
-            serde_json::from_value(inspection["obligation"].clone()).map_err(|error| {
-                EngineError::review(format!("stored ROM obligation malformed: {error}"))
-            })?;
+        let obligation = locked
+            .safety
+            .rom_obligation(operation_id)
+            .map_err(EngineError::safety_state)?;
         if obligation.operation_id() != operation_id {
             return Err(EngineError::review(
                 "stored ROM obligation does not match the requested operation",

@@ -90,6 +90,23 @@ fn rom_inspection_reports_unresolved_phases_without_settling_the_obligation() {
 }
 
 #[test]
+fn versioned_rom_obligation_loads_as_a_domain_obligation_for_reconciliation() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let expected = rom_obligation("rom-reconcile-load");
+    store
+        .admit(expected.clone())
+        .expect("publish versioned ROM obligation");
+
+    assert_eq!(
+        store
+            .rom_obligation("rom-reconcile-load")
+            .expect("load validated ROM domain obligation"),
+        expected
+    );
+}
+
+#[test]
 fn rom_phases_are_append_only_and_receipts_bind_phase_chain_and_lock_disposition() {
     let root = TempDir::new().expect("temporary safety-state root");
     let store = SafetyState::initialize(root.path()).expect("initialize safety state");

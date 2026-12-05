@@ -435,19 +435,22 @@ impl From<OperationObligation> for StoredObligation {
 }
 
 impl StoredObligation {
-    fn validate(&self, file_id: &str) -> Result<(), SafetyStateError> {
-        if self.version != FORMAT_VERSION || self.operation_id != file_id {
-            return Err(SafetyStateError::InvalidState(
-                "obligation version or file identity does not match".to_owned(),
-            ));
-        }
+    fn operation_obligation(&self) -> OperationObligation {
         OperationObligation {
             operation_id: self.operation_id.clone(),
             reviewed_input_digest: self.reviewed_input_digest.clone(),
             target_identity_digest: self.target_identity_digest.clone(),
             rom: self.rom.clone(),
         }
-        .validate()
+    }
+
+    fn validate(&self, file_id: &str) -> Result<(), SafetyStateError> {
+        if self.version != FORMAT_VERSION || self.operation_id != file_id {
+            return Err(SafetyStateError::InvalidState(
+                "obligation version or file identity does not match".to_owned(),
+            ));
+        }
+        self.operation_obligation().validate()
     }
 }
 
@@ -1035,6 +1038,27 @@ impl SafetyState {
             "phases": phase_chain.records,
             "receipt": receipt,
         }))
+    }
+
+    /// Loads a validated ROM obligation as its domain type for reconciliation.
+    pub(super) fn rom_obligation(
+        &self,
+        operation_id: &str,
+    ) -> Result<OperationObligation, SafetyStateError> {
+        if !valid_identifier(operation_id) {
+            return Err(SafetyStateError::InvalidState(
+                "ROM operation identifier invalid".to_owned(),
+            ));
+        }
+        let stored = read_stored_obligation(&self.obligation_path(operation_id))?;
+        stored.validate(operation_id)?;
+        let obligation = stored.operation_obligation();
+        if obligation.rom.is_none() {
+            return Err(SafetyStateError::InvalidState(
+                "operation does not contain ROM obligation".to_owned(),
+            ));
+        }
+        Ok(obligation)
     }
 
     #[cfg(test)]
