@@ -1923,7 +1923,10 @@ fn write_shell_result(
     if !stderr.is_empty() {
         write_shell_frame(stream, 2, stderr)?;
     }
-    write_shell_frame(stream, 3, &exit_code.to_le_bytes())
+    // ADB shell-v2 stores the terminal exit status in one byte.
+    let exit_code = u8::try_from(exit_code)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    write_shell_frame(stream, 3, &[exit_code])
 }
 
 #[cfg(test)]

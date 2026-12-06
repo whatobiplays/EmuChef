@@ -304,12 +304,8 @@ pub(super) fn decode_shell_v2_output(
                 }
                 stderr.extend_from_slice(&payload);
             }
-            3 if length == 4 => {
-                exit_code = Some(i32::from_le_bytes(
-                    payload
-                        .try_into()
-                        .map_err(|_| AdbProtocolError::MalformedProtocol)?,
-                ));
+            3 if length == 1 => {
+                exit_code = Some(i32::from(payload[0]));
             }
             _ => return Err(AdbProtocolError::MalformedProtocol),
         }

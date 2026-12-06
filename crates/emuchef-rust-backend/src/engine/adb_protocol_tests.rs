@@ -143,11 +143,15 @@ fn shell_v2_must_be_negotiated_as_a_device_feature() {
 fn shell_v2_output_preserves_binary_streams_and_requires_a_terminal_exit() {
     let mut bytes = shell_packet(1, b"ready\0");
     bytes.extend(shell_packet(2, b"warning\n"));
-    bytes.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    bytes.extend(shell_packet(3, &[0]));
     let output = decode_shell_v2_output(&mut Cursor::new(bytes), 64, 64).unwrap();
     assert_eq!(output.stdout, b"ready\0");
     assert_eq!(output.stderr, b"warning\n");
     assert_eq!(output.exit_code, 0);
+
+    let nonzero_exit =
+        decode_shell_v2_output(&mut Cursor::new(shell_packet(3, &[7])), 64, 64).unwrap();
+    assert_eq!(nonzero_exit.exit_code, 7);
 
     assert!(decode_shell_v2_output(&mut Cursor::new(shell_packet(1, b"open")), 64, 64).is_err());
 }
@@ -156,9 +160,16 @@ fn shell_v2_output_preserves_binary_streams_and_requires_a_terminal_exit() {
 fn shell_v2_output_rejects_unknown_oversized_and_malformed_exit_frames() {
     assert!(decode_shell_v2_output(&mut Cursor::new(shell_packet(9, b"x")), 64, 64).is_err());
     let mut oversized = shell_packet(1, b"too long");
-    oversized.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    oversized.extend(shell_packet(3, &[0]));
     assert!(decode_shell_v2_output(&mut Cursor::new(oversized), 4, 64).is_err());
-    assert!(decode_shell_v2_output(&mut Cursor::new(shell_packet(3, &[0])), 64, 64).is_err());
+    assert!(decode_shell_v2_output(&mut Cursor::new(shell_packet(3, &[])), 64, 64).is_err());
+    assert!(decode_shell_v2_output(&mut Cursor::new(shell_packet(3, &[0, 1])), 64, 64).is_err());
+    assert!(decode_shell_v2_output(
+        &mut Cursor::new(shell_packet(3, &0_i32.to_le_bytes())),
+        64,
+        64
+    )
+    .is_err());
 }
 
 #[test]
@@ -177,7 +188,7 @@ fn helper_commit_is_sent_only_after_exact_ready_and_terminal_output_is_retained(
     authority_and_ready.extend_from_slice(b"READY op-7\n");
     let mut input = shell_packet(1, &authority_and_ready);
     input.extend(shell_packet(1, b"APPLIED 1\n"));
-    input.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    input.extend(shell_packet(3, &[0]));
     let mut stream = MemoryDuplex {
         input: Cursor::new(input),
         output: Vec::new(),
@@ -257,7 +268,7 @@ fn binary_payload_follows_commit_and_is_closed_only_after_transfer() {
     authority_and_ready.extend_from_slice(b"READY op-8\n");
     let mut input = shell_packet(1, &authority_and_ready);
     input.extend(shell_packet(1, b"APPLIED\n"));
-    input.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    input.extend(shell_packet(3, &[0]));
     let mut stream = MemoryDuplex {
         input: Cursor::new(input),
         output: Vec::new(),
@@ -293,7 +304,7 @@ fn authorized_payload_reports_each_completed_write() {
     authority_and_ready.extend_from_slice(b"READY op-progress\n");
     let mut input = shell_packet(1, &authority_and_ready);
     input.extend(shell_packet(1, b"APPLIED\n"));
-    input.extend(shell_packet(3, &0_i32.to_le_bytes()));
+    input.extend(shell_packet(3, &[0]));
     let mut stream = MemoryDuplex {
         input: Cursor::new(input),
         output: Vec::new(),
