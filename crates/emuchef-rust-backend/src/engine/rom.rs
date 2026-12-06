@@ -10800,7 +10800,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     #[test]
     fn cli_blocks_mutation_when_configured_runtime_root_has_a_legacy_marker() {
         let cli = IsolatedCli::new();
-        let serial = "device-legacy-runtime-root";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server = FakeAdbServer::start(serial, ServerBehavior::Stable, Vec::new());
         let runtime_root = cli.root().join("configured-runtime");
         std::fs::create_dir_all(&runtime_root).unwrap();
@@ -10852,7 +10852,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     #[test]
     fn cli_reports_verified_transfer_when_remote_cleanup_remains_pending() {
         let cli = IsolatedCli::new();
-        let serial = "device-cleanup-pending";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server =
             FakeAdbServer::start(serial, ServerBehavior::CleanupRemainsPending, Vec::new());
         let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
@@ -10933,7 +10933,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     #[test]
     fn cli_reconciles_quiescent_pre_cleanup_disconnect_and_retains_remote_artifacts() {
         let cli = IsolatedCli::new();
-        let serial = "device-pre-cleanup-disconnect";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server = FakeAdbServer::start(
             serial,
             ServerBehavior::DisconnectBeforeCleanupJournalStart,
@@ -11017,7 +11017,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     #[test]
     fn cli_rejects_cleanup_acknowledgment_from_another_owner() {
         let cli = IsolatedCli::new();
-        let serial = "device-cleanup-owner-mismatch";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server = FakeAdbServer::start(serial, ServerBehavior::CleanupOwnerMismatch, Vec::new());
         let (mutation, outcome) =
             run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
@@ -11170,7 +11170,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         std::fs::write(source.join("game.rom"), b"guided ROM bytes").unwrap();
         std::fs::write(source.join("assets/subdir/art.bin"), b"guided asset").unwrap();
         let server = FakeAdbServer::start(
-            "device-guided-execution",
+            crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL,
             ServerBehavior::Stable,
             Vec::new(),
         );
@@ -11344,7 +11344,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             ServerBehavior::ShellAuthorityChangesBeforeCleanup,
         ] {
             let cli = IsolatedCli::new();
-            let serial = "device-authority-change";
+            let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
             let server = FakeAdbServer::start(serial, behavior, Vec::new());
             let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
             let source = cli.root().join("rom-source");
@@ -11454,7 +11454,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     #[test]
     fn cli_retains_an_unresolved_obligation_after_disconnect_post_dispatch() {
         let cli = IsolatedCli::new();
-        let serial = "device-disconnect";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server = FakeAdbServer::start(
             serial,
             ServerBehavior::RemoteWriterContinuesAfterHostDisconnect,
@@ -11644,7 +11644,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     fn cli_excludes_competing_reconciliation_and_recovers_a_quiescent_stale_owner() {
         assert!(RomEffect::mutation_build_ineligibility_reason().is_none());
         let cli = IsolatedCli::new();
-        let serial = "device-stale-owner-recovery";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server =
             FakeAdbServer::start(serial, ServerBehavior::CrashDuringLockRelease, Vec::new());
         let first_request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
@@ -11814,11 +11814,11 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     fn cli_keeps_obligations_unresolved_when_lock_or_terminal_evidence_is_ambiguous() {
         let scenarios = [
             (
-                "device-acquisition-loss",
+                crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL,
                 ServerBehavior::ConnectionLossDuringLockAcquisition,
             ),
             (
-                "device-terminal-publication-loss",
+                crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL,
                 ServerBehavior::TerminalEvidencePublicationFails,
             ),
         ];
@@ -11891,7 +11891,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     #[test]
     fn cli_preserves_replacement_owner_and_rejects_reused_process_identity() {
         let cli = IsolatedCli::new();
-        let serial = "device-delayed-release";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server = FakeAdbServer::start(serial, ServerBehavior::Stable, Vec::new());
         let (first_mutation, first_outcome) =
             run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
@@ -11933,7 +11933,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         );
 
         let cli = IsolatedCli::new();
-        let serial = "device-process-id-reuse";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server = FakeAdbServer::start(serial, ServerBehavior::Stable, Vec::new());
         let (first_mutation, first_outcome) =
             run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
