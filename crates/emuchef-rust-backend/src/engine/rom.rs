@@ -7911,7 +7911,7 @@ mod tests {
         std::fs::create_dir_all(source.join("assets/subdir")).unwrap();
         std::fs::write(source.join("game.rom"), b"cancelled ROM bytes").unwrap();
         std::fs::write(source.join("assets/subdir/art.bin"), b"cancelled asset").unwrap();
-        let serial = "device-rom-cancellation";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server = FakeAdbServer::start(
             serial,
             ServerBehavior::CancelAfterFirstFilePayload,
@@ -7985,7 +7985,7 @@ mod tests {
         std::fs::create_dir_all(source.join("assets/subdir")).unwrap();
         std::fs::write(source.join("game.rom"), b"cancel before ROM dispatch").unwrap();
         std::fs::write(source.join("assets/subdir/art.bin"), b"reviewed asset").unwrap();
-        let serial = "device-rom-revalidation-cancellation";
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server = FakeAdbServer::start(serial, ServerBehavior::Stable, Vec::new());
         super::super::adb_server::install_test_server(
             server.endpoint(),
