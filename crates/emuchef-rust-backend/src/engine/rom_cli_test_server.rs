@@ -262,6 +262,7 @@ fn decode_octal_argument(argument: &str) -> io::Result<Vec<u8>> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ServerBehavior {
     Stable,
+    IdentityObservationIncomplete,
     ChangeTransportAfterFirstListing,
     DeviceIdentityChangesBeforeMutation,
     AvdIdentityChangesBeforeMutation,
@@ -1672,11 +1673,15 @@ impl ServerState {
         };
         let serial = if substituted_device {
             "substituted-device"
+        } else if self.serial == crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL {
+            crate::qualification_build::CONTROLLED_ROM_ANDROID_SERIAL
         } else {
-            &self.serial
+            self.serial.as_str()
         };
         let mut properties = test_device_identity_properties(serial);
-        if !matches!(operation, AuthorizedCommand::JournalStatus { .. }) {
+        if !matches!(operation, AuthorizedCommand::JournalStatus { .. })
+            && self.serial.starts_with("emulator-")
+        {
             let avd_name = if self.behavior == ServerBehavior::AvdIdentityChangesBeforeMutation {
                 "Substituted-AVD"
             } else {
@@ -1720,6 +1725,12 @@ impl ServerState {
 
     fn read_only_output(&mut self, command: &str) -> io::Result<Vec<u8>> {
         if command == super::DEVICE_AVD_IDENTITY_COMMAND {
+            if self.behavior == ServerBehavior::IdentityObservationIncomplete {
+                return Ok(b"QEMU=1\n".to_vec());
+            }
+            if !self.serial.starts_with("emulator-") {
+                return Ok(b"QEMU=0\nAVD_NAME=\n".to_vec());
+            }
             return Ok(format!(
                 "QEMU=1\nAVD_NAME={}\n",
                 crate::qualification_build::CONTROLLED_ROM_AVD_NAME
@@ -1736,9 +1747,15 @@ impl ServerState {
             return Ok(b"2000\n".to_vec());
         }
         if command.starts_with("printf 'SERIAL=%s") {
+            let android_serial =
+                if self.serial == crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL {
+                    crate::qualification_build::CONTROLLED_ROM_ANDROID_SERIAL
+                } else {
+                    self.serial.as_str()
+                };
             return Ok(format!(
                 "SERIAL={}\nFINGERPRINT=AYANEO/pocket_s_mini/test\nMANUFACTURER=AYANEO\nBRAND=AYANEO\nMODEL=AYANEO Pocket S mini\nPRODUCT=pocket_s_mini\nDEVICE=pocket_s_mini\nBOARD=handheld\nHARDWARE=handheld\nABIS=arm64-v8a\nRELEASE=13\nSDK=33\n",
-                self.serial
+                android_serial
             )
             .into_bytes());
         }

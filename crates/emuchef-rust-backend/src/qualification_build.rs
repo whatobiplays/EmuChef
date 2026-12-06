@@ -7,6 +7,10 @@ use serde_json::Value;
 
 /// Names the single controlled emulator fixture accepted for ROM qualification.
 pub(crate) const CONTROLLED_ROM_AVD_NAME: &str = "EmuChef-ARMSX1-Android16-ARM64";
+/// Host-side ADB serial assigned to the dedicated ROM qualification AVD.
+pub(crate) const CONTROLLED_ROM_ADB_SERIAL: &str = "emulator-5554";
+/// Android guest serial observed on the dedicated ROM qualification AVD.
+pub(crate) const CONTROLLED_ROM_ANDROID_SERIAL: &str = "EMULATOR37X3X10X0";
 
 const RESTRICT_PRIVILEGED_EXECUTION_ARGUMENT: &str = "--restrict-privileged-execution";
 const QUALIFICATION_SOURCE_IDENTITY_ARGUMENT: &str = "--qualification-source-identity";
