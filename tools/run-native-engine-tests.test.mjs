@@ -82,12 +82,24 @@ try {
     "runner should select the Windows copy-commit regression for the Windows CI lane",
   );
   assert.ok(testArguments.includes("--skip"), "ordinary config must skip simulated CLI workflows");
-  assert.ok(
-    testArguments.includes(
-      "engine::rom::tests::cli_add_and_update_admit_transfer_verify_settle_and_export_evidence",
-    ),
-    "ordinary config must skip the simulated CLI success path",
-  );
+assert.ok(
+  !testArguments.includes(
+    "engine::rom::tests::cli_root_options_collect_configured_roots_with_a_fixed_bound",
+  ),
+  "ordinary config should run the read-only CLI root-option test",
+);
+assert.ok(
+  !testArguments.includes(
+    "engine::rom::tests::cli_review_digest_is_stable_across_fresh_invocation_ids",
+  ),
+  "ordinary config should run the read-only CLI review-digest test",
+);
+assert.ok(
+  !testArguments.includes(
+    "engine::rom::tests::cli_add_and_update_admit_transfer_verify_settle_and_export_evidence",
+  ),
+  "ordinary config should run the matching-approval mutation-refusal branch",
+);
   assert.ok(
     testArguments.includes(
       "engine::rom::tests::cli_reconciles_quiescent_pre_cleanup_disconnect_and_retains_remote_artifacts",

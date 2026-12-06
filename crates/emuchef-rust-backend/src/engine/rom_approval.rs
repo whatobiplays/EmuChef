@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::PathBuf,
+    sync::OnceLock,
 };
 
 #[cfg(test)]
@@ -16,6 +17,47 @@ use sha2::{Digest, Sha256};
 use super::account::AccountDirectories;
 
 const APPROVAL_FILE_NAME: &str = "rom-candidate-approval.json";
+static RUNNING_EXECUTABLE_SHA256: OnceLock<Result<String, (io::ErrorKind, String)>> =
+    OnceLock::new();
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+// proc_regionwithpathinfo starts with proc_regioninfo before vnode_info_path.
+struct ProcRegionInfo {
+    _prefix: [u32; 4],
+    _offset: u64,
+    _fields: [u32; 14],
+    _address: u64,
+    _size: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VnodeStatIdentity {
+    device: u32,
+    _mode: u16,
+    _links: u16,
+    inode: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "proc")]
+unsafe extern "C" {
+    fn proc_pidinfo(
+        pid: i32,
+        flavor: i32,
+        arg: u64,
+        buffer: *mut std::ffi::c_void,
+        buffersize: i32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "System")]
+unsafe extern "C" {
+    fn _dyld_get_image_header(image_index: u32) -> *const std::ffi::c_void;
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
@@ -121,10 +163,29 @@ fn validate_sha256(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-/// Returns the digest of the executable image selected by the running process.
+/// Returns the executable digest captured for this process.
 pub(super) fn current_executable_sha256() -> io::Result<String> {
+    let result = RUNNING_EXECUTABLE_SHA256.get_or_init(|| {
+        read_running_executable_sha256().map_err(|error| (error.kind(), error.to_string()))
+    });
+    match result {
+        Ok(digest) => Ok(digest.clone()),
+        Err((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+    }
+}
+
+pub(super) fn initialize_running_executable_identity() -> io::Result<()> {
+    current_executable_sha256().map(|_| ())
+}
+
+fn read_running_executable_sha256() -> io::Result<String> {
+    #[cfg(target_os = "linux")]
+    let executable = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
     let executable = std::env::current_exe()?;
     let mut file = File::open(executable)?;
+    #[cfg(target_os = "macos")]
+    verify_macos_running_image(&file)?;
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 32 * 1024];
     loop {
@@ -135,6 +196,66 @@ pub(super) fn current_executable_sha256() -> io::Result<String> {
         digest.update(&buffer[..count]);
     }
     Ok(hex::encode(digest.finalize()))
+}
+
+#[cfg(target_os = "macos")]
+/// Confirms that the opened file is the vnode backing the mapped main image.
+fn verify_macos_running_image(file: &File) -> io::Result<()> {
+    use std::{mem::size_of, os::unix::fs::MetadataExt};
+
+    let image_header = unsafe { _dyld_get_image_header(0) };
+    if image_header.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cannot locate the running macOS executable image",
+        ));
+    }
+
+    let mut region = [0_u8; 2048];
+    const PROC_PIDREGIONPATHINFO: i32 = 8;
+    let result = unsafe {
+        proc_pidinfo(
+            std::process::id() as i32,
+            PROC_PIDREGIONPATHINFO,
+            image_header as usize as u64,
+            region.as_mut_ptr().cast(),
+            region.len() as i32,
+        )
+    };
+    let identity_offset = size_of::<ProcRegionInfo>();
+    if result < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cannot verify the mapped macOS executable vnode: {}",
+                io::Error::last_os_error()
+            ),
+        ));
+    }
+    if (result as usize) < identity_offset + size_of::<VnodeStatIdentity>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cannot identify the vnode backing the running macOS executable",
+        ));
+    }
+
+    let mapped_image = unsafe {
+        region
+            .as_ptr()
+            .add(identity_offset)
+            .cast::<VnodeStatIdentity>()
+            .read_unaligned()
+    };
+    let opened_file = file.metadata()?;
+    if u64::from(mapped_image.device) != opened_file.dev()
+        || mapped_image.inode != opened_file.ino()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the executable path does not identify the running macOS image",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn current_approval_ineligibility_reason(
@@ -228,7 +349,12 @@ mod tests {
         CandidateApproval, APPROVAL_FILE_NAME,
     };
     use sha2::{Digest, Sha256};
-    use std::{fs, path::Path};
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Read, Write},
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+    };
 
     const CLI: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const TARGET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -286,6 +412,158 @@ mod tests {
             current_executable_sha256().expect("running executable digest"),
             expected
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_digest_does_not_follow_a_replaced_path() {
+        const CHILD_MODE: &str = "EMUCHEF_TEST_EXECUTABLE_IDENTITY_REPLACEMENT_CHILD";
+        const CHILD_PATH: &str = "EMUCHEF_TEST_EXECUTABLE_IDENTITY_REPLACEMENT_PATH";
+        const TEST_NAME: &str =
+            "engine::rom_approval::tests::executable_digest_does_not_follow_a_replaced_path";
+
+        if std::env::var_os(CHILD_MODE).is_some() {
+            let initial = current_executable_sha256().expect("capture running executable");
+            println!("EXECUTABLE_IDENTITY_READY:{initial}");
+            std::io::stdout().flush().unwrap();
+
+            let mut resume = String::new();
+            std::io::stdin().lock().read_line(&mut resume).unwrap();
+            assert_eq!(resume.trim(), "continue");
+            assert_eq!(
+                current_executable_sha256().expect("read captured executable identity"),
+                initial,
+                "replacing the executable pathname changed the running process identity"
+            );
+            let replacement_path = PathBuf::from(
+                std::env::var_os(CHILD_PATH).expect("parent supplies replacement path"),
+            );
+            let replacement_sha256 = hex::encode(Sha256::digest(
+                fs::read(replacement_path).expect("read replacement artifact"),
+            ));
+            let replacement_approval = CandidateApproval::parse(&format!(
+                r#"{{"schemaVersion":1,"cliSha256":"{replacement_sha256}","targetStableIdentitySha256":"{TARGET}","allowedOperations":["add"]}}"#
+            ))
+            .expect("valid replacement approval fixture");
+            let refusal = replacement_approval.ineligibility_reason(
+                &current_executable_sha256().unwrap(),
+                TARGET,
+                "add",
+            );
+            assert!(
+                refusal.is_some(),
+                "replacement artifact approval passed against the running executable"
+            );
+            return;
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let source = std::env::current_exe().expect("test executable path");
+        let running_path = temporary.path().join("running-test-executable");
+        let replacement_path = temporary.path().join("replacement-artifact");
+        fs::copy(source, &running_path).expect("copy test executable");
+        fs::write(&replacement_path, b"replacement executable artifact")
+            .expect("write replacement artifact");
+        let mut child = Command::new(&running_path)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_MODE, "1")
+            .env(CHILD_PATH, &running_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start copied test executable");
+        let mut child_stdin = child.stdin.take().unwrap();
+        let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        loop {
+            ready.clear();
+            assert_ne!(
+                child_stdout.read_line(&mut ready).unwrap(),
+                0,
+                "child exited before capturing its executable identity"
+            );
+            if ready.starts_with("EXECUTABLE_IDENTITY_READY:") {
+                break;
+            }
+        }
+
+        fs::rename(&replacement_path, &running_path).expect("replace running executable path");
+        writeln!(child_stdin, "continue").unwrap();
+        child_stdin.flush().unwrap();
+        drop(child_stdin);
+        let mut remaining_output = String::new();
+        child_stdout
+            .read_to_string(&mut remaining_output)
+            .expect("drain identity test child output");
+        drop(child_stdout);
+        let status = child.wait().expect("wait for identity test child");
+        assert!(status.success(), "identity test child failed: {status}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn executable_digest_fails_closed_when_path_was_replaced_before_capture() {
+        const CHILD_MODE: &str = "EMUCHEF_TEST_EXECUTABLE_IDENTITY_PRECAPTURE_CHILD";
+        const TEST_NAME: &str = "engine::rom_approval::tests::executable_digest_fails_closed_when_path_was_replaced_before_capture";
+
+        if std::env::var_os(CHILD_MODE).is_some() {
+            println!("EXECUTABLE_IDENTITY_READY");
+            std::io::stdout().flush().unwrap();
+            let mut resume = String::new();
+            std::io::stdin().lock().read_line(&mut resume).unwrap();
+            assert_eq!(resume.trim(), "continue");
+            let error = current_executable_sha256()
+                .expect_err("replacement artifact must not identify the mapped executable");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            return;
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let source = std::env::current_exe().expect("test executable path");
+        let running_path = temporary.path().join("running-test-executable");
+        let replacement_path = temporary.path().join("replacement-artifact");
+        fs::copy(source, &running_path).expect("copy test executable");
+        fs::write(&replacement_path, b"replacement executable artifact")
+            .expect("write replacement artifact");
+        let mut child = Command::new(&running_path)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_MODE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start copied test executable");
+        let mut child_stdin = child.stdin.take().unwrap();
+        let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        loop {
+            ready.clear();
+            assert_ne!(
+                child_stdout.read_line(&mut ready).unwrap(),
+                0,
+                "child exited before waiting for pathname replacement"
+            );
+            if ready.starts_with("EXECUTABLE_IDENTITY_READY") {
+                break;
+            }
+        }
+
+        fs::rename(&replacement_path, &running_path).expect("replace running executable path");
+        writeln!(child_stdin, "continue").unwrap();
+        child_stdin.flush().unwrap();
+        drop(child_stdin);
+        let mut remaining_output = String::new();
+        child_stdout
+            .read_to_string(&mut remaining_output)
+            .expect("drain identity test child output");
+        drop(child_stdout);
+        let status = child.wait().expect("wait for identity test child");
+        assert!(status.success(), "identity test child failed: {status}");
     }
 
     #[test]

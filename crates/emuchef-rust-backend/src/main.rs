@@ -5,6 +5,7 @@ use std::io::Read;
 use std::os::unix::io::FromRawFd;
 
 fn main() {
+    let _ = emuchef_rust_backend::engine::initialize_running_executable_identity();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.as_slice() == ["--engine-artifact-identity"] {
         let Some(identity) =

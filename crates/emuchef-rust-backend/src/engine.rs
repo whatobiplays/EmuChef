@@ -3,6 +3,12 @@
 pub use adb_identity::AdbIdentity;
 pub use cancellation::CancellationToken;
 use root::{resolve_engine_root, ResolvedRoot, RootError};
+
+/// Captures the running executable digest before CLI dispatch begins.
+pub fn initialize_running_executable_identity() -> std::io::Result<()> {
+    rom_approval::initialize_running_executable_identity()
+}
+
 /// Invocation state for review, consent, and cancellation. Inspection and
 /// admission acquire mutation exclusion only while touching durable state.
 ///

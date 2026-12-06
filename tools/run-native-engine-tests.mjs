@@ -84,6 +84,12 @@ const cliWorkflowTestNames = [
   "engine::rom::tests::cli_rejects_transport_drift_after_a_successful_review",
   "engine::rom::tests::cli_reconciles_quiescent_pre_cleanup_disconnect_and_retains_remote_artifacts",
 ];
+const ordinaryCliRefusalTestName =
+  "engine::rom::tests::cli_add_and_update_admit_transfer_verify_settle_and_export_evidence";
+const cliReadOnlyTestNames = new Set([
+  "engine::rom::tests::cli_root_options_collect_configured_roots_with_a_fixed_bound",
+  "engine::rom::tests::cli_review_digest_is_stable_across_fresh_invocation_ids",
+]);
 if (process.platform !== "win32") {
   testFilters.push("adb_remote_shell_preserves_the_complete_root_probe_script");
   testFilters.push("adb_remote_shell_rejects_a_missing_system_user_directory");
@@ -106,6 +112,9 @@ if (restricted) {
 }
 if (!restricted) {
   for (const testName of cliWorkflowTestNames) {
+    if (cliReadOnlyTestNames.has(testName) || testName === ordinaryCliRefusalTestName) {
+      continue;
+    }
     testFilters.push("--skip", testName);
   }
 }
