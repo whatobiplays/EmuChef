@@ -11115,6 +11115,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 Vec::new(),
             );
             let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
+            std::fs::remove_file(cli.root().join("rom-source/game.rom")).unwrap();
             let mut args = cli_rom_args(RomOperation::Add, &request);
             args.push("--review-only".to_owned());
 
