@@ -317,6 +317,7 @@ pub(super) struct FakeAdbServer {
 
 struct ServerState {
     serial: String,
+    device_listing: Option<Vec<u8>>,
     behavior: ServerBehavior,
     accepted_connections: usize,
     host_requests: Vec<String>,
@@ -407,6 +408,7 @@ impl FakeAdbServer {
 
         let mut state = ServerState {
             serial: serial.to_owned(),
+            device_listing: None,
             behavior,
             accepted_connections: 0,
             host_requests: Vec::new(),
@@ -507,6 +509,13 @@ impl FakeAdbServer {
 
     pub(super) fn endpoint(&self) -> SocketAddr {
         self.endpoint
+    }
+
+    pub(super) fn set_device_listing(&self, listing: Vec<u8>) {
+        self.state
+            .lock()
+            .expect("lock fake ADB state")
+            .device_listing = Some(listing);
     }
 
     pub(super) fn snapshot(&self) -> ServerSnapshot {
@@ -663,20 +672,25 @@ fn handle_connection(
                 let listing = {
                     let mut state = shared_state.lock().expect("lock fake ADB state");
                     state.transport_listing_requests += 1;
-                    let transport_id = if state.behavior
-                        == ServerBehavior::ChangeTransportAfterFirstListing
-                        && state.transport_listing_requests > 1
-                    {
-                        2
+                    if let Some(listing) = &state.device_listing {
+                        listing.clone()
                     } else {
-                        1
-                    };
-                    format!(
-                        "List of devices attached\n{}\tdevice transport_id:{transport_id}\n",
-                        state.serial
-                    )
+                        let transport_id = if state.behavior
+                            == ServerBehavior::ChangeTransportAfterFirstListing
+                            && state.transport_listing_requests > 1
+                        {
+                            2
+                        } else {
+                            1
+                        };
+                        format!(
+                            "List of devices attached\n{}\tdevice transport_id:{transport_id}\n",
+                            state.serial
+                        )
+                        .into_bytes()
+                    }
                 };
-                write_host_payload(stream, listing.as_bytes())?;
+                write_host_payload(stream, &listing)?;
                 return Ok(());
             }
             service

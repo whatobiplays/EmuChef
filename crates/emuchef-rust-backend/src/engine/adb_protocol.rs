@@ -68,6 +68,13 @@ pub(super) struct SelectedTransport {
     pub(super) transport_id: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeviceListingEntry {
+    pub(super) serial: String,
+    pub(super) state: String,
+    pub(super) transport_id: Option<u64>,
+}
+
 pub(super) struct ShellV2Output {
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
@@ -95,6 +102,15 @@ pub(super) fn select_transport(
     expected_serial: &str,
     expected_transport_id: u64,
 ) -> Result<SelectedTransport, AdbProtocolError> {
+    validate_expected_transport(expected_serial, expected_transport_id)?;
+    let entries = parse_device_listing(response)?;
+    select_transport_from_entries(&entries, expected_serial, expected_transport_id)
+}
+
+fn validate_expected_transport(
+    expected_serial: &str,
+    expected_transport_id: u64,
+) -> Result<(), AdbProtocolError> {
     if expected_serial.is_empty()
         || expected_serial
             .bytes()
@@ -103,26 +119,44 @@ pub(super) fn select_transport(
     {
         return Err(AdbProtocolError::InvalidTransport);
     }
+    Ok(())
+}
 
+/// Parses device rows once so discovery and transport selection share the same identity checks.
+pub(super) fn parse_device_listing(
+    response: &[u8],
+) -> Result<Vec<DeviceListingEntry>, AdbProtocolError> {
     let response = std::str::from_utf8(response).map_err(|_| AdbProtocolError::InvalidTransport)?;
     let mut serials = std::collections::HashSet::new();
     let mut transport_ids = std::collections::HashSet::new();
-    let mut selected = None;
+    let mut entries = Vec::new();
 
     for line in response.lines() {
         let line = line.trim_end_matches('\r');
-        if line.is_empty() || line == "List of devices attached" {
+        if line.trim().is_empty() || line.trim() == "List of devices attached" {
             continue;
         }
         let mut fields = line.split_ascii_whitespace();
         let serial = fields.next().ok_or(AdbProtocolError::InvalidTransport)?;
         let state = fields.next().ok_or(AdbProtocolError::InvalidTransport)?;
+        if serial
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+            || state
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(AdbProtocolError::InvalidTransport);
+        }
         if !serials.insert(serial.to_owned()) {
             return Err(AdbProtocolError::AmbiguousTransport);
         }
 
         let mut transport_id = None;
         for field in fields {
+            if field == "transport_id" {
+                return Err(AdbProtocolError::InvalidTransport);
+            }
             if let Some(value) = field.strip_prefix("transport_id:") {
                 if transport_id.is_some() {
                     return Err(AdbProtocolError::InvalidTransport);
@@ -135,21 +169,41 @@ pub(super) fn select_transport(
                 transport_id = Some(parsed);
             }
         }
-        let transport_id = transport_id.ok_or(AdbProtocolError::InvalidTransport)?;
-        if !transport_ids.insert(transport_id) {
-            return Err(AdbProtocolError::AmbiguousTransport);
+        if let Some(transport_id) = transport_id {
+            if !transport_ids.insert(transport_id) {
+                return Err(AdbProtocolError::AmbiguousTransport);
+            }
         }
+        entries.push(DeviceListingEntry {
+            serial: serial.to_owned(),
+            state: state.to_owned(),
+            transport_id,
+        });
+    }
 
-        if serial == expected_serial || transport_id == expected_transport_id {
-            if serial != expected_serial
+    Ok(entries)
+}
+
+fn select_transport_from_entries(
+    entries: &[DeviceListingEntry],
+    expected_serial: &str,
+    expected_transport_id: u64,
+) -> Result<SelectedTransport, AdbProtocolError> {
+    let mut selected = None;
+    for entry in entries {
+        let transport_id = entry
+            .transport_id
+            .ok_or(AdbProtocolError::InvalidTransport)?;
+        if entry.serial == expected_serial || transport_id == expected_transport_id {
+            if entry.serial != expected_serial
                 || transport_id != expected_transport_id
-                || state != "device"
+                || entry.state != "device"
                 || selected.is_some()
             {
                 return Err(AdbProtocolError::AmbiguousTransport);
             }
             selected = Some(SelectedTransport {
-                serial: serial.to_owned(),
+                serial: entry.serial.clone(),
                 transport_id,
             });
         }
@@ -170,48 +224,18 @@ pub(super) fn select_transport_for_serial(
     {
         return Err(AdbProtocolError::InvalidTransport);
     }
-    let listing = std::str::from_utf8(response).map_err(|_| AdbProtocolError::InvalidTransport)?;
-    let mut selected_id = None;
-    for line in listing.lines() {
-        let mut fields = line.trim_end_matches('\r').split_ascii_whitespace();
-        let Some(serial) = fields.next() else {
-            continue;
-        };
-        if serial == "List" {
-            continue;
-        }
-        let state = fields.next().ok_or(AdbProtocolError::InvalidTransport)?;
-        if serial != expected_serial {
-            continue;
-        }
-        if selected_id.is_some() {
-            return Err(AdbProtocolError::AmbiguousTransport);
-        }
-        if state != "device" {
-            return Err(AdbProtocolError::TransportUnavailable);
-        }
-        let mut transport_id = None;
-        for field in fields {
-            if let Some(value) = field.strip_prefix("transport_id:") {
-                if transport_id.is_some() {
-                    return Err(AdbProtocolError::InvalidTransport);
-                }
-                transport_id = Some(
-                    value
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|value| *value > 0)
-                        .ok_or(AdbProtocolError::InvalidTransport)?,
-                );
-            }
-        }
-        selected_id = Some(transport_id.ok_or(AdbProtocolError::InvalidTransport)?);
+    let entries = parse_device_listing(response)?;
+    let selected = entries
+        .iter()
+        .find(|entry| entry.serial == expected_serial)
+        .ok_or(AdbProtocolError::TransportUnavailable)?;
+    if selected.state != "device" {
+        return Err(AdbProtocolError::TransportUnavailable);
     }
-    select_transport(
-        response,
-        expected_serial,
-        selected_id.ok_or(AdbProtocolError::TransportUnavailable)?,
-    )
+    let transport_id = selected
+        .transport_id
+        .ok_or(AdbProtocolError::InvalidTransport)?;
+    select_transport_from_entries(&entries, expected_serial, transport_id)
 }
 
 /// Require exact shell-v2 support from the selected device feature set.

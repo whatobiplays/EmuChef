@@ -3,8 +3,8 @@ use std::io::{self, Cursor, Read, Write};
 use super::{
     authorize_shell_v2_after_ready, authorize_shell_v2_after_ready_with_payload,
     authorize_shell_v2_after_ready_with_payload_and_progress, close_stdin_frame,
-    decode_shell_v2_output, host_service_frame, require_shell_v2, select_transport,
-    select_transport_for_serial, stdin_frame, AdbProtocolError,
+    decode_shell_v2_output, host_service_frame, parse_device_listing, require_shell_v2,
+    select_transport, select_transport_for_serial, stdin_frame, AdbProtocolError,
 };
 
 struct MemoryDuplex {
@@ -74,11 +74,46 @@ fn transport_selection_requires_the_exact_serial_and_transport_id() {
 }
 
 #[test]
+fn device_listing_parser_accepts_adb_37_padding_and_mixed_row_separators() {
+    let actual_adb_37_listing = include_bytes!("../../tests/fixtures/adb-37-host-devices-l.txt");
+    let actual = parse_device_listing(actual_adb_37_listing).unwrap();
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0].serial, "emulator-5554");
+    assert_eq!(actual[0].state, "device");
+    assert_eq!(actual[0].transport_id, Some(2));
+
+    let mixed_listing = [
+        actual_adb_37_listing.as_slice(),
+        b"physical-test-serial\tdevice product:test model:test transport_id:7\r\n",
+    ]
+    .concat();
+    let emulator = select_transport(&mixed_listing, "emulator-5554", 2).unwrap();
+    assert_eq!(emulator.serial, "emulator-5554");
+    assert_eq!(emulator.transport_id, 2);
+    let physical = select_transport_for_serial(&mixed_listing, "physical-test-serial").unwrap();
+    assert_eq!(physical.serial, "physical-test-serial");
+    assert_eq!(physical.transport_id, 7);
+}
+
+#[test]
 fn transport_selection_rejects_duplicate_and_malformed_rows() {
     let duplicate = b"serial-A device transport_id:11\nserial-B device transport_id:11\n";
     assert!(select_transport(duplicate, "serial-A", 11).is_err());
+    let duplicate_serial =
+        b"serial-A device transport_id:11\nserial-A unauthorized transport_id:12\n";
+    assert!(select_transport(duplicate_serial, "serial-A", 11).is_err());
+    assert!(parse_device_listing(b"bad\x01serial device transport_id:11\n").is_err());
     assert!(select_transport(b"serial-A device transport_id:zero\n", "serial-A", 0).is_err());
     assert!(select_transport(b"serial-A device\n", "serial-A", 1).is_err());
+    let missing_unrelated_transport_id = b"serial-A device transport_id:11\nserial-B device\n";
+    assert!(select_transport(missing_unrelated_transport_id, "serial-A", 11).is_err());
+    assert!(select_transport_for_serial(missing_unrelated_transport_id, "serial-A").is_err());
+    assert!(select_transport(
+        b"serial-A device transport_id transport_id:11\n",
+        "serial-A",
+        11
+    )
+    .is_err());
 }
 
 #[test]
@@ -88,6 +123,10 @@ fn transport_discovery_resolves_one_online_serial_to_its_current_id() {
     assert_eq!(selected.serial, "serial-B");
     assert_eq!(selected.transport_id, 12);
     assert!(select_transport_for_serial(listing, "missing").is_err());
+    assert!(matches!(
+        select_transport_for_serial(b"serial-X unauthorized transport_id:13\n", "serial-X"),
+        Err(AdbProtocolError::TransportUnavailable)
+    ));
 }
 
 #[test]

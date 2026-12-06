@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 ))]
 use super::rom_approval::current_approval_ineligibility_reason;
 use super::{
-    adb_protocol::SelectedTransport,
+    adb_protocol::{parse_device_listing, SelectedTransport},
     adb_server::DirectAdbServer,
     reviewed::{CompletionEvidence, ExecutionResult, VerifiedRomTerminal},
     rom_approval::current_executable_sha256,
@@ -5712,32 +5712,13 @@ fn online_device_serials_cancellable(
 }
 
 fn parse_online_device_serials(listing: &[u8]) -> Result<Vec<String>, String> {
-    let listing = String::from_utf8(listing.to_vec())
-        .map_err(|_| "ADB device listing is not UTF-8".to_owned())?;
-    let mut serials = Vec::new();
-    for line in listing
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        if line == "List of devices attached" {
-            continue;
-        }
-        let Some((serial, details)) = line.split_once('\t') else {
-            return Err("ADB device listing contains a malformed entry".to_owned());
-        };
-        if details.split_whitespace().next() != Some("device") {
-            continue;
-        }
-        if serial.is_empty() || serial.chars().any(char::is_control) {
-            return Err("ADB device listing contains an invalid serial".to_owned());
-        }
-        serials.push(serial.to_owned());
-    }
+    let mut serials = parse_device_listing(listing)
+        .map_err(|error| format!("ADB device listing is invalid: {error}"))?
+        .into_iter()
+        .filter(|entry| entry.state == "device")
+        .map(|entry| entry.serial)
+        .collect::<Vec<_>>();
     serials.sort();
-    if serials.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err("ADB device listing contains duplicate serials".to_owned());
-    }
     if serials.is_empty() {
         return Err("no online Android devices are available".to_owned());
     }
@@ -7593,6 +7574,13 @@ mod tests {
                 child.stdin(std::process::Stdio::piped());
             }
             let mut child = child.spawn().unwrap();
+            let mut process_stderr = child.stderr.take().expect("ROM CLI stderr is piped");
+            let stderr_reader = std::thread::spawn(move || {
+                let mut captured = Vec::new();
+                std::io::Read::read_to_end(&mut process_stderr, &mut captured)
+                    .expect("read ROM CLI process stderr");
+                captured
+            });
             if let Some(input) = input {
                 child
                     .stdin
@@ -7602,13 +7590,12 @@ mod tests {
                     .unwrap();
             }
             super::super::test_support::wait_for_exit(&mut child);
-            let process_output = child
-                .wait_with_output()
-                .expect("collect ROM CLI process stderr");
+            child.wait().expect("collect ROM CLI process status");
+            let process_stderr = stderr_reader.join().expect("join ROM CLI stderr reader");
             let mut result: Value =
                 serde_json::from_slice(&std::fs::read(&self.result_path).unwrap()).unwrap();
             result["processStderr"] =
-                serde_json::json!(String::from_utf8_lossy(&process_output.stderr).into_owned());
+                serde_json::json!(String::from_utf8_lossy(&process_stderr).into_owned());
             result
         }
 
@@ -10854,7 +10841,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let source = cli.root().join("guided-roms");
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("game.rom"), b"ROM bytes").unwrap();
-        let server = FakeAdbServer::start("device-guided", ServerBehavior::Stable, Vec::new());
+        let server = FakeAdbServer::start("emulator-5554", ServerBehavior::Stable, Vec::new());
+        let mixed_listing = [
+            include_bytes!("../../tests/fixtures/adb-37-host-devices-l.txt").as_slice(),
+            b"physical-test-serial\tdevice product:test model:test transport_id:7\n".as_slice(),
+        ]
+        .concat();
+        server.set_device_listing(mixed_listing);
         let args = vec![
             "rom".to_owned(),
             "add".to_owned(),
@@ -10883,6 +10876,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert!(shell_commands
             .iter()
             .any(|command| command == "sm list-volumes all"));
+        let host_requests = server.snapshot().host_requests;
+        assert!(host_requests
+            .iter()
+            .any(|request| request == "host:transport-id:2"));
+        assert!(!host_requests
+            .iter()
+            .any(|request| request == "host:transport-id:7"));
     }
 
     #[test]
