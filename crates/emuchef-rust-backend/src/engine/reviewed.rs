@@ -223,6 +223,7 @@ pub(super) enum ExecutionResult {
 pub(super) struct FinishedOperation {
     operation: OperationObligation,
     outcome: ExecutionResult,
+    execution_diagnostic: Option<String>,
     /// The outcome verified on the device, when ROM settlement reached a terminal state.
     transfer_outcome: Option<SettledOutcome>,
     /// The helper cleanup state recorded by ROM settlement.
@@ -232,6 +233,11 @@ pub(super) struct FinishedOperation {
 impl FinishedOperation {
     pub(super) fn outcome(&self) -> ExecutionResult {
         self.outcome
+    }
+
+    /// Returns the execution diagnostic captured while the operation ran, when available.
+    pub(super) fn execution_diagnostic(&self) -> Option<&str> {
+        self.execution_diagnostic.as_deref()
     }
 
     pub(super) fn operation(&self) -> &OperationObligation {
@@ -378,7 +384,7 @@ impl Engine {
             .current
             .take()
             .expect("the admitted operation is retained");
-        let (result, settlement) = if self.cancellation.is_requested() {
+        let (result, settlement, execution_diagnostic) = if self.cancellation.is_requested() {
             reviewed.effect.not_dispatched(&reviewed.obligation)
         } else {
             reviewed
@@ -410,6 +416,7 @@ impl Engine {
         Ok(FinishedOperation {
             operation: reviewed.obligation,
             outcome: result,
+            execution_diagnostic,
             transfer_outcome,
             remote_artifact_cleanup,
         })
@@ -557,13 +564,13 @@ impl Effect {
         obligation: &OperationObligation,
         cancellation: &super::CancellationToken,
         safety: &super::safety_state::SafetyState,
-    ) -> (ExecutionResult, Option<CompletionEvidence>) {
+    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
         match self {
             Self::Rom(effect) => effect.execute(obligation, cancellation, safety),
             #[cfg(test)]
             Self::Controlled(effect) => {
                 let (result, observation) = effect.execute(cancellation);
-                (result, observation.map(CompletionEvidence::Terminal))
+                (result, observation.map(CompletionEvidence::Terminal), None)
             }
         }
     }
@@ -571,7 +578,7 @@ impl Effect {
     fn not_dispatched(
         self,
         obligation: &OperationObligation,
-    ) -> (ExecutionResult, Option<CompletionEvidence>) {
+    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
         match self {
             Self::Rom(effect) => effect.not_dispatched(obligation),
             #[cfg(test)]
@@ -580,6 +587,7 @@ impl Effect {
                 Some(CompletionEvidence::Terminal(
                     TerminalObservation::CancelledBeforeDispatch,
                 )),
+                None,
             ),
         }
     }

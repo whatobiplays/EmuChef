@@ -299,6 +299,42 @@ fn binary_payload_follows_commit_and_is_closed_only_after_transfer() {
 }
 
 #[test]
+fn remote_exit_before_ready_preserves_diagnostics_without_committing_payload() {
+    let operation_id = "op-writer-lock";
+    let authority = service_authority(operation_id);
+    let mut input = shell_packet(1, &authority);
+    input.extend(shell_packet(2, b"flock: Bad file descriptor\n"));
+    input.extend(shell_packet(3, &[121]));
+    let mut stream = MemoryDuplex {
+        input: Cursor::new(input),
+        output: Vec::new(),
+    };
+    let mut payload = Cursor::new(b"helper bytes".to_vec());
+    let mut progress = Vec::new();
+
+    let result = authorize_shell_v2_after_ready_with_payload_and_progress(
+        &mut stream,
+        operation_id,
+        &authority,
+        authority.len() + 64,
+        256,
+        &mut payload,
+        12,
+        &mut |bytes_sent| progress.push(bytes_sent),
+    );
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("remote exit before READY must fail closed"),
+    };
+
+    let detail = error.to_string();
+    assert!(detail.contains("121"), "{detail}");
+    assert!(detail.contains("flock: Bad file descriptor"), "{detail}");
+    assert!(stream.output.is_empty(), "COMMIT or payload was sent");
+    assert!(progress.is_empty(), "payload progress was reported");
+}
+
+#[test]
 fn authorized_payload_reports_each_completed_write() {
     let mut authority_and_ready = service_authority("op-progress");
     authority_and_ready.extend_from_slice(b"READY op-progress\n");

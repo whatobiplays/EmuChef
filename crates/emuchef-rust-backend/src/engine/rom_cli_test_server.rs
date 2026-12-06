@@ -271,6 +271,7 @@ pub(super) enum ServerBehavior {
     ShellAuthorityChangesBeforeCleanup,
     AbiChangesBeforeHelperExecution,
     HelperChangesAfterReview,
+    BootstrapExitBeforeReady,
     DisconnectBeforeCleanupJournalStart,
     DisconnectAfterPublishDispatch,
     ConnectionLossDuringLockAcquisition,
@@ -759,6 +760,13 @@ fn handle_authorized_shell(
     command: &str,
     operation: AuthorizedCommand,
 ) -> io::Result<()> {
+    if matches!(&operation, AuthorizedCommand::Bootstrap { .. })
+        && shared_state.lock().expect("lock fake ADB state").behavior
+            == ServerBehavior::BootstrapExitBeforeReady
+    {
+        return write_shell_result(stream, b"", b"flock: Bad file descriptor", 121);
+    }
+
     let operation_id = match &operation {
         AuthorizedCommand::Bootstrap { operation_id, .. }
         | AuthorizedCommand::PublishStream { operation_id, .. }
@@ -1474,7 +1482,7 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
     let inner_command = if let Some((mutex_preamble, inner)) =
         after_authority.split_once(": EMUCHEF_WRITER_MUTEX;")
     {
-        if !mutex_preamble.contains("toybox flock -x 9")
+        if !mutex_preamble.contains("toybox flock -n -x 9 9<&9")
             || !mutex_preamble.contains(super::ROM_WRITER_MUTEX_PATH)
         {
             return None;
@@ -1486,10 +1494,7 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
         return None;
     };
     let command = inner_command.trim();
-    let command = command
-        .rsplit_once("exec ")
-        .map(|(_, inner_command)| inner_command.trim())
-        .unwrap_or(command);
+    let command = command.strip_prefix("exec ").unwrap_or(command);
     if command.contains("printf 'QUIESCENT ") {
         let cleanup_id = command
             .strip_prefix("printf 'READY ")?

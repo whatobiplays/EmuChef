@@ -20,7 +20,9 @@ use sha2::{Digest, Sha256};
 ))]
 use super::rom_approval::current_approval_ineligibility_reason;
 use super::{
-    adb_protocol::{parse_device_listing, SelectedTransport},
+    adb_protocol::{
+        format_remote_command_failure, parse_device_listing, AdbProtocolError, SelectedTransport,
+    },
     adb_server::DirectAdbServer,
     reviewed::{CompletionEvidence, ExecutionResult, VerifiedRomTerminal},
     rom_approval::current_executable_sha256,
@@ -203,17 +205,22 @@ fn remote_transaction_record(
     .map_err(|error| format!("cannot encode remote ROM transaction record: {error}"))
 }
 
-/// Serializes mutation service commands on the device until each remote command exits.
+/// Opens the established device mutex read-only and acquires it before READY, failing on contention.
 fn remote_writer_mutex_preamble() -> String {
     let mutex_path = shell_quote(ROM_WRITER_MUTEX_PATH);
     format!(
         "umask 077; \
-         if (set -C; : > {mutex_path}) 2>/dev/null; then :; fi; \
          test -f {mutex_path} && test ! -L {mutex_path} || exit 117; \
-         mutex_identity=$(toybox stat -c '%u:%a' {mutex_path}) || exit 118; \
-         test \"$mutex_identity\" = '2000:600' || exit 119; \
-         exec 9<> {mutex_path} || exit 120; \
-         toybox flock -x 9 || exit 121; \
+         mutex_identity=$(toybox stat -c '%d:%i:%u:%a' {mutex_path}) || exit 118; \
+         case \"$mutex_identity\" in *:2000:600) ;; *) exit 119 ;; esac; \
+         exec 9< {mutex_path} || exit 120; \
+         mutex_fd_identity=$(toybox stat -L -c '%d:%i:%u:%a' /proc/$$/fd/9) || exit 121; \
+         mutex_path_identity=$(toybox stat -c '%d:%i:%u:%a' {mutex_path}) || exit 122; \
+         test \"$mutex_identity\" = \"$mutex_fd_identity\" && \
+         test \"$mutex_fd_identity\" = \"$mutex_path_identity\" || exit 123; \
+         toybox flock -n -x 9 9<&9 || exit 124; \
+         mutex_path_identity_after_lock=$(toybox stat -c '%d:%i:%u:%a' {mutex_path}) || exit 125; \
+         test \"$mutex_fd_identity\" = \"$mutex_path_identity_after_lock\" || exit 126; \
          : EMUCHEF_WRITER_MUTEX; "
     )
 }
@@ -398,6 +405,25 @@ fn ordered_directory_entries<'a>(
 struct RemoteJournalObservation {
     artifact_cleanup: RemoteArtifactCleanup,
     writer_lock_disposition: RemoteWriterLockDisposition,
+}
+
+/// Confirms that the durable phase log proves no remote writer command was dispatched.
+fn phase_proves_no_remote_dispatch<E>(phase: Result<Option<RomPhase>, E>) -> bool {
+    matches!(phase, Ok(None))
+}
+
+/// Returns the JOURNAL row without the per-query READY correlation line.
+fn remote_journal_record_line(output: &str) -> Option<&str> {
+    let mut lines = output.lines();
+    let ready = lines.next()?;
+    if !ready.starts_with("READY ") {
+        return None;
+    }
+    let record = lines.next()?;
+    if !record.starts_with("JOURNAL ") || lines.next().is_some() {
+        return None;
+    }
+    Some(record.trim())
 }
 
 fn invocation_phase(operation_id: &str, invocation_id: &str) -> Option<&'static str> {
@@ -862,7 +888,9 @@ fi"#
     )
 }
 
-/// Builds a read-only query that checks journal ownership and retained helper artifacts.
+/// Builds a read-only query for journal ownership and retained helper artifacts.
+/// Opens the existing mutex read-only and holds it while collecting recovery evidence.
+/// Reports a busy writer or fails closed when exclusive ownership cannot be established.
 fn remote_journal_status_command(
     operation_id: &str,
     owner_id: &str,
@@ -922,13 +950,36 @@ fn remote_journal_status_command(
         r#"printf 'READY {query_id}\n'
 IFS= read -r commit || exit 201
 [ "$commit" = 'COMMIT {query_id}' ] || exit 202
+test -f {mutex_path} && test ! -L {mutex_path} || exit 230
+mutex_identity_before=$(toybox stat -c '%d:%i:%u:%a' {mutex_path}) || exit 231
+case "$mutex_identity_before" in *:2000:600) ;; *) exit 232 ;; esac
+exec 9< {mutex_path} || exit 233
+mutex_fd_identity=$(toybox stat -L -c '%d:%i:%u:%a' /proc/$$/fd/9) || exit 234
+mutex_identity_after_open=$(toybox stat -c '%d:%i:%u:%a' {mutex_path}) || exit 235
+test "$mutex_identity_before" = "$mutex_fd_identity" && test "$mutex_fd_identity" = "$mutex_identity_after_open" || exit 236
+mutex_lock_output=$(toybox flock -n -x 9 9<&9 2>&1)
+mutex_lock_status=$?
+mutex_identity_after_lock=$(toybox stat -c '%d:%i:%u:%a' {mutex_path}) || exit 237
+test "$mutex_fd_identity" = "$mutex_identity_after_lock" || exit 238
+if [ "$mutex_lock_status" = 0 ] && [ -z "$mutex_lock_output" ]; then writer=idle
+elif [ "$mutex_lock_status" = 1 ] && [ -z "$mutex_lock_output" ]; then
+  printf 'JOURNAL %s owner=unknown lock=unknown writer=busy terminal=unknown helpers=incomplete cleanupInvocation=unknown cleanupLock=unknown helperRoot=unknown helperArtifacts=invalid transaction=%s\n' {operation_id_value} {transaction_digest_value}
+  exit 0
+else
+  test -z "$mutex_lock_output" || printf '%s\n' "$mutex_lock_output" >&2
+  exit 239
+fi
 : JOURNAL_STATUS {operation_id}
 journal_root={journal_root}
 operation_id_value={operation_id_value}
 owner_id_value={owner_id_value}
 transaction_digest_value={transaction_digest_value}
 journal_entry_names='transaction.v1 terminal.v1'
-test -d {journal_root} && test ! -L {journal_root} || exit 203
+journal_root_present=0
+if test -e {journal_root} || test -L {journal_root}; then
+  test -d {journal_root} && test ! -L {journal_root} || exit 203
+  journal_root_present=1
+fi
 transaction=missing
 if test -f {transaction_path} && test ! -L {transaction_path}; then
   transaction=$(sha256sum {transaction_path} | cut -d ' ' -f 1) || exit 204
@@ -1022,7 +1073,10 @@ for invocation_suffix in $expanded_invocation_suffixes; do
     else cleanupInvocation=incomplete; cleanupLock=unknown
     fi
   elif [ "$phase" = bootstrap ]; then
-    if test -f "$invocation_started_path" && test ! -L "$invocation_started_path" && [ "$(cat "$invocation_started_path")" = "$started_record" ] \
+    if [ "$journal_root_present" = 0 ] \
+      && test ! -e "$invocation_started_path" && test ! -L "$invocation_started_path" \
+      && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then :
+    elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" && [ "$(cat "$invocation_started_path")" = "$started_record" ] \
       && test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path" \
       && [ "$(cat "$invocation_terminal_path")" = "$invocation_terminal_record" ]; then :
     elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" && [ "$(cat "$invocation_started_path")" = "$started_record" ] \
@@ -1194,17 +1248,6 @@ elif test -e {writer_lock} || test -L {writer_lock}; then
   else lock=ambiguous; owner=invalid
   fi
 fi
-test -f {mutex_path} && test ! -L {mutex_path} || exit 206
-mutex_identity=$(toybox stat -c '%u:%a' {mutex_path}) || exit 207
-test "$mutex_identity" = '2000:600' || exit 208
-mutex_inode=$(toybox stat -c '%i' {mutex_path}) || exit 209
-if toybox awk -v inode="$mutex_inode" '$2 == "FLOCK" {{ n = split($6, item, ":"); if (n == 3 && item[3] == inode) found = 1 }} END {{ exit found ? 0 : 1 }}' /proc/locks; then writer=busy
-else
-  awk_status=$?
-  if [ "$awk_status" = 1 ]; then writer=idle
-  else exit 210
-  fi
-fi
 if [ "$bootstrap_started_without_terminal" = 1 ] \
   && [ "$nonbootstrap_invocation_record" = 0 ] \
   && [ "$cleanup_record" = missing ] \
@@ -1276,6 +1319,22 @@ fn parse_remote_journal_status(
         .all(|key| values.contains_key(key))
     {
         return Err("remote ROM journal response is incomplete".to_owned());
+    }
+    let no_remote_dispatch = values["transaction"] == "missing"
+        && values["writer"] == "idle"
+        && values["helpers"] == "complete"
+        && values["terminal"] == "missing"
+        && values["cleanupInvocation"] == "not_started"
+        && values["cleanupLock"] == "not_applicable"
+        && values["helperRoot"] == "absent"
+        && values["helperArtifacts"] == "absent"
+        && values["owner"] == "none"
+        && values["lock"] == "absent";
+    if no_remote_dispatch {
+        return Ok(Some(RemoteJournalObservation {
+            artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+            writer_lock_disposition: RemoteWriterLockDisposition::NotCreated,
+        }));
     }
     if values["transaction"] != expected_transaction_digest
         || values["writer"] != "idle"
@@ -1691,6 +1750,44 @@ struct RomRecoveryEvidence {
 }
 
 /// Retains the read-only identities needed to recheck one ROM review.
+/// Keeps the operator diagnostic with the evidence needed to classify a failed ROM invocation.
+#[derive(Debug)]
+enum RomExecutionFailure {
+    ProvenNotDispatched(String),
+    Unresolved(String),
+}
+
+impl RomExecutionFailure {
+    fn bootstrap(error: AdbProtocolError) -> Self {
+        let diagnostic = format!("Android helper bootstrap failed: {error}");
+        // The service performs no remote writes until READY and COMMIT are accepted.
+        if matches!(
+            &error,
+            AdbProtocolError::RemoteCommandExitedBeforeReady { .. }
+        ) {
+            Self::ProvenNotDispatched(diagnostic)
+        } else {
+            Self::Unresolved(diagnostic)
+        }
+    }
+
+    fn is_proven_not_dispatched(&self) -> bool {
+        matches!(self, Self::ProvenNotDispatched(_))
+    }
+
+    fn diagnostic(&self) -> &str {
+        match self {
+            Self::ProvenNotDispatched(diagnostic) | Self::Unresolved(diagnostic) => diagnostic,
+        }
+    }
+}
+
+impl From<String> for RomExecutionFailure {
+    fn from(diagnostic: String) -> Self {
+        Self::Unresolved(diagnostic)
+    }
+}
+
 pub(super) struct RomEffect {
     request: RomRequest,
     source: Option<ReviewedSourceTree>,
@@ -2182,7 +2279,10 @@ fn run_cli_with_operation_id(
             1
         },
         stdout,
-        stderr: String::new(),
+        stderr: finished
+            .execution_diagnostic()
+            .map(|diagnostic| format!("{diagnostic}\n"))
+            .unwrap_or_default(),
     }
 }
 
@@ -2803,32 +2903,40 @@ impl RomEffect {
         obligation: &OperationObligation,
         cancellation: &CancellationToken,
         safety: &SafetyState,
-    ) -> (ExecutionResult, Option<CompletionEvidence>) {
+    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
         if cancellation.is_requested() {
             return self.not_dispatched(obligation);
         }
-        if self.mutation_ineligibility_reason().is_some() {
-            return (ExecutionResult::Unresolved, None);
+        if let Some(reason) = self.mutation_ineligibility_reason() {
+            return self.not_dispatched_with_reason(
+                obligation,
+                format!("ROM mutation became ineligible before dispatch: {reason}"),
+            );
         }
         match self.execute_rom(obligation, safety, cancellation) {
             Ok(proof) => (
                 ExecutionResult::Settled,
                 Some(CompletionEvidence::Rom(proof)),
+                None,
             ),
             Err(failure)
-                if cancellation.is_requested()
-                    && safety
-                        .last_rom_phase(obligation.operation_id())
-                        .is_ok_and(|phase| phase.is_none()) =>
+                if failure.is_proven_not_dispatched()
+                    || phase_proves_no_remote_dispatch(
+                        safety.last_rom_phase(obligation.operation_id()),
+                    ) =>
             {
                 #[cfg(test)]
-                trace_rom_execution_failure(&failure);
-                self.not_dispatched(obligation)
+                trace_rom_execution_failure(failure.diagnostic());
+                self.not_dispatched_with_reason(obligation, failure.diagnostic().to_owned())
             }
             Err(failure) => {
                 #[cfg(test)]
-                trace_rom_execution_failure(&failure);
-                (ExecutionResult::Unresolved, None)
+                trace_rom_execution_failure(failure.diagnostic());
+                (
+                    ExecutionResult::Unresolved,
+                    None,
+                    Some(failure.diagnostic().to_owned()),
+                )
             }
         }
     }
@@ -2839,13 +2947,19 @@ impl RomEffect {
         obligation: &OperationObligation,
         safety: &SafetyState,
         cancellation: &CancellationToken,
-    ) -> Result<VerifiedRomTerminal, String> {
+    ) -> Result<VerifiedRomTerminal, RomExecutionFailure> {
         if cfg!(target_os = "windows") {
-            return Err("Windows ROM mutation is disabled pending native qualification".to_owned());
+            return Err(
+                "Windows ROM mutation is disabled pending native qualification"
+                    .to_owned()
+                    .into(),
+            );
         }
         self.revalidate_cancellable(Some(cancellation))?;
         if cancellation.is_requested() {
-            return Err("ROM mutation was cancelled during device revalidation".to_owned());
+            return Err("ROM mutation was cancelled during device revalidation"
+                .to_owned()
+                .into());
         }
         let abi = self
             .snapshot
@@ -2865,18 +2979,10 @@ impl RomEffect {
         let transaction_digest = transaction_record_digest(&transaction_record);
 
         if cancellation.is_requested() {
-            return Err("ROM mutation was cancelled before bootstrap admission".to_owned());
+            return Err("ROM mutation was cancelled before bootstrap admission"
+                .to_owned()
+                .into());
         }
-        append_rom_phase(
-            safety,
-            obligation,
-            RomPhase::BootstrapStarted,
-            &serde_json::json!({
-                "helperSha256": &helper_digest,
-                "remoteRoot": &remote_root,
-                "transportId": self.snapshot.transport_id,
-            }),
-        )?;
         let bootstrap_command = bootstrap_command(
             &remote_root,
             &helper_path,
@@ -2934,7 +3040,9 @@ impl RomEffect {
         let helper_payload_bytes = helper.len() as u64;
         let mut helper_payload = Cursor::new(helper);
         if cancellation.is_requested() {
-            return Err("ROM mutation was cancelled before bootstrap dispatch".to_owned());
+            return Err("ROM mutation was cancelled before bootstrap dispatch"
+                .to_owned()
+                .into());
         }
         if let Some(reporter) = &self.progress {
             reporter.emit(
@@ -2954,6 +3062,17 @@ impl RomEffect {
             "copy-commit".to_owned(),
             helper_payload_bytes,
         );
+        // Keep the durable phase adjacent to the first remote request, after local preflight.
+        append_rom_phase(
+            safety,
+            obligation,
+            RomPhase::BootstrapStarted,
+            &serde_json::json!({
+                "helperSha256": &helper_digest,
+                "remoteRoot": &remote_root,
+                "transportId": self.snapshot.transport_id,
+            }),
+        )?;
         let bootstrap = self
             .server
             .shell_v2_authorized_with_payload_cancellable_and_progress(
@@ -2968,9 +3087,14 @@ impl RomEffect {
                 cancellation,
                 &mut bootstrap_progress,
             )
-            .map_err(|error| format!("Android helper bootstrap failed: {error}"))?;
+            .map_err(RomExecutionFailure::bootstrap)?;
         if bootstrap.exit_code != 0 || !bootstrap.stderr.is_empty() {
-            return Err("Android helper bootstrap failed".to_owned());
+            return Err(format_remote_command_failure(
+                "Android helper bootstrap failed",
+                bootstrap.exit_code,
+                &bootstrap.stderr,
+            )
+            .into());
         }
         let remote_root_identity = parse_bootstrap_ack(&bootstrap.stdout, &bootstrap_id)?;
         if let Some(reporter) = &self.progress {
@@ -3017,7 +3141,9 @@ impl RomEffect {
             .enumerate()
         {
             if cancellation.is_requested() {
-                return Err("ROM mutation was cancelled before the next file dispatch".to_owned());
+                return Err("ROM mutation was cancelled before the next file dispatch"
+                    .to_owned()
+                    .into());
             }
             if source.kind != CopyEntryKind::File {
                 continue;
@@ -3105,7 +3231,8 @@ impl RomEffect {
                 return Err(format!(
                     "ROM helper did not acknowledge the reviewed file {}",
                     source.relative_path
-                ));
+                )
+                .into());
             }
             if let Some(reporter) = &self.progress {
                 reporter.emit(
@@ -3140,7 +3267,9 @@ impl RomEffect {
         for (index, (source, destination)) in directories.into_iter().enumerate() {
             if cancellation.is_requested() {
                 return Err(
-                    "ROM mutation was cancelled before the next directory dispatch".to_owned(),
+                    "ROM mutation was cancelled before the next directory dispatch"
+                        .to_owned()
+                        .into(),
                 );
             }
             let file_descendant = self.snapshot.destination_entries.iter().any(|entry| {
@@ -3170,7 +3299,8 @@ impl RomEffect {
                     return Err(format!(
                         "reviewed ROM directory changed: {}",
                         source.relative_path
-                    ));
+                    )
+                    .into());
                 }
             }
             let helper_operation_id = format!("{operation_id}-d{index:06}");
@@ -3198,7 +3328,9 @@ impl RomEffect {
                 Some((&helper_path, &helper_digest)),
             )?;
             if cancellation.is_requested() {
-                return Err("ROM mutation was cancelled before directory dispatch".to_owned());
+                return Err("ROM mutation was cancelled before directory dispatch"
+                    .to_owned()
+                    .into());
             }
             let output = self
                 .server
@@ -3221,7 +3353,8 @@ impl RomEffect {
                 return Err(format!(
                     "ROM helper did not acknowledge directory {}",
                     source.relative_path
-                ));
+                )
+                .into());
             }
             completed_invocations.push(helper_operation_id.clone());
             helper_terminals.push(serde_json::json!({
@@ -3256,7 +3389,9 @@ impl RomEffect {
         )?;
         append_rom_phase(safety, obligation, RomPhase::DestinationVerified, &readback)?;
         if completed_invocations != planned_cleanup_invocations {
-            return Err("ROM cleanup invocation set differs from its preflight".to_owned());
+            return Err("ROM cleanup invocation set differs from its preflight"
+                .to_owned()
+                .into());
         }
         let cleanup_owner_record =
             writer_owner_record(operation_id, &cleanup_owner_id, &transaction_digest);
@@ -3279,7 +3414,9 @@ impl RomEffect {
             None,
         )?;
         if cancellation.is_requested() {
-            return Err("ROM mutation was cancelled before cleanup dispatch".to_owned());
+            return Err("ROM mutation was cancelled before cleanup dispatch"
+                .to_owned()
+                .into());
         }
         let cleanup = self
             .server
@@ -3322,7 +3459,9 @@ impl RomEffect {
                     cleanup.exit_code, cleanup.stdout, cleanup.stderr
                 );
             }
-            return Err("remote ROM cleanup did not prove a terminal journal state".to_owned());
+            return Err("remote ROM cleanup did not prove a terminal journal state"
+                .to_owned()
+                .into());
         }
         let cleanup_disposition = if cleanup.stdout == cleanup_cleaned_released.as_bytes()
             || cleanup.stdout == cleanup_cleaned_retained.as_bytes()
@@ -3577,7 +3716,11 @@ impl RomEffect {
                 )
                 .map_err(|_| "remote transaction journal could not be observed".to_owned())?;
             if output.exit_code != 0 || !output.stderr.is_empty() {
-                return Err("remote transaction journal observation was rejected".to_owned());
+                return Err(format_remote_command_failure(
+                    "remote transaction journal observation failed",
+                    output.exit_code,
+                    &output.stderr,
+                ));
             }
             String::from_utf8(output.stdout)
                 .map_err(|_| "remote transaction journal response was not valid text".to_owned())
@@ -3620,6 +3763,11 @@ impl RomEffect {
         let lock_name = match first_observation.writer_lock_disposition {
             RemoteWriterLockDisposition::Released => "released",
             RemoteWriterLockDisposition::Retained => "retained",
+            RemoteWriterLockDisposition::NotCreated
+                if first_observation.artifact_cleanup == RemoteArtifactCleanup::NotCreated =>
+            {
+                "not_created"
+            }
             RemoteWriterLockDisposition::NotCreated => {
                 report["settlementReason"] =
                     serde_json::json!("remote journal has no writer-lock disposition");
@@ -3731,7 +3879,10 @@ impl RomEffect {
                 return Ok(report);
             }
         };
-        if second_observation != first_observation {
+        if second_observation != first_observation
+            || remote_journal_record_line(&first_status)
+                != remote_journal_record_line(&second_status)
+        {
             report["settlementReason"] = serde_json::json!(
                 "remote journal or writer-lock disposition changed during reconciliation"
             );
@@ -3787,6 +3938,14 @@ impl RomEffect {
         let phase_before_reconciliation = safety
             .last_rom_phase(operation_id)
             .map_err(|error| format!("cannot read ROM phase journal: {error}"))?;
+        if first_observation.artifact_cleanup == RemoteArtifactCleanup::NotCreated
+            && first_observation.writer_lock_disposition == RemoteWriterLockDisposition::NotCreated
+            && phase_before_reconciliation != Some(RomPhase::BootstrapStarted)
+        {
+            report["settlementReason"] =
+                serde_json::json!("remote state is absent outside the admitted bootstrap phase");
+            return Ok(report);
+        }
         if phase_before_reconciliation == Some(RomPhase::RemoteArtifactsRemoved)
             && first_observation.artifact_cleanup == RemoteArtifactCleanup::Pending
         {
@@ -3915,15 +4074,23 @@ impl RomEffect {
     pub(super) fn not_dispatched(
         self,
         obligation: &OperationObligation,
-    ) -> (ExecutionResult, Option<CompletionEvidence>) {
+    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
+        self.not_dispatched_with_reason(obligation, "Engine cancellation before ROM dispatch")
+    }
+
+    /// Builds terminal evidence for an execution that stopped before remote dispatch.
+    fn not_dispatched_with_reason(
+        self,
+        obligation: &OperationObligation,
+        reason: impl Into<String>,
+    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
+        let reason = reason.into();
         (
             ExecutionResult::NotDispatched,
             Some(CompletionEvidence::Rom(
-                VerifiedRomTerminal::not_dispatched(
-                    obligation.clone(),
-                    "Engine cancellation before ROM dispatch",
-                ),
+                VerifiedRomTerminal::not_dispatched(obligation.clone(), reason.clone()),
             )),
+            Some(reason),
         )
     }
 
@@ -8782,7 +8949,6 @@ mod tests {
             "toybox rm",
             "toybox rmdir",
             "toybox ln",
-            "flock",
             "sync",
             "mv",
         ] {
@@ -8791,7 +8957,10 @@ mod tests {
                 "read-only status contains {forbidden}"
             );
         }
-        assert!(status.contains("/proc/locks"));
+        assert!(!status.contains("/proc/locks"));
+        assert!(status.contains("exec 9<"));
+        assert!(!status.contains("exec 9<>"));
+        assert!(status.contains("toybox flock -n -x 9 9<&9"));
         assert!(status.contains("lock="));
         assert!(status.contains("writer="));
         assert!(status.contains("foreign_staged_owner=0"));
@@ -8833,6 +9002,22 @@ mod tests {
         let transaction_record =
             format!("{{\"operationId\":\"{operation_id}\",\"writerOwnerId\":\"{owner_id}\"}}");
         let transaction_digest = super::transaction_record_digest(&transaction_record);
+        let mutex_preamble = crate::engine::rom::remote_writer_mutex_preamble();
+        assert!(
+            mutex_preamble.contains("toybox flock -n -x 9 9<&9"),
+            "writer lock must be acquired nonblocking with its descriptor inherited"
+        );
+        assert!(
+            !mutex_preamble.contains("set -C") && !mutex_preamble.contains(": >"),
+            "the service must use the established mutex without creating or truncating it"
+        );
+        let writer_lock = mutex_preamble
+            .find("toybox flock -n -x 9 9<&9")
+            .expect("writer lock command");
+        let post_lock_identity = mutex_preamble
+            .find("mutex_path_identity_after_lock")
+            .expect("mutex path recheck after acquisition");
+        assert!(writer_lock < post_lock_identity);
         let retired_lock_path = super::shell_quote(&format!(
             "{}.retired-owner-{owner_id}",
             super::ROM_WRITER_LOCK_PATH
@@ -9341,29 +9526,172 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
     #[cfg(unix)]
     #[derive(Default)]
-    struct RemoteJournalStatusFixtureOptions {
-        unexpected_entry: bool,
-        competing_owner: bool,
-        foreign_staged_owner: bool,
-        pre_cleanup: bool,
-        pre_cleanup_owner_retired: bool,
-        staged_bootstrap_failure: bool,
-        retired_staged_bootstrap_owner: bool,
-        staged_bootstrap_later_dispatch: bool,
-        writer_busy: bool,
-        helper_root_present: bool,
-        cleanup_record_invalid: bool,
-        cleanup_marker_without_invocation: bool,
-        terminal_symlink: bool,
-        helper_root_symlink: bool,
-        helper_root_file: bool,
-        helper_file_missing: bool,
-        helper_digest_mismatch: bool,
-        helper_journal_missing: bool,
+    pub(super) struct RemoteJournalStatusFixtureOptions {
+        pub(super) unexpected_entry: bool,
+        pub(super) competing_owner: bool,
+        pub(super) foreign_staged_owner: bool,
+        pub(super) pre_cleanup: bool,
+        pub(super) pre_cleanup_owner_retired: bool,
+        pub(super) staged_bootstrap_failure: bool,
+        pub(super) retired_staged_bootstrap_owner: bool,
+        pub(super) staged_bootstrap_later_dispatch: bool,
+        pub(super) writer_busy: bool,
+        pub(super) helper_root_present: bool,
+        pub(super) cleanup_record_invalid: bool,
+        pub(super) cleanup_marker_without_invocation: bool,
+        pub(super) terminal_symlink: bool,
+        pub(super) helper_root_symlink: bool,
+        pub(super) helper_root_file: bool,
+        pub(super) helper_file_missing: bool,
+        pub(super) helper_digest_mismatch: bool,
+        pub(super) helper_journal_missing: bool,
+        pub(super) remote_state_absent: bool,
+        pub(super) mutex_missing: bool,
     }
 
     #[cfg(unix)]
-    fn run_remote_journal_status_fixture(
+    #[test]
+    fn terminal_bootstrap_exit_before_ready_proves_no_remote_dispatch() {
+        let failure =
+            RomExecutionFailure::bootstrap(AdbProtocolError::RemoteCommandExitedBeforeReady {
+                exit_code: 121,
+                stderr: b"flock: Bad file descriptor".to_vec(),
+            });
+        assert!(failure.is_proven_not_dispatched());
+        assert!(failure.diagnostic().contains("exit status 121"));
+        assert!(failure.diagnostic().contains("flock: Bad file descriptor"));
+
+        let uncertain = RomExecutionFailure::bootstrap(AdbProtocolError::MalformedProtocol);
+        assert!(!uncertain.is_proven_not_dispatched());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_or_present_phase_never_proves_no_remote_dispatch() {
+        assert!(super::phase_proves_no_remote_dispatch::<&str>(Ok(None)));
+        assert!(!super::phase_proves_no_remote_dispatch::<&str>(Ok(Some(
+            super::RomPhase::BootstrapStarted,
+        ))));
+        assert!(!super::phase_proves_no_remote_dispatch::<&str>(Err(
+            "phase evidence unreadable",
+        )));
+    }
+
+    #[test]
+    fn remote_journal_observation_equality_covers_state_and_ignores_query_nonce() {
+        let operation_id = "rom-operation-17";
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let transaction_digest = "a".repeat(64);
+        let first_query = "reconcile-query-17";
+        let second_query = "reconcile-query-18";
+        let first_status = format!(
+            "READY {first_query}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
+        );
+        let same_state_with_new_query = format!(
+            "READY {second_query}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
+        );
+        let changed_state = format!(
+            "READY {second_query}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=complete cleanupInvocation=not_started cleanupLock=not_applicable helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
+        );
+        let first = super::parse_remote_journal_status(
+            &first_status,
+            first_query,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .unwrap()
+        .unwrap();
+        let repeated = super::parse_remote_journal_status(
+            &same_state_with_new_query,
+            second_query,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .unwrap()
+        .unwrap();
+        let changed = super::parse_remote_journal_status(
+            &changed_state,
+            second_query,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            first, repeated,
+            "query correlation IDs are not journal state"
+        );
+        assert_eq!(
+            first, changed,
+            "these records intentionally share the coarse cleanup and lock summaries"
+        );
+        assert_eq!(
+            super::remote_journal_record_line(&first_status),
+            super::remote_journal_record_line(&same_state_with_new_query),
+            "query correlation IDs are not journal state"
+        );
+        assert_ne!(
+            super::remote_journal_record_line(&first_status),
+            super::remote_journal_record_line(&changed_state),
+            "different journal records must prevent reconciliation settlement"
+        );
+    }
+
+    #[test]
+    fn ambiguous_mutex_probe_response_cannot_settle_an_obligation() {
+        let query_id = "reconcile-query-19";
+        let operation_id = "rom-operation-19";
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let transaction_digest = "b".repeat(64);
+        let status = format!(
+            "READY {query_id}\nJOURNAL {operation_id} owner=unknown lock=unknown writer=busy terminal=unknown helpers=incomplete cleanupInvocation=unknown cleanupLock=unknown helperRoot=unknown helperArtifacts=invalid transaction={transaction_digest}\n"
+        );
+
+        let parsed = super::parse_remote_journal_status(
+            &status,
+            query_id,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        );
+
+        match parsed {
+            Ok(Some(observation)) => {
+                assert_eq!(observation.artifact_cleanup, RemoteArtifactCleanup::Pending);
+                assert_eq!(
+                    observation.writer_lock_disposition,
+                    RemoteWriterLockDisposition::Retained
+                );
+                assert!(
+                    super::reconciled_outcome(observation.artifact_cleanup, false, true).is_none()
+                );
+            }
+            Ok(None) | Err(_) => {}
+        }
+
+        let possible_settlement = super::parse_remote_journal_status(
+            &status,
+            query_id,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .ok()
+        .flatten()
+        .and_then(|observation| {
+            super::reconciled_outcome(observation.artifact_cleanup, false, true)
+        });
+        assert!(
+            possible_settlement.is_none(),
+            "an ambiguous mutex probe response must not settle an obligation"
+        );
+    }
+
+    pub(super) fn run_remote_journal_status_fixture(
         query_id: &str,
         operation_id: &str,
         owner_id: &str,
@@ -9384,7 +9712,6 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let helper_digest = "d".repeat(64);
         let writer_lock = root.path().join("writer-lock");
         let mutex_path = root.path().join("writer-lock.mutex");
-        let proc_locks = root.path().join("proc-locks");
         std::fs::create_dir_all(&journal_root).expect("create journal root");
         std::fs::write(journal_root.join("transaction.v1"), b"transaction")
             .expect("write transaction evidence");
@@ -9568,16 +9895,32 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 }
             }
         }
-        std::fs::write(&mutex_path, b"mutex").expect("create isolated writer mutex");
-        std::fs::write(
-            &proc_locks,
-            if options.writer_busy {
-                b"1: FLOCK ADVISORY WRITE 1 00:00:4242 0 EOF\n".as_slice()
-            } else {
-                b"".as_slice()
-            },
-        )
-        .expect("create isolated lock table");
+        if options.remote_state_absent {
+            for path in [&journal_root, &remote_root, &writer_lock] {
+                if path.exists() {
+                    std::fs::remove_dir_all(path).expect("remove isolated remote evidence");
+                }
+            }
+            for path in [
+                std::path::PathBuf::from(format!(
+                    "{}.staged-owner-{owner_id}",
+                    writer_lock.display()
+                )),
+                std::path::PathBuf::from(format!(
+                    "{}.retired-owner-{owner_id}",
+                    writer_lock.display()
+                )),
+            ] {
+                if path.exists() {
+                    std::fs::remove_dir_all(path).expect("remove isolated owner evidence");
+                }
+            }
+        }
+        if !options.mutex_missing {
+            std::fs::write(&mutex_path, b"mutex").expect("create isolated writer mutex");
+        }
+        let mutex_bytes_before = (!options.mutex_missing)
+            .then(|| std::fs::read(&mutex_path).expect("read isolated writer mutex"));
 
         let staged_owner_dir =
             std::path::PathBuf::from(format!("{}.staged-owner-{owner_id}", writer_lock.display()));
@@ -9671,7 +10014,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         };
         write_executable(
             &bin.join("toybox"),
-            "#!/bin/sh\nif [ \"$1\" = stat ]; then\n  case \"$3\" in\n    '%u:%a') printf '2000:600\\n' ;;\n    '%i') printf '4242\\n' ;;\n    *) exit 2 ;;\n  esac\nelif [ \"$1\" = awk ]; then\n  shift\n  exec awk \"$@\"\nelse\n  exit 2\nfi\n",
+            "#!/bin/sh\nif [ \"$1\" = stat ]; then\n shift\n if [ \"$1\" = -L ]; then shift; fi\n [ \"$1\" = -c ] || exit 2\n case \"$2\" in\n '%d:%i:%u:%a') printf '0:4242:2000:600\\n' ;;\n *) exit 2 ;;\n esac\nelif [ \"$1\" = flock ]; then\n [ \"$TEST_WRITER_BUSY\" = 1 ] && exit 1\n exit 0\nelse\n exit 2\nfi\n",
         );
         write_executable(
             &bin.join("sha256sum"),
@@ -9694,14 +10037,17 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         .expect("build remote status command");
         command = command
             .replace(super::ROM_WRITER_LOCK_PATH, &writer_lock.to_string_lossy())
-            .replace(super::ROM_WRITER_MUTEX_PATH, &mutex_path.to_string_lossy())
-            .replace("/proc/locks", &proc_locks.to_string_lossy());
+            .replace(super::ROM_WRITER_MUTEX_PATH, &mutex_path.to_string_lossy());
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(command)
             .env("PATH", path)
             .env("TEST_TRANSACTION_DIGEST", transaction_digest)
             .env("TEST_HELPER_DIGEST", &helper_digest)
+            .env(
+                "TEST_WRITER_BUSY",
+                if options.writer_busy { "1" } else { "0" },
+            )
             .env(
                 "TEST_HELPER_DIGEST_MISMATCH",
                 if options.helper_digest_mismatch {
@@ -9722,11 +10068,31 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         )
         .expect("send status command commit");
         let output = child.wait_with_output().expect("wait for status command");
-        assert!(
-            output.status.success(),
-            "status command failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if options.mutex_missing {
+            assert!(!output.status.success(), "missing mutex must fail closed");
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("JOURNAL"),
+                "missing mutex must not produce quiescence evidence"
+            );
+        } else {
+            assert!(
+                output.status.success(),
+                "status command failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        if let Some(bytes_before) = mutex_bytes_before {
+            assert_eq!(
+                std::fs::read(&mutex_path).expect("read writer mutex after observation"),
+                bytes_before,
+                "read-only reconciliation changed the mutex file"
+            );
+        } else {
+            assert!(
+                !mutex_path.exists(),
+                "read-only reconciliation created a missing mutex"
+            );
+        }
         if let Some(owner_record) = owner_evidence_before {
             assert_eq!(
                 std::fs::read(owner_artifact_dir.join("owner.v1"))
@@ -11379,7 +11745,20 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             );
             let outcome: Value =
                 serde_json::from_str(mutation_result["stdout"].as_str().unwrap()).unwrap();
-            assert_eq!(outcome["outcome"], "unresolved", "behavior: {behavior:?}");
+            let expected_outcome = if matches!(
+                behavior,
+                ServerBehavior::DeviceIdentityChangesBeforeMutation
+                    | ServerBehavior::AvdIdentityChangesBeforeMutation
+                    | ServerBehavior::ShellAuthorityChangesBeforeMutation
+            ) {
+                "not_dispatched"
+            } else {
+                "unresolved"
+            };
+            assert_eq!(
+                outcome["outcome"], expected_outcome,
+                "behavior: {behavior:?}"
+            );
             let execution_operation_id = outcome["operation"]["operationId"]
                 .as_str()
                 .unwrap()
@@ -11453,6 +11832,38 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
     #[cfg(not(target_os = "windows"))]
     #[test]
+    fn cli_reports_terminal_bootstrap_failure_without_remote_dispatch() {
+        let cli = IsolatedCli::new();
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
+        let server = FakeAdbServer::start(
+            serial,
+            ServerBehavior::BootstrapExitBeforeReady,
+            vec![("EmuChef/keep.bin".to_owned(), b"keep me".to_vec())],
+        );
+        let (mutation, outcome) =
+            run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
+
+        if RomEffect::mutation_build_ineligibility_reason().is_some() {
+            assert_ne!(mutation["exitCode"], 0);
+            assert_eq!(server.snapshot().publish_dispatches, 0);
+            return;
+        }
+
+        assert_eq!(mutation["exitCode"], 1, "{mutation}");
+        assert_eq!(outcome["outcome"], "not_dispatched");
+        let stderr = mutation["stderr"].as_str().unwrap();
+        assert!(stderr.contains("ADB mutation service exited before READY"));
+        assert!(stderr.contains("exit status 121"));
+        assert!(stderr.contains("flock: Bad file descriptor"));
+        let snapshot = server.snapshot();
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(snapshot.helper_payload_bytes, 0);
+        assert!(snapshot.remote_journal_owner_ids.is_empty());
+        assert!(!snapshot.helper_root_exists);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
     fn cli_retains_an_unresolved_obligation_after_disconnect_post_dispatch() {
         let cli = IsolatedCli::new();
         let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
@@ -11501,6 +11912,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let outcome: Value =
             serde_json::from_str(mutation_result["stdout"].as_str().unwrap()).unwrap();
         assert_eq!(outcome["outcome"], "unresolved");
+        assert!(!mutation_result["stderr"].as_str().unwrap().is_empty());
         let execution_operation_id = outcome["operation"]["operationId"]
             .as_str()
             .unwrap()
@@ -12401,4 +12813,155 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             Some(super::SettledOutcome::Applied)
         );
     }
+}
+
+#[test]
+fn remote_journal_status_uses_a_read_only_nonblocking_mutex_probe() {
+    let operation_id = format!("rom-{}", "a".repeat(32));
+    let query_id = "reconcile-query-mutex-probe";
+    let owner_id = format!("writer-{}", "b".repeat(64));
+    let invocation_ids = vec![
+        format!("{operation_id}-bootstrap"),
+        format!("{operation_id}-cleanup"),
+    ];
+    let command = crate::engine::rom::remote_journal_status_command(
+        &operation_id,
+        &owner_id,
+        query_id,
+        &"c".repeat(64),
+        &"d".repeat(64),
+        "/data/local/tmp/.emuchef-rom-journals/operation",
+        "/data/local/tmp/emuchef-rom-operation",
+        &invocation_ids,
+    )
+    .expect("build remote journal status command");
+
+    assert!(
+        !command.contains("/proc/locks"),
+        "lock status must not depend on /proc/locks"
+    );
+    let ready = command.find("printf 'READY").expect("READY handshake");
+    let commit = command
+        .find("COMMIT reconcile-query-mutex-probe")
+        .expect("COMMIT check");
+    let open = command.find("exec 9<").expect("read-only mutex open");
+    let probe = command
+        .find("toybox flock -n -x 9 9<&9")
+        .expect("inherited nonblocking mutex probe");
+    let journal = command
+        .find(": JOURNAL_STATUS")
+        .expect("journal observation");
+    assert!(ready < commit && commit < open && open < probe && probe < journal);
+}
+
+#[test]
+fn mutation_authority_precedes_mutex_and_remote_preparation() {
+    let operation_id = format!("rom-{}", "e".repeat(32));
+    let remote_command = format!(
+        "printf 'READY {operation_id}\\n'; \
+         IFS= read -r commit || exit 201; \
+         [ \"$commit\" = 'COMMIT {operation_id}' ] || exit 202; \
+         toybox mkdir -p /data/local/tmp/engine-preparation"
+    );
+    let (service_command, _) = crate::engine::rom::authorized_service_command(
+        &remote_command,
+        &operation_id,
+        &crate::device_probe::DetectedDeviceFacts::default(),
+        "arm64-v8a",
+        None,
+        true,
+    )
+    .expect("build authorized mutation service");
+
+    let identity = service_command
+        .find("AUTH-END")
+        .expect("identity authorization terminator");
+    let mutex = service_command
+        .find("toybox flock -n -x 9 9<&9")
+        .expect("nonblocking writer mutex");
+    let ready = service_command
+        .find(&format!("READY {operation_id}"))
+        .expect("READY handshake");
+    let commit = service_command
+        .find(&format!("COMMIT {operation_id}"))
+        .expect("COMMIT gate");
+    let preparation = service_command
+        .find("toybox mkdir -p /data/local/tmp/engine-preparation")
+        .expect("remote preparation write");
+    assert!(identity < mutex && mutex < ready && ready < commit && commit < preparation);
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_journal_status_accepts_quiescent_absent_bootstrap_state() {
+    let query_id = "reconcile-query-empty-bootstrap";
+    let operation_id = format!("rom-{}", "a".repeat(32));
+    let owner_id = format!("writer-{}", "b".repeat(64));
+    let transaction_digest = "c".repeat(64);
+    let invocation_ids = vec![
+        format!("{operation_id}-bootstrap"),
+        format!("{operation_id}-cleanup"),
+    ];
+    let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
+        query_id,
+        &operation_id,
+        &owner_id,
+        &transaction_digest,
+        &invocation_ids,
+        crate::engine::rom::tests::RemoteJournalStatusFixtureOptions {
+            remote_state_absent: true,
+            ..crate::engine::rom::tests::RemoteJournalStatusFixtureOptions::default()
+        },
+    );
+    let observation = parse_remote_journal_status(
+        &output,
+        query_id,
+        &operation_id,
+        &owner_id,
+        &transaction_digest,
+    )
+    .expect("parse absent pre-dispatch journal status")
+    .expect("idle mutex and absent operation artifacts prove no remote dispatch");
+
+    assert_eq!(
+        observation.artifact_cleanup,
+        RemoteArtifactCleanup::NotCreated
+    );
+    assert_eq!(
+        observation.writer_lock_disposition,
+        RemoteWriterLockDisposition::NotCreated
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_journal_status_does_not_create_a_missing_mutex() {
+    let query_id = "reconcile-query-missing-mutex";
+    let operation_id = format!("rom-{}", "a".repeat(32));
+    let owner_id = format!("writer-{}", "b".repeat(64));
+    let transaction_digest = "c".repeat(64);
+    let invocation_ids = vec![format!("{operation_id}-bootstrap")];
+    let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
+        query_id,
+        &operation_id,
+        &owner_id,
+        &transaction_digest,
+        &invocation_ids,
+        crate::engine::rom::tests::RemoteJournalStatusFixtureOptions {
+            remote_state_absent: true,
+            mutex_missing: true,
+            ..crate::engine::rom::tests::RemoteJournalStatusFixtureOptions::default()
+        },
+    );
+
+    assert!(output.contains(&format!("READY {query_id}")));
+    assert!(!output.contains("JOURNAL"));
+    assert!(parse_remote_journal_status(
+        &output,
+        query_id,
+        &operation_id,
+        &owner_id,
+        &transaction_digest,
+    )
+    .is_err());
 }

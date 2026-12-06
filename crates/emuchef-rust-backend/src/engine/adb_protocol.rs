@@ -7,6 +7,7 @@ pub(super) const MAX_ADB_SHELL_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_ADB_SERVICE_BYTES: usize = MAX_ADB_SHELL_COMMAND_BYTES + "shell,v2,raw:".len();
 const MAX_SHELL_PACKET_BYTES: usize = 1024 * 1024;
 const MAX_MUTATION_AUTHORITY_BYTES: usize = 2048;
+const MAX_REMOTE_DIAGNOSTIC_BYTES: usize = 128;
 
 #[derive(Debug)]
 pub(super) enum AdbProtocolError {
@@ -20,6 +21,7 @@ pub(super) enum AdbProtocolError {
     Cancelled,
     ServiceRejected,
     MalformedProtocol,
+    RemoteCommandExitedBeforeReady { exit_code: i32, stderr: Vec<u8> },
     OutputLimitExceeded,
     Io(io::Error),
 }
@@ -41,10 +43,38 @@ impl std::fmt::Display for AdbProtocolError {
             Self::Cancelled => "the ADB operation was cancelled",
             Self::ServiceRejected => "the ADB server rejected the requested service",
             Self::MalformedProtocol => "the ADB server returned malformed protocol data",
+            Self::RemoteCommandExitedBeforeReady { exit_code, stderr } => {
+                return formatter.write_str(&format_remote_command_failure(
+                    "ADB mutation service exited before READY",
+                    *exit_code,
+                    stderr,
+                ));
+            }
             Self::OutputLimitExceeded => "the ADB service exceeded its output limit",
             Self::Io(_) => "the ADB server connection failed",
         };
         formatter.write_str(message)
+    }
+}
+
+pub(super) fn format_remote_command_failure(stage: &str, exit_code: i32, stderr: &[u8]) -> String {
+    let mut diagnostic = String::new();
+    for byte in stderr.iter().take(MAX_REMOTE_DIAGNOSTIC_BYTES) {
+        if (b' '..=b'~').contains(byte) && *byte != b'\\' {
+            diagnostic.push(*byte as char);
+        } else if *byte == b'\\' {
+            diagnostic.push_str("\\\\");
+        } else {
+            diagnostic.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    if stderr.len() > MAX_REMOTE_DIAGNOSTIC_BYTES {
+        diagnostic.push_str("...");
+    }
+    if diagnostic.is_empty() {
+        format!("{stage} (exit status {exit_code})")
+    } else {
+        format!("{stage} (exit status {exit_code}; stderr: {diagnostic})")
     }
 }
 
@@ -450,6 +480,12 @@ pub(super) fn authorize_shell_v2_after_ready_with_payload_and_progress(
                     return Err(AdbProtocolError::OutputLimitExceeded);
                 }
                 stderr.extend_from_slice(&frame_payload);
+            }
+            3 if frame_payload.len() == 1 && preamble == expected_authority_frame => {
+                return Err(AdbProtocolError::RemoteCommandExitedBeforeReady {
+                    exit_code: i32::from(frame_payload[0]),
+                    stderr,
+                });
             }
             _ => return Err(AdbProtocolError::MalformedProtocol),
         }
