@@ -1229,16 +1229,19 @@ fn handle_authorized_shell(
                     .and_then(|journal| journal.terminal.as_deref())
                     .unwrap_or("missing");
                 let cleanup_id = format!("{operation_id}-cleanup");
-                let helpers = if journal.is_some_and(|journal| {
-                    journal.owner_id.as_deref() == Some(owner_id.as_str())
-                        && invocation_ids
-                            .iter()
-                            .filter(|invocation_id| invocation_id.as_str() != cleanup_id.as_str())
-                            .all(|invocation_id| {
-                                journal.started_invocations.contains(invocation_id)
-                                    && journal.invocations.get(invocation_id) == Some(&Some(0))
-                            })
-                }) {
+                let helpers = if journal.is_none()
+                    || journal.is_some_and(|journal| {
+                        journal.owner_id.as_deref() == Some(owner_id.as_str())
+                            && invocation_ids
+                                .iter()
+                                .filter(|invocation_id| {
+                                    invocation_id.as_str() != cleanup_id.as_str()
+                                })
+                                .all(|invocation_id| {
+                                    journal.started_invocations.contains(invocation_id)
+                                        && journal.invocations.get(invocation_id) == Some(&Some(0))
+                                })
+                    }) {
                     "complete"
                 } else {
                     "incomplete"
