@@ -7907,7 +7907,7 @@ mod tests {
         temporary: tempfile::TempDir,
         home: PathBuf,
         local_app_data: PathBuf,
-        safety_state: PathBuf,
+        xdg_state_home: PathBuf,
         result_path: PathBuf,
     }
 
@@ -7916,16 +7916,16 @@ mod tests {
             let temporary = tempfile::tempdir().unwrap();
             let home = temporary.path().join("home");
             let local_app_data = temporary.path().join("local-app-data");
-            let safety_state = temporary.path().join("safety-state");
+            let xdg_state_home = temporary.path().join("safety-state");
             let result_path = temporary.path().join("rom-cli-result.json");
-            for directory in [&home, &local_app_data, &safety_state] {
+            for directory in [&home, &local_app_data, &xdg_state_home] {
                 std::fs::create_dir_all(directory).unwrap();
             }
             Self {
                 temporary,
                 home,
                 local_app_data,
-                safety_state,
+                xdg_state_home,
                 result_path,
             }
         }
@@ -7937,11 +7937,22 @@ mod tests {
                 temporary,
                 home: self.home.clone(),
                 local_app_data: self.local_app_data.clone(),
-                safety_state: self.safety_state.clone(),
+                xdg_state_home: self.xdg_state_home.clone(),
                 result_path,
             }
         }
 
+        #[cfg(not(target_os = "windows"))]
+        fn engine_state_root(&self) -> PathBuf {
+            #[cfg(target_os = "linux")]
+            {
+                self.xdg_state_home.join("emuchef/engine")
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.home.join("Library/Application Support/EmuChef/Engine")
+            }
+        }
         fn root(&self) -> &Path {
             self.temporary.path()
         }
@@ -7960,7 +7971,7 @@ mod tests {
             let mut child = super::super::test_support::make_child_command(
                 &self.home,
                 &self.local_app_data,
-                &self.safety_state,
+                &self.xdg_state_home,
             );
             child.stderr(std::process::Stdio::piped());
             child
@@ -10877,7 +10888,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 .unwrap()
                 .contains("reconcile accepts only --operation-id"));
             assert_eq!(
-                std::fs::read_dir(&cli.safety_state).unwrap().count(),
+                std::fs::read_dir(&cli.xdg_state_home).unwrap().count(),
                 0,
                 "{root_flag} opened Engine safety state"
             );
@@ -11956,7 +11967,8 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("unresolved operation identity")
             .to_owned();
 
-        let safety = super::super::safety_state::SafetyState::open_existing(&cli.safety_state)
+        let engine_state = cli.engine_state_root();
+        let safety = super::super::safety_state::SafetyState::open_existing(&engine_state)
             .expect("open isolated Engine safety state");
         let obligation = safety
             .rom_obligation(&operation_id)
@@ -12534,7 +12546,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     fn concurrent_cli_harnesses_use_distinct_loopback_endpoints_and_state() {
         let left_cli = IsolatedCli::new();
         let right_cli = IsolatedCli::new();
-        assert_ne!(left_cli.safety_state, right_cli.safety_state);
+        assert_ne!(left_cli.xdg_state_home, right_cli.xdg_state_home);
         let left_server =
             FakeAdbServer::start("device-concurrent-left", ServerBehavior::Stable, Vec::new());
         let right_server = FakeAdbServer::start(
