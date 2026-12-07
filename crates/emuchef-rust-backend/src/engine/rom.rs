@@ -12016,7 +12016,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_ne!(phases[1]["evidenceDigest"], phases[2]["evidenceDigest"]);
         assert_eq!(
             phases[2]["evidenceDigest"],
-            inspection["receipt"]["evidence"]["evidenceDigest"]
+            inspection["receipt"]["evidence"]["evidence_digest"]
         );
     }
 
