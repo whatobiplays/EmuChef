@@ -592,12 +592,13 @@ fn writer_lock_release_script(
     ));
     let retired_owner_dir = shell_quote(&format!("{writer_lock_path}.retired-owner-{owner_id}"));
     format!(
-        "writer_lock_disposition=retained; \\
+        "rom_record_matches() {{ printf '%s\\n' \"$2\" | cmp - \"$1\" >/dev/null 2>&1; }}; \\
+         writer_lock_disposition=retained; \\
          if test ! -e {writer_lock} && test ! -L {writer_lock}; then writer_lock_disposition=released; \\
          elif test -d {writer_lock} && test ! -L {writer_lock}; then \\
            if test -d {active_owner_dir} && test ! -L {active_owner_dir} && \\
              test -f {owner_path} && test ! -L {owner_path} && \\
-             [ \"$(cat {owner_path})\" = {owner_record} ]; then \\
+             rom_record_matches {owner_path} {owner_record}; then \\
              owner_contents_valid=1; \\
              for owner_entry in {active_owner_dir}/* {active_owner_dir}/.[!.]* {active_owner_dir}/..?*; do \\
                test -e \"$owner_entry\" || test -L \"$owner_entry\" || continue; \\
@@ -620,8 +621,58 @@ fn writer_lock_release_script(
     )
 }
 
-/// Builds a lock transition for a caller holding the device-wide writer mutex.
-/// It retires an owner after every dispatched invocation is terminal and cleanup is complete or not started.
+/// Shares exact record-framing checks across writer and recovery shell scripts.
+fn remote_record_matching_shell() -> &'static str {
+    r#"rom_record_matches() {
+  printf '%s\n' "$2" | cmp - "$1" >/dev/null 2>&1
+}
+rom_legacy_record_matches() {
+  printf '%s' "$2" | cmp - "$1" >/dev/null 2>&1
+}
+rom_recovery_record_matches() {
+  case "$3" in
+    canonical) rom_record_matches "$1" "$2" ;;
+    legacy) rom_legacy_record_matches "$1" "$2$legacy_newline_suffix" ;;
+    either) rom_record_matches "$1" "$2" || rom_legacy_record_matches "$1" "$2$legacy_newline_suffix" ;;
+    *) return 1 ;;
+  esac
+}
+legacy_newline_suffix='\n'
+escaped_newline_suffix=$legacy_newline_suffix"#
+}
+
+/// Verifies canonical LF and legacy escaped-newline transaction records.
+fn transaction_record_encoding_shell() -> &'static str {
+    r#"rom_transaction_encoding() {
+  rom_transaction_path=$1
+  rom_expected_digest=$2
+  rom_recorded_digest=$(sha256sum "$rom_transaction_path" | cut -d ' ' -f 1) || return 1
+  rom_transaction_record=$(cat "$rom_transaction_path") || return 1
+  rom_recorded_length=$(wc -c < "$rom_transaction_path") || return 1
+  rom_record_length=$(printf '%s' "$rom_transaction_record" | wc -c) || return 1
+  if [ "$rom_recorded_digest" = "$rom_expected_digest" ]; then
+    test "$rom_recorded_length" -eq "$((rom_record_length + 1))" || return 1
+    printf '%s' canonical
+    return 0
+  fi
+  case "$rom_transaction_record" in
+    *"$legacy_newline_suffix")
+      rom_normalized_record=${rom_transaction_record%"$legacy_newline_suffix"}
+      rom_normalized_length=$(printf '%s' "$rom_normalized_record" | wc -c) || return 1
+      test "$rom_recorded_length" -eq "$((rom_normalized_length + 2))" || return 1
+      rom_normalized_hash=$(printf '%s\n' "$rom_normalized_record" | sha256sum) || return 1
+      rom_normalized_digest=${rom_normalized_hash%% *}
+      test "$rom_normalized_digest" = "$rom_expected_digest" || return 1
+      printf '%s' legacy
+      ;;
+    *) return 1 ;;
+  esac
+}"#
+}
+
+/// Validates transaction-bound owner records before publishing or retiring lock directories.
+/// Owner and transaction records must share an exact supported encoding.
+/// Legacy phase records are accepted only when their transaction digest verifies.
 fn writer_lock_takeover_script(
     writer_lock_path: &str,
     remote_root_prefix_path: &str,
@@ -656,12 +707,16 @@ fn writer_lock_takeover_script(
         "bootstrap",
     ));
     let new_digest = shell_quote(new_transaction_digest);
+    let transaction_encoding_shell = transaction_record_encoding_shell();
+    let record_matching_shell = remote_record_matching_shell();
     let staged_owner_prefix = shell_quote(&format!("{writer_lock_path}.staged-owner-"));
     let retired_owner_prefix = shell_quote(&format!("{writer_lock_path}.retired-owner-"));
     let new_retired_owner_dir =
         shell_quote(&format!("{writer_lock_path}.retired-owner-{new_owner_id}"));
     format!(
-        r#"toybox mkdir -p {writer_lock} || exit 109
+        r#"{record_matching_shell}
+{transaction_encoding_shell}
+toybox mkdir -p {writer_lock} || exit 109
 test -d {writer_lock} && test ! -L {writer_lock} || exit 110
 for lock_entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do
   test -e "$lock_entry" || test -L "$lock_entry" || continue
@@ -670,20 +725,23 @@ done
 test ! -e {new_retired_owner_dir} && test ! -L {new_retired_owner_dir} || exit 110
 test -d {staged_owner_dir} && test ! -L {staged_owner_dir} || exit 111
 test -f {staged_owner_dir}/owner.v1 && test ! -L {staged_owner_dir}/owner.v1 || exit 112
-staged_owner_record=$(cat {staged_owner_dir}/owner.v1) || exit 113
-test "$staged_owner_record" = {new_owner_record} || exit 114
+test -d {new_journal} && test ! -L {new_journal} || exit 116
+test -f {new_transaction_path} && test ! -L {new_transaction_path} || exit 117
+new_transaction_encoding=$(rom_transaction_encoding {new_transaction_path} {new_digest}) || exit 118
+new_later_record_encoding=canonical
+if [ "$new_transaction_encoding" = legacy ]; then new_later_record_encoding=either; fi
+if ! rom_recovery_record_matches {staged_owner_dir}/owner.v1 {new_owner_record} "$new_transaction_encoding"; then
+  printf '%s\n' 'staged owner record mismatch before lock publication' >&2
+  exit 114
+fi
 for staged_entry in {staged_owner_dir}/* {staged_owner_dir}/.[!.]* {staged_owner_dir}/..?*; do
   test -e "$staged_entry" || test -L "$staged_entry" || continue
   test "$staged_entry" = {staged_owner_dir}/owner.v1 || exit 115
 done
-test -d {new_journal} && test ! -L {new_journal} || exit 116
-test -f {new_transaction_path} && test ! -L {new_transaction_path} || exit 117
-new_recorded_digest=$(sha256sum {new_transaction_path} | cut -d ' ' -f 1) || exit 118
-test "$new_recorded_digest" = {new_digest} || exit 119
 toybox grep -Fq "\"operationId\":\"{new_operation_id}\"" {new_transaction_path} || exit 120
 toybox grep -Fq "\"writerOwnerId\":\"{new_owner_id}\"" {new_transaction_path} || exit 121
 test -f {new_bootstrap_started} && test ! -L {new_bootstrap_started} || exit 122
-test "$(cat {new_bootstrap_started})" = {new_bootstrap_record} || exit 123
+rom_recovery_record_matches {new_bootstrap_started} {new_bootstrap_record} "$new_later_record_encoding" || exit 123
 validated_foreign_staged_owners=
 for staged_entry in {writer_lock}.staged-owner-*; do
   test -e "$staged_entry" || test -L "$staged_entry" || continue
@@ -691,13 +749,25 @@ for staged_entry in {writer_lock}.staged-owner-*; do
   test -d "$staged_entry" && test ! -L "$staged_entry" || exit 170
   test -f "$staged_entry/owner.v1" && test ! -L "$staged_entry/owner.v1" || exit 171
   candidate_owner_record=$(cat "$staged_entry/owner.v1") || exit 172
+  candidate_owner_legacy=0
+  case "$candidate_owner_record" in
+    *"$legacy_newline_suffix")
+      candidate_owner_record=${{candidate_owner_record%"$legacy_newline_suffix"}}
+      candidate_owner_legacy=1 ;;
+  esac
   set -f
   set -- $candidate_owner_record
   test "$#" -eq 4 && test "$1" = OWNER || exit 173
   candidate_operation_id=$2
   candidate_owner_id=$3
   candidate_digest=$4
-  test "$candidate_owner_record" = "OWNER $candidate_operation_id $candidate_owner_id $candidate_digest" || exit 174
+  expected_candidate_record="OWNER $candidate_operation_id $candidate_owner_id $candidate_digest"
+  if [ "$candidate_owner_legacy" = 1 ]; then
+    expected_legacy_candidate_record="$expected_candidate_record$legacy_newline_suffix"
+    rom_legacy_record_matches "$staged_entry/owner.v1" "$expected_legacy_candidate_record" || exit 174
+  else
+    rom_record_matches "$staged_entry/owner.v1" "$expected_candidate_record" || exit 174
+  fi
   case "$candidate_operation_id" in rom-????????????????????????????????) ;; *) exit 175 ;; esac
   case "$candidate_operation_id" in rom-*[!0-9a-f]*) exit 175 ;; esac
   case "$candidate_owner_id" in
@@ -726,15 +796,19 @@ for staged_entry in {writer_lock}.staged-owner-*; do
   test -d "$candidate_journal" && test ! -L "$candidate_journal" || exit 181
   candidate_transaction_path="$candidate_journal/transaction.v1"
   test -f "$candidate_transaction_path" && test ! -L "$candidate_transaction_path" || exit 182
-  candidate_recorded_digest=$(sha256sum "$candidate_transaction_path" | cut -d ' ' -f 1) || exit 183
-  test "$candidate_recorded_digest" = "$candidate_digest" || exit 184
+candidate_transaction_encoding=$(rom_transaction_encoding "$candidate_transaction_path" "$candidate_digest") || exit 184
+candidate_transaction_legacy=0
+if [ "$candidate_transaction_encoding" = legacy ]; then candidate_transaction_legacy=1; fi
+  test "$candidate_transaction_legacy" = "$candidate_owner_legacy" || exit 184
+candidate_later_record_encoding=canonical
+if [ "$candidate_transaction_legacy" = 1 ]; then candidate_later_record_encoding=either; fi
   toybox grep -Fq "\"operationId\":\"$candidate_operation_id\"" "$candidate_transaction_path" || exit 185
   toybox grep -Fq "\"writerOwnerId\":\"$candidate_owner_id\"" "$candidate_transaction_path" || exit 186
   candidate_bootstrap_id="$candidate_operation_id-bootstrap"
   candidate_bootstrap_started="$candidate_journal/invocation-$candidate_bootstrap_id.started"
   test -f "$candidate_bootstrap_started" && test ! -L "$candidate_bootstrap_started" || exit 187
   candidate_bootstrap_record="DISPATCH $candidate_operation_id $candidate_owner_id $candidate_digest $candidate_bootstrap_id bootstrap"
-  test "$(cat "$candidate_bootstrap_started")" = "$candidate_bootstrap_record" || exit 188
+rom_recovery_record_matches "$candidate_bootstrap_started" "$candidate_bootstrap_record" "$candidate_later_record_encoding" || exit 188
   for journal_entry in "$candidate_journal"/* "$candidate_journal"/.[!.]* "$candidate_journal"/..?*; do
     test -e "$journal_entry" || test -L "$journal_entry" || continue
     test -f "$journal_entry" && test ! -L "$journal_entry" || exit 189
@@ -746,28 +820,44 @@ for staged_entry in {writer_lock}.staged-owner-*; do
     test -d {active_owner_dir} && test ! -L {active_owner_dir} || exit 192
     test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1 || exit 193
     active_owner_record=$(cat {active_owner_dir}/owner.v1) || exit 194
+    active_owner_encoding=canonical
+    case "$active_owner_record" in
+      *"$legacy_newline_suffix")
+        active_owner_record=${{active_owner_record%"$legacy_newline_suffix"}}
+        active_owner_encoding=legacy ;;
+    esac
     set -f
     set -- $active_owner_record
     test "$#" -eq 4 && test "$1" = OWNER || exit 195
+    active_owner_record="OWNER $2 $3 $4"
+    rom_recovery_record_matches {active_owner_dir}/owner.v1 "$active_owner_record" "$active_owner_encoding" || exit 195
     test "$3" != "$candidate_owner_id" || exit 196
     set +f
   fi
   candidate_retired_owner_dir={retired_owner_prefix}$candidate_owner_id
   test ! -e "$candidate_retired_owner_dir" && test ! -L "$candidate_retired_owner_dir" || exit 197
-  validated_foreign_staged_owners="$validated_foreign_staged_owners $candidate_operation_id,$candidate_owner_id,$candidate_digest"
+  validated_foreign_staged_owners="$validated_foreign_staged_owners $candidate_operation_id,$candidate_owner_id,$candidate_digest,$candidate_transaction_legacy"
 done
 retire_validated_foreign_stages() {{
   for staged_identity in $validated_foreign_staged_owners; do
     candidate_operation_id=${{staged_identity%%,*}}
     staged_identity=${{staged_identity#*,}}
     candidate_owner_id=${{staged_identity%%,*}}
-    candidate_digest=${{staged_identity#*,}}
+    staged_identity=${{staged_identity#*,}}
+    candidate_digest=${{staged_identity%%,*}}
+    candidate_legacy_encoding=${{staged_identity#*,}}
     staged_entry={staged_owner_prefix}$candidate_owner_id
     candidate_retired_owner_dir={retired_owner_prefix}$candidate_owner_id
     expected_candidate_record="OWNER $candidate_operation_id $candidate_owner_id $candidate_digest"
     test -d "$staged_entry" && test ! -L "$staged_entry" || exit 200
     test -f "$staged_entry/owner.v1" && test ! -L "$staged_entry/owner.v1" || exit 201
-    test "$(cat "$staged_entry/owner.v1")" = "$expected_candidate_record" || exit 202
+    case "$candidate_legacy_encoding" in
+      0) rom_record_matches "$staged_entry/owner.v1" "$expected_candidate_record" || exit 202 ;;
+      1)
+        expected_candidate_record="$expected_candidate_record$legacy_newline_suffix"
+        rom_legacy_record_matches "$staged_entry/owner.v1" "$expected_candidate_record" || exit 202 ;;
+      *) exit 202 ;;
+    esac
     for owner_entry in "$staged_entry"/* "$staged_entry"/.[!.]* "$staged_entry"/..?*; do
       test -e "$owner_entry" || test -L "$owner_entry" || continue
       test "$owner_entry" = "$staged_entry/owner.v1" || exit 203
@@ -776,8 +866,7 @@ retire_validated_foreign_stages() {{
       test "$validated_active_owner_record" != none || exit 204
       test -d {active_owner_dir} && test ! -L {active_owner_dir} || exit 205
       test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1 || exit 206
-      active_record=$(cat {active_owner_dir}/owner.v1) || exit 207
-      test "$active_record" = "$validated_active_owner_record" || exit 208
+      rom_recovery_record_matches {active_owner_dir}/owner.v1 "$validated_active_owner_record" "$validated_active_owner_encoding" || exit 208
     else
       test "$validated_active_owner_record" = none || exit 209
     fi
@@ -787,6 +876,7 @@ retire_validated_foreign_stages() {{
   done
 }}
 validated_active_owner_record=none
+validated_active_owner_encoding=canonical
 if test ! -e {active_owner_dir} && test ! -L {active_owner_dir}; then
   retire_validated_foreign_stages
   toybox mv {staged_owner_dir} {active_owner_dir} || exit 124
@@ -795,12 +885,20 @@ else
   test -d {active_owner_dir} && test ! -L {active_owner_dir} || exit 126
   test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1 || exit 127
   stale_owner_record=$(cat {active_owner_dir}/owner.v1) || exit 128
+  stale_owner_encoding=canonical
+  case "$stale_owner_record" in
+    *"$legacy_newline_suffix")
+      stale_owner_record=${{stale_owner_record%"$legacy_newline_suffix"}}
+      stale_owner_encoding=legacy ;;
+  esac
   set -f
   set -- $stale_owner_record
   test "$#" -eq 4 && test "$1" = OWNER || exit 129
   stale_operation_id=$2
   stale_owner=$3
   stale_digest=$4
+  stale_owner_record="OWNER $stale_operation_id $stale_owner $stale_digest"
+  rom_recovery_record_matches {active_owner_dir}/owner.v1 "$stale_owner_record" "$stale_owner_encoding" || exit 133
   case "$stale_operation_id" in rom-????????????????????????????????) ;; *) exit 130 ;; esac
   case "$stale_operation_id" in rom-*[!0-9a-f]*) exit 130 ;; esac
   case "$stale_owner" in
@@ -817,7 +915,6 @@ else
   fi
   case "$stale_digest" in ''|*[!0-9a-f]*) exit 131 ;; esac
   test "$(printf '%s' "$stale_digest" | wc -c)" -eq 64 || exit 132
-  test "$stale_owner_record" = "OWNER $stale_operation_id $stale_owner $stale_digest" || exit 133
   test "$stale_owner" != {new_owner_id} || exit 134
   set +f
   for active_entry in {active_owner_dir}/* {active_owner_dir}/.[!.]* {active_owner_dir}/..?*; do
@@ -829,26 +926,25 @@ stale_remote_root={remote_root_prefix}$stale_operation_id
   test -d "$stale_journal" && test ! -L "$stale_journal" || exit 136
   transaction_path="$stale_journal/transaction.v1"
   test -f "$transaction_path" && test ! -L "$transaction_path" || exit 137
-  recorded_digest=$(sha256sum "$transaction_path" | cut -d ' ' -f 1) || exit 138
-  test "$recorded_digest" = "$stale_digest" || exit 139
+  stale_transaction_encoding=$(rom_transaction_encoding "$transaction_path" "$stale_digest") || exit 139
+  test "$stale_transaction_encoding" = "$stale_owner_encoding" || exit 139
+stale_later_record_encoding=canonical
+if [ "$stale_transaction_encoding" = legacy ]; then stale_later_record_encoding=either; fi
   toybox grep -Fq "\"operationId\":\"$stale_operation_id\"" "$transaction_path" || exit 140
   toybox grep -Fq "\"writerOwnerId\":\"$stale_owner\"" "$transaction_path" || exit 141
   cleanup_started=0
   if test -e "$stale_journal/cleanup.started" || test -L "$stale_journal/cleanup.started"; then
     test -f "$stale_journal/cleanup.started" && test ! -L "$stale_journal/cleanup.started" || exit 146
-    cleanup_record=$(cat "$stale_journal/cleanup.started") || exit 147
-    test "$cleanup_record" = "CLEANUP_STARTED $stale_operation_id $stale_owner $stale_digest" || exit 148
+ rom_recovery_record_matches "$stale_journal/cleanup.started" "CLEANUP_STARTED $stale_operation_id $stale_owner $stale_digest" "$stale_later_record_encoding" || exit 148
     cleanup_started=1
   fi
   if test -e "$stale_journal/terminal.v1" || test -L "$stale_journal/terminal.v1"; then
     test -f "$stale_journal/terminal.v1" && test ! -L "$stale_journal/terminal.v1" || exit 142
-    transaction_terminal=$(cat "$stale_journal/terminal.v1") || exit 143
-    case "$transaction_terminal" in
-      "QUIESCENT $stale_operation_id $stale_owner $stale_digest cleaned")
-        test ! -e "$stale_remote_root" && test ! -L "$stale_remote_root" || exit 144 ;;
-      "QUIESCENT $stale_operation_id $stale_owner $stale_digest pending") : ;;
-      *) exit 145 ;;
-    esac
+ if rom_recovery_record_matches "$stale_journal/terminal.v1" "QUIESCENT $stale_operation_id $stale_owner $stale_digest cleaned" "$stale_later_record_encoding"; then
+      test ! -e "$stale_remote_root" && test ! -L "$stale_remote_root" || exit 144
+ elif ! rom_recovery_record_matches "$stale_journal/terminal.v1" "QUIESCENT $stale_operation_id $stale_owner $stale_digest pending" "$stale_later_record_encoding"; then
+      exit 145
+    fi
     test "$cleanup_started" -eq 1 || exit 149
   else
     test "$cleanup_started" -eq 0 || exit 149
@@ -869,6 +965,13 @@ stale_remote_root={remote_root_prefix}$stale_operation_id
     invocation_id=$(toybox basename "$started" | sed -e 's/^invocation-//' -e 's/\.started$//') || exit 151
     case "$invocation_id" in ''|*[!A-Za-z0-9._-]*) exit 152 ;; esac
     started_record=$(cat "$started") || exit 153
+    started_encoding=canonical
+    case "$started_record" in
+      *"$legacy_newline_suffix")
+        started_record=${{started_record%"$legacy_newline_suffix"}}
+        started_encoding=legacy ;;
+    esac
+test "$started_encoding" != legacy || test "$stale_transaction_encoding" = legacy || exit 154
     set -- $started_record
     test "$#" -eq 6 && test "$1" = DISPATCH && test "$2" = "$stale_operation_id" && test "$3" = "$stale_owner" && test "$4" = "$stale_digest" && test "$5" = "$invocation_id" || exit 154
     case "$invocation_id" in
@@ -879,17 +982,17 @@ stale_remote_root={remote_root_prefix}$stale_operation_id
       *) exit 155 ;;
     esac
     test "$6" = "$expected_phase" || exit 156
+    rom_recovery_record_matches "$started" "DISPATCH $stale_operation_id $stale_owner $stale_digest $invocation_id $expected_phase" "$started_encoding" || exit 156
     invocation_terminal="$stale_journal/invocation-$invocation_id.terminal"
     test -f "$invocation_terminal" && test ! -L "$invocation_terminal" || exit 157
-    terminal_record=$(cat "$invocation_terminal") || exit 158
     if test "$expected_phase" = cleanup; then
-      case "$terminal_record" in
-        "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=released"|"TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=retained")
-          cleanup_complete=1 ;;
-        *) exit 159 ;;
-      esac
+if rom_recovery_record_matches "$invocation_terminal" "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=released" "$stale_later_record_encoding" \
+|| rom_recovery_record_matches "$invocation_terminal" "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=retained" "$stale_later_record_encoding"; then
+        cleanup_complete=1
+      else exit 159
+      fi
     else
-      test "$terminal_record" = "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0" || exit 160
+rom_recovery_record_matches "$invocation_terminal" "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0" "$stale_later_record_encoding" || exit 160
     fi
   done
   test "$bootstrap_complete" -eq 1 || exit 161
@@ -905,6 +1008,7 @@ stale_remote_root={remote_root_prefix}$stale_operation_id
     test -f "$stale_journal/invocation-$invocation_id.started" && test ! -L "$stale_journal/invocation-$invocation_id.started" || exit 164
   done
   validated_active_owner_record="$stale_owner_record"
+  validated_active_owner_encoding="$stale_owner_encoding"
   retire_validated_foreign_stages
   retired_owner_dir={writer_lock}.retired-owner-$stale_owner
   test ! -e "$retired_owner_dir" && test ! -L "$retired_owner_dir" || exit 165
@@ -917,8 +1021,9 @@ fi"#
 }
 
 /// Builds a read-only query for journal ownership and retained helper artifacts.
-/// Opens the existing mutex read-only and holds it while collecting recovery evidence.
-/// Reports a busy writer or fails closed when exclusive ownership cannot be established.
+/// It holds the existing mutex open with read-only access while collecting recovery evidence.
+/// Foreign staged owners count only when their transaction and bootstrap records prove no helper was dispatched.
+/// Owner and transaction records must share a supported encoding that verifies against the admitted digest.
 fn remote_journal_status_command(
     operation_id: &str,
     owner_id: &str,
@@ -941,6 +1046,10 @@ fn remote_journal_status_command(
     {
         return Err("remote ROM journal query identity is malformed".to_owned());
     }
+    let remote_root_prefix_path = remote_root
+        .strip_suffix(operation_id)
+        .filter(|prefix| !prefix.is_empty())
+        .ok_or_else(|| "remote ROM helper root does not bind the operation identity".to_owned())?;
     let writer_lock = shell_quote(ROM_WRITER_LOCK_PATH);
     let active_owner_dir = shell_quote(&format!("{ROM_WRITER_LOCK_PATH}/active"));
     let staged_owner_dir = shell_quote(&writer_owner_directory(ROM_WRITER_LOCK_PATH, owner_id));
@@ -954,8 +1063,12 @@ fn remote_journal_status_command(
     let cleanup_record_path = shell_quote(&format!("{journal_root_path}/cleanup.started"));
     let helper_path = shell_quote(&format!("{remote_root}/copy-commit"));
     let helper_journal_path = shell_quote(&format!("{remote_root}/journal"));
+    let remote_root_prefix = shell_quote(remote_root_prefix_path);
+    let staged_owner_prefix = shell_quote(&format!("{ROM_WRITER_LOCK_PATH}.staged-owner-"));
     let remote_root = shell_quote(remote_root);
     let expected_helper_digest = shell_quote(expected_helper_digest);
+    let transaction_encoding_shell = transaction_record_encoding_shell();
+    let record_matching_shell = remote_record_matching_shell();
     let expected_owner_record = shell_quote(&writer_owner_record(
         operation_id,
         owner_id,
@@ -991,14 +1104,17 @@ mutex_identity_after_lock=$(toybox stat -c '%d:%i:%u:%a' {mutex_path}) || exit 2
 test "$mutex_fd_identity" = "$mutex_identity_after_lock" || exit 238
 if [ "$mutex_lock_status" = 0 ] && [ -z "$mutex_lock_output" ]; then writer=idle
 elif [ "$mutex_lock_status" = 1 ] && [ -z "$mutex_lock_output" ]; then
-  printf 'JOURNAL %s owner=unknown lock=unknown writer=busy terminal=unknown helpers=incomplete cleanupInvocation=unknown cleanupLock=unknown helperRoot=unknown helperArtifacts=invalid transaction=%s\n' {operation_id_value} {transaction_digest_value}
+  printf 'JOURNAL %s owner=unknown lock=unknown writer=busy terminal=unknown helpers=incomplete cleanupInvocation=unknown cleanupLock=unknown helperRoot=unknown helperArtifacts=invalid foreignStagedOwners=unknown transaction=%s\n' {operation_id_value} {transaction_digest_value}
   exit 0
 else
   test -z "$mutex_lock_output" || printf '%s\n' "$mutex_lock_output" >&2
   exit 239
 fi
 : JOURNAL_STATUS {operation_id}
+{record_matching_shell}
+{transaction_encoding_shell}
 journal_root={journal_root}
+remote_root_prefix={remote_root_prefix}
 operation_id_value={operation_id_value}
 owner_id_value={owner_id_value}
 transaction_digest_value={transaction_digest_value}
@@ -1009,15 +1125,23 @@ if test -e {journal_root} || test -L {journal_root}; then
   journal_root_present=1
 fi
 transaction=missing
+owner_record_encoding=canonical
+later_record_encoding=canonical
 if test -f {transaction_path} && test ! -L {transaction_path}; then
   transaction=$(sha256sum {transaction_path} | cut -d ' ' -f 1) || exit 204
+  transaction_record_encoding=$(rom_transaction_encoding {transaction_path} {transaction_digest_value}) || transaction_record_encoding=invalid
+  if [ "$transaction_record_encoding" = invalid ]; then transaction=invalid
+  else
+    transaction={transaction_digest_value}
+    owner_record_encoding=$transaction_record_encoding
+    if [ "$owner_record_encoding" = legacy ]; then later_record_encoding=either; fi
+  fi
 fi
 terminal=missing
 if test -e {terminal_path} || test -L {terminal_path}; then
   if test -f {terminal_path} && test ! -L {terminal_path}; then
-    terminal_record=$(cat {terminal_path}) || exit 205
-    if [ "$terminal_record" = {expected_quiescent_cleaned} ]; then terminal=cleaned
-    elif [ "$terminal_record" = {expected_quiescent_pending} ]; then terminal=pending
+    if rom_recovery_record_matches {terminal_path} {expected_quiescent_cleaned} "$later_record_encoding"; then terminal=cleaned
+    elif rom_recovery_record_matches {terminal_path} {expected_quiescent_pending} "$later_record_encoding"; then terminal=pending
     else terminal=invalid
     fi
   else terminal=invalid
@@ -1027,8 +1151,7 @@ helpers=complete
 cleanup_record=missing
 if test -e {cleanup_record_path} || test -L {cleanup_record_path}; then
 if test -f {cleanup_record_path} && test ! -L {cleanup_record_path}; then
-cleanup_record_value=$(cat {cleanup_record_path}) || cleanup_record_value=invalid
-if [ "$cleanup_record_value" = {expected_cleanup_record} ]; then
+      if rom_recovery_record_matches {cleanup_record_path} {expected_cleanup_record} "$later_record_encoding"; then
 cleanup_record=valid
 journal_entry_names="$journal_entry_names cleanup.started"
 else helpers=incomplete
@@ -1084,15 +1207,22 @@ for invocation_suffix in $expanded_invocation_suffixes; do
   invocation_terminal_record="TERMINAL $operation_id_value $owner_id_value $transaction_digest_value $invocation_id 0"
   if [ "$phase" = cleanup ]; then
     if test ! -e "$invocation_started_path" && test ! -L "$invocation_started_path" && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then :
-    elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" && [ "$(cat "$invocation_started_path")" = "$started_record" ]; then
+elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" \
+  && rom_recovery_record_matches "$invocation_started_path" "$started_record" "$later_record_encoding"; then
+      cleanup_released="$invocation_terminal_record lock=released"
+      cleanup_retained="$invocation_terminal_record lock=retained"
       cleanup_terminal_record=missing
       if test -e "$invocation_terminal_path" || test -L "$invocation_terminal_path"; then
-        if test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then cleanup_terminal_record=$(cat "$invocation_terminal_path") || cleanup_terminal_record=invalid
+        if test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then
+          if rom_recovery_record_matches "$invocation_terminal_path" "$cleanup_released" "$later_record_encoding"; then
+            cleanup_terminal_record=$cleanup_released
+          elif rom_recovery_record_matches "$invocation_terminal_path" "$cleanup_retained" "$later_record_encoding"; then
+            cleanup_terminal_record=$cleanup_retained
+          else cleanup_terminal_record=invalid
+          fi
         else cleanup_terminal_record=invalid
         fi
       fi
-      cleanup_released="$invocation_terminal_record lock=released"
-      cleanup_retained="$invocation_terminal_record lock=retained"
       case "$cleanup_terminal_record" in
         "$cleanup_released") cleanupInvocation=complete; cleanupLock=released ;;
         "$cleanup_retained") cleanupInvocation=complete; cleanupLock=retained ;;
@@ -1104,22 +1234,23 @@ for invocation_suffix in $expanded_invocation_suffixes; do
     if [ "$journal_root_present" = 0 ] \
       && test ! -e "$invocation_started_path" && test ! -L "$invocation_started_path" \
       && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then :
-    elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" && [ "$(cat "$invocation_started_path")" = "$started_record" ] \
+elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" \
+  && rom_recovery_record_matches "$invocation_started_path" "$started_record" "$later_record_encoding" \
       && test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path" \
-      && [ "$(cat "$invocation_terminal_path")" = "$invocation_terminal_record" ]; then :
-    elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" && [ "$(cat "$invocation_started_path")" = "$started_record" ] \
+  && rom_recovery_record_matches "$invocation_terminal_path" "$invocation_terminal_record" "$later_record_encoding"; then :
+elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" \
+  && rom_recovery_record_matches "$invocation_started_path" "$started_record" "$later_record_encoding" \
       && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then
       bootstrap_started_without_terminal=1
-      helpers=incomplete
     else helpers=incomplete
     fi
   elif test ! -e "$invocation_started_path" && test ! -L "$invocation_started_path" && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then :
   else
     nonbootstrap_invocation_record=1
-    if test -f "$invocation_started_path" && test ! -L "$invocation_started_path" \
-      && [ "$(cat "$invocation_started_path")" = "$started_record" ] \
+  if test -f "$invocation_started_path" && test ! -L "$invocation_started_path" \
+    && rom_recovery_record_matches "$invocation_started_path" "$started_record" "$later_record_encoding" \
       && test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path" \
-      && [ "$(cat "$invocation_terminal_path")" = "$invocation_terminal_record" ]; then :
+    && rom_recovery_record_matches "$invocation_terminal_path" "$invocation_terminal_record" "$later_record_encoding"; then :
     else helpers=incomplete
     fi
   fi
@@ -1176,6 +1307,17 @@ validate_foreign_active_owner() {{
     test -d {active_owner_dir} && test ! -L {active_owner_dir} || exit 213
     test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1 || exit 214
     active_record=$(cat {active_owner_dir}/owner.v1) || exit 215
+    active_owner_encoding=canonical
+    case "$active_record" in
+      *"$escaped_newline_suffix")
+        active_record=${{active_record%"$escaped_newline_suffix"}}
+        active_owner_encoding=legacy ;;
+    esac
+    if [ "$active_owner_encoding" = legacy ]; then
+      rom_legacy_record_matches {active_owner_dir}/owner.v1 "$active_record$escaped_newline_suffix" || exit 215
+    else
+      rom_record_matches {active_owner_dir}/owner.v1 "$active_record" || exit 215
+    fi
     set -f
     set -- $active_record
     test "$#" -eq 4 && test "$1" = OWNER || exit 216
@@ -1200,6 +1342,14 @@ validate_foreign_active_owner() {{
     test "$(printf '%s' "$active_digest" | wc -c)" -eq 64 || exit 219
     test "$active_operation_id" != {operation_id} && test "$active_owner_id" != {owner_id} || exit 220
     test "$active_record" = "OWNER $active_operation_id $active_owner_id $active_digest" || exit 221
+foreign_journal_root="${{journal_root%/*}}/$active_operation_id"
+foreign_transaction_path="$foreign_journal_root/transaction.v1"
+test -d "$foreign_journal_root" && test ! -L "$foreign_journal_root" || exit 223
+test -f "$foreign_transaction_path" && test ! -L "$foreign_transaction_path" || exit 224
+foreign_transaction_encoding=$(rom_transaction_encoding "$foreign_transaction_path" "$active_digest") || exit 226
+test "$foreign_transaction_encoding" = "$active_owner_encoding" || exit 227
+toybox grep -Fq "\"operationId\":\"$active_operation_id\"" "$foreign_transaction_path" || exit 228
+toybox grep -Fq "\"writerOwnerId\":\"$active_owner_id\"" "$foreign_transaction_path" || exit 229
     set +f
     for active_entry in {active_owner_dir}/* {active_owner_dir}/.[!.]* {active_owner_dir}/..?*; do
       test -e "$active_entry" || test -L "$active_entry" || continue
@@ -1207,22 +1357,121 @@ validate_foreign_active_owner() {{
     done
   fi
 }}
+validate_foreign_staged_owner() {{
+  foreign_staged_dir=$1
+  test -d "$foreign_staged_dir" && test ! -L "$foreign_staged_dir" || return 1
+  test -f "$foreign_staged_dir/owner.v1" && test ! -L "$foreign_staged_dir/owner.v1" || return 1
+  foreign_owner_record=$(cat "$foreign_staged_dir/owner.v1") || return 1
+  foreign_owner_encoding=canonical
+  case "$foreign_owner_record" in
+    *"$legacy_newline_suffix")
+      foreign_owner_record=${{foreign_owner_record%"$legacy_newline_suffix"}}
+      foreign_owner_encoding=legacy ;;
+  esac
+  set -f
+  set -- $foreign_owner_record
+  if [ "$#" -eq 4 ] && [ "$1" = OWNER ]; then
+    foreign_operation_id=$2
+    foreign_owner_id=$3
+    foreign_digest=$4
+  else
+    set +f
+    return 1
+  fi
+  set +f
+  case "$foreign_operation_id" in rom-????????????????????????????????) ;; *) return 1 ;; esac
+  case "$foreign_operation_id" in rom-*[!0-9a-f]*) return 1 ;; esac
+  case "$foreign_owner_id" in
+    writer-*) foreign_owner_token=${{foreign_owner_id#writer-}}; foreign_writer_token=1 ;;
+    rom-*) foreign_owner_token=${{foreign_owner_id#rom-}}; foreign_writer_token=0 ;;
+    *) return 1 ;;
+  esac
+  case "$foreign_owner_token" in ''|*[!0-9a-f]*) return 1 ;; esac
+  foreign_owner_token_length=$(printf '%s' "$foreign_owner_token" | wc -c) || return 1
+  if [ "$foreign_writer_token" = 1 ]; then
+    test "$foreign_owner_token_length" -eq 32 || test "$foreign_owner_token_length" -eq 64 || return 1
+  else
+    test "$foreign_owner_token_length" -eq 32 || return 1
+  fi
+  case "$foreign_digest" in ''|*[!0-9a-f]*) return 1 ;; esac
+  test "$(printf '%s' "$foreign_digest" | wc -c)" -eq 64 || return 1
+  test "$foreign_operation_id" != {operation_id} && test "$foreign_owner_id" != {owner_id} || return 1
+  foreign_expected_stage_dir={staged_owner_prefix}$foreign_owner_id
+  test "$foreign_staged_dir" = "$foreign_expected_stage_dir" || return 1
+  foreign_expected_owner_record="OWNER $foreign_operation_id $foreign_owner_id $foreign_digest"
+  rom_recovery_record_matches "$foreign_staged_dir/owner.v1" "$foreign_expected_owner_record" "$foreign_owner_encoding" || return 1
+  for foreign_owner_entry in "$foreign_staged_dir"/* "$foreign_staged_dir"/.[!.]* "$foreign_staged_dir"/..?*; do
+    test -e "$foreign_owner_entry" || test -L "$foreign_owner_entry" || continue
+    test "$foreign_owner_entry" = "$foreign_staged_dir/owner.v1" || return 1
+  done
+  foreign_journal_root="${{journal_root%/*}}/$foreign_operation_id"
+  foreign_transaction_path="$foreign_journal_root/transaction.v1"
+  test -d "$foreign_journal_root" && test ! -L "$foreign_journal_root" || return 1
+  test -f "$foreign_transaction_path" && test ! -L "$foreign_transaction_path" || return 1
+  foreign_transaction_encoding=$(rom_transaction_encoding "$foreign_transaction_path" "$foreign_digest") || return 1
+  test "$foreign_transaction_encoding" = "$foreign_owner_encoding" || return 1
+  toybox grep -Fq "\"operationId\":\"$foreign_operation_id\"" "$foreign_transaction_path" || return 1
+  toybox grep -Fq "\"writerOwnerId\":\"$foreign_owner_id\"" "$foreign_transaction_path" || return 1
+  foreign_bootstrap_id="$foreign_operation_id-bootstrap"
+  foreign_bootstrap_started="$foreign_journal_root/invocation-$foreign_bootstrap_id.started"
+  test -f "$foreign_bootstrap_started" && test ! -L "$foreign_bootstrap_started" || return 1
+  foreign_bootstrap_record="DISPATCH $foreign_operation_id $foreign_owner_id $foreign_digest $foreign_bootstrap_id bootstrap"
+  foreign_bootstrap_bytes=$(cat "$foreign_bootstrap_started") || return 1
+  foreign_bootstrap_encoding=canonical
+  case "$foreign_bootstrap_bytes" in
+    *"$legacy_newline_suffix")
+      foreign_bootstrap_bytes=${{foreign_bootstrap_bytes%"$legacy_newline_suffix"}}
+      foreign_bootstrap_encoding=legacy ;;
+  esac
+  foreign_later_record_encoding=canonical
+  if [ "$foreign_transaction_encoding" = legacy ]; then foreign_later_record_encoding=either; fi
+  rom_recovery_record_matches "$foreign_bootstrap_started" "$foreign_bootstrap_record" "$foreign_later_record_encoding" || return 1
+  for foreign_journal_entry in "$foreign_journal_root"/* "$foreign_journal_root"/.[!.]* "$foreign_journal_root"/..?*; do
+    test -e "$foreign_journal_entry" || test -L "$foreign_journal_entry" || continue
+    test -f "$foreign_journal_entry" && test ! -L "$foreign_journal_entry" || return 1
+    test "$foreign_journal_entry" = "$foreign_transaction_path" || test "$foreign_journal_entry" = "$foreign_bootstrap_started" || return 1
+  done
+  foreign_remote_root={remote_root_prefix}$foreign_operation_id
+  test ! -e "$foreign_remote_root" && test ! -L "$foreign_remote_root" || return 1
+  foreign_stage_identity="$foreign_operation_id,$foreign_owner_id,$foreign_digest,$foreign_owner_encoding,$foreign_transaction_encoding,$foreign_bootstrap_encoding"
+}}
 foreign_staged_owner=0
+foreign_staged_owner_invalid=0
+foreign_staged_evidence=
 for staged_entry in {writer_lock}.staged-owner-*; do
   test -e "$staged_entry" || test -L "$staged_entry" || continue
-  if [ "$staged_entry" != {staged_owner_dir} ]; then foreign_staged_owner=1; fi
+  if [ "$staged_entry" != {staged_owner_dir} ]; then
+    foreign_staged_owner=1
+    if validate_foreign_staged_owner "$staged_entry"; then
+      foreign_staged_evidence="$foreign_staged_evidence$foreign_stage_identity;"
+    else
+      foreign_staged_owner_invalid=1
+    fi
+  fi
 done
+foreign_staged_owners=none
+if [ "$foreign_staged_owner_invalid" = 1 ]; then
+  foreign_staged_owners=unknown
+elif [ "$foreign_staged_owner" = 1 ]; then
+  foreign_staged_digest_line=$(printf '%s' "$foreign_staged_evidence" | sha256sum) || exit 240
+  foreign_staged_digest=${{foreign_staged_digest_line%% *}}
+  case "$foreign_staged_digest" in *[!0-9a-f]*|'') exit 241 ;; esac
+  test "$(printf '%s' "$foreign_staged_digest" | wc -c)" -eq 64 || exit 241
+  foreign_staged_owners=$foreign_staged_digest
+  active_owner_present=0
+  validate_foreign_active_owner
+  if [ "$active_owner_present" = 1 ]; then foreign_staged_owner_invalid=1; foreign_staged_owners=unknown; fi
+fi
 if (test -e {staged_owner_dir} || test -L {staged_owner_dir}) \
   && (test -e {retired_owner_dir} || test -L {retired_owner_dir}); then
   owner=invalid
   lock=ambiguous
-elif [ "$foreign_staged_owner" = 1 ]; then
+elif [ "$foreign_staged_owner_invalid" = 1 ]; then
   owner=invalid
   lock=ambiguous
 elif test -e {staged_owner_dir} || test -L {staged_owner_dir}; then
   if test -d {staged_owner_dir} && test ! -L {staged_owner_dir} && test -f {staged_owner_dir}/owner.v1 && test ! -L {staged_owner_dir}/owner.v1; then
-    staged_record=$(cat {staged_owner_dir}/owner.v1) || staged_record=invalid
-    if [ "$staged_record" = {expected_owner_record} ]; then owner={owner_id}; lock=staged
+if rom_recovery_record_matches {staged_owner_dir}/owner.v1 {expected_owner_record} "$owner_record_encoding"; then owner={owner_id}; lock=staged
     else owner=invalid; lock=ambiguous
     fi
     for staged_entry in {staged_owner_dir}/* {staged_owner_dir}/.[!.]* {staged_owner_dir}/..?*; do
@@ -1238,8 +1487,7 @@ elif test -e {staged_owner_dir} || test -L {staged_owner_dir}; then
   fi
 elif test -e {retired_owner_dir} || test -L {retired_owner_dir}; then
   if test -d {retired_owner_dir} && test ! -L {retired_owner_dir} && test -f {retired_owner_dir}/owner.v1 && test ! -L {retired_owner_dir}/owner.v1; then
-    retired_record=$(cat {retired_owner_dir}/owner.v1) || retired_record=invalid
-    if [ "$retired_record" = {expected_owner_record} ]; then owner={owner_id}; lock=retired
+if rom_recovery_record_matches {retired_owner_dir}/owner.v1 {expected_owner_record} "$owner_record_encoding"; then owner={owner_id}; lock=retired
     else owner=invalid; lock=ambiguous
     fi
     for retired_entry in {retired_owner_dir}/* {retired_owner_dir}/.[!.]* {retired_owner_dir}/..?*; do
@@ -1263,7 +1511,7 @@ elif test -e {writer_lock} || test -L {writer_lock}; then
     if [ "$lock" != ambiguous ] && (test -e {active_owner_dir} || test -L {active_owner_dir}); then
       if test -d {active_owner_dir} && test ! -L {active_owner_dir} && test -f {active_owner_dir}/owner.v1 && test ! -L {active_owner_dir}/owner.v1; then
         active_record=$(cat {active_owner_dir}/owner.v1) || active_record=invalid
-        if [ "$active_record" = {expected_owner_record} ]; then owner={owner_id}; lock=owned
+if rom_recovery_record_matches {active_owner_dir}/owner.v1 {expected_owner_record} "$owner_record_encoding"; then owner={owner_id}; lock=owned
         else owner=invalid; lock=ambiguous
         fi
         for active_entry in {active_owner_dir}/* {active_owner_dir}/.[!.]* {active_owner_dir}/..?*; do
@@ -1276,19 +1524,27 @@ elif test -e {writer_lock} || test -L {writer_lock}; then
   else lock=ambiguous; owner=invalid
   fi
 fi
-if [ "$bootstrap_started_without_terminal" = 1 ] \
-  && [ "$nonbootstrap_invocation_record" = 0 ] \
-  && [ "$cleanup_record" = missing ] \
-  && [ "$cleanupInvocation" = not_started ] \
-  && [ "$cleanupLock" = not_applicable ] \
-  && [ "$terminal" = missing ] \
-  && [ "$helper_root" = absent ] \
-  && [ "$helperArtifacts" = absent ] \
-  && [ "$bootstrap_owner_state" = 1 ] \
-  && [ "$owner" = "$owner_id_value" ] \
-  && [ "$writer" = idle ]; then helpers=complete
+if [ "$bootstrap_started_without_terminal" = 1 ]; then
+  bootstrap_owner_valid=0
+  if [ "$bootstrap_owner_state" = 1 ] && [ "$owner" = "$owner_id_value" ]; then bootstrap_owner_valid=1
+  elif [ "$bootstrap_owner_state" = 0 ] && [ "$owner" = none ] && [ "$lock" = empty ]; then bootstrap_owner_valid=1
+  fi
+  if [ "$helpers" = complete ] \
+    && [ "$nonbootstrap_invocation_record" = 0 ] \
+    && [ "$cleanup_record" = missing ] \
+    && [ "$cleanupInvocation" = not_started ] \
+    && [ "$cleanupLock" = not_applicable ] \
+    && [ "$terminal" = missing ] \
+    && [ "$helper_root" = absent ] \
+    && [ "$helperArtifacts" = absent ] \
+    && [ "$bootstrap_owner_valid" = 1 ] \
+    && [ "$writer" = idle ]; then
+    helpers=complete
+  else
+    helpers=incomplete
+  fi
 fi
-printf 'JOURNAL %s owner=%s lock=%s writer=%s terminal=%s helpers=%s cleanupInvocation=%s cleanupLock=%s helperRoot=%s helperArtifacts=%s transaction=%s\n' {operation_id} "$owner" "$lock" "$writer" "$terminal" "$helpers" "$cleanupInvocation" "$cleanupLock" "$helper_root" "$helperArtifacts" "$transaction""#
+printf 'JOURNAL %s owner=%s lock=%s writer=%s terminal=%s helpers=%s cleanupInvocation=%s cleanupLock=%s helperRoot=%s helperArtifacts=%s foreignStagedOwners=%s transaction=%s\n' {operation_id} "$owner" "$lock" "$writer" "$terminal" "$helpers" "$cleanupInvocation" "$cleanupLock" "$helper_root" "$helperArtifacts" "$foreign_staged_owners" "$transaction""#
     ))
 }
 
@@ -1318,7 +1574,7 @@ fn parse_remote_journal_status(
         return Err("remote ROM journal response contains extra records".to_owned());
     }
     let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-    if fields.len() != 12 || fields[0] != "JOURNAL" || fields[1] != operation_id {
+    if fields.len() != 13 || fields[0] != "JOURNAL" || fields[1] != operation_id {
         return Err("remote ROM journal response identity is malformed".to_owned());
     }
     let mut values = BTreeMap::new();
@@ -1330,7 +1586,7 @@ fn parse_remote_journal_status(
             return Err("remote ROM journal response repeats a field".to_owned());
         }
     }
-    if values.len() != 10
+    if values.len() != 11
         || ![
             "owner",
             "lock",
@@ -1341,12 +1597,16 @@ fn parse_remote_journal_status(
             "cleanupLock",
             "helperRoot",
             "helperArtifacts",
+            "foreignStagedOwners",
             "transaction",
         ]
         .iter()
         .all(|key| values.contains_key(key))
     {
         return Err("remote ROM journal response is incomplete".to_owned());
+    }
+    if values["foreignStagedOwners"] != "none" && !is_sha256(values["foreignStagedOwners"]) {
+        return Ok(None);
     }
     let no_remote_dispatch = values["transaction"] == "missing"
         && values["writer"] == "idle"
@@ -1371,9 +1631,24 @@ fn parse_remote_journal_status(
     {
         return Ok(None);
     }
-    // A no-create settlement needs the exact staged or retired owner record,
-    // no competing staged owner or later dispatch, no helper root, and an idle
-    // writer mutex. Any active owner must have a valid identity for another operation.
+    // A stopped bootstrap must retain its exact owner record or prove it never
+    // published one, with no later dispatch or helper artifacts.
+    let bootstrap_stopped_before_owner_publication = values["terminal"] == "missing"
+        && values["cleanupInvocation"] == "not_started"
+        && values["cleanupLock"] == "not_applicable"
+        && values["helperRoot"] == "absent"
+        && values["helperArtifacts"] == "absent"
+        && matches!(values["lock"], "empty" | "absent")
+        && values["owner"] == "none"
+        && values["writer"] == "idle";
+    if bootstrap_stopped_before_owner_publication {
+        return Ok(Some(RemoteJournalObservation {
+            artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+            writer_lock_disposition: RemoteWriterLockDisposition::NotCreated,
+        }));
+    }
+    // A no-create settlement also accepts an exact staged or retired owner
+    // when the writer mutex is idle and no competing operation can mutate.
     let bootstrap_stopped_before_activation = values["terminal"] == "missing"
         && values["cleanupInvocation"] == "not_started"
         && values["cleanupLock"] == "not_applicable"
@@ -2431,8 +2706,10 @@ fn run_reconcile(args: &[String]) -> crate::ProcessOutput {
 fn reconciliation_exit_code(report: &Value) -> i32 {
     let settled = report["settlementCompleted"] == true;
     let writer_lock_disposition = report["remoteWriterLockDisposition"].as_str();
-    let writer_lock_disposition_proven =
-        matches!(writer_lock_disposition, Some("released" | "not_created"));
+    let writer_lock_disposition_proven = matches!(
+        writer_lock_disposition,
+        Some("released" | "retained" | "not_created")
+    );
     let remote_cleanup_finished = matches!(
         report["remoteArtifactCleanup"].as_str(),
         Some("cleaned" | "not_created")
@@ -4340,16 +4617,16 @@ umask 077
 : EMUCHEF_TRANSACTION_DIGEST {transaction_digest}
 toybox mkdir -p {ROM_JOURNAL_PARENT_PATH} || exit 79
 toybox mkdir {journal_root} || exit 80
-printf '%s\\n' {transaction_record} > {journal_root}/transaction.v1.tmp || exit 81
+printf '%s\n' {transaction_record} > {journal_root}/transaction.v1.tmp || exit 81
 sync || exit 82
 toybox mv {journal_root}/transaction.v1.tmp {journal_root}/transaction.v1 || exit 83
 sync || exit 84
-printf '%s\\n' {started_record} > {journal_root}/invocation-{operation_id}.started.tmp || exit 85
+printf '%s\n' {started_record} > {journal_root}/invocation-{operation_id}.started.tmp || exit 85
 sync || exit 86
 toybox mv {journal_root}/invocation-{operation_id}.started.tmp {journal_root}/invocation-{operation_id}.started || exit 87
 sync || exit 88
 toybox mkdir {owner_dir} || exit 89
-printf '%s\\n' {owner_record} > {owner_temp} || exit 90
+printf '%s\n' {owner_record} > {owner_temp} || exit 90
 sync || exit 91
 toybox mv {owner_temp} {owner_path} || exit 92
 sync || exit 93
@@ -4364,7 +4641,7 @@ test "$helper_digest" = {helper_digest} || exit 100
 abi=$(getprop ro.product.cpu.abi) || exit 101
 test "$abi" = {abi} || exit 102
 identity=$(toybox stat -c '%d:%i' {remote_root}) || exit 103
-printf '%s\\n' {terminal_record} > {journal_root}/invocation-{operation_id}.terminal.tmp || exit 104
+printf '%s\n' {terminal_record} > {journal_root}/invocation-{operation_id}.terminal.tmp || exit 104
 sync || exit 105
 toybox mv {journal_root}/invocation-{operation_id}.terminal.tmp {journal_root}/invocation-{operation_id}.terminal || exit 106
 sync || exit 107
@@ -4578,11 +4855,9 @@ fn cleanup_command(
              started={journal_root}/invocation-\"$invocation_id\".started; \
              terminal={journal_root}/invocation-\"$invocation_id\".terminal; \
              test -f \"$started\" && test ! -L \"$started\" || exit 70; \
-             started_record=$(cat \"$started\") || exit 71; \
-             [ \"$started_record\" = \"DISPATCH $rom_operation_id $rom_owner_id $rom_transaction_digest $invocation_id $phase\" ] || exit 72; \
+             rom_record_matches \"$started\" \"DISPATCH $rom_operation_id $rom_owner_id $rom_transaction_digest $invocation_id $phase\" || exit 72; \
              test -f \"$terminal\" && test ! -L \"$terminal\" || exit 73; \
-             terminal_record=$(cat \"$terminal\") || exit 74; \
-             [ \"$terminal_record\" = \"TERMINAL $rom_operation_id $rom_owner_id $rom_transaction_digest $invocation_id 0\" ] || exit 75; \
+             rom_record_matches \"$terminal\" \"TERMINAL $rom_operation_id $rom_owner_id $rom_transaction_digest $invocation_id 0\" || exit 75; \
              done;"
         )
     } else {
@@ -4599,14 +4874,14 @@ fn cleanup_command(
         invocation_terminal_record(operation_id, owner_id, transaction_digest_value, cleanup_id)
     ));
     format!(
-        "printf 'READY {cleanup_id}\\n'; \
+        "rom_record_matches() {{ printf '%s\\n' \"$2\" | cmp - \"$1\" >/dev/null 2>&1; }}; \
+         printf 'READY {cleanup_id}\\n'; \
          IFS= read -r commit || exit 61; \
          [ \"$commit\" = 'COMMIT {cleanup_id}' ] || exit 62; \
          test -d {writer_lock} && test ! -L {writer_lock} || exit 63; \
          test -d {owner_dir} && test ! -L {owner_dir} || exit 64; \
          test -f {owner_path} && test ! -L {owner_path} || exit 65; \
-         owner=$(cat {owner_path}) || exit 66; \
-[ \"$owner\" = {owner_record} ] || exit 67; \
+         rom_record_matches {owner_path} {owner_record} || exit 67; \
          rom_operation_id={operation}; rom_owner_id={owner_identity}; rom_transaction_digest={transaction_digest}; \
          test -d {journal_root} && test ! -L {journal_root} || exit 68; \
          test -f {transaction_path} && test ! -L {transaction_path} || exit 69; \
@@ -6294,6 +6569,15 @@ pub(super) fn run_revalidation_cancellation_test_child() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn settled_reconciliation_with_retained_mutex_exits_successfully() {
+        let report = serde_json::json!({
+        "settlementCompleted": true,
+        "remoteWriterLockDisposition": "retained",
+        "remoteArtifactCleanup": "not_created",
+        });
+        assert_eq!(super::reconciliation_exit_code(&report), 0);
+    }
+    #[test]
     fn ordinary_feature_builds_retain_the_restricted_candidate_gate() {
         let reason = super::RomEffect::mutation_build_ineligibility_reason();
         if cfg!(restricted_execution_copy_commit_helper) && !cfg!(target_os = "windows") {
@@ -6700,12 +6984,15 @@ mod tests {
         let bootstrap_id = format!("{operation_id}-bootstrap");
         std::fs::write(
             journal.join(format!("invocation-{bootstrap_id}.started")),
-            super::invocation_started_record(
-                &operation_id,
-                &owner_id,
-                &digest,
-                &bootstrap_id,
-                "bootstrap",
+            format!(
+                "{}\n",
+                super::invocation_started_record(
+                    &operation_id,
+                    &owner_id,
+                    &digest,
+                    &bootstrap_id,
+                    "bootstrap",
+                )
             ),
         )
         .expect("write bootstrap dispatch evidence");
@@ -6713,7 +7000,10 @@ mod tests {
         std::fs::create_dir_all(&owner_dir).expect("prepare complete owner directory");
         std::fs::write(
             std::path::Path::new(&owner_dir).join("owner.v1"),
-            super::writer_owner_record(&operation_id, &owner_id, &digest),
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &owner_id, &digest)
+            ),
         )
         .expect("write owner identity before publication");
         let foreign_operation_id = format!("rom-{}", "c".repeat(32));
@@ -6729,7 +7019,14 @@ mod tests {
         std::fs::create_dir_all(&foreign_owner_dir).expect("prepare competing staged owner");
         std::fs::write(
             std::path::Path::new(&foreign_owner_dir).join("owner.v1"),
-            super::writer_owner_record(&foreign_operation_id, &foreign_owner_id, &foreign_digest),
+            format!(
+                "{}\n",
+                super::writer_owner_record(
+                    &foreign_operation_id,
+                    &foreign_owner_id,
+                    &foreign_digest
+                )
+            ),
         )
         .expect("write competing owner identity");
 
@@ -6767,12 +7064,15 @@ mod tests {
         let foreign_bootstrap_id = format!("{foreign_operation_id}-bootstrap");
         std::fs::write(
             foreign_journal.join(format!("invocation-{foreign_bootstrap_id}.started")),
-            super::invocation_started_record(
-                &foreign_operation_id,
-                &foreign_owner_id,
-                &foreign_digest,
-                &foreign_bootstrap_id,
-                "bootstrap",
+            format!(
+                "{}\n",
+                super::invocation_started_record(
+                    &foreign_operation_id,
+                    &foreign_owner_id,
+                    &foreign_digest,
+                    &foreign_bootstrap_id,
+                    "bootstrap",
+                )
             ),
         )
         .expect("write abandoned bootstrap dispatch");
@@ -6827,7 +7127,10 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(active_owner.join("owner.v1"))
                 .expect("active owner identity is complete"),
-            super::writer_owner_record(&operation_id, &owner_id, &digest)
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &owner_id, &digest)
+            )
         );
         assert!(!std::path::Path::new(&owner_dir).exists());
     }
@@ -6854,12 +7157,15 @@ mod tests {
         let bootstrap_id = format!("{operation_id}-bootstrap");
         std::fs::write(
             journal.join(format!("invocation-{bootstrap_id}.started")),
-            super::invocation_started_record(
-                &operation_id,
-                &owner_id,
-                &digest,
-                &bootstrap_id,
-                "bootstrap",
+            format!(
+                "{}\n",
+                super::invocation_started_record(
+                    &operation_id,
+                    &owner_id,
+                    &digest,
+                    &bootstrap_id,
+                    "bootstrap",
+                )
             ),
         )
         .expect("write dispatch evidence");
@@ -6868,7 +7174,10 @@ mod tests {
         std::fs::create_dir_all(&staged_owner_dir).expect("prepare owner directory");
         std::fs::write(
             std::path::Path::new(&staged_owner_dir).join("owner.v1"),
-            super::writer_owner_record(&operation_id, &owner_id, &digest),
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &owner_id, &digest)
+            ),
         )
         .expect("write owner identity");
 
@@ -6896,10 +7205,13 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(lock_root.join("active/owner.v1"))
                 .expect("atomic publication leaves the complete owner record"),
-            super::writer_owner_record(&operation_id, &owner_id, &digest)
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &owner_id, &digest)
+            )
         );
         let uncertain_status = format!(
-        "READY query-1\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=incomplete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=absent helperArtifacts=absent transaction={digest}\n"
+        "READY query-1\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=incomplete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=absent helperArtifacts=absent foreignStagedOwners=none transaction={digest}\n"
     );
         assert_eq!(
             super::parse_remote_journal_status(
@@ -6930,7 +7242,10 @@ mod tests {
         std::fs::create_dir_all(&owner_b_directory).expect("create replacement owner");
         std::fs::write(
             std::path::Path::new(&owner_b_directory).join("owner.v1"),
-            super::writer_owner_record(operation_b, owner_b, &digest_b),
+            format!(
+                "{}\n",
+                super::writer_owner_record(operation_b, owner_b, &digest_b)
+            ),
         )
         .expect("write replacement owner record");
 
@@ -6954,12 +7269,62 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(std::path::Path::new(&owner_b_directory).join("owner.v1"))
                 .expect("replacement owner remains present"),
-            super::writer_owner_record(operation_b, owner_b, &digest_b)
+            format!(
+                "{}\n",
+                super::writer_owner_record(operation_b, owner_b, &digest_b)
+            )
         );
         assert!(!temporary
             .path()
             .join("writer-lock.retired-owner-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
             .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_release_retains_a_matching_record_with_extra_newlines() {
+        let temporary = tempfile::tempdir().expect("create lock fixture");
+        let lock_root = temporary.path().join("writer-lock");
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let operation_id = "rom-operation-a";
+        let digest = "a".repeat(64);
+        let active_owner_dir = lock_root.join("active");
+        let retired_owner_dir = temporary
+            .path()
+            .join(format!("writer-lock.retired-owner-{owner_id}"));
+        std::fs::create_dir_all(&active_owner_dir).expect("create active owner");
+        let owner_path = active_owner_dir.join("owner.v1");
+        let owner_bytes = format!(
+            "{}\n\n",
+            super::writer_owner_record(operation_id, owner_id, &digest)
+        );
+        std::fs::write(&owner_path, &owner_bytes).expect("write malformed owner record");
+
+        let script = super::writer_lock_release_script(
+            &lock_root.to_string_lossy(),
+            operation_id,
+            owner_id,
+            &digest,
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "toybox() {{ command \"$@\"; }}\n{script}\nprintf 'RESULT %s\\n' \"$writer_lock_disposition\""
+            ))
+            .output()
+            .expect("run owner-scoped release script");
+
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("RESULT retained"),
+            "malformed owner evidence must keep the lock: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            std::fs::read(&owner_path).expect("active owner remains"),
+            owner_bytes.as_bytes()
+        );
+        assert!(!retired_owner_dir.exists());
     }
 
     #[cfg(unix)]
@@ -6974,7 +7339,10 @@ mod tests {
         std::fs::create_dir_all(&active_owner_dir).expect("create active owner");
         std::fs::write(
             active_owner_dir.join("owner.v1"),
-            super::writer_owner_record(&operation_id, &owner_id, &digest),
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &owner_id, &digest)
+            ),
         )
         .expect("write active owner record");
 
@@ -7019,7 +7387,10 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(retired_owner_dir.join("owner.v1"))
                 .expect("retired owner record remains readable"),
-            super::writer_owner_record(&operation_id, &owner_id, &digest)
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &owner_id, &digest)
+            )
         );
         assert_eq!(
             std::fs::read_to_string(journal.join("terminal.v1"))
@@ -7028,7 +7399,7 @@ mod tests {
         );
 
         let released_status = format!(
-        "READY query-2\nJOURNAL {operation_id} owner={owner_id} lock=retired writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent helperArtifacts=absent transaction={digest}\n"
+        "READY query-2\nJOURNAL {operation_id} owner={owner_id} lock=retired writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent helperArtifacts=absent foreignStagedOwners=none transaction={digest}\n"
     );
         assert_eq!(
             super::parse_remote_journal_status(
@@ -7043,6 +7414,73 @@ mod tests {
                 artifact_cleanup: super::RemoteArtifactCleanup::Cleaned,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
             })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_lock_takeover_rejects_extra_newline_in_new_staged_owner() {
+        let temporary = tempfile::tempdir().expect("create staged owner fixture");
+        let lock_root = temporary.path().join("writer-lock");
+        let journal_parent = temporary.path().join("journal");
+        let remote_root_prefix = temporary.path().join("remote-helper-");
+        let operation_id = format!("rom-{}", "a".repeat(32));
+        let owner_id = format!("writer-{}", "b".repeat(64));
+        let transaction = serde_json::json!({
+            "operationId": operation_id,
+            "writerOwnerId": owner_id,
+        })
+        .to_string();
+        let digest = super::transaction_record_digest(&transaction);
+        let journal = journal_parent.join(&operation_id);
+        std::fs::create_dir_all(&journal).expect("create operation journal");
+        std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
+            .expect("write admitted transaction");
+        let bootstrap_id = format!("{operation_id}-bootstrap");
+        let bootstrap_record = super::invocation_started_record(
+            &operation_id,
+            &owner_id,
+            &digest,
+            &bootstrap_id,
+            "bootstrap",
+        );
+        std::fs::write(
+            journal.join(format!("invocation-{bootstrap_id}.started")),
+            format!("{bootstrap_record}\n"),
+        )
+        .expect("write bootstrap dispatch record");
+        let staged_owner = super::writer_owner_directory(&lock_root.to_string_lossy(), &owner_id);
+        std::fs::create_dir_all(&staged_owner).expect("create staged owner");
+        let staged_owner_path = std::path::Path::new(&staged_owner).join("owner.v1");
+        let staged_owner_bytes = format!(
+            "{}\n\n",
+            super::writer_owner_record(&operation_id, &owner_id, &digest)
+        );
+        std::fs::write(&staged_owner_path, &staged_owner_bytes)
+            .expect("write malformed staged owner");
+
+        let script = super::writer_lock_takeover_script(
+            &lock_root.to_string_lossy(),
+            &remote_root_prefix.to_string_lossy(),
+            &journal_parent.to_string_lossy(),
+            &operation_id,
+            &owner_id,
+            &digest,
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("toybox() {{ command \"$@\"; }}\n{script}"))
+            .output()
+            .expect("run owner takeover script");
+
+        assert!(
+            !output.status.success(),
+            "takeover accepted an owner record with extra trailing newlines"
+        );
+        assert!(!lock_root.join("active").exists());
+        assert_eq!(
+            std::fs::read(&staged_owner_path).expect("staged owner remains intact"),
+            staged_owner_bytes.as_bytes()
         );
     }
 
@@ -7075,7 +7513,10 @@ mod tests {
         std::fs::create_dir_all(&journal).expect("create stale owner journal");
         std::fs::write(
             active_owner_dir.join("owner.v1"),
-            super::writer_owner_record(&operation_id, &stale_owner_id, &digest),
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
+            ),
         )
         .expect("write stale owner identity");
         std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
@@ -7089,22 +7530,28 @@ mod tests {
         ] {
             std::fs::write(
                 journal.join(format!("invocation-{invocation_id}.started")),
-                super::invocation_started_record(
-                    &operation_id,
-                    &stale_owner_id,
-                    &digest,
-                    invocation_id,
-                    phase,
+                format!(
+                    "{}\n",
+                    super::invocation_started_record(
+                        &operation_id,
+                        &stale_owner_id,
+                        &digest,
+                        invocation_id,
+                        phase,
+                    )
                 ),
             )
             .expect("write completed invocation dispatch evidence");
             std::fs::write(
                 journal.join(format!("invocation-{invocation_id}.terminal")),
-                super::invocation_terminal_record(
-                    &operation_id,
-                    &stale_owner_id,
-                    &digest,
-                    invocation_id,
+                format!(
+                    "{}\n",
+                    super::invocation_terminal_record(
+                        &operation_id,
+                        &stale_owner_id,
+                        &digest,
+                        invocation_id,
+                    )
                 ),
             )
             .expect("write completed invocation terminal evidence");
@@ -7129,18 +7576,21 @@ mod tests {
         std::fs::create_dir_all(&abandoned_journal).expect("create interrupted takeover journal");
         std::fs::write(
             abandoned_journal.join("transaction.v1"),
-            format!("{abandoned_transaction}\n"),
+            format!("{abandoned_transaction}\\n"),
         )
         .expect("write interrupted takeover transaction");
         let abandoned_bootstrap_id = format!("{abandoned_operation_id}-bootstrap");
         std::fs::write(
             abandoned_journal.join(format!("invocation-{abandoned_bootstrap_id}.started")),
-            super::invocation_started_record(
-                &abandoned_operation_id,
-                &abandoned_owner_id,
-                &abandoned_digest,
-                &abandoned_bootstrap_id,
-                "bootstrap",
+            format!(
+                "{}\\n",
+                super::invocation_started_record(
+                    &abandoned_operation_id,
+                    &abandoned_owner_id,
+                    &abandoned_digest,
+                    &abandoned_bootstrap_id,
+                    "bootstrap",
+                )
             ),
         )
         .expect("write interrupted bootstrap dispatch evidence");
@@ -7150,10 +7600,13 @@ mod tests {
             .expect("create staged owner left by failed takeover");
         std::fs::write(
             std::path::Path::new(&abandoned_stage).join("owner.v1"),
-            super::writer_owner_record(
-                &abandoned_operation_id,
-                &abandoned_owner_id,
-                &abandoned_digest,
+            format!(
+                "{}\\n",
+                super::writer_owner_record(
+                    &abandoned_operation_id,
+                    &abandoned_owner_id,
+                    &abandoned_digest,
+                )
             ),
         )
         .expect("write interrupted staged owner identity");
@@ -7175,12 +7628,15 @@ mod tests {
         let replacement_bootstrap_id = format!("{replacement_operation_id}-bootstrap");
         std::fs::write(
             replacement_journal.join(format!("invocation-{replacement_bootstrap_id}.started")),
-            super::invocation_started_record(
-                &replacement_operation_id,
-                &replacement_owner_id,
-                &replacement_digest,
-                &replacement_bootstrap_id,
-                "bootstrap",
+            format!(
+                "{}\n",
+                super::invocation_started_record(
+                    &replacement_operation_id,
+                    &replacement_owner_id,
+                    &replacement_digest,
+                    &replacement_bootstrap_id,
+                    "bootstrap",
+                )
             ),
         )
         .expect("write replacement bootstrap dispatch evidence");
@@ -7189,10 +7645,13 @@ mod tests {
         std::fs::create_dir_all(&replacement_stage).expect("prepare replacement owner directory");
         std::fs::write(
             std::path::Path::new(&replacement_stage).join("owner.v1"),
-            super::writer_owner_record(
-                &replacement_operation_id,
-                &replacement_owner_id,
-                &replacement_digest,
+            format!(
+                "{}\n",
+                super::writer_owner_record(
+                    &replacement_operation_id,
+                    &replacement_owner_id,
+                    &replacement_digest,
+                )
             ),
         )
         .expect("write replacement owner identity");
@@ -7223,24 +7682,33 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(lock_root.join("active/owner.v1"))
                 .expect("replacement owner active"),
-            super::writer_owner_record(
-                &replacement_operation_id,
-                &replacement_owner_id,
-                &replacement_digest,
+            format!(
+                "{}\n",
+                super::writer_owner_record(
+                    &replacement_operation_id,
+                    &replacement_owner_id,
+                    &replacement_digest,
+                )
             )
         );
         assert_eq!(
             std::fs::read_to_string(retired_owner_dir.join("owner.v1"))
                 .expect("stale owner evidence remains interpretable"),
-            super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
+            )
         );
         assert_eq!(
             std::fs::read_to_string(abandoned_retired_owner_dir.join("owner.v1"))
                 .expect("abandoned stage evidence remains interpretable"),
-            super::writer_owner_record(
-                &abandoned_operation_id,
-                &abandoned_owner_id,
-                &abandoned_digest,
+            format!(
+                "{}\\n",
+                super::writer_owner_record(
+                    &abandoned_operation_id,
+                    &abandoned_owner_id,
+                    &abandoned_digest,
+                )
             )
         );
         assert!(abandoned_journal
@@ -7262,14 +7730,59 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stale_owner_takeover_requires_complete_evidence_and_moves_only_that_owner() {
-        for (complete_evidence, artifact_outcome, stale_root_reappeared, unexpected_entry) in [
-            (true, "cleaned", false, false),
-            (true, "pending", false, false),
-            (false, "cleaned", false, false),
-            (false, "pending", false, false),
-            (true, "cleaned", true, false),
-            (true, "cleaned", false, true),
+        for (
+            complete_evidence,
+            artifact_outcome,
+            stale_root_reappeared,
+            unexpected_entry,
+            legacy_encoding,
+            mixed_legacy_later_records,
+            extra_owner_newline,
+            extra_transaction_newline,
+            missing_transaction_newline,
+        ) in [
+            (
+                true, "cleaned", false, false, false, false, false, false, false,
+            ),
+            (
+                true, "pending", false, false, false, false, false, false, false,
+            ),
+            (
+                false, "cleaned", false, false, false, false, false, false, false,
+            ),
+            (
+                false, "pending", false, false, false, false, false, false, false,
+            ),
+            (
+                true, "cleaned", true, false, false, false, false, false, false,
+            ),
+            (
+                true, "cleaned", false, true, false, false, false, false, false,
+            ),
+            (
+                true, "cleaned", false, false, true, false, false, false, false,
+            ),
+            (
+                true, "cleaned", false, false, true, false, true, false, false,
+            ),
+            (
+                true, "cleaned", false, false, true, true, false, false, false,
+            ),
+            (
+                true, "cleaned", false, false, false, false, false, true, false,
+            ),
+            (
+                true, "cleaned", false, false, false, false, false, false, true,
+            ),
         ] {
+            let persisted = |record: &str, use_legacy_encoding: bool| {
+                if use_legacy_encoding {
+                    format!("{record}\\n")
+                } else {
+                    format!("{record}\n")
+                }
+            };
+            let legacy_later_records = legacy_encoding && !mixed_legacy_later_records;
             let temporary = tempfile::tempdir().expect("create local takeover fixture");
             let lock_root = temporary.path().join("writer-lock");
             let journal_parent = temporary.path().join("journal");
@@ -7286,21 +7799,43 @@ mod tests {
                 "writerOwnerId": stale_owner_id,
             })
             .to_string();
-            let digest = super::transaction_record_digest(&transaction);
+            let transaction_bytes = if legacy_encoding {
+                persisted(&transaction, true)
+            } else if extra_transaction_newline {
+                format!("{transaction}\n\n")
+            } else if missing_transaction_newline {
+                transaction.clone()
+            } else {
+                format!("{transaction}\n")
+            };
+            let digest = if legacy_encoding {
+                super::transaction_record_digest(&transaction)
+            } else {
+                hex::encode(Sha256::digest(transaction_bytes.as_bytes()))
+            };
             let journal = journal_parent.join(&operation_id);
             let active_owner_dir = lock_root.join("active");
             std::fs::create_dir_all(&active_owner_dir).expect("create active stale owner");
             std::fs::create_dir_all(&journal).expect("create stale owner journal");
-            std::fs::write(
-                active_owner_dir.join("owner.v1"),
-                super::writer_owner_record(&operation_id, &stale_owner_id, &digest),
-            )
-            .expect("write stale owner identity");
-            std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
+            let mut stale_owner_bytes = persisted(
+                &super::writer_owner_record(&operation_id, &stale_owner_id, &digest),
+                legacy_encoding,
+            );
+            if extra_owner_newline {
+                stale_owner_bytes.push('\n');
+            }
+            std::fs::write(active_owner_dir.join("owner.v1"), &stale_owner_bytes)
+                .expect("write stale owner identity");
+            std::fs::write(journal.join("transaction.v1"), transaction_bytes)
                 .expect("write admitted transaction");
             std::fs::write(
                 journal.join("terminal.v1"),
-                format!("QUIESCENT {operation_id} {stale_owner_id} {digest} {artifact_outcome}\n"),
+                persisted(
+                    &format!(
+                        "QUIESCENT {operation_id} {stale_owner_id} {digest} {artifact_outcome}"
+                    ),
+                    legacy_later_records,
+                ),
             )
             .expect("write transaction terminal");
             let retained_artifact = stale_remote_root.join("unresolved-publication");
@@ -7315,22 +7850,28 @@ mod tests {
             let cleanup_id = format!("{operation_id}-cleanup");
             std::fs::write(
                 journal.join(format!("invocation-{bootstrap_id}.started")),
-                super::invocation_started_record(
-                    &operation_id,
-                    &stale_owner_id,
-                    &digest,
-                    &bootstrap_id,
-                    "bootstrap",
+                persisted(
+                    &super::invocation_started_record(
+                        &operation_id,
+                        &stale_owner_id,
+                        &digest,
+                        &bootstrap_id,
+                        "bootstrap",
+                    ),
+                    legacy_later_records,
                 ),
             )
             .expect("write bootstrap dispatch evidence");
             std::fs::write(
                 journal.join(format!("invocation-{bootstrap_id}.terminal")),
-                super::invocation_terminal_record(
-                    &operation_id,
-                    &stale_owner_id,
-                    &digest,
-                    &bootstrap_id,
+                persisted(
+                    &super::invocation_terminal_record(
+                        &operation_id,
+                        &stale_owner_id,
+                        &digest,
+                        &bootstrap_id,
+                    ),
+                    legacy_later_records,
                 ),
             )
             .expect("write bootstrap terminal evidence");
@@ -7338,30 +7879,39 @@ mod tests {
             if complete_evidence {
                 std::fs::write(
                     journal.join("cleanup.started"),
-                    format!("CLEANUP_STARTED {operation_id} {stale_owner_id} {digest}\n"),
+                    persisted(
+                        &format!("CLEANUP_STARTED {operation_id} {stale_owner_id} {digest}"),
+                        legacy_later_records,
+                    ),
                 )
                 .expect("write cleanup evidence");
                 std::fs::write(
                     journal.join(format!("invocation-{cleanup_id}.started")),
-                    super::invocation_started_record(
-                        &operation_id,
-                        &stale_owner_id,
-                        &digest,
-                        &cleanup_id,
-                        "cleanup",
+                    persisted(
+                        &super::invocation_started_record(
+                            &operation_id,
+                            &stale_owner_id,
+                            &digest,
+                            &cleanup_id,
+                            "cleanup",
+                        ),
+                        legacy_later_records,
                     ),
                 )
                 .expect("write cleanup dispatch evidence");
                 std::fs::write(
                     journal.join(format!("invocation-{cleanup_id}.terminal")),
-                    format!(
-                        "{} lock=released",
-                        super::invocation_terminal_record(
-                            &operation_id,
-                            &stale_owner_id,
-                            &digest,
-                            &cleanup_id,
-                        )
+                    persisted(
+                        &format!(
+                            "{} lock=released",
+                            super::invocation_terminal_record(
+                                &operation_id,
+                                &stale_owner_id,
+                                &digest,
+                                &cleanup_id,
+                            )
+                        ),
+                        legacy_later_records,
                     ),
                 )
                 .expect("write cleanup terminal evidence");
@@ -7391,12 +7941,15 @@ mod tests {
             let replacement_bootstrap_id = format!("{replacement_operation_id}-bootstrap");
             std::fs::write(
                 replacement_journal.join(format!("invocation-{replacement_bootstrap_id}.started")),
-                super::invocation_started_record(
-                    &replacement_operation_id,
-                    &replacement_owner_id,
-                    &replacement_digest,
-                    &replacement_bootstrap_id,
-                    "bootstrap",
+                format!(
+                    "{}\n",
+                    super::invocation_started_record(
+                        &replacement_operation_id,
+                        &replacement_owner_id,
+                        &replacement_digest,
+                        &replacement_bootstrap_id,
+                        "bootstrap",
+                    )
                 ),
             )
             .expect("write replacement bootstrap dispatch evidence");
@@ -7406,10 +7959,13 @@ mod tests {
                 .expect("prepare replacement owner directory");
             std::fs::write(
                 std::path::Path::new(&replacement_stage).join("owner.v1"),
-                super::writer_owner_record(
-                    &replacement_operation_id,
-                    &replacement_owner_id,
-                    &replacement_digest,
+                format!(
+                    "{}\n",
+                    super::writer_owner_record(
+                        &replacement_operation_id,
+                        &replacement_owner_id,
+                        &replacement_digest,
+                    )
                 ),
             )
             .expect("write replacement owner identity");
@@ -7434,7 +7990,13 @@ mod tests {
             let retired_owner_dir = temporary
                 .path()
                 .join(format!("writer-lock.retired-owner-{stale_owner_id}"));
-            if complete_evidence && !stale_root_reappeared && !unexpected_entry {
+            if complete_evidence
+                && !stale_root_reappeared
+                && !unexpected_entry
+                && !extra_owner_newline
+                && !extra_transaction_newline
+                && !missing_transaction_newline
+            {
                 assert!(
                     output.status.success(),
                     "complete evidence did not permit owner transition (status {:?}): {}",
@@ -7444,16 +8006,22 @@ mod tests {
                 assert_eq!(
                     std::fs::read_to_string(lock_root.join("active/owner.v1"))
                         .expect("replacement owner is active"),
-                    super::writer_owner_record(
-                        &replacement_operation_id,
-                        &replacement_owner_id,
-                        &replacement_digest,
+                    format!(
+                        "{}\n",
+                        super::writer_owner_record(
+                            &replacement_operation_id,
+                            &replacement_owner_id,
+                            &replacement_digest,
+                        )
                     )
                 );
                 assert_eq!(
                     std::fs::read_to_string(retired_owner_dir.join("owner.v1"))
                         .expect("stale owner evidence remains interpretable"),
-                    super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
+                    persisted(
+                        &super::writer_owner_record(&operation_id, &stale_owner_id, &digest),
+                        legacy_encoding
+                    )
                 );
                 assert!(!std::path::Path::new(&replacement_stage).exists());
                 if artifact_outcome == "pending" {
@@ -7479,7 +8047,7 @@ mod tests {
                     "absent"
                 };
                 let status = format!(
-            "READY query-stale\nJOURNAL {operation_id} owner={stale_owner_id} lock=retired writer=idle terminal={artifact_outcome} helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot={helper_root} helperArtifacts={helper_artifacts} transaction={digest}\n"
+            "READY query-stale\nJOURNAL {operation_id} owner={stale_owner_id} lock=retired writer=idle terminal={artifact_outcome} helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot={helper_root} helperArtifacts={helper_artifacts} foreignStagedOwners=none transaction={digest}\n"
         );
                 let artifact_cleanup = if artifact_outcome == "pending" {
                     super::RemoteArtifactCleanup::Pending
@@ -7504,12 +8072,12 @@ mod tests {
             } else {
                 assert!(
                     !output.status.success(),
-                    "incomplete journal authorized takeover"
+                    "incomplete journal authorized takeover (extra transaction newline={extra_transaction_newline}, missing transaction newline={missing_transaction_newline}, extra owner newline={extra_owner_newline})"
                 );
                 assert_eq!(
-                    std::fs::read_to_string(active_owner_dir.join("owner.v1"))
+                    std::fs::read(active_owner_dir.join("owner.v1"))
                         .expect("stale owner remains active after rejected takeover"),
-                    super::writer_owner_record(&operation_id, &stale_owner_id, &digest)
+                    stale_owner_bytes.as_bytes().to_vec()
                 );
                 assert!(!retired_owner_dir.exists());
                 assert!(std::path::Path::new(&replacement_stage).exists());
@@ -7713,6 +8281,60 @@ mod tests {
         let write = command.find("toybox cat >").unwrap();
 
         assert!(ready < read && read < check && check < create && create < write);
+    }
+
+    #[test]
+    fn helper_bootstrap_persists_newline_delimited_recovery_records() {
+        let command = bootstrap_command(
+            "/data/local/tmp/emuchef-rom-op",
+            "/data/local/tmp/emuchef-rom-op/copy-commit",
+            "/data/local/tmp/emuchef-rom-op/journal",
+            ROM_WRITER_LOCK_PATH,
+            "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "/data/local/tmp/.emuchef-rom-journals/op",
+            "op",
+            "op-bootstrap",
+            r#"{"operationId":"op","sourceManifestSha256":"abc"}"#,
+            &"a".repeat(64),
+            "arm64-v8a",
+        );
+
+        for record_path in [
+            "transaction.v1.tmp",
+            "invocation-op-bootstrap.started.tmp",
+            "owner.v1.tmp",
+            "invocation-op-bootstrap.terminal.tmp",
+        ] {
+            let record_write = command
+                .lines()
+                .find(|line| line.contains(record_path))
+                .unwrap_or_else(|| panic!("bootstrap command must write {record_path}"));
+            assert!(
+                record_write.starts_with("printf '%s\\n' "),
+                "bootstrap record {record_path} must be written with a real newline delimiter"
+            );
+        }
+        assert!(
+            !command.contains("printf '%s\\\\n'"),
+            "the generated shell must not print literal backslash-n bytes"
+        );
+    }
+
+    #[test]
+    fn helper_bootstrap_reports_staged_owner_mismatch() {
+        let command = writer_lock_takeover_script(
+            ROM_WRITER_LOCK_PATH,
+            ROM_REMOTE_ROOT_PREFIX,
+            ROM_JOURNAL_PARENT_PATH,
+            "rom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "writer-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &"c".repeat(64),
+        );
+
+        assert!(
+            command.contains("staged owner record mismatch before lock publication"),
+            "non-test execution should explain why bootstrap stopped"
+        );
     }
 
     #[test]
@@ -8935,7 +9557,7 @@ mod tests {
         let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let transaction_digest = "a".repeat(64);
         let status = format!(
-        "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent helperArtifacts=absent transaction={transaction_digest}\n"
+        "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=absent helperArtifacts=absent foreignStagedOwners=none transaction={transaction_digest}\n"
         );
 
         assert_eq!(
@@ -9540,7 +10162,7 @@ printf '%s' 'literal\slash café'"#;
         let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let transaction_digest = "a".repeat(64);
         let cleaned = format!(
-        "READY {query_id}\nJOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={transaction_digest}\n"
+        "READY {query_id}\nJOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent foreignStagedOwners=none transaction={transaction_digest}\n"
         );
         assert_eq!(
             super::parse_remote_journal_status(
@@ -9558,7 +10180,7 @@ printf '%s' 'literal\slash café'"#;
         );
 
         let pending = format!(
-    "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
+    "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=present helperArtifacts=complete foreignStagedOwners=none transaction={transaction_digest}\n"
         );
         assert_eq!(
             super::parse_remote_journal_status(
@@ -9576,7 +10198,7 @@ printf '%s' 'literal\slash café'"#;
         );
 
         let quiescent_before_cleanup = format!(
-            "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=complete cleanupInvocation=not_started cleanupLock=not_applicable helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
+            "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=complete cleanupInvocation=not_started cleanupLock=not_applicable helperRoot=present helperArtifacts=complete foreignStagedOwners=none transaction={transaction_digest}\n"
         );
         assert_eq!(
             super::parse_remote_journal_status(
@@ -9593,12 +10215,12 @@ printf '%s' 'literal\slash café'"#;
             })
         );
         for unresolved in [
-            format!("JOURNAL {operation_id} owner=other-operation lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=absent helperArtifacts=absent transaction={transaction_digest}"),
-            format!("JOURNAL {operation_id} owner=none lock=absent writer=busy terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={transaction_digest}"),
-            format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=incomplete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={transaction_digest}"),
-format!("JOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=present helperArtifacts=complete transaction={transaction_digest}"),
-format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={transaction_digest}"),
-            format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent transaction={}", "b".repeat(64)),
+            format!("JOURNAL {operation_id} owner=other-operation lock=owned writer=idle terminal=cleaned helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=absent helperArtifacts=absent foreignStagedOwners=none transaction={transaction_digest}"),
+            format!("JOURNAL {operation_id} owner=none lock=absent writer=busy terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent foreignStagedOwners=none transaction={transaction_digest}"),
+            format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=incomplete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent foreignStagedOwners=none transaction={transaction_digest}"),
+format!("JOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=incomplete cleanupLock=unknown helperRoot=present helperArtifacts=complete foreignStagedOwners=none transaction={transaction_digest}"),
+format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent foreignStagedOwners=none transaction={transaction_digest}"),
+            format!("JOURNAL {operation_id} owner=none lock=absent writer=idle terminal=cleaned helpers=complete cleanupInvocation=complete cleanupLock=released helperRoot=absent helperArtifacts=absent foreignStagedOwners=none transaction={}", "b".repeat(64)),
         ] {
         let status = format!("READY {query_id}\n{unresolved}");
             assert_eq!(
@@ -9620,10 +10242,27 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     pub(super) struct RemoteJournalStatusFixtureOptions {
         pub(super) unexpected_entry: bool,
         pub(super) competing_owner: bool,
+        pub(super) foreign_active_owner_legacy: bool,
+        pub(super) foreign_active_owner_extra_trailing_newline: bool,
+        pub(super) foreign_active_owner_missing_final_newline: bool,
+        pub(super) foreign_active_transaction_legacy: bool,
+        pub(super) foreign_active_transaction_extra_trailing_newline: bool,
+        pub(super) foreign_active_transaction_missing_final_newline: bool,
+        pub(super) foreign_active_transaction_digest_mismatch: bool,
+        pub(super) foreign_active_owner_invalid: bool,
         pub(super) foreign_staged_owner: bool,
+        pub(super) valid_foreign_staged_owner: bool,
         pub(super) pre_cleanup: bool,
         pub(super) pre_cleanup_owner_retired: bool,
         pub(super) staged_bootstrap_failure: bool,
+        pub(super) bootstrap_owner_not_published: bool,
+        pub(super) legacy_escaped_bootstrap_newlines: bool,
+        pub(super) legacy_bootstrap_terminal: bool,
+        pub(super) legacy_escaped_later_newlines: bool,
+        pub(super) canonical_owner_with_legacy_transaction: bool,
+        pub(super) legacy_transaction_extra_trailing_newline: bool,
+        pub(super) owner_record_extra_trailing_newline: bool,
+        pub(super) started_record_extra_trailing_newline: bool,
         pub(super) retired_staged_bootstrap_owner: bool,
         pub(super) staged_bootstrap_later_dispatch: bool,
         pub(super) writer_busy: bool,
@@ -9638,6 +10277,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         pub(super) helper_journal_missing: bool,
         pub(super) remote_state_absent: bool,
         pub(super) mutex_missing: bool,
+        pub(super) cleanup_record_extra_trailing_newline: bool,
     }
 
     #[cfg(unix)]
@@ -9688,13 +10328,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let first_query = "reconcile-query-17";
         let second_query = "reconcile-query-18";
         let first_status = format!(
-            "READY {first_query}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
+            "READY {first_query}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=present helperArtifacts=complete foreignStagedOwners=none transaction={transaction_digest}\n"
         );
         let same_state_with_new_query = format!(
-            "READY {second_query}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
+            "READY {second_query}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=pending helpers=complete cleanupInvocation=complete cleanupLock=retained helperRoot=present helperArtifacts=complete foreignStagedOwners=none transaction={transaction_digest}\n"
         );
         let changed_state = format!(
-            "READY {second_query}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=complete cleanupInvocation=not_started cleanupLock=not_applicable helperRoot=present helperArtifacts=complete transaction={transaction_digest}\n"
+            "READY {second_query}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=complete cleanupInvocation=not_started cleanupLock=not_applicable helperRoot=present helperArtifacts=complete foreignStagedOwners=none transaction={transaction_digest}\n"
         );
         let first = super::parse_remote_journal_status(
             &first_status,
@@ -9778,7 +10418,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let transaction_digest = "b".repeat(64);
         let status = format!(
-            "READY {query_id}\nJOURNAL {operation_id} owner=unknown lock=unknown writer=busy terminal=unknown helpers=incomplete cleanupInvocation=unknown cleanupLock=unknown helperRoot=unknown helperArtifacts=invalid transaction={transaction_digest}\n"
+            "READY {query_id}\nJOURNAL {operation_id} owner=unknown lock=unknown writer=busy terminal=unknown helpers=incomplete cleanupInvocation=unknown cleanupLock=unknown helperRoot=unknown helperArtifacts=invalid foreignStagedOwners=unknown transaction={transaction_digest}\n"
         );
 
         let parsed = super::parse_remote_journal_status(
@@ -9839,22 +10479,35 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
         let root = tempfile::tempdir().expect("create isolated journal fixture");
         let journal_root = root.path().join("journal");
-        let remote_root = root.path().join("remote");
+        let remote_root = root.path().join(format!("remote-{operation_id}"));
         let helper_digest = "d".repeat(64);
         let writer_lock = root.path().join("writer-lock");
         let mutex_path = root.path().join("writer-lock.mutex");
         std::fs::create_dir_all(&journal_root).expect("create journal root");
-        std::fs::write(journal_root.join("transaction.v1"), b"transaction")
+        let transaction_record: &[u8] = if options.legacy_escaped_bootstrap_newlines {
+            if options.legacy_transaction_extra_trailing_newline {
+                b"transaction\\n\n"
+            } else {
+                b"transaction\\n"
+            }
+        } else {
+            b"transaction\n"
+        };
+        std::fs::write(journal_root.join("transaction.v1"), transaction_record)
             .expect("write transaction evidence");
         if options.terminal_symlink {
             symlink("transaction.v1", journal_root.join("terminal.v1"))
                 .expect("write symlinked terminal evidence");
         } else if !options.pre_cleanup && !options.staged_bootstrap_failure {
-            std::fs::write(
-                journal_root.join("terminal.v1"),
-                format!("QUIESCENT {operation_id} {owner_id} {transaction_digest} cleaned"),
-            )
-            .expect("write terminal evidence");
+            let terminal_record =
+                format!("QUIESCENT {operation_id} {owner_id} {transaction_digest} cleaned");
+            let terminal_record = if options.legacy_escaped_later_newlines {
+                format!("{terminal_record}\\n")
+            } else {
+                format!("{terminal_record}\n")
+            };
+            std::fs::write(journal_root.join("terminal.v1"), terminal_record)
+                .expect("write terminal evidence");
         }
         if (!options.pre_cleanup && !options.staged_bootstrap_failure)
             || options.cleanup_marker_without_invocation
@@ -9863,6 +10516,16 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 format!("CLEANUP_STARTED {operation_id} other-owner {transaction_digest}")
             } else {
                 format!("CLEANUP_STARTED {operation_id} {owner_id} {transaction_digest}")
+            };
+            let cleanup_record = if options.legacy_escaped_later_newlines {
+                format!("{cleanup_record}\\n")
+            } else {
+                format!("{cleanup_record}\n")
+            };
+            let cleanup_record = if options.cleanup_record_extra_trailing_newline {
+                format!("{cleanup_record}\n")
+            } else {
+                cleanup_record
             };
             std::fs::write(journal_root.join("cleanup.started"), cleanup_record)
                 .expect("write cleanup evidence");
@@ -9879,15 +10542,29 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             {
                 continue;
             }
+            let started_record = super::invocation_started_record(
+                operation_id,
+                owner_id,
+                transaction_digest,
+                invocation_id,
+                phase,
+            );
+            let started_record = if options.legacy_escaped_later_newlines
+                || (phase == "bootstrap" && options.legacy_escaped_bootstrap_newlines)
+            {
+                format!("{started_record}\\n")
+            } else {
+                format!("{started_record}\n")
+            };
+            let started_record =
+                if phase == "bootstrap" && options.started_record_extra_trailing_newline {
+                    format!("{started_record}\n")
+                } else {
+                    started_record
+                };
             std::fs::write(
                 journal_root.join(format!("invocation-{invocation_id}.started")),
-                super::invocation_started_record(
-                    operation_id,
-                    owner_id,
-                    transaction_digest,
-                    invocation_id,
-                    phase,
-                ),
+                started_record,
             )
             .expect("write invocation start evidence");
             if options.staged_bootstrap_failure {
@@ -9904,6 +10581,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             } else {
                 terminal
             };
+            let terminal = if options.legacy_escaped_later_newlines
+                || (phase == "bootstrap" && options.legacy_bootstrap_terminal)
+            {
+                format!("{terminal}\\n")
+            } else {
+                format!("{terminal}\n")
+            };
             std::fs::write(
                 journal_root.join(format!("invocation-{invocation_id}.terminal")),
                 terminal,
@@ -9918,7 +10602,9 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("write unexpected temporary record");
         }
 
-        if options.staged_bootstrap_failure {
+        if options.staged_bootstrap_failure && options.bootstrap_owner_not_published {
+            std::fs::create_dir_all(&writer_lock).expect("create empty writer-lock root");
+        } else if options.staged_bootstrap_failure {
             let owner_artifact = if options.retired_staged_bootstrap_owner {
                 std::path::PathBuf::from(format!(
                     "{}.retired-owner-{owner_id}",
@@ -9931,43 +10617,103 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 ))
             };
             std::fs::create_dir_all(&owner_artifact).expect("create staged owner record");
-            std::fs::write(
-                owner_artifact.join("owner.v1"),
-                super::writer_owner_record(operation_id, owner_id, transaction_digest),
-            )
-            .expect("write staged owner identity");
+            let owner_record =
+                super::writer_owner_record(operation_id, owner_id, transaction_digest);
+            let owner_record = if options.legacy_escaped_bootstrap_newlines
+                && !options.canonical_owner_with_legacy_transaction
+            {
+                format!("{owner_record}\\n")
+            } else {
+                format!("{owner_record}\n")
+            };
+            let owner_record = if options.owner_record_extra_trailing_newline {
+                format!("{owner_record}\n")
+            } else {
+                owner_record
+            };
+            std::fs::write(owner_artifact.join("owner.v1"), owner_record)
+                .expect("write staged owner identity");
         } else if options.pre_cleanup && !options.pre_cleanup_owner_retired {
             let active_owner = writer_lock.join("active");
             std::fs::create_dir_all(&active_owner).expect("create active owner record");
-            std::fs::write(
-                active_owner.join("owner.v1"),
-                super::writer_owner_record(operation_id, owner_id, transaction_digest),
-            )
-            .expect("write active owner identity");
+            let owner_record =
+                super::writer_owner_record(operation_id, owner_id, transaction_digest);
+            let owner_record = if options.legacy_escaped_bootstrap_newlines
+                && !options.canonical_owner_with_legacy_transaction
+            {
+                format!("{owner_record}\\n")
+            } else {
+                format!("{owner_record}\n")
+            };
+            std::fs::write(active_owner.join("owner.v1"), owner_record)
+                .expect("write active owner identity");
         } else {
             let retired_owner = std::path::PathBuf::from(format!(
                 "{}.retired-owner-{owner_id}",
                 writer_lock.display()
             ));
             std::fs::create_dir_all(&retired_owner).expect("create retired owner record");
-            std::fs::write(
-                retired_owner.join("owner.v1"),
-                super::writer_owner_record(operation_id, owner_id, transaction_digest),
-            )
-            .expect("write retired owner identity");
+            let owner_record =
+                super::writer_owner_record(operation_id, owner_id, transaction_digest);
+            let owner_record = if options.legacy_escaped_bootstrap_newlines
+                && !options.canonical_owner_with_legacy_transaction
+            {
+                format!("{owner_record}\\n")
+            } else {
+                format!("{owner_record}\n")
+            };
+            std::fs::write(retired_owner.join("owner.v1"), owner_record)
+                .expect("write retired owner identity");
         }
+        let other_operation_id = format!("rom-{}", "b".repeat(32));
+        let other_owner = format!("writer-{}", "b".repeat(64));
+        let foreign_transaction_record =
+            format!(r#"{{"operationId":"{other_operation_id}","writerOwnerId":"{other_owner}"}}"#);
+        let foreign_transaction = if options.foreign_active_transaction_legacy {
+            format!("{foreign_transaction_record}\\n")
+        } else if options.foreign_active_transaction_missing_final_newline {
+            foreign_transaction_record.clone()
+        } else if options.foreign_active_transaction_extra_trailing_newline {
+            format!("{foreign_transaction_record}\n\n")
+        } else {
+            format!("{foreign_transaction_record}\n")
+        };
+        let other_digest = if options.foreign_active_transaction_legacy {
+            super::transaction_record_digest(&foreign_transaction_record)
+        } else {
+            hex::encode(Sha256::digest(foreign_transaction.as_bytes()))
+        };
+        let foreign_journal = root.path().join(&other_operation_id);
         if options.competing_owner {
-            let other_operation_id = format!("rom-{}", "b".repeat(32));
-            let other_owner = format!("writer-{}", "b".repeat(64));
+            std::fs::create_dir_all(&foreign_journal).expect("create competing journal");
+            std::fs::write(
+                foreign_journal.join("transaction.v1"),
+                foreign_transaction.clone(),
+            )
+            .expect("write competing transaction");
             let active_owner = writer_lock.join("active");
             std::fs::create_dir_all(&active_owner).expect("create competing active owner");
-            std::fs::write(
-                active_owner.join("owner.v1"),
-                super::writer_owner_record(&other_operation_id, &other_owner, &"c".repeat(64)),
-            )
-            .expect("write competing owner identity");
+            let owner_record =
+                super::writer_owner_record(&other_operation_id, &other_owner, &other_digest);
+            let mut owner_record = if options.foreign_active_owner_legacy {
+                format!("{owner_record}\\n")
+            } else {
+                format!("{owner_record}\n")
+            };
+            if options.foreign_active_owner_missing_final_newline {
+                owner_record.pop();
+            }
+            if options.foreign_active_owner_extra_trailing_newline {
+                owner_record.push('\n');
+            }
+            std::fs::write(active_owner.join("owner.v1"), owner_record)
+                .expect("write competing owner identity");
         }
-        let foreign_staged_owner_id = format!("writer-{}", "d".repeat(64));
+        let foreign_staged_owner_id = if options.valid_foreign_staged_owner {
+            other_owner.clone()
+        } else {
+            format!("writer-{}", "d".repeat(64))
+        };
         let foreign_staged_owner_dir = std::path::PathBuf::from(format!(
             "{}.staged-owner-{foreign_staged_owner_id}",
             writer_lock.display()
@@ -9984,6 +10730,49 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 ),
             )
             .expect("write another staged owner identity");
+        } else if options.valid_foreign_staged_owner {
+            std::fs::create_dir_all(&foreign_journal)
+                .expect("create quiescent foreign bootstrap journal");
+            std::fs::write(
+                foreign_journal.join("transaction.v1"),
+                foreign_transaction.clone(),
+            )
+            .expect("write legacy foreign transaction");
+            let foreign_bootstrap_id = format!("{other_operation_id}-bootstrap");
+            std::fs::write(
+                foreign_journal.join(format!("invocation-{foreign_bootstrap_id}.started")),
+                format!(
+                    "{}{}",
+                    super::invocation_started_record(
+                        &other_operation_id,
+                        &other_owner,
+                        &other_digest,
+                        &foreign_bootstrap_id,
+                        "bootstrap",
+                    ),
+                    if options.foreign_active_transaction_legacy {
+                        "\\n"
+                    } else {
+                        "\n"
+                    }
+                ),
+            )
+            .expect("write legacy foreign bootstrap record");
+            std::fs::create_dir_all(&foreign_staged_owner_dir)
+                .expect("create valid foreign staged owner");
+            std::fs::write(
+                foreign_staged_owner_dir.join("owner.v1"),
+                format!(
+                    "{}{}",
+                    super::writer_owner_record(&other_operation_id, &other_owner, &other_digest,),
+                    if options.foreign_active_transaction_legacy {
+                        "\\n"
+                    } else {
+                        "\n"
+                    }
+                ),
+            )
+            .expect("write legacy foreign staged owner record");
         }
         if options.helper_root_symlink {
             let target = root.path().join("helper-root-target");
@@ -10066,15 +10855,53 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 &staged_owner_dir
             };
         let owner_evidence_before = (options.staged_bootstrap_failure
+            && !options.bootstrap_owner_not_published
             || options.pre_cleanup_owner_retired)
             .then(|| std::fs::read(owner_artifact_dir.join("owner.v1")).unwrap());
         let active_owner_path = writer_lock.join("active/owner.v1");
         let active_owner_before = options
             .competing_owner
             .then(|| std::fs::read(&active_owner_path).unwrap());
-        let foreign_staged_owner_before = options
-            .foreign_staged_owner
+        let foreign_staged_owner_before = (options.foreign_staged_owner
+            || options.valid_foreign_staged_owner)
             .then(|| std::fs::read(foreign_staged_owner_dir.join("owner.v1")).unwrap());
+        let foreign_staged_encoding = if options.foreign_active_transaction_legacy {
+            "legacy"
+        } else {
+            "canonical"
+        };
+        let foreign_staged_evidence = if options.valid_foreign_staged_owner {
+            format!(
+                "{other_operation_id},{other_owner},{other_digest},{foreign_staged_encoding},{foreign_staged_encoding},{foreign_staged_encoding};"
+            )
+        } else {
+            String::new()
+        };
+        let foreign_staged_evidence_digest =
+            hex::encode(Sha256::digest(foreign_staged_evidence.as_bytes()));
+        let foreign_staged_journal_before = options.valid_foreign_staged_owner.then(|| {
+            let mut entries = std::fs::read_dir(&foreign_journal)
+                .expect("read foreign staged-owner journal before status")
+                .map(|entry| {
+                    let entry = entry.expect("read foreign staged-owner journal entry");
+                    (
+                        entry.file_name(),
+                        std::fs::read(entry.path()).expect("read foreign journal record"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|(name, _)| name.clone());
+            entries
+        });
+        let foreign_remote_root = std::path::PathBuf::from(format!(
+            "{}{}",
+            remote_root
+                .to_string_lossy()
+                .strip_suffix(operation_id)
+                .expect("fixture remote root ends with its operation ID"),
+            other_operation_id
+        ));
+        let foreign_remote_root_existed_before = foreign_remote_root.exists();
         let writer_lock_root_existed_before = writer_lock.exists();
         let helper_root_existed_before = remote_root.exists();
         let helper_artifacts_before = options.pre_cleanup_owner_retired.then(|| {
@@ -10145,11 +10972,11 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         };
         write_executable(
             &bin.join("toybox"),
-            "#!/bin/sh\nif [ \"$1\" = stat ]; then\n shift\n if [ \"$1\" = -L ]; then shift; fi\n [ \"$1\" = -c ] || exit 2\n case \"$2\" in\n '%d:%i:%u:%a') printf '0:4242:2000:600\\n' ;;\n *) exit 2 ;;\n esac\nelif [ \"$1\" = flock ]; then\n [ \"$TEST_WRITER_BUSY\" = 1 ] && exit 1\n exit 0\nelse\n exit 2\nfi\n",
+            "#!/bin/sh\nif [ \"$1\" = stat ]; then\n shift\n if [ \"$1\" = -L ]; then shift; fi\n [ \"$1\" = -c ] || exit 2\n case \"$2\" in\n '%d:%i:%u:%a') printf '0:4242:2000:600\\n' ;;\n *) exit 2 ;;\n esac\nelif [ \"$1\" = grep ]; then\n shift\n grep \"$@\"\nelif [ \"$1\" = flock ]; then\n [ \"$TEST_WRITER_BUSY\" = 1 ] && exit 1\n exit 0\nelse\n exit 2\nfi\n",
         );
         write_executable(
             &bin.join("sha256sum"),
-            "#!/bin/sh\ncase \"$1\" in\n  */copy-commit)\n    if [ \"$TEST_HELPER_DIGEST_MISMATCH\" = 1 ]; then printf '%s  %s\\n' \"$TEST_MISMATCH_DIGEST\" \"$1\"; else printf '%s  %s\\n' \"$TEST_HELPER_DIGEST\" \"$1\"; fi\n    ;;\n  *) printf '%s  %s\\n' \"$TEST_TRANSACTION_DIGEST\" \"$1\" ;;\nesac\n",
+            "#!/bin/sh\nif [ -z \"$1\" ]; then\n  normalized_record=$(cat) || exit 1\n  if [ \"$normalized_record\" = transaction ]; then printf '%s  -\\n' \"$TEST_NORMALIZED_TRANSACTION_DIGEST\";\n  elif [ \"$normalized_record\" = \"$TEST_FOREIGN_TRANSACTION_RECORD\" ]; then printf '%s  -\\n' \"$TEST_FOREIGN_TRANSACTION_DIGEST\";\n  elif [ \"$normalized_record\" = \"$TEST_FOREIGN_STAGED_EVIDENCE\" ]; then printf '%s  -\\n' \"$TEST_FOREIGN_STAGED_EVIDENCE_DIGEST\";\n  else exit 1; fi\n  exit 0\nfi\ncase \"$1\" in\n  */copy-commit)\n    if [ \"$TEST_HELPER_DIGEST_MISMATCH\" = 1 ]; then printf '%s  %s\\n' \"$TEST_MISMATCH_DIGEST\" \"$1\"; else printf '%s  %s\\n' \"$TEST_HELPER_DIGEST\" \"$1\"; fi\n    ;;\n  */$TEST_FOREIGN_OPERATION_ID/transaction.v1)\n    if [ \"$TEST_FOREIGN_TRANSACTION_DIGEST_MISMATCH\" = 1 ]; then printf '%s  %s\\n' \"$TEST_MISMATCH_DIGEST\" \"$1\";\n    elif [ \"$TEST_FOREIGN_TRANSACTION_LEGACY\" = 1 ]; then printf '%s  %s\\n' \"$TEST_FOREIGN_RAW_TRANSACTION_DIGEST\" \"$1\";\n    else printf '%s  %s\\n' \"$TEST_FOREIGN_TRANSACTION_DIGEST\" \"$1\"; fi\n    ;;\n  *)\n    if [ \"$TEST_LEGACY_ESCAPED_BOOTSTRAP\" = 1 ]; then printf '%s  %s\\n' \"$TEST_RAW_TRANSACTION_DIGEST\" \"$1\"; else printf '%s  %s\\n' \"$TEST_TRANSACTION_DIGEST\" \"$1\"; fi\n    ;;\nesac\n",
         );
 
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -10174,6 +11001,50 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .arg(command)
             .env("PATH", path)
             .env("TEST_TRANSACTION_DIGEST", transaction_digest)
+            .env("TEST_FOREIGN_OPERATION_ID", &other_operation_id)
+            .env(
+                "TEST_FOREIGN_TRANSACTION_RECORD",
+                &foreign_transaction_record,
+            )
+            .env("TEST_FOREIGN_TRANSACTION_DIGEST", &other_digest)
+            .env("TEST_FOREIGN_STAGED_EVIDENCE", &foreign_staged_evidence)
+            .env(
+                "TEST_FOREIGN_STAGED_EVIDENCE_DIGEST",
+                &foreign_staged_evidence_digest,
+            )
+            .env("TEST_FOREIGN_RAW_TRANSACTION_DIGEST", "f".repeat(64))
+            .env(
+                "TEST_FOREIGN_TRANSACTION_LEGACY",
+                if options.foreign_active_transaction_legacy {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env(
+                "TEST_FOREIGN_TRANSACTION_DIGEST_MISMATCH",
+                if options.foreign_active_transaction_digest_mismatch {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env(
+                "TEST_LEGACY_ESCAPED_BOOTSTRAP",
+                if options.legacy_escaped_bootstrap_newlines {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env(
+                "TEST_RAW_TRANSACTION_DIGEST",
+                hex::encode(Sha256::digest(b"transaction\\n")),
+            )
+            .env(
+                "TEST_NORMALIZED_TRANSACTION_DIGEST",
+                super::transaction_record_digest("transaction"),
+            )
             .env("TEST_HELPER_DIGEST", &helper_digest)
             .env(
                 "TEST_WRITER_BUSY",
@@ -10199,11 +11070,15 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         )
         .expect("send status command commit");
         let output = child.wait_with_output().expect("wait for status command");
-        if options.mutex_missing {
-            assert!(!output.status.success(), "missing mutex must fail closed");
+        if options.mutex_missing || options.foreign_active_owner_invalid {
+            assert!(
+                !output.status.success(),
+                "invalid recovery evidence must fail closed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             assert!(
                 !String::from_utf8_lossy(&output.stdout).contains("JOURNAL"),
-                "missing mutex must not produce quiescence evidence"
+                "invalid evidence must not produce quiescence evidence"
             );
         } else {
             assert!(
@@ -10311,6 +11186,28 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                     .expect("read other staged owner after status query"),
                 owner_record,
                 "read-only reconciliation changed another owner's staged record"
+            );
+        }
+        if let Some(journal_before) = foreign_staged_journal_before {
+            let mut journal_after = std::fs::read_dir(&foreign_journal)
+                .expect("read foreign staged-owner journal after status")
+                .map(|entry| {
+                    let entry = entry.expect("read foreign staged-owner journal entry");
+                    (
+                        entry.file_name(),
+                        std::fs::read(entry.path()).expect("read foreign journal record"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            journal_after.sort_by_key(|(name, _)| name.clone());
+            assert_eq!(
+                journal_after, journal_before,
+                "read-only reconciliation changed foreign bootstrap evidence"
+            );
+            assert_eq!(
+                foreign_remote_root.exists(),
+                foreign_remote_root_existed_before,
+                "read-only reconciliation changed foreign helper artifacts"
             );
         }
         String::from_utf8(output.stdout).expect("status command output is UTF-8")
@@ -10582,6 +11479,100 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 "{output}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_rejects_extra_newline_in_completed_invocation_evidence() {
+        use std::io::Write;
+
+        let temporary = tempfile::tempdir().expect("create cleanup fixture");
+        let operation_id = format!("rom-{}", "a".repeat(32));
+        let owner_id = format!("writer-{}", "b".repeat(64));
+        let transaction = serde_json::json!({
+            "operationId": operation_id,
+            "writerOwnerId": owner_id,
+        })
+        .to_string();
+        let digest = super::transaction_record_digest(&transaction);
+        let journal = temporary.path().join("journal").join(&operation_id);
+        let writer_lock = temporary.path().join("writer-lock");
+        let active_owner = writer_lock.join("active");
+        let remote_root = temporary.path().join("remote");
+        std::fs::create_dir_all(&journal).expect("create operation journal");
+        std::fs::create_dir_all(&active_owner).expect("create active owner");
+        std::fs::create_dir_all(&remote_root).expect("create remote helper root");
+        std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
+            .expect("write transaction record");
+        std::fs::write(
+            active_owner.join("owner.v1"),
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &owner_id, &digest)
+            ),
+        )
+        .expect("write owner record");
+        let bootstrap_id = format!("{operation_id}-bootstrap");
+        let started = super::invocation_started_record(
+            &operation_id,
+            &owner_id,
+            &digest,
+            &bootstrap_id,
+            "bootstrap",
+        );
+        std::fs::write(
+            journal.join(format!("invocation-{bootstrap_id}.started")),
+            format!("{started}\n\n"),
+        )
+        .expect("write malformed dispatch record");
+        std::fs::write(
+            journal.join(format!("invocation-{bootstrap_id}.terminal")),
+            format!(
+                "{}\n",
+                super::invocation_terminal_record(&operation_id, &owner_id, &digest, &bootstrap_id,)
+            ),
+        )
+        .expect("write terminal record");
+
+        let command = super::cleanup_command(
+            &remote_root.to_string_lossy(),
+            "1:2",
+            &operation_id,
+            &format!("{operation_id}-cleanup"),
+            &journal.to_string_lossy(),
+            &writer_lock.to_string_lossy(),
+            &owner_id,
+            &[bootstrap_id],
+            &digest,
+        );
+        let command = format!(
+            "toybox() {{ if [ \"$1\" = stat ]; then printf '1:2\\n'; else command \"$@\"; fi; }}\n{command}"
+        );
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run cleanup command");
+        writeln!(
+            child.stdin.as_mut().expect("open cleanup command input"),
+            "COMMIT {operation_id}-cleanup"
+        )
+        .expect("send cleanup command commit");
+        let output = child.wait_with_output().expect("wait for cleanup command");
+
+        assert!(
+            !output.status.success(),
+            "cleanup accepted a dispatch record with extra trailing newlines"
+        );
+        assert!(
+            remote_root.exists(),
+            "cleanup changed the remote helper root"
+        );
+        assert!(!journal.join("cleanup.started").exists());
+        assert!(active_owner.join("owner.v1").exists());
     }
 
     #[test]
@@ -12766,6 +13757,467 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
     #[cfg(unix)]
     #[test]
+    fn remote_journal_status_settles_exact_legacy_escaped_bootstrap_records() {
+        let query_id = "reconcile-query-legacy-escaped-bootstrap";
+        let operation_id = "rom-operation-legacy-escaped-bootstrap";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                legacy_escaped_bootstrap_newlines: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains(&format!("owner={owner_id} lock=staged")),
+            "{output}"
+        );
+        assert!(output.contains("writer=idle"), "{output}");
+        assert!(output.contains("terminal=missing"), "{output}");
+        assert!(output.contains("helperRoot=absent"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse exact legacy escaped bootstrap status"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
+            }),
+            "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_legacy_owner_record_with_extra_trailing_newline() {
+        let query_id = "reconcile-query-legacy-owner-extra-newline";
+        let operation_id = "rom-operation-legacy-owner-extra-newline";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                legacy_escaped_bootstrap_newlines: true,
+                owner_record_extra_trailing_newline: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse journal with extra owner-record newline"),
+            None,
+            "an extra byte after the exact legacy owner record must prevent settlement: {output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_legacy_started_record_with_extra_trailing_newline() {
+        let query_id = "reconcile-query-legacy-started-extra-newline";
+        let operation_id = "rom-operation-legacy-started-extra-newline";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                legacy_escaped_bootstrap_newlines: true,
+                started_record_extra_trailing_newline: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert_eq!(
+        super::parse_remote_journal_status(
+            &output,
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+        )
+        .expect("parse journal with extra bootstrap-start newline"),
+        None,
+        "an extra byte after the exact legacy BootstrapStarted record must prevent settlement: {output}"
+    );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_canonical_owner_record_with_extra_trailing_newline() {
+        let query_id = "reconcile-query-canonical-owner-extra-newline";
+        let operation_id = "rom-operation-canonical-owner-extra-newline";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                owner_record_extra_trailing_newline: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse journal with extra canonical owner newline"),
+            None,
+            "extra bytes after a canonical owner record must prevent settlement: {output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_canonical_started_record_with_extra_trailing_newline() {
+        let query_id = "reconcile-query-canonical-started-extra-newline";
+        let operation_id = "rom-operation-canonical-started-extra-newline";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                started_record_extra_trailing_newline: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert_eq!(
+        super::parse_remote_journal_status(
+            &output,
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+        )
+        .expect("parse journal with extra canonical BootstrapStarted newline"),
+        None,
+        "extra bytes after a canonical BootstrapStarted record must prevent settlement: {output}"
+    );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_legacy_transaction_with_extra_trailing_newline() {
+        let query_id = "reconcile-query-legacy-transaction-extra-newline";
+        let operation_id = "rom-operation-legacy-transaction-extra-newline";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                legacy_escaped_bootstrap_newlines: true,
+                legacy_transaction_extra_trailing_newline: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert_eq!(
+        super::parse_remote_journal_status(
+            &output,
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+        )
+        .expect("parse journal with extra transaction newline"),
+        None,
+        "an extra byte after the exact escaped transaction record must prevent settlement: {output}"
+    );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_cleanup_record_with_extra_trailing_newline() {
+        let query_id = "reconcile-query-cleanup-record-extra-newline";
+        let operation_id = "rom-operation-cleanup-record-extra-newline";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                cleanup_record_extra_trailing_newline: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse journal with extra cleanup-record newline"),
+            None,
+            "extra bytes after a cleanup record must prevent settlement: {output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_exact_legacy_retired_bootstrap_owner() {
+        let query_id = "reconcile-query-legacy-retired-bootstrap";
+        let operation_id = "rom-operation-legacy-retired-bootstrap";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                legacy_escaped_bootstrap_newlines: true,
+                retired_staged_bootstrap_owner: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains(&format!("owner={owner_id} lock=retired")),
+            "{output}"
+        );
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse exact retired legacy owner status"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
+            }),
+            "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_extra_bytes_in_legacy_retired_owner() {
+        let query_id = "reconcile-query-legacy-retired-extra-bytes";
+        let operation_id = "rom-operation-legacy-retired-extra-bytes";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                legacy_escaped_bootstrap_newlines: true,
+                retired_staged_bootstrap_owner: true,
+                owner_record_extra_trailing_newline: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            !output.contains(&format!("owner={owner_id} lock=retired")),
+            "extra owner bytes must prevent accepting the retired record: {output}"
+        );
+        assert!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse malformed retired legacy owner status")
+            .is_none(),
+            "malformed retired owner evidence must not settle: {output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_legacy_bootstrap_with_mismatched_transaction_digest() {
+        let query_id = "reconcile-query-legacy-digest-mismatch";
+        let operation_id = "rom-operation-legacy-digest-mismatch";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "e".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                legacy_escaped_bootstrap_newlines: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(output.contains("owner=invalid lock=ambiguous"), "{output}");
+        assert!(output.contains("writer=idle"), "{output}");
+        assert!(output.contains("helperRoot=absent"), "{output}");
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse mismatched legacy bootstrap status"),
+            None,
+            "mismatched transaction evidence must remain unresolved: {output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_completed_legacy_bootstrap_records() {
+        let query_id = "reconcile-query-legacy-bootstrap-complete";
+        let operation_id = "rom-operation-legacy-bootstrap-complete";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "489c47f8a3ba3293737ac7bdbaa4e1f0e71c0211ece5d5093091a92fa358c851";
+        let invocation_ids = vec![format!("{operation_id}-bootstrap")];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                pre_cleanup: true,
+                legacy_escaped_bootstrap_newlines: true,
+                legacy_bootstrap_terminal: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse completed legacy bootstrap status"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
+            }),
+            "exact legacy bootstrap start and terminal records must remain interpretable: {output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn remote_journal_status_accepts_quiescent_staged_bootstrap_failure() {
         let query_id = "reconcile-query-staged-bootstrap";
         let operation_id = "rom-operation-staged-bootstrap";
@@ -12858,6 +14310,202 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             }),
             "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_valid_legacy_foreign_staged_bootstrap_owner() {
+        use sha2::Digest;
+
+        let query_id = "reconcile-query-legacy-foreign-staged-owner";
+        let operation_id = "rom-operation-legacy-foreign-staged-owner";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![format!("{operation_id}-bootstrap")];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                legacy_escaped_bootstrap_newlines: true,
+                foreign_active_transaction_legacy: true,
+                valid_foreign_staged_owner: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains(&format!("owner={owner_id} lock=staged")),
+            "a transaction-bound foreign bootstrap artifact must not hide this staged owner: {output}"
+        );
+        let foreign_operation_id = format!("rom-{}", "b".repeat(32));
+        let foreign_owner_id = format!("writer-{}", "b".repeat(64));
+        let foreign_transaction = serde_json::json!({
+            "operationId": foreign_operation_id,
+            "writerOwnerId": foreign_owner_id,
+        })
+        .to_string();
+        let foreign_digest = super::transaction_record_digest(&foreign_transaction);
+        let foreign_identity = format!(
+            "{foreign_operation_id},{foreign_owner_id},{foreign_digest},legacy,legacy,legacy;"
+        );
+        let foreign_identity_digest =
+            hex::encode(sha2::Sha256::digest(foreign_identity.as_bytes()));
+        assert!(
+            output.contains(&format!("foreignStagedOwners={foreign_identity_digest}")),
+            "both status observations can bind the exact foreign owner evidence: {output}"
+        );
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse status with an exact legacy foreign staged owner"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+                writer_lock_disposition: RemoteWriterLockDisposition::Retained,
+            }),
+            "settlement retains the current staged owner and reports no operation artifact cleanup"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_rejects_foreign_owner_without_bound_transaction() {
+        let query_id = "reconcile-query-foreign-owner-transaction-binding";
+        let operation_id = "rom-operation-foreign-owner-transaction-binding";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![format!("{operation_id}-bootstrap")];
+        let cases = [
+            (
+                "legacy owner with canonical transaction",
+                RemoteJournalStatusFixtureOptions {
+                    staged_bootstrap_failure: true,
+                    competing_owner: true,
+                    foreign_active_owner_legacy: true,
+                    foreign_active_owner_invalid: true,
+                    ..RemoteJournalStatusFixtureOptions::default()
+                },
+            ),
+            (
+                "owner digest not bound to transaction",
+                RemoteJournalStatusFixtureOptions {
+                    staged_bootstrap_failure: true,
+                    competing_owner: true,
+                    foreign_active_transaction_digest_mismatch: true,
+                    foreign_active_owner_invalid: true,
+                    ..RemoteJournalStatusFixtureOptions::default()
+                },
+            ),
+            (
+                "canonical owner with extra trailing newline",
+                RemoteJournalStatusFixtureOptions {
+                    staged_bootstrap_failure: true,
+                    competing_owner: true,
+                    foreign_active_owner_extra_trailing_newline: true,
+                    foreign_active_owner_invalid: true,
+                    ..RemoteJournalStatusFixtureOptions::default()
+                },
+            ),
+            (
+                "canonical owner missing its final newline",
+                RemoteJournalStatusFixtureOptions {
+                    staged_bootstrap_failure: true,
+                    competing_owner: true,
+                    foreign_active_owner_missing_final_newline: true,
+                    foreign_active_owner_invalid: true,
+                    ..RemoteJournalStatusFixtureOptions::default()
+                },
+            ),
+            (
+                "canonical transaction with extra trailing newline",
+                RemoteJournalStatusFixtureOptions {
+                    staged_bootstrap_failure: true,
+                    competing_owner: true,
+                    foreign_active_transaction_extra_trailing_newline: true,
+                    foreign_active_owner_invalid: true,
+                    ..RemoteJournalStatusFixtureOptions::default()
+                },
+            ),
+            (
+                "canonical transaction missing its final newline",
+                RemoteJournalStatusFixtureOptions {
+                    staged_bootstrap_failure: true,
+                    competing_owner: true,
+                    foreign_active_transaction_missing_final_newline: true,
+                    foreign_active_owner_invalid: true,
+                    ..RemoteJournalStatusFixtureOptions::default()
+                },
+            ),
+        ];
+
+        for (description, options) in cases {
+            let output = run_remote_journal_status_fixture(
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+                &invocation_ids,
+                options,
+            );
+            assert!(
+                !output.contains("JOURNAL"),
+                "{description} must not produce settlement evidence: {output}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_matching_legacy_foreign_owner_transaction() {
+        let query_id = "reconcile-query-legacy-foreign-owner-transaction";
+        let operation_id = "rom-operation-legacy-foreign-owner-transaction";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![format!("{operation_id}-bootstrap")];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                competing_owner: true,
+                foreign_active_owner_legacy: true,
+                foreign_active_transaction_legacy: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains("lock=staged_foreign"),
+            "matching legacy foreign owner remains observable: {output}"
+        );
+        assert_eq!(
+            parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse matching legacy foreign owner"),
+            Some(RemoteJournalObservation {
+                artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+                writer_lock_disposition: RemoteWriterLockDisposition::Retained,
+            }),
+            "exact matching legacy transaction and owner framing remain valid"
         );
     }
 
@@ -13024,6 +14672,12 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             },
             RemoteJournalStatusFixtureOptions {
                 staged_bootstrap_failure: true,
+                bootstrap_owner_not_published: true,
+                writer_busy: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
                 competing_owner: true,
                 writer_busy: true,
                 ..RemoteJournalStatusFixtureOptions::default()
@@ -13040,12 +14694,36 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             },
             RemoteJournalStatusFixtureOptions {
                 staged_bootstrap_failure: true,
+                bootstrap_owner_not_published: true,
+                staged_bootstrap_later_dispatch: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                helper_root_present: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                bootstrap_owner_not_published: true,
                 helper_root_present: true,
                 ..RemoteJournalStatusFixtureOptions::default()
             },
             RemoteJournalStatusFixtureOptions {
                 staged_bootstrap_failure: true,
                 cleanup_marker_without_invocation: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                bootstrap_owner_not_published: true,
+                unexpected_entry: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                bootstrap_owner_not_published: true,
+                competing_owner: true,
                 ..RemoteJournalStatusFixtureOptions::default()
             },
         ];
@@ -13072,6 +14750,49 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 "ambiguous staged bootstrap must remain unresolved: {output}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_quiescent_bootstrap_without_published_owner() {
+        let query_id = "reconcile-query-unowned-bootstrap";
+        let operation_id = "rom-operation-unowned-bootstrap";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = super::transaction_record_digest("transaction");
+        let invocation_ids = vec![format!("{operation_id}-bootstrap")];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                staged_bootstrap_failure: true,
+                bootstrap_owner_not_published: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(
+            output.contains("owner=none lock=empty writer=idle terminal=missing helpers=complete"),
+            "only a verified, ownerless bootstrap may settle: {output}"
+        );
+        assert_eq!(
+            super::parse_remote_journal_status(
+                &output,
+                query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .expect("parse ownerless bootstrap status"),
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::NotCreated,
+            }),
+            "the idle mutex and complete bootstrap-only journal prove no ROM dispatch"
+        );
     }
 
     #[test]
@@ -13108,8 +14829,8 @@ fn remote_journal_status_uses_a_read_only_nonblocking_mutex_probe() {
         query_id,
         &"c".repeat(64),
         &"d".repeat(64),
-        "/data/local/tmp/.emuchef-rom-journals/operation",
-        "/data/local/tmp/emuchef-rom-operation",
+        &format!("/data/local/tmp/.emuchef-rom-journals/{operation_id}"),
+        &format!("/data/local/tmp/emuchef-rom-{operation_id}"),
         &invocation_ids,
     )
     .expect("build remote journal status command");
@@ -13175,6 +14896,291 @@ fn mutation_authority_precedes_mutex_and_remote_preparation() {
             && mutex < ready
             && ready < commit
             && commit < preparation
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_lock_takeover_accepts_exact_legacy_staged_owner_records() {
+    let temporary = tempfile::tempdir().expect("create legacy staged-owner fixture");
+    let lock_root = temporary.path().join("writer-lock");
+    let journal_parent = temporary.path().join("journal");
+    let remote_root_prefix = temporary.path().join("remote-helper-");
+    let operation_id = format!("rom-{}", "a".repeat(32));
+    let owner_id = format!("writer-{}", "b".repeat(64));
+    let transaction = serde_json::json!({
+        "operationId": operation_id,
+        "writerOwnerId": owner_id,
+    })
+    .to_string();
+    let digest = crate::engine::rom::transaction_record_digest(&transaction);
+    let journal = journal_parent.join(&operation_id);
+    std::fs::create_dir_all(&journal).expect("create operation journal");
+    std::fs::write(journal.join("transaction.v1"), format!("{transaction}\\n"))
+        .expect("write exact legacy transaction record");
+    let bootstrap_id = format!("{operation_id}-bootstrap");
+    std::fs::write(
+        journal.join(format!("invocation-{bootstrap_id}.started")),
+        format!(
+            "{}\\n",
+            crate::engine::rom::invocation_started_record(
+                &operation_id,
+                &owner_id,
+                &digest,
+                &bootstrap_id,
+                "bootstrap",
+            )
+        ),
+    )
+    .expect("write exact legacy bootstrap record");
+    let staged_owner =
+        crate::engine::rom::writer_owner_directory(&lock_root.to_string_lossy(), &owner_id);
+    std::fs::create_dir_all(&staged_owner).expect("create staged owner directory");
+    let staged_owner_record = format!(
+        "{}\\n",
+        crate::engine::rom::writer_owner_record(&operation_id, &owner_id, &digest)
+    );
+    std::fs::write(
+        std::path::Path::new(&staged_owner).join("owner.v1"),
+        &staged_owner_record,
+    )
+    .expect("write exact legacy owner record");
+
+    let script = crate::engine::rom::writer_lock_takeover_script(
+        &lock_root.to_string_lossy(),
+        &remote_root_prefix.to_string_lossy(),
+        &journal_parent.to_string_lossy(),
+        &operation_id,
+        &owner_id,
+        &digest,
+    );
+    let command = format!(
+        "toybox() {{ if [ \"$1\" = sha256sum ]; then shift; command sha256sum \"$@\"; else command \"$@\"; fi; }}\n{script}"
+    );
+    let output = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .output()
+        .expect("run takeover with legacy owner evidence");
+
+    assert!(
+        output.status.success(),
+        "exact transaction-bound legacy evidence must permit ownership publication: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!std::path::Path::new(&staged_owner).exists());
+    assert_eq!(
+        std::fs::read_to_string(lock_root.join("active/owner.v1"))
+            .expect("published owner record remains byte-identical"),
+        staged_owner_record
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_journal_status_accepts_exact_escaped_later_records_for_legacy_transaction() {
+    let query_id = "reconcile-query-legacy-later-records";
+    let operation_id = "rom-operation-legacy-later-records";
+    let owner_id = format!("writer-{}", "a".repeat(64));
+    let transaction_digest = "489c47f8a3ba3293737ac7bdbaa4e1f0e71c0211ece5d5093091a92fa358c851";
+    let invocation_ids = vec![
+        format!("{operation_id}-bootstrap"),
+        format!("{operation_id}-f000000"),
+        format!("{operation_id}-cleanup"),
+    ];
+
+    let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
+        query_id,
+        &operation_id,
+        &owner_id,
+        transaction_digest,
+        &invocation_ids,
+        crate::engine::rom::tests::RemoteJournalStatusFixtureOptions {
+            legacy_escaped_bootstrap_newlines: true,
+            legacy_bootstrap_terminal: true,
+            legacy_escaped_later_newlines: true,
+            ..crate::engine::rom::tests::RemoteJournalStatusFixtureOptions::default()
+        },
+    );
+
+    let observation = parse_remote_journal_status(
+        &output,
+        query_id,
+        &operation_id,
+        &owner_id,
+        transaction_digest,
+    )
+    .expect("parse escaped later phase records");
+
+    assert_eq!(
+        observation,
+        Some(RemoteJournalObservation {
+            artifact_cleanup: RemoteArtifactCleanup::Cleaned,
+            writer_lock_disposition: RemoteWriterLockDisposition::Released,
+        }),
+        "exact escaped later records remain valid under a legacy transaction: {output}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_journal_status_rejects_escaped_later_records_for_canonical_transaction() {
+    let query_id = "reconcile-query-escaped-later-canonical-transaction";
+    let operation_id = "rom-operation-escaped-later-canonical-transaction";
+    let owner_id = format!("writer-{}", "a".repeat(64));
+    let transaction_digest = "489c47f8a3ba3293737ac7bdbaa4e1f0e71c0211ece5d5093091a92fa358c851";
+    let invocation_ids = vec![
+        format!("{operation_id}-bootstrap"),
+        format!("{operation_id}-f000000"),
+        format!("{operation_id}-cleanup"),
+    ];
+
+    let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
+        query_id,
+        &operation_id,
+        &owner_id,
+        transaction_digest,
+        &invocation_ids,
+        crate::engine::rom::tests::RemoteJournalStatusFixtureOptions {
+            legacy_escaped_later_newlines: true,
+            ..crate::engine::rom::tests::RemoteJournalStatusFixtureOptions::default()
+        },
+    );
+
+    assert_eq!(
+        parse_remote_journal_status(
+            &output,
+            query_id,
+            &operation_id,
+            &owner_id,
+            transaction_digest,
+        )
+        .expect("parse status with unsupported escaped framing"),
+        None,
+        "escaped later records require matching legacy transaction evidence: {output}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_journal_status_rejects_extra_newline_after_escaped_later_cleanup_record() {
+    let query_id = "reconcile-query-escaped-later-extra-cleanup-byte";
+    let operation_id = "rom-operation-escaped-later-extra-cleanup-byte";
+    let owner_id = format!("writer-{}", "a".repeat(64));
+    let transaction_digest = "489c47f8a3ba3293737ac7bdbaa4e1f0e71c0211ece5d5093091a92fa358c851";
+    let invocation_ids = vec![
+        format!("{operation_id}-bootstrap"),
+        format!("{operation_id}-f000000"),
+        format!("{operation_id}-cleanup"),
+    ];
+
+    let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
+        query_id,
+        &operation_id,
+        &owner_id,
+        transaction_digest,
+        &invocation_ids,
+        crate::engine::rom::tests::RemoteJournalStatusFixtureOptions {
+            legacy_escaped_bootstrap_newlines: true,
+            legacy_bootstrap_terminal: true,
+            legacy_escaped_later_newlines: true,
+            cleanup_record_extra_trailing_newline: true,
+            ..crate::engine::rom::tests::RemoteJournalStatusFixtureOptions::default()
+        },
+    );
+
+    assert_eq!(
+        parse_remote_journal_status(
+            &output,
+            query_id,
+            &operation_id,
+            &owner_id,
+            transaction_digest,
+        )
+        .expect("parse status with extra cleanup byte"),
+        None,
+        "an extra physical newline after escaped framing must stay invalid: {output}"
+    );
+}
+#[cfg(unix)]
+#[test]
+fn remote_journal_status_accepts_legacy_transaction_with_canonical_later_records() {
+    let query_id = "reconcile-query-legacy-transaction-canonical-later";
+    let operation_id = "rom-operation-legacy-transaction-canonical-later";
+    let owner_id = format!("writer-{}", "a".repeat(64));
+    let transaction_digest = "489c47f8a3ba3293737ac7bdbaa4e1f0e71c0211ece5d5093091a92fa358c851";
+    let invocation_ids = vec![
+        format!("{operation_id}-bootstrap"),
+        format!("{operation_id}-f000000"),
+        format!("{operation_id}-cleanup"),
+    ];
+
+    let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
+        query_id,
+        &operation_id,
+        &owner_id,
+        transaction_digest,
+        &invocation_ids,
+        crate::engine::rom::tests::RemoteJournalStatusFixtureOptions {
+            legacy_escaped_bootstrap_newlines: true,
+            ..crate::engine::rom::tests::RemoteJournalStatusFixtureOptions::default()
+        },
+    );
+
+    let observation = parse_remote_journal_status(
+        &output,
+        query_id,
+        &operation_id,
+        &owner_id,
+        transaction_digest,
+    )
+    .expect("parse canonical later records");
+
+    assert_eq!(
+        observation,
+        Some(RemoteJournalObservation {
+            artifact_cleanup: RemoteArtifactCleanup::Cleaned,
+            writer_lock_disposition: RemoteWriterLockDisposition::Released,
+        }),
+        "canonical later records remain valid under a legacy transaction: {output}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_journal_status_rejects_canonical_owner_with_legacy_transaction() {
+    let query_id = "reconcile-query-canonical-owner-legacy-transaction";
+    let operation_id = "rom-operation-canonical-owner-legacy-transaction";
+    let owner_id = format!("writer-{}", "a".repeat(64));
+    let transaction_digest = "489c47f8a3ba3293737ac7bdbaa4e1f0e71c0211ece5d5093091a92fa358c851";
+    let invocation_ids = vec![format!("{operation_id}-bootstrap")];
+
+    let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
+        query_id,
+        &operation_id,
+        &owner_id,
+        transaction_digest,
+        &invocation_ids,
+        crate::engine::rom::tests::RemoteJournalStatusFixtureOptions {
+            pre_cleanup: true,
+            legacy_escaped_bootstrap_newlines: true,
+            legacy_bootstrap_terminal: true,
+            canonical_owner_with_legacy_transaction: true,
+            ..crate::engine::rom::tests::RemoteJournalStatusFixtureOptions::default()
+        },
+    );
+
+    assert_eq!(
+        parse_remote_journal_status(
+            &output,
+            query_id,
+            &operation_id,
+            &owner_id,
+            transaction_digest,
+        )
+        .expect("parse status with mismatched owner framing"),
+        None,
+        "canonical ownership bytes must not be reconciled against a legacy transaction: {output}"
     );
 }
 
