@@ -299,10 +299,10 @@ fn binary_payload_follows_commit_and_is_closed_only_after_transfer() {
 }
 
 #[test]
-fn remote_exit_before_ready_preserves_diagnostics_without_committing_payload() {
+fn remote_exit_before_authority_preserves_diagnostics_without_committing_payload() {
     let operation_id = "op-writer-lock";
     let authority = service_authority(operation_id);
-    let mut input = shell_packet(1, &authority);
+    let mut input = Vec::new();
     input.extend(shell_packet(2, b"flock: Bad file descriptor\n"));
     input.extend(shell_packet(3, &[121]));
     let mut stream = MemoryDuplex {
@@ -326,12 +326,103 @@ fn remote_exit_before_ready_preserves_diagnostics_without_committing_payload() {
         Err(error) => error,
         Ok(_) => panic!("remote exit before READY must fail closed"),
     };
+    assert!(matches!(
+        &error,
+        AdbProtocolError::RemoteCommandExitedBeforeAuthority { exit_code: 121, .. }
+    ));
 
     let detail = error.to_string();
     assert!(detail.contains("121"), "{detail}");
     assert!(detail.contains("flock: Bad file descriptor"), "{detail}");
     assert!(stream.output.is_empty(), "COMMIT or payload was sent");
     assert!(progress.is_empty(), "payload progress was reported");
+}
+
+#[test]
+fn remote_exit_during_partial_authority_remains_unproven() {
+    let operation_id = "op-partial-authority";
+    let authority = service_authority(operation_id);
+    let mut input = shell_packet(1, &authority[..authority.len() - 1]);
+    input.extend(shell_packet(3, &[121]));
+    let mut stream = MemoryDuplex {
+        input: Cursor::new(input),
+        output: Vec::new(),
+    };
+
+    let error = match authorize_shell_v2_after_ready(
+        &mut stream,
+        operation_id,
+        &authority,
+        authority.len() + 64,
+        256,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("partial AUTH must not authorize the mutation service"),
+    };
+    assert!(matches!(
+        error,
+        AdbProtocolError::RemoteCommandExitedBeforeAuthority { exit_code: 121, .. }
+    ));
+    assert!(stream.output.is_empty(), "COMMIT must not be sent");
+}
+
+#[test]
+fn remote_exit_after_authority_before_ready_proves_no_commit_was_sent() {
+    let operation_id = "op-authorized-writer-lock";
+    let authority = service_authority(operation_id);
+    let mut input = shell_packet(1, &authority);
+    input.extend(shell_packet(2, b"flock: Bad file descriptor\n"));
+    input.extend(shell_packet(3, &[121]));
+    let mut stream = MemoryDuplex {
+        input: Cursor::new(input),
+        output: Vec::new(),
+    };
+
+    let error = match authorize_shell_v2_after_ready(
+        &mut stream,
+        operation_id,
+        &authority,
+        authority.len() + 64,
+        256,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("exit before READY must stop the mutation service"),
+    };
+    assert!(matches!(
+        error,
+        AdbProtocolError::RemoteCommandExitedBeforeReady { exit_code: 121, .. }
+    ));
+    assert!(stream.output.is_empty(), "COMMIT must not be sent");
+}
+
+#[test]
+fn remote_exit_during_partial_ready_proves_no_commit_was_sent() {
+    let operation_id = "op-partial-ready";
+    let authority = service_authority(operation_id);
+    let mut input = shell_packet(1, &authority);
+    input.extend(shell_packet(1, b"READY op-part"));
+    input.extend(shell_packet(2, b"flock: Bad file descriptor\n"));
+    input.extend(shell_packet(3, &[121]));
+    let mut stream = MemoryDuplex {
+        input: Cursor::new(input),
+        output: Vec::new(),
+    };
+
+    let error = match authorize_shell_v2_after_ready(
+        &mut stream,
+        operation_id,
+        &authority,
+        authority.len() + 64,
+        256,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("exit during partial READY must stop the mutation service"),
+    };
+    assert!(matches!(
+        error,
+        AdbProtocolError::RemoteCommandExitedBeforeReady { exit_code: 121, .. }
+    ));
+    assert!(stream.output.is_empty(), "COMMIT must not be sent");
 }
 
 #[test]

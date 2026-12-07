@@ -271,7 +271,7 @@ pub(super) enum ServerBehavior {
     ShellAuthorityChangesBeforeCleanup,
     AbiChangesBeforeHelperExecution,
     HelperChangesAfterReview,
-    BootstrapExitBeforeReady,
+    BootstrapExitBeforeAuthority,
     DisconnectBeforeCleanupJournalStart,
     DisconnectAfterPublishDispatch,
     ConnectionLossDuringLockAcquisition,
@@ -762,7 +762,7 @@ fn handle_authorized_shell(
 ) -> io::Result<()> {
     if matches!(&operation, AuthorizedCommand::Bootstrap { .. })
         && shared_state.lock().expect("lock fake ADB state").behavior
-            == ServerBehavior::BootstrapExitBeforeReady
+            == ServerBehavior::BootstrapExitBeforeAuthority
     {
         return write_shell_result(stream, b"", b"flock: Bad file descriptor", 121);
     }

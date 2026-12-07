@@ -21,6 +21,7 @@ pub(super) enum AdbProtocolError {
     Cancelled,
     ServiceRejected,
     MalformedProtocol,
+    RemoteCommandExitedBeforeAuthority { exit_code: i32, stderr: Vec<u8> },
     RemoteCommandExitedBeforeReady { exit_code: i32, stderr: Vec<u8> },
     OutputLimitExceeded,
     Io(io::Error),
@@ -43,6 +44,13 @@ impl std::fmt::Display for AdbProtocolError {
             Self::Cancelled => "the ADB operation was cancelled",
             Self::ServiceRejected => "the ADB server rejected the requested service",
             Self::MalformedProtocol => "the ADB server returned malformed protocol data",
+            Self::RemoteCommandExitedBeforeAuthority { exit_code, stderr } => {
+                return formatter.write_str(&format_remote_command_failure(
+                    "ADB mutation service exited before proving authority",
+                    *exit_code,
+                    stderr,
+                ));
+            }
             Self::RemoteCommandExitedBeforeReady { exit_code, stderr } => {
                 return formatter.write_str(&format_remote_command_failure(
                     "ADB mutation service exited before READY",
@@ -481,10 +489,16 @@ pub(super) fn authorize_shell_v2_after_ready_with_payload_and_progress(
                 }
                 stderr.extend_from_slice(&frame_payload);
             }
-            3 if frame_payload.len() == 1 && preamble == expected_authority_frame => {
-                return Err(AdbProtocolError::RemoteCommandExitedBeforeReady {
-                    exit_code: i32::from(frame_payload[0]),
-                    stderr,
+            // The host sends COMMIT only after the exact AUTH and READY preamble.
+            3 if frame_payload.len() == 1 => {
+                let exit_code = i32::from(frame_payload[0]);
+                let complete_authority_frame_observed = preamble
+                    .get(..expected_authority_frame.len())
+                    == Some(expected_authority_frame);
+                return Err(if complete_authority_frame_observed {
+                    AdbProtocolError::RemoteCommandExitedBeforeReady { exit_code, stderr }
+                } else {
+                    AdbProtocolError::RemoteCommandExitedBeforeAuthority { exit_code, stderr }
                 });
             }
             _ => return Err(AdbProtocolError::MalformedProtocol),

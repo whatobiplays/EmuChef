@@ -9551,7 +9551,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
     #[cfg(unix)]
     #[test]
-    fn terminal_bootstrap_exit_before_ready_proves_no_remote_dispatch() {
+    fn authenticated_bootstrap_exit_before_ready_proves_no_remote_dispatch() {
         let failure =
             RomExecutionFailure::bootstrap(AdbProtocolError::RemoteCommandExitedBeforeReady {
                 exit_code: 121,
@@ -9560,7 +9560,19 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert!(failure.is_proven_not_dispatched());
         assert!(failure.diagnostic().contains("exit status 121"));
         assert!(failure.diagnostic().contains("flock: Bad file descriptor"));
+        let authority_mismatch =
+            RomExecutionFailure::bootstrap(AdbProtocolError::MutationAuthorityMismatch);
+        assert!(!authority_mismatch.is_proven_not_dispatched());
 
+        let before_authority =
+            RomExecutionFailure::bootstrap(AdbProtocolError::RemoteCommandExitedBeforeAuthority {
+                exit_code: 121,
+                stderr: b"flock: Bad file descriptor".to_vec(),
+            });
+        assert!(!before_authority.is_proven_not_dispatched());
+        assert!(before_authority
+            .diagnostic()
+            .contains("flock: Bad file descriptor"));
         let uncertain = RomExecutionFailure::bootstrap(AdbProtocolError::MalformedProtocol);
         assert!(!uncertain.is_proven_not_dispatched());
     }
@@ -11745,20 +11757,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             );
             let outcome: Value =
                 serde_json::from_str(mutation_result["stdout"].as_str().unwrap()).unwrap();
-            let expected_outcome = if matches!(
-                behavior,
-                ServerBehavior::DeviceIdentityChangesBeforeMutation
-                    | ServerBehavior::AvdIdentityChangesBeforeMutation
-                    | ServerBehavior::ShellAuthorityChangesBeforeMutation
-            ) {
-                "not_dispatched"
-            } else {
-                "unresolved"
-            };
-            assert_eq!(
-                outcome["outcome"], expected_outcome,
-                "behavior: {behavior:?}"
-            );
+            assert_eq!(outcome["outcome"], "unresolved", "behavior: {behavior:?}");
             let execution_operation_id = outcome["operation"]["operationId"]
                 .as_str()
                 .unwrap()
@@ -11832,12 +11831,12 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
     #[cfg(not(target_os = "windows"))]
     #[test]
-    fn cli_reports_terminal_bootstrap_failure_without_remote_dispatch() {
+    fn cli_reports_pre_authority_bootstrap_failure_and_keeps_obligation_unresolved() {
         let cli = IsolatedCli::new();
         let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
         let server = FakeAdbServer::start(
             serial,
-            ServerBehavior::BootstrapExitBeforeReady,
+            ServerBehavior::BootstrapExitBeforeAuthority,
             vec![("EmuChef/keep.bin".to_owned(), b"keep me".to_vec())],
         );
         let (mutation, outcome) =
@@ -11850,9 +11849,9 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         }
 
         assert_eq!(mutation["exitCode"], 1, "{mutation}");
-        assert_eq!(outcome["outcome"], "not_dispatched");
+        assert_eq!(outcome["outcome"], "unresolved");
         let stderr = mutation["stderr"].as_str().unwrap();
-        assert!(stderr.contains("ADB mutation service exited before READY"));
+        assert!(stderr.contains("ADB mutation service exited before proving authority"));
         assert!(stderr.contains("exit status 121"));
         assert!(stderr.contains("flock: Bad file descriptor"));
         let snapshot = server.snapshot();
