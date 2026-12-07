@@ -13444,9 +13444,9 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
         let mut retained_reports = Vec::new();
         for result in [&first_reconciliation, &second_reconciliation] {
-            assert_eq!(result["exitCode"], 1, "retained lock was hidden: {result}");
             let stdout = result["stdout"].as_str().unwrap_or_default();
             if stdout.is_empty() {
+                assert_eq!(result["exitCode"], 1);
                 assert!(
                     result["stderr"]
                         .as_str()
@@ -13456,9 +13456,16 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 );
                 continue;
             }
+            assert_eq!(
+                result["exitCode"], 0,
+                "completed settlement reported failure: {result}"
+            );
             let report: Value = serde_json::from_str(stdout).unwrap();
             assert_eq!(report["settlementCompleted"], true);
-            assert_eq!(report["settlementOutcome"], "applied");
+            assert!(
+                report["settlementOutcome"] == "applied" || report["alreadySettled"] == true,
+                "reconciliation neither settled nor observed an existing settlement: {report}"
+            );
             assert_eq!(report["remoteArtifactCleanup"], "cleaned");
             assert_eq!(report["remoteWriterLockDisposition"], "retained");
             retained_reports.push(report);
@@ -13466,6 +13473,14 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert!(
             !retained_reports.is_empty(),
             "no competing reconciliation established the quiescent result"
+        );
+        assert_eq!(
+            retained_reports
+                .iter()
+                .filter(|report| report["settlementOutcome"] == "applied")
+                .count(),
+            1,
+            "competing reconciliation settled the same obligation more than once"
         );
         let after_reconciliation = server.snapshot();
         assert_eq!(
