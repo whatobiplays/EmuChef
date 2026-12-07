@@ -205,11 +205,12 @@ fn remote_transaction_record(
     .map_err(|error| format!("cannot encode remote ROM transaction record: {error}"))
 }
 
-/// Opens the established device mutex read-only and acquires it before READY, failing on contention.
+/// Builds the post-authorization preamble that creates a missing mutex and locks it before READY.
 fn remote_writer_mutex_preamble() -> String {
     let mutex_path = shell_quote(ROM_WRITER_MUTEX_PATH);
     format!(
         "umask 077; \
+         (set -C; : > {mutex_path}) 2>/dev/null || :; \
          test -f {mutex_path} && test ! -L {mutex_path} || exit 117; \
          mutex_identity=$(toybox stat -c '%d:%i:%u:%a' {mutex_path}) || exit 118; \
          case \"$mutex_identity\" in *:2000:600) ;; *) exit 119 ;; esac; \
@@ -6590,6 +6591,34 @@ mod tests {
     }
 
     #[test]
+    fn first_use_writer_mutex_creation_is_exclusive_and_identity_checked() {
+        let mutex_preamble = super::remote_writer_mutex_preamble();
+        let exclusive_create = mutex_preamble
+            .find("(set -C; : >")
+            .expect("first use must create the mutex without clobbering an existing path");
+        let existing_file_check = mutex_preamble
+            .find("test -f")
+            .expect("validate the permanent mutex after the exclusive create attempt");
+        let descriptor_open = mutex_preamble
+            .find("exec 9<")
+            .expect("open the validated mutex without truncation");
+        let lock = mutex_preamble
+            .find("toybox flock -n -x 9 9<&9")
+            .expect("acquire the mutex nonblocking");
+        let path_recheck = mutex_preamble
+            .find("mutex_path_identity_after_lock")
+            .expect("verify the path still names the locked inode");
+
+        assert!(exclusive_create < existing_file_check);
+        assert!(existing_file_check < descriptor_open);
+        assert!(descriptor_open < lock && lock < path_recheck);
+        assert!(mutex_preamble.contains("test ! -L"));
+        assert!(mutex_preamble.contains("*:2000:600"));
+        assert!(mutex_preamble.contains("toybox stat -L -c"));
+        assert!(mutex_preamble.contains("mutex_fd_identity"));
+    }
+
+    #[test]
     fn operation_owner_identities_are_fresh_and_pid_independent() {
         let first = super::next_operation_id().expect("generate first operation identity");
         let second = super::next_operation_id().expect("generate second operation identity");
@@ -9063,9 +9092,16 @@ mod tests {
             "writer lock must be acquired nonblocking with its descriptor inherited"
         );
         assert!(
-            !mutex_preamble.contains("set -C") && !mutex_preamble.contains(": >"),
-            "the service must use the established mutex without creating or truncating it"
+            mutex_preamble.contains("(set -C; : >"),
+            "first use must create the permanent mutex with no-clobber semantics"
         );
+        let exclusive_create = mutex_preamble
+            .find("(set -C; : >")
+            .expect("exclusive first-use create");
+        let existing_file_check = mutex_preamble
+            .find("test -f")
+            .expect("existing mutex validation");
+        assert!(exclusive_create < existing_file_check);
         let writer_lock = mutex_preamble
             .find("toybox flock -n -x 9 9<&9")
             .expect("writer lock command");
@@ -11708,6 +11744,32 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_eq!(evidence["transferOutcome"], "applied");
         assert_eq!(evidence["remoteArtifactCleanup"], "cleaned");
         let observed = server.snapshot();
+        let bootstrap_command = observed
+            .shell_commands
+            .iter()
+            .find(|command| command.contains("BOOTSTRAP_OK"))
+            .expect("fresh-device bootstrap service command");
+        let authority = bootstrap_command
+            .find("AUTH-END")
+            .expect("bootstrap verifies mutation authority");
+        let first_use_create = bootstrap_command
+            .find("(set -C; : >")
+            .expect("bootstrap creates a missing permanent mutex without clobbering");
+        let mutex_lock = bootstrap_command
+            .find("toybox flock -n -x 9 9<&9")
+            .expect("bootstrap acquires the permanent mutex");
+        let ready = bootstrap_command
+            .find("printf 'READY ")
+            .expect("bootstrap sends READY only after acquiring the mutex");
+        let commit = bootstrap_command
+            .find("COMMIT ")
+            .expect("bootstrap waits for COMMIT");
+        let preparation = bootstrap_command
+            .find(": EMUCHEF_TRANSACTION_DIGEST ")
+            .expect("bootstrap preparation starts after COMMIT");
+        assert!(authority < first_use_create);
+        assert!(first_use_create < mutex_lock && mutex_lock < ready);
+        assert!(ready < commit && commit < preparation);
         assert!(observed.failures.is_empty(), "{:?}", observed.failures);
         assert_eq!(observed.publish_dispatches, 2);
         assert_eq!(observed.directory_dispatches, 1);
@@ -11942,6 +12004,63 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_eq!(snapshot.helper_payload_bytes, 0);
         assert!(snapshot.remote_journal_owner_ids.is_empty());
         assert!(!snapshot.helper_root_exists);
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
+    fn cli_settles_authenticated_pre_ready_exit_and_admits_a_following_operation() {
+        let cli = IsolatedCli::new();
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
+        let failed_server = FakeAdbServer::start(
+            serial,
+            ServerBehavior::BootstrapExitAfterAuthorityBeforeReady,
+            vec![("EmuChef/keep.bin".to_owned(), b"keep me".to_vec())],
+        );
+        let (mutation, outcome) =
+            run_reviewed_cli_mutation(&cli, &failed_server, RomOperation::Add, serial);
+
+        assert_eq!(mutation["exitCode"], 1, "{mutation}");
+        assert_eq!(outcome["outcome"], "not_dispatched", "{outcome}");
+        let failed_snapshot = failed_server.snapshot();
+        assert_eq!(failed_snapshot.publish_dispatches, 0);
+        assert!(
+            failed_snapshot.failures.is_empty(),
+            "the client sent input before READY: {:?}",
+            failed_snapshot.failures
+        );
+
+        let operation_id = outcome["operation"]["operationId"]
+            .as_str()
+            .expect("admitted operation identity")
+            .to_owned();
+        let safety_root = cli.engine_state_root();
+        let safety = super::super::safety_state::SafetyState::open_existing(&safety_root)
+            .expect("open durable Engine state after pre-READY exit");
+        assert_eq!(
+            safety
+                .last_rom_phase(&operation_id)
+                .expect("read retained phase evidence"),
+            Some(RomPhase::BootstrapStarted)
+        );
+        let receipt_path = safety_root
+            .join("receipts")
+            .join(format!("{operation_id}.json"));
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(&receipt_path).expect("read durable NotDispatched receipt"),
+        )
+        .expect("parse durable NotDispatched receipt");
+        assert!(receipt["phaseChainDigest"].as_str().is_some());
+        safety
+            .ensure_admission_clear()
+            .expect("validated receipt clears the prior obligation");
+        drop(safety);
+
+        let next_server = FakeAdbServer::start(serial, ServerBehavior::Stable, Vec::new());
+        let (next_mutation, next_outcome) =
+            run_reviewed_cli_mutation(&cli, &next_server, RomOperation::Add, serial);
+        assert_eq!(next_mutation["exitCode"], 0, "{next_mutation}");
+        assert_eq!(next_outcome["outcome"], "settled", "{next_outcome}");
+        assert!(next_server.snapshot().publish_dispatches > 0);
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -13035,6 +13154,9 @@ fn mutation_authority_precedes_mutex_and_remote_preparation() {
     let identity = service_command
         .find("AUTH-END")
         .expect("identity authorization terminator");
+    let mutex_initialization = service_command
+        .find("(set -C; : >")
+        .expect("first-use mutex creation after authorization");
     let mutex = service_command
         .find("toybox flock -n -x 9 9<&9")
         .expect("nonblocking writer mutex");
@@ -13047,7 +13169,13 @@ fn mutation_authority_precedes_mutex_and_remote_preparation() {
     let preparation = service_command
         .find("toybox mkdir -p /data/local/tmp/engine-preparation")
         .expect("remote preparation write");
-    assert!(identity < mutex && mutex < ready && ready < commit && commit < preparation);
+    assert!(
+        identity < mutex_initialization
+            && mutex_initialization < mutex
+            && mutex < ready
+            && ready < commit
+            && commit < preparation
+    );
 }
 
 #[cfg(unix)]

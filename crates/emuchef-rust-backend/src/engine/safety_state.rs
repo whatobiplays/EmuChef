@@ -1246,8 +1246,12 @@ fn validate_rom_terminal(
 ) -> Result<(), SafetyStateError> {
     match evidence {
         SettlementEvidence::NotDispatched { .. }
-            if chain.records.is_empty() && cleanup == RemoteArtifactCleanup::NotCreated =>
+            if (chain.records.is_empty()
+                || (chain.records.len() == 1
+                    && chain.last() == Some(RomPhase::BootstrapStarted)))
+                && cleanup == RemoteArtifactCleanup::NotCreated =>
         {
+            // An authenticated pre-READY exit retains BootstrapStarted and cannot have later phases.
             Ok(())
         }
         SettlementEvidence::RemoteQuiescent { outcome, .. } => {

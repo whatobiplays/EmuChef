@@ -272,6 +272,7 @@ pub(super) enum ServerBehavior {
     AbiChangesBeforeHelperExecution,
     HelperChangesAfterReview,
     BootstrapExitBeforeAuthority,
+    BootstrapExitAfterAuthorityBeforeReady,
     DisconnectBeforeCleanupJournalStart,
     DisconnectAfterPublishDispatch,
     ConnectionLossDuringLockAcquisition,
@@ -779,6 +780,26 @@ fn handle_authorized_shell(
         .expect("lock fake ADB state")
         .mutation_authority_frame(operation_id, &operation)?;
     write_shell_frame(stream, 1, &authority)?;
+    if matches!(&operation, AuthorizedCommand::Bootstrap { .. })
+        && shared_state.lock().expect("lock fake ADB state").behavior
+            == ServerBehavior::BootstrapExitAfterAuthorityBeforeReady
+    {
+        write_shell_result(stream, b"", b"flock: Bad file descriptor", 121)?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut premature_input = Vec::new();
+        stream.read_to_end(&mut premature_input)?;
+        if !premature_input.is_empty() {
+            shared_state
+                .lock()
+                .expect("lock fake ADB state")
+                .failures
+                .push(format!(
+                    "host sent {} shell-v2 input bytes before READY",
+                    premature_input.len()
+                ));
+        }
+        return Ok(());
+    }
     let ready = format!("READY {operation_id}\n");
     write_shell_frame(stream, 1, ready.as_bytes())?;
     let payload = match read_committed_payload(stream, operation_id) {

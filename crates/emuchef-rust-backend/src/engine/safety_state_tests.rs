@@ -1098,6 +1098,78 @@ fn a_confirmed_pre_dispatch_abort_can_settle_without_remote_evidence() {
 }
 
 #[test]
+fn authenticated_pre_ready_exit_settles_bootstrap_phase_and_reopens_admission() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-authenticated-pre-ready-exit");
+    store
+        .admit(obligation.clone())
+        .expect("publish reviewed ROM obligation");
+    store
+        .append_rom_phase(&obligation, RomPhase::BootstrapStarted, "c".repeat(64))
+        .expect("durably retain bootstrap phase before remote startup");
+
+    store
+        .settle_rom_verified(super::reviewed::VerifiedRomTerminal::not_dispatched(
+            obligation,
+            "authenticated service exit before READY",
+        ))
+        .expect("settle a proven pre-READY exit without discarding phase evidence");
+    drop(store);
+
+    let reopened = SafetyState::open_existing(root.path()).expect("reopen durable state");
+    assert_eq!(
+        reopened
+            .last_rom_phase("rom-authenticated-pre-ready-exit")
+            .expect("read the retained phase"),
+        Some(RomPhase::BootstrapStarted)
+    );
+    let receipt_path = root
+        .path()
+        .join("receipts/rom-authenticated-pre-ready-exit.json");
+    let receipt = std::fs::read_to_string(&receipt_path).expect("read durable settlement");
+    assert!(receipt.contains("\"phaseChainDigest\":\""));
+
+    reopened
+        .ensure_admission_clear()
+        .expect("validated receipt clears the prior obligation");
+    reopened
+        .admit(rom_obligation("rom-admission-after-pre-ready-exit"))
+        .expect("subsequent reviewed operation can be admitted");
+}
+
+#[test]
+fn not_dispatched_receipt_cannot_follow_helper_or_commit_phases() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-late-not-dispatched");
+    store
+        .admit(obligation.clone())
+        .expect("publish reviewed ROM obligation");
+    for phase in [
+        RomPhase::BootstrapStarted,
+        RomPhase::HelperReady,
+        RomPhase::TransactionStarted,
+    ] {
+        store
+            .append_rom_phase(&obligation, phase, "d".repeat(64))
+            .expect("record the dispatched phase chain");
+    }
+
+    let result = store.settle_rom_verified(super::reviewed::VerifiedRomTerminal::not_dispatched(
+        obligation,
+        "claimed pre-READY exit after dispatch",
+    ));
+
+    assert!(matches!(result, Err(SafetyStateError::InvalidEvidence(_))));
+    assert!(!root
+        .path()
+        .join("receipts/rom-late-not-dispatched.json")
+        .exists());
+    assert!(store.ensure_admission_clear().is_err());
+}
+
+#[test]
 fn an_empty_pre_dispatch_reason_cannot_settle_an_obligation() {
     let root = TempDir::new().expect("temporary safety-state root");
     let store = SafetyState::initialize(root.path()).expect("initialize safety state");
