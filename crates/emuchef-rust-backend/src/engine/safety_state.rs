@@ -781,12 +781,23 @@ impl SafetyState {
         let phase_root = self.root.join(PHASES_DIR);
         create_child_directory(&phase_root, &obligation.operation_id)?;
         let chain = read_phase_chain(&self.root, &obligation.operation_id)?;
+        // Reuse a matching observation already recorded during bootstrap reconciliation.
+        if phase == RomPhase::RemoteQuiescent
+            && chain.last() == Some(RomPhase::RemoteQuiescent)
+            && is_bootstrap_quiescence_prefix(&chain.records)
+            && chain.records.iter().any(|record| {
+                record.phase == RomPhase::RemoteQuiescent
+                    && record.evidence_digest.as_str() == evidence_digest.as_str()
+            })
+        {
+            return Ok(());
+        }
         if chain.records.len() >= MAX_ROM_PHASES {
             return Err(SafetyStateError::InvalidEvidence(
                 "ROM phase limit has been reached".to_owned(),
             ));
         }
-        validate_phase_transition(chain.last(), phase)?;
+        validate_phase_append(&chain.records, phase)?;
         let sequence = u8::try_from(chain.records.len() + 1).map_err(|_| {
             SafetyStateError::InvalidEvidence("ROM phase sequence overflow".to_owned())
         })?;
@@ -815,6 +826,19 @@ impl SafetyState {
             ));
         }
         Ok(read_phase_chain(&self.root, operation_id)?.last())
+    }
+    /// Reports whether the phase history excludes helper and transaction execution.
+    pub(super) fn is_bootstrap_quiescence_chain(
+        &self,
+        operation_id: &str,
+    ) -> Result<bool, SafetyStateError> {
+        if !valid_operation_id(operation_id) {
+            return Err(SafetyStateError::InvalidState(
+                "ROM phase lookup identity malformed".to_owned(),
+            ));
+        }
+        let chain = read_phase_chain(&self.root, operation_id)?;
+        Ok(is_bootstrap_quiescence_prefix(&chain.records))
     }
 
     pub(super) fn settle_rom_verified(
@@ -1192,6 +1216,28 @@ fn validate_phase_transition(
         ))
     }
 }
+fn is_bootstrap_quiescence_prefix(records: &[StoredPhase]) -> bool {
+    records
+        .first()
+        .is_some_and(|record| record.phase == RomPhase::BootstrapStarted)
+        && records
+            .iter()
+            .skip(1)
+            .all(|record| record.phase == RomPhase::RemoteQuiescent)
+}
+fn validate_phase_append(records: &[StoredPhase], next: RomPhase) -> Result<(), SafetyStateError> {
+    let previous = records.last().map(|record| record.phase);
+    if previous == Some(RomPhase::RemoteQuiescent) && next == RomPhase::RemoteQuiescent {
+        // A bootstrap reconciliation may need a fresh observation after settlement was interrupted.
+        if is_bootstrap_quiescence_prefix(records) {
+            return Ok(());
+        }
+        return Err(SafetyStateError::InvalidEvidence(
+            "ROM quiescence evidence can only refresh a bootstrap-only phase chain".to_owned(),
+        ));
+    }
+    validate_phase_transition(previous, next)
+}
 
 fn validate_rom_terminal(
     evidence: &SettlementEvidence,
@@ -1232,7 +1278,7 @@ fn validate_rom_terminal(
     }
 }
 
-/// Allows bootstrap reconciliation to settle no change before a remote writer lock exists.
+/// Validates the bootstrap settlement exception when no remote writer lock was created.
 fn rom_writer_lock_disposition_matches_terminal_evidence(
     evidence: &SettlementEvidence,
     cleanup: RemoteArtifactCleanup,
@@ -1249,6 +1295,7 @@ fn rom_writer_lock_disposition_matches_terminal_evidence(
             SettlementEvidence::RemoteQuiescent {
                 outcome: SettledOutcome::NoChange,
                 source,
+                evidence_digest,
                 host_cleanup_complete: true,
                 ..
             },
@@ -1256,9 +1303,12 @@ fn rom_writer_lock_disposition_matches_terminal_evidence(
         ) => {
             source == "remote_journal_reconciliation"
                 && cleanup == RemoteArtifactCleanup::NotCreated
-                && chain.records.len() == 2
-                && chain.records[0].phase == RomPhase::BootstrapStarted
-                && chain.records[1].phase == RomPhase::RemoteQuiescent
+                && chain.records.len() >= 2
+                && is_bootstrap_quiescence_prefix(&chain.records)
+                && chain.records.iter().skip(1).any(|record| {
+                    record.phase == RomPhase::RemoteQuiescent
+                        && record.evidence_digest.as_str() == evidence_digest.as_str()
+                })
         }
         _ => false,
     }
@@ -1361,9 +1411,9 @@ fn read_phase_chain(root: &Path, operation_id: &str) -> Result<RomPhaseChain, Sa
                 "ROM phase chain digest does not link to its predecessor".to_owned(),
             ));
         }
-        validate_phase_transition(records.last().map(|prior| prior.phase), record.phase).map_err(
-            |_| SafetyStateError::InvalidState("ROM phase chain is out of order".to_owned()),
-        )?;
+        validate_phase_append(&records, record.phase).map_err(|_| {
+            SafetyStateError::InvalidState("ROM phase chain is out of order".to_owned())
+        })?;
         sync_record_file(&path)?;
         records.push(record);
     }

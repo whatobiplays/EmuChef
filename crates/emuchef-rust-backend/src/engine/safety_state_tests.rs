@@ -166,7 +166,7 @@ fn bootstrap_quiescence_with_uncreated_writer_lock_round_trips() {
     let proof = super::reviewed::VerifiedRomTerminal::remote_journal_reconciliation(
         obligation,
         SettledOutcome::NoChange,
-        "e".repeat(64),
+        "d".repeat(64),
         RemoteArtifactCleanup::NotCreated,
         super::safety_state::RemoteWriterLockDisposition::NotCreated,
     );
@@ -182,6 +182,274 @@ fn bootstrap_quiescence_with_uncreated_writer_lock_round_trips() {
     store
         .ensure_admission_clear()
         .expect("settled bootstrap clears Engine admission");
+}
+
+#[test]
+fn bootstrap_quiescence_rejects_a_mismatched_evidence_digest() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let operation_id = "rom-bootstrap-mismatched-digest";
+    let obligation = rom_obligation(operation_id);
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    store
+        .append_rom_phase(&obligation, RomPhase::BootstrapStarted, "c".repeat(64))
+        .expect("record bootstrap dispatch");
+    store
+        .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "d".repeat(64))
+        .expect("record verified remote quiescence");
+
+    let proof = super::reviewed::VerifiedRomTerminal::remote_journal_reconciliation(
+        obligation,
+        SettledOutcome::NoChange,
+        "e".repeat(64),
+        RemoteArtifactCleanup::NotCreated,
+        super::safety_state::RemoteWriterLockDisposition::NotCreated,
+    );
+
+    let receipt_path = root
+        .path()
+        .join("receipts")
+        .join(format!("{operation_id}.json"));
+    let settlement = store.settle_rom_verified(proof);
+    assert!(
+        matches!(
+            &settlement,
+            Err(SafetyStateError::InvalidEvidence(reason))
+                if reason.contains("writer-lock disposition")
+        ),
+        "unexpected settlement result: {settlement:?}"
+    );
+    assert!(
+        !receipt_path.exists(),
+        "mismatched evidence is not persisted"
+    );
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::UnresolvedOperation(id)) if id == operation_id
+    ));
+}
+
+#[test]
+fn bootstrap_quiescence_retry_binds_receipt_to_refreshed_evidence() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-bootstrap-quiescence-retry");
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    store
+        .append_rom_phase(&obligation, RomPhase::BootstrapStarted, "c".repeat(64))
+        .expect("record bootstrap dispatch");
+    store
+        .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "d".repeat(64))
+        .expect("record first quiescence observation");
+    assert!(store
+        .is_bootstrap_quiescence_chain("rom-bootstrap-quiescence-retry")
+        .expect("inspect bootstrap-only phase history"));
+    store
+        .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "e".repeat(64))
+        .expect("record refreshed quiescence observation after retry");
+
+    let proof = super::reviewed::VerifiedRomTerminal::remote_journal_reconciliation(
+        obligation,
+        SettledOutcome::NoChange,
+        "e".repeat(64),
+        RemoteArtifactCleanup::NotCreated,
+        super::safety_state::RemoteWriterLockDisposition::NotCreated,
+    );
+    store
+        .settle_rom_verified(proof)
+        .expect("settle using the latest durable quiescence evidence");
+
+    store
+        .ensure_admission_clear()
+        .expect("settled retry clears Engine admission");
+}
+
+#[test]
+fn alternating_bootstrap_quiescence_observations_reuse_prior_evidence() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-bootstrap-quiescence-alternating");
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    store
+        .append_rom_phase(&obligation, RomPhase::BootstrapStarted, "c".repeat(64))
+        .expect("record bootstrap dispatch");
+    store
+        .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "d".repeat(64))
+        .expect("record first quiescence observation");
+    store
+        .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "e".repeat(64))
+        .expect("record changed quiescence observation");
+    for attempt in 0..33 {
+        let digest = if attempt % 2 == 0 { "d" } else { "e" };
+        store
+            .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, digest.repeat(64))
+            .expect("reuse a previously recorded quiescence observation");
+    }
+
+    let inspection = store
+        .inspect_rom_operation("rom-bootstrap-quiescence-alternating")
+        .expect("inspect retry phase history");
+    let phases = inspection["phases"].as_array().expect("ROM phase chain");
+    assert_eq!(phases.len(), 3, "repeated evidence added a duplicate phase");
+    assert_eq!(phases[1]["evidenceDigest"], "d".repeat(64));
+    assert_eq!(phases[2]["evidenceDigest"], "e".repeat(64));
+
+    store
+        .settle_rom_verified(
+            super::reviewed::VerifiedRomTerminal::remote_journal_reconciliation(
+                obligation,
+                SettledOutcome::NoChange,
+                "d".repeat(64),
+                RemoteArtifactCleanup::NotCreated,
+                super::safety_state::RemoteWriterLockDisposition::NotCreated,
+            ),
+        )
+        .expect("settle using the matching previously durable observation");
+    store
+        .ensure_admission_clear()
+        .expect("settled retry clears Engine admission");
+}
+
+#[test]
+fn identical_bootstrap_quiescence_observation_does_not_consume_phase_limit() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-bootstrap-quiescence-idempotent");
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    store
+        .append_rom_phase(&obligation, RomPhase::BootstrapStarted, "c".repeat(64))
+        .expect("record bootstrap dispatch");
+    for _ in 0..32 {
+        store
+            .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "d".repeat(64))
+            .expect("reuse identical quiescence evidence");
+    }
+
+    let inspection = store
+        .inspect_rom_operation("rom-bootstrap-quiescence-idempotent")
+        .expect("inspect retry phase history");
+    let phases = inspection["phases"].as_array().expect("ROM phase chain");
+    assert_eq!(phases.len(), 2, "identical evidence added duplicate phases");
+}
+
+#[test]
+fn quiescence_evidence_refresh_is_rejected_after_helper_execution() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-quiescence-refresh-after-helper");
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    store
+        .append_rom_phase(&obligation, RomPhase::BootstrapStarted, "c".repeat(64))
+        .expect("record bootstrap dispatch");
+    store
+        .append_rom_phase(&obligation, RomPhase::HelperReady, "d".repeat(64))
+        .expect("record verified helper readiness");
+    store
+        .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "e".repeat(64))
+        .expect("record remote quiescence");
+
+    assert!(!store
+        .is_bootstrap_quiescence_chain("rom-quiescence-refresh-after-helper")
+        .expect("inspect helper-backed phase history"));
+    assert!(matches!(
+        store.append_rom_phase(
+            &obligation,
+            RomPhase::RemoteQuiescent,
+            "f".repeat(64)
+        ),
+        Err(SafetyStateError::InvalidEvidence(reason))
+            if reason.contains("bootstrap-only")
+    ));
+    let receipt_path = root
+        .path()
+        .join("receipts")
+        .join("rom-quiescence-refresh-after-helper.json");
+    let settlement = store.settle_rom_verified(
+        super::reviewed::VerifiedRomTerminal::remote_journal_reconciliation(
+            obligation,
+            SettledOutcome::NoChange,
+            "e".repeat(64),
+            RemoteArtifactCleanup::NotCreated,
+            super::safety_state::RemoteWriterLockDisposition::NotCreated,
+        ),
+    );
+    assert!(
+        matches!(
+            &settlement,
+            Err(SafetyStateError::InvalidEvidence(reason))
+                if reason.contains("writer-lock disposition")
+        ),
+        "helper-backed history settled as bootstrap-only: {settlement:?}"
+    );
+    assert!(
+        !receipt_path.exists(),
+        "rejected terminal evidence was persisted"
+    );
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::UnresolvedOperation(id))
+            if id == "rom-quiescence-refresh-after-helper"
+    ));
+}
+
+#[test]
+fn stored_bootstrap_receipt_rejects_a_changed_quiescence_digest() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let operation_id = "rom-bootstrap-tampered-digest";
+    let obligation = rom_obligation(operation_id);
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    store
+        .append_rom_phase(&obligation, RomPhase::BootstrapStarted, "c".repeat(64))
+        .expect("record bootstrap dispatch");
+    store
+        .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "d".repeat(64))
+        .expect("record verified remote quiescence");
+    store
+        .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "e".repeat(64))
+        .expect("record refreshed remote quiescence");
+    let proof = super::reviewed::VerifiedRomTerminal::remote_journal_reconciliation(
+        obligation,
+        SettledOutcome::NoChange,
+        "e".repeat(64),
+        RemoteArtifactCleanup::NotCreated,
+        super::safety_state::RemoteWriterLockDisposition::NotCreated,
+    );
+    store
+        .settle_rom_verified(proof)
+        .expect("persist matching bootstrap evidence");
+
+    let receipt_path = root
+        .path()
+        .join("receipts")
+        .join(format!("{operation_id}.json"));
+    let original = std::fs::read_to_string(&receipt_path).expect("read settled receipt");
+    let old_digest = format!("\"evidence_digest\":\"{}\"", "e".repeat(64));
+    let new_digest = format!("\"evidence_digest\":\"{}\"", "f".repeat(64));
+    let changed = original.replace(&old_digest, &new_digest);
+    assert_ne!(
+        original, changed,
+        "test must alter the receipt evidence digest"
+    );
+    std::fs::write(&receipt_path, changed).expect("alter stored receipt evidence");
+
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(reason))
+            if reason.contains("writer-lock disposition")
+    ));
 }
 
 #[test]

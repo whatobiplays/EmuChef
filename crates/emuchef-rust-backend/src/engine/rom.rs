@@ -426,6 +426,33 @@ fn remote_journal_record_line(output: &str) -> Option<&str> {
     Some(record.trim())
 }
 
+struct ReconciliationEvidence<'a> {
+    stable_device_identity: &'a str,
+    selected_root_identity: &'a str,
+    transaction_digest: &'a str,
+    first_status: &'a str,
+    second_status: &'a str,
+    destination_manifest: &'a serde_json::Value,
+    outcome: &'a str,
+    cleanup_name: &'a str,
+    lock_name: &'a str,
+}
+
+/// Hashes stable device and transaction evidence; current server and transport stay in the report.
+fn reconciliation_evidence_digest(evidence: &ReconciliationEvidence<'_>) -> Result<String, String> {
+    digest_json(&serde_json::json!({
+        "stableDeviceIdentitySha256": evidence.stable_device_identity,
+        "selectedRootIdentity": evidence.selected_root_identity,
+        "remoteTransactionSha256": evidence.transaction_digest,
+        "remoteJournalRecordBeforeReadback": remote_journal_record_line(evidence.first_status),
+        "remoteJournalRecordAfterReadback": remote_journal_record_line(evidence.second_status),
+        "destinationManifest": evidence.destination_manifest,
+        "outcome": evidence.outcome,
+        "remoteArtifactCleanup": evidence.cleanup_name,
+        "remoteWriterLockDisposition": evidence.lock_name,
+    }))
+}
+
 fn invocation_phase(operation_id: &str, invocation_id: &str) -> Option<&'static str> {
     if invocation_id == format!("{operation_id}-bootstrap") {
         Some("bootstrap")
@@ -3900,8 +3927,9 @@ impl RomEffect {
                 .is_ok();
         report["destinationMatchesSource"] = serde_json::json!(destination_matches_source);
         report["destinationMatchesBaseline"] = serde_json::json!(destination_matches_baseline);
-        report["currentDestination"] = serde_json::to_value(&readback)
+        let destination_manifest = serde_json::to_value(&readback)
             .map_err(|error| format!("cannot encode current ROM destination: {error}"))?;
+        report["currentDestination"] = destination_manifest.clone();
         let Some(outcome) = reconciled_outcome(
             first_observation.artifact_cleanup,
             destination_matches_source,
@@ -3921,26 +3949,29 @@ impl RomEffect {
             SettledOutcome::NoChange => "no_change",
             SettledOutcome::Failed => "failed",
         };
-        let evidence_digest = digest_json(&serde_json::json!({
-            "stableDeviceIdentitySha256": current_stable_identity,
-            "serverIdentitySha256": current_server_identity,
-            "transportId": transport.transport_id,
-            "selectedRootIdentity": current_root_identity,
-            "remoteTransactionSha256": transaction_digest,
-            "remoteJournalStatusBeforeReadback": first_status.trim(),
-            "remoteJournalStatusAfterReadback": second_status.trim(),
-            "destinationManifest": readback,
-            "outcome": outcome_name,
-            "remoteArtifactCleanup": cleanup_name,
-            "remoteWriterLockDisposition": lock_name,
-        }))?;
+        // Hash JOURNAL records instead of READY IDs; current ADB authority stays in the report.
+        let evidence_digest = reconciliation_evidence_digest(&ReconciliationEvidence {
+            stable_device_identity: &current_stable_identity,
+            selected_root_identity: &current_root_identity,
+            transaction_digest: &transaction_digest,
+            first_status: &first_status,
+            second_status: &second_status,
+            destination_manifest: &destination_manifest,
+            outcome: outcome_name,
+            cleanup_name,
+            lock_name,
+        })?;
 
         let phase_before_reconciliation = safety
             .last_rom_phase(operation_id)
             .map_err(|error| format!("cannot read ROM phase journal: {error}"))?;
         if first_observation.artifact_cleanup == RemoteArtifactCleanup::NotCreated
             && first_observation.writer_lock_disposition == RemoteWriterLockDisposition::NotCreated
-            && phase_before_reconciliation != Some(RomPhase::BootstrapStarted)
+            && !safety
+                .is_bootstrap_quiescence_chain(operation_id)
+                .map_err(|error| {
+                    format!("cannot validate bootstrap reconciliation history: {error}")
+                })?
         {
             report["settlementReason"] =
                 serde_json::json!("remote state is absent outside the admitted bootstrap phase");
@@ -3988,6 +4019,19 @@ impl RomEffect {
                             evidence_digest.clone(),
                         )
                         .map_err(|error| format!("cannot record ROM cleanup evidence: {error}"))?;
+                } else if first_observation.artifact_cleanup == RemoteArtifactCleanup::NotCreated
+                    && first_observation.writer_lock_disposition
+                        == RemoteWriterLockDisposition::NotCreated
+                {
+                    safety
+                        .append_rom_phase(
+                            stored_obligation,
+                            RomPhase::RemoteQuiescent,
+                            evidence_digest.clone(),
+                        )
+                        .map_err(|error| {
+                            format!("cannot refresh ROM quiescence evidence: {error}")
+                        })?;
                 }
             }
             _ => {
@@ -9646,6 +9690,33 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             super::remote_journal_record_line(&same_state_with_new_query),
             "query correlation IDs are not journal state"
         );
+        let stable_identity = "c".repeat(64);
+        let selected_root_identity = "d".repeat(64);
+        let destination_manifest = serde_json::json!({"files": []});
+        let evidence_digest_for = |second_status| {
+            super::reconciliation_evidence_digest(&super::ReconciliationEvidence {
+                stable_device_identity: &stable_identity,
+                selected_root_identity: &selected_root_identity,
+                transaction_digest: &transaction_digest,
+                first_status: &first_status,
+                second_status,
+                destination_manifest: &destination_manifest,
+                outcome: "no_change",
+                cleanup_name: "not_created",
+                lock_name: "not_created",
+            })
+        };
+        let first_evidence_digest = evidence_digest_for(&same_state_with_new_query).unwrap();
+        let repeated_evidence_digest = evidence_digest_for(&same_state_with_new_query).unwrap();
+        assert_eq!(
+            first_evidence_digest, repeated_evidence_digest,
+            "fresh query nonces must not consume another durable phase"
+        );
+        let changed_evidence_digest = evidence_digest_for(&changed_state).unwrap();
+        assert_ne!(
+            first_evidence_digest, changed_evidence_digest,
+            "a changed journal record must change settlement evidence"
+        );
         assert_ne!(
             super::remote_journal_record_line(&first_status),
             super::remote_journal_record_line(&changed_state),
@@ -11859,6 +11930,82 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_eq!(snapshot.helper_payload_bytes, 0);
         assert!(snapshot.remote_journal_owner_ids.is_empty());
         assert!(!snapshot.helper_root_exists);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn cli_retries_bootstrap_quiescence_with_fresh_evidence() {
+        let cli = IsolatedCli::new();
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
+        let destination = vec![("EmuChef/keep.bin".to_owned(), b"keep me".to_vec())];
+        let bootstrap_server = FakeAdbServer::start(
+            serial,
+            ServerBehavior::BootstrapExitBeforeAuthority,
+            destination.clone(),
+        );
+        let (mutation, outcome) =
+            run_reviewed_cli_mutation(&cli, &bootstrap_server, RomOperation::Add, serial);
+        if RomEffect::mutation_build_ineligibility_reason().is_some() {
+            assert_ne!(mutation["exitCode"], 0);
+            return;
+        }
+        assert_eq!(mutation["exitCode"], 1, "{mutation}");
+        assert_eq!(outcome["outcome"], "unresolved");
+        let operation_id = outcome["operation"]["operationId"]
+            .as_str()
+            .expect("unresolved operation identity")
+            .to_owned();
+
+        let safety = super::super::safety_state::SafetyState::open_existing(&cli.safety_state)
+            .expect("open isolated Engine safety state");
+        let obligation = safety
+            .rom_obligation(&operation_id)
+            .expect("read admitted bootstrap obligation");
+        safety
+            .append_rom_phase(&obligation, RomPhase::RemoteQuiescent, "d".repeat(64))
+            .expect("simulate durable quiescence evidence before interrupted settlement");
+
+        let reconciliation_server =
+            FakeAdbServer::start(serial, ServerBehavior::Stable, destination);
+        let reconciliation = cli.run(
+            &[
+                "rom".to_owned(),
+                "reconcile".to_owned(),
+                "--operation-id".to_owned(),
+                operation_id.clone(),
+            ],
+            Some(reconciliation_server.endpoint()),
+        );
+        assert_eq!(reconciliation["exitCode"], 0, "{reconciliation}");
+        let report: Value =
+            serde_json::from_str(reconciliation["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(report["settlementCompleted"], true);
+        assert_eq!(report["settlementOutcome"], "no_change");
+
+        let inspection = cli.run(
+            &[
+                "rom".to_owned(),
+                "inspect".to_owned(),
+                "--operation-id".to_owned(),
+                operation_id,
+            ],
+            None,
+        );
+        assert_eq!(inspection["exitCode"], 0, "{inspection}");
+        let inspection: Value =
+            serde_json::from_str(inspection["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(inspection["status"], "settled");
+        let phases = inspection["phases"].as_array().expect("ROM phase evidence");
+        assert_eq!(
+            phases.len(),
+            3,
+            "retry evidence was not appended: {phases:?}"
+        );
+        assert_ne!(phases[1]["evidenceDigest"], phases[2]["evidenceDigest"]);
+        assert_eq!(
+            phases[2]["evidenceDigest"],
+            inspection["receipt"]["evidence"]["evidenceDigest"]
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
