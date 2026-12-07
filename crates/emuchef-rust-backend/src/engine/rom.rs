@@ -13090,6 +13090,9 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
         let reconciliation_server =
             FakeAdbServer::start(serial, ServerBehavior::Stable, destination);
+        let foreign_staged_owners_digest = "e".repeat(64);
+        reconciliation_server
+            .set_foreign_staged_owners_digest(Some(foreign_staged_owners_digest.clone()));
         let reconciliation = cli.run(
             &[
                 "rom".to_owned(),
@@ -13104,6 +13107,14 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             serde_json::from_str(reconciliation["stdout"].as_str().unwrap()).unwrap();
         assert_eq!(report["settlementCompleted"], true);
         assert_eq!(report["settlementOutcome"], "no_change");
+        assert_eq!(report["remoteArtifactCleanup"], "not_created");
+        assert_eq!(
+            reconciliation_server
+                .snapshot()
+                .foreign_staged_owners_digest
+                .as_deref(),
+            Some(foreign_staged_owners_digest.as_str())
+        );
 
         let inspection = cli.run(
             &[
@@ -13141,6 +13152,8 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             ServerBehavior::RemoteWriterContinuesAfterHostDisconnect,
             vec![("EmuChef/keep.bin".to_owned(), b"keep me".to_vec())],
         );
+        let foreign_staged_owners_digest = "c".repeat(64);
+        server.set_foreign_staged_owners_digest(Some(foreign_staged_owners_digest.clone()));
         let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
         let mut review_args = cli_rom_args(RomOperation::Add, &request);
         review_args.push("--review-only".to_owned());
@@ -13188,6 +13201,10 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .to_owned();
         assert_ne!(reviewed_operation_id, execution_operation_id);
         assert!(server.snapshot().remote_writer_active);
+        assert_eq!(
+            server.snapshot().foreign_staged_owners_digest.as_deref(),
+            Some(foreign_staged_owners_digest.as_str())
+        );
 
         let inspection = cli.run(
             &[
@@ -13209,6 +13226,25 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_eq!(
             observed.files.get("EmuChef/game.rom").map(Vec::as_slice),
             Some(b"reviewed ROM bytes".as_slice())
+        );
+
+        let active_writer_reconciliation = cli.run(
+            &[
+                "rom".to_owned(),
+                "reconcile".to_owned(),
+                "--operation-id".to_owned(),
+                execution_operation_id.clone(),
+            ],
+            Some(server.endpoint()),
+        );
+        assert_eq!(active_writer_reconciliation["exitCode"], 1);
+        let active_writer_report: Value =
+            serde_json::from_str(active_writer_reconciliation["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(active_writer_report["settlementCompleted"], false);
+        assert!(server.snapshot().remote_writer_active);
+        assert_eq!(
+            server.snapshot().foreign_staged_owners_digest.as_deref(),
+            Some(foreign_staged_owners_digest.as_str())
         );
 
         let source = cli.root().join("rom-source");
@@ -13278,11 +13314,21 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .as_str()
             .expect("remote journal status is recorded")
             .contains("writer=idle"));
+        assert!(reconciliation["remoteJournalStatus"]
+            .as_str()
+            .expect("remote journal status is recorded")
+            .contains(&format!(
+                "foreignStagedOwners={foreign_staged_owners_digest}"
+            )));
         assert_eq!(reconciliation["destinationMatchesSource"], true);
         let remote_state = server.snapshot();
         assert_eq!(remote_state.remote_writer_lock_owner, None);
         assert!(!remote_state.remote_writer_lock_root_exists);
         assert!(!remote_state.remote_writer_active);
+        assert_eq!(
+            remote_state.foreign_staged_owners_digest.as_deref(),
+            Some(foreign_staged_owners_digest.as_str())
+        );
         let reconciliation_commands =
             remote_state.shell_commands[command_count_before_reconciliation..].join("\n");
         assert!(!reconciliation_commands.contains("toybox mkdir"));

@@ -303,6 +303,7 @@ pub(super) struct ServerSnapshot {
     pub(super) remote_writer_lock_owner: Option<String>,
     pub(super) remote_writer_lock_root_exists: bool,
     pub(super) remote_writer_active: bool,
+    pub(super) foreign_staged_owners_digest: Option<String>,
     pub(super) retired_writer_lock_owners: Vec<String>,
     pub(super) delayed_release_attempted_owner: Option<String>,
     pub(super) delayed_release_preserved_owner: Option<String>,
@@ -340,6 +341,7 @@ struct ServerState {
     remote_writer_lock_owner: Option<String>,
     remote_writer_lock_root_exists: bool,
     remote_writer_active: bool,
+    foreign_staged_owners_digest: Option<String>,
     retired_writer_lock_owners: Vec<String>,
     delayed_release_attempted_owner: Option<String>,
     delayed_release_preserved_owner: Option<String>,
@@ -431,6 +433,7 @@ impl FakeAdbServer {
             remote_writer_lock_owner: None,
             remote_writer_lock_root_exists: false,
             remote_writer_active: false,
+            foreign_staged_owners_digest: None,
             retired_writer_lock_owners: Vec::new(),
             delayed_release_attempted_owner: None,
             delayed_release_preserved_owner: None,
@@ -521,6 +524,13 @@ impl FakeAdbServer {
             .device_listing = Some(listing);
     }
 
+    pub(super) fn set_foreign_staged_owners_digest(&self, digest: Option<String>) {
+        self.state
+            .lock()
+            .expect("lock fake ADB state")
+            .foreign_staged_owners_digest = digest;
+    }
+
     pub(super) fn snapshot(&self) -> ServerSnapshot {
         let state = self.state.lock().expect("lock fake ADB state");
         ServerSnapshot {
@@ -539,6 +549,7 @@ impl FakeAdbServer {
             remote_writer_lock_owner: state.remote_writer_lock_owner.clone(),
             remote_writer_lock_root_exists: state.remote_writer_lock_root_exists,
             remote_writer_active: state.remote_writer_active,
+            foreign_staged_owners_digest: state.foreign_staged_owners_digest.clone(),
             retired_writer_lock_owners: state.retired_writer_lock_owners.clone(),
             delayed_release_attempted_owner: state.delayed_release_attempted_owner.clone(),
             delayed_release_preserved_owner: state.delayed_release_preserved_owner.clone(),
@@ -1298,6 +1309,14 @@ fn handle_authorized_shell(
                 } else {
                     "idle"
                 };
+                let foreign_staged_owners = if state.remote_writer_active {
+                    "unknown"
+                } else {
+                    state
+                        .foreign_staged_owners_digest
+                        .as_deref()
+                        .unwrap_or("none")
+                };
                 let transaction = journal
                     .and_then(|journal| journal.transaction_digest.as_deref())
                     .unwrap_or("missing");
@@ -1329,7 +1348,7 @@ fn handle_authorized_shell(
                 };
                 (
                     format!(
-                        "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} helperArtifacts={helper_artifacts} transaction={transaction}\n"
+        "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} helperArtifacts={helper_artifacts} foreignStagedOwners={foreign_staged_owners} transaction={transaction}\n"
                     )
                     .into_bytes(),
                     false,
