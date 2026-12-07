@@ -13241,6 +13241,11 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let active_writer_report: Value =
             serde_json::from_str(active_writer_reconciliation["stdout"].as_str().unwrap()).unwrap();
         assert_eq!(active_writer_report["settlementCompleted"], false);
+        let active_journal_status = active_writer_report["remoteJournalStatus"]
+            .as_str()
+            .expect("active writer journal status is recorded");
+        assert!(active_journal_status.contains("writer=busy"));
+        assert!(active_journal_status.contains("foreignStagedOwners=unknown"));
         assert!(server.snapshot().remote_writer_active);
         assert_eq!(
             server.snapshot().foreign_staged_owners_digest.as_deref(),
@@ -13334,6 +13339,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert!(!reconciliation_commands.contains("toybox mkdir"));
         assert!(!reconciliation_commands.contains("rm -"));
         assert!(!reconciliation_commands.contains("rmdir "));
+        assert!(!reconciliation_commands.contains("toybox mv"));
 
         let settled = cli.run(
             &[
