@@ -149,7 +149,7 @@ fn rom_phases_are_append_only_and_receipts_bind_phase_chain_and_lock_disposition
 }
 
 #[test]
-fn bootstrap_quiescence_can_settle_without_created_helper_artifacts() {
+fn bootstrap_quiescence_with_uncreated_writer_lock_round_trips() {
     let root = TempDir::new().expect("temporary safety-state root");
     let store = SafetyState::initialize(root.path()).expect("initialize safety state");
     let obligation = rom_obligation("rom-bootstrap-not-created");
@@ -168,7 +168,7 @@ fn bootstrap_quiescence_can_settle_without_created_helper_artifacts() {
         SettledOutcome::NoChange,
         "e".repeat(64),
         RemoteArtifactCleanup::NotCreated,
-        super::safety_state::RemoteWriterLockDisposition::Retained,
+        super::safety_state::RemoteWriterLockDisposition::NotCreated,
     );
     store
         .settle_rom_verified(proof)
@@ -178,10 +178,48 @@ fn bootstrap_quiescence_can_settle_without_created_helper_artifacts() {
         std::fs::read_to_string(root.path().join("receipts/rom-bootstrap-not-created.json"))
             .expect("read settled bootstrap receipt");
     assert!(receipt.contains("\"remoteArtifactCleanup\":\"not_created\""));
-    assert!(receipt.contains("\"remoteWriterLockDisposition\":\"retained\""));
+    assert!(receipt.contains("\"remoteWriterLockDisposition\":\"not_created\""));
     store
         .ensure_admission_clear()
         .expect("settled bootstrap clears Engine admission");
+}
+
+#[test]
+fn uncreated_writer_lock_cannot_settle_after_mutation_dispatch() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = rom_obligation("rom-uncreated-lock-after-dispatch");
+    store
+        .admit(obligation.clone())
+        .expect("admit reviewed ROM operation");
+    for phase in [
+        RomPhase::BootstrapStarted,
+        RomPhase::HelperReady,
+        RomPhase::TransactionStarted,
+        RomPhase::PayloadApplied,
+        RomPhase::DestinationVerified,
+        RomPhase::RemoteQuiescent,
+    ] {
+        store
+            .append_rom_phase(&obligation, phase, "c".repeat(64))
+            .expect("append phase");
+    }
+
+    let proof = super::reviewed::VerifiedRomTerminal::remote_journal_reconciliation(
+        obligation,
+        SettledOutcome::Applied,
+        "e".repeat(64),
+        RemoteArtifactCleanup::NotCreated,
+        super::safety_state::RemoteWriterLockDisposition::NotCreated,
+    );
+    assert!(matches!(
+        store.settle_rom_verified(proof),
+        Err(SafetyStateError::InvalidEvidence(_))
+    ));
+    assert!(!root
+        .path()
+        .join("receipts/rom-uncreated-lock-after-dispatch.json")
+        .exists());
 }
 
 #[test]

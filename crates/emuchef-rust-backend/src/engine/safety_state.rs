@@ -528,19 +528,17 @@ impl StoredReceipt {
                 self.validate_rom_fields(phase_chain)?;
             }
             ROM_RECEIPT_VERSION if obligation.rom.is_some() => {
-                let disposition_matches_evidence = matches!(
-                    (&self.evidence, self.remote_writer_lock_disposition),
-                    (
-                        SettlementEvidence::NotDispatched { .. },
-                        Some(RemoteWriterLockDisposition::NotCreated)
-                    ) | (
-                        SettlementEvidence::RemoteQuiescent { .. },
-                        Some(
-                            RemoteWriterLockDisposition::Released
-                                | RemoteWriterLockDisposition::Retained
+                let disposition_matches_evidence = self
+                    .remote_artifact_cleanup
+                    .zip(self.remote_writer_lock_disposition)
+                    .is_some_and(|(cleanup, disposition)| {
+                        rom_writer_lock_disposition_matches_terminal_evidence(
+                            &self.evidence,
+                            cleanup,
+                            disposition,
+                            phase_chain,
                         )
-                    )
-                );
+                    });
                 if !disposition_matches_evidence {
                     return Err(SafetyStateError::InvalidState(
                         "ROM receipt writer-lock disposition conflicts with its terminal evidence"
@@ -912,6 +910,16 @@ impl SafetyState {
         }
         let phase_chain = read_phase_chain(&self.root, operation_id)?;
         validate_rom_terminal(&evidence, remote_artifact_cleanup, &phase_chain)?;
+        if !rom_writer_lock_disposition_matches_terminal_evidence(
+            &evidence,
+            remote_artifact_cleanup,
+            remote_writer_lock_disposition,
+            &phase_chain,
+        ) {
+            return Err(SafetyStateError::InvalidEvidence(
+                "ROM writer-lock disposition conflicts with its terminal evidence".to_owned(),
+            ));
+        }
         let receipt_path = self.receipt_path(operation_id);
         if receipt_path.exists() {
             return Err(SafetyStateError::AlreadySettled(operation_id.clone()));
@@ -1221,6 +1229,38 @@ fn validate_rom_terminal(
         SettlementEvidence::ControlledTerminal { .. } => Err(SafetyStateError::InvalidEvidence(
             "controlled test evidence cannot settle ROM work".to_owned(),
         )),
+    }
+}
+
+/// Allows bootstrap reconciliation to settle no change before a remote writer lock exists.
+fn rom_writer_lock_disposition_matches_terminal_evidence(
+    evidence: &SettlementEvidence,
+    cleanup: RemoteArtifactCleanup,
+    disposition: RemoteWriterLockDisposition,
+    chain: &RomPhaseChain,
+) -> bool {
+    match (evidence, disposition) {
+        (SettlementEvidence::NotDispatched { .. }, RemoteWriterLockDisposition::NotCreated) => true,
+        (
+            SettlementEvidence::RemoteQuiescent { .. },
+            RemoteWriterLockDisposition::Released | RemoteWriterLockDisposition::Retained,
+        ) => true,
+        (
+            SettlementEvidence::RemoteQuiescent {
+                outcome: SettledOutcome::NoChange,
+                source,
+                host_cleanup_complete: true,
+                ..
+            },
+            RemoteWriterLockDisposition::NotCreated,
+        ) => {
+            source == "remote_journal_reconciliation"
+                && cleanup == RemoteArtifactCleanup::NotCreated
+                && chain.records.len() == 2
+                && chain.records[0].phase == RomPhase::BootstrapStarted
+                && chain.records[1].phase == RomPhase::RemoteQuiescent
+        }
+        _ => false,
     }
 }
 
