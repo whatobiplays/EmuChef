@@ -1247,10 +1247,28 @@ elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" 
   elif test ! -e "$invocation_started_path" && test ! -L "$invocation_started_path" && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then :
   else
     nonbootstrap_invocation_record=1
-  if test -f "$invocation_started_path" && test ! -L "$invocation_started_path" \
-    && rom_recovery_record_matches "$invocation_started_path" "$started_record" "$later_record_encoding" \
-      && test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path" \
-    && rom_recovery_record_matches "$invocation_terminal_path" "$invocation_terminal_record" "$later_record_encoding"; then :
+    if test -f "$invocation_started_path" && test ! -L "$invocation_started_path" \
+      && rom_recovery_record_matches "$invocation_started_path" "$started_record" "$later_record_encoding" \
+      && test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then
+      if rom_recovery_record_matches "$invocation_terminal_path" "$invocation_terminal_record" "$later_record_encoding"; then :
+      elif [ "$phase" = publish-file ] || [ "$phase" = publish-directory ]; then
+        terminal_record=$(cat "$invocation_terminal_path") || terminal_record=invalid
+        terminal_prefix="TERMINAL $operation_id_value $owner_id_value $transaction_digest_value $invocation_id "
+        case "$terminal_record" in
+        "$terminal_prefix"*)
+          terminal_exit_status=${{terminal_record#"$terminal_prefix"}}
+          case "$terminal_exit_status" in
+          [1-9]|[1-9][0-9]|[1-9][0-9][0-9])
+            if [ "$terminal_exit_status" -le 255 ] \
+              && rom_recovery_record_matches "$invocation_terminal_path" "$terminal_prefix$terminal_exit_status" "$later_record_encoding"; then :
+            else helpers=incomplete
+            fi ;;
+          *) helpers=incomplete ;;
+          esac ;;
+        *) helpers=incomplete ;;
+        esac
+      else helpers=incomplete
+      fi
     else helpers=incomplete
     fi
   fi
@@ -1666,10 +1684,11 @@ fn parse_remote_journal_status(
             writer_lock_disposition: RemoteWriterLockDisposition::Retained,
         }));
     }
-    // Pre-cleanup settlement requires complete mutation records and an idle
-    // writer. A retired owner is accepted only after no different owner is
-    // active, since that owner could change the destination during readback.
-    // Device and destination evidence are checked separately before settlement.
+    // Pre-cleanup settlement requires well-formed terminal records and an idle
+    // writer. A failed publish terminal still completes its invocation record;
+    // destination readback must match the baseline or full source result.
+    // A retired owner is accepted only after no different owner is active,
+    // since that owner could change the destination during readback.
     let cleanup_was_never_started = values["terminal"] == "missing"
         && values["cleanupInvocation"] == "not_started"
         && values["cleanupLock"] == "not_applicable"
@@ -10253,6 +10272,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         pub(super) foreign_staged_owner: bool,
         pub(super) valid_foreign_staged_owner: bool,
         pub(super) pre_cleanup: bool,
+        pub(super) failed_file_invocation_terminal: bool,
         pub(super) pre_cleanup_owner_retired: bool,
         pub(super) staged_bootstrap_failure: bool,
         pub(super) bootstrap_owner_not_published: bool,
@@ -10570,12 +10590,16 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             if options.staged_bootstrap_failure {
                 continue;
             }
-            let terminal = super::invocation_terminal_record(
-                operation_id,
-                owner_id,
-                transaction_digest,
-                invocation_id,
-            );
+            let terminal = if options.failed_file_invocation_terminal && phase == "publish-file" {
+                format!("TERMINAL {operation_id} {owner_id} {transaction_digest} {invocation_id} 1")
+            } else {
+                super::invocation_terminal_record(
+                    operation_id,
+                    owner_id,
+                    transaction_digest,
+                    invocation_id,
+                )
+            };
             let terminal = if phase == "cleanup" {
                 format!("{terminal} lock=released")
             } else {
@@ -14670,6 +14694,61 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
             }),
             "{output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_journal_status_accepts_terminal_file_failure_for_reconciliation() {
+        let query_id = "reconcile-query-pre-cleanup-failed-file";
+        let operation_id = "rom-operation-pre-cleanup-failed-file";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let invocation_ids = vec![
+            format!("{operation_id}-bootstrap"),
+            format!("{operation_id}-f000000"),
+            format!("{operation_id}-cleanup"),
+        ];
+
+        let output = run_remote_journal_status_fixture(
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+            &invocation_ids,
+            RemoteJournalStatusFixtureOptions {
+                pre_cleanup: true,
+                failed_file_invocation_terminal: true,
+                ..RemoteJournalStatusFixtureOptions::default()
+            },
+        );
+
+        assert!(output.contains("writer=idle"), "{output}");
+        assert!(output.contains("helpers=complete"), "{output}");
+        let observation = super::parse_remote_journal_status(
+            &output,
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+        )
+        .expect("parse terminal file failure with an idle writer")
+        .expect("retain quiescent helper evidence for reconciliation");
+        assert_eq!(
+            observation,
+            super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
+            }
+        );
+        assert_eq!(
+            super::reconciled_outcome(observation.artifact_cleanup, false, true),
+            Some(super::SettledOutcome::NoChange),
+            "a baseline readback can settle a quiescent failed invocation as no change"
+        );
+        assert!(
+            super::reconciled_outcome(observation.artifact_cleanup, false, false).is_none(),
+            "a partial destination must remain unresolved"
         );
     }
 
