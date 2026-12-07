@@ -9785,6 +9785,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         );
     }
 
+    #[cfg(unix)]
     pub(super) fn run_remote_journal_status_fixture(
         query_id: &str,
         operation_id: &str,
