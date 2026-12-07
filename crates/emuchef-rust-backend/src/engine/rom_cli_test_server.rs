@@ -1539,13 +1539,28 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
     let command = inner_command.trim();
     let command = command.strip_prefix("exec ").unwrap_or(command);
     if command.contains("printf 'QUIESCENT ") {
-        let cleanup_id = command
-            .strip_prefix("printf 'READY ")?
-            .split("\\n'")
+        let output_tail = command.split_once("printf 'QUIESCENT ")?.1;
+        let format_end = output_tail.find("' ")?;
+        let operation_token = output_tail[format_end + 2..]
+            .split(|character| matches!(character, ';' | '\n'))
             .next()?
-            .to_owned();
-        let operation_id = cleanup_id.strip_suffix("-cleanup")?.to_owned();
-        let owner_id = owner_id_from_journal_record(command, &operation_id)?;
+            .split_ascii_whitespace()
+            .next()?;
+        let operation_id = operation_token
+            .strip_prefix('\'')
+            .and_then(|value| value.strip_suffix('\''))
+            .or_else(|| {
+                operation_token
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+            })
+            .unwrap_or(operation_token);
+        if !super::valid_operation_id(operation_id) {
+            return None;
+        }
+        let owner_id = owner_id_from_journal_record(command, operation_id)?;
+        let operation_id = operation_id.to_owned();
+        let cleanup_id = format!("{operation_id}-cleanup");
         return Some(AuthorizedCommand::Cleanup {
             operation_id,
             cleanup_id,
@@ -2003,6 +2018,38 @@ mod authorized_command_tests {
     use crate::device_probe::DetectedDeviceFacts;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn cleanup_classification_uses_operation_argument_not_format_tokens() {
+        let operation_id = "rom-test-operation";
+        let decoy_operation_id = "rom-decoy-operation";
+        let owner_id = format!("writer-{}", "a".repeat(64));
+        let decoy_owner_id = format!("writer-{}", "c".repeat(64));
+        let transaction_digest = "b".repeat(64);
+        let command = format!(
+            "AUTH-END; if toybox flock -n -x 9 9<&9 {}; then : EMUCHEF_WRITER_MUTEX; printf 'OWNER {} {} {}\\n'; printf 'OWNER {} {} {}\\n'; printf 'QUIESCENT {} %s state=%s\\n' {} 'idle'; fi",
+            super::super::ROM_WRITER_MUTEX_PATH,
+            decoy_operation_id,
+            decoy_owner_id,
+            transaction_digest,
+            operation_id,
+            owner_id,
+            transaction_digest,
+            decoy_operation_id,
+            operation_id,
+        );
+
+        assert!(matches!(
+            parse_authorized_command(&command),
+            Some(AuthorizedCommand::Cleanup {
+                operation_id: parsed_operation_id,
+                cleanup_id,
+                owner_id: parsed_owner_id,
+            }) if parsed_operation_id == operation_id
+                && cleanup_id == format!("{operation_id}-cleanup")
+                && parsed_owner_id == owner_id
+        ));
+    }
 
     #[test]
     fn compact_encoded_journaled_publish_is_classified_as_a_mutation() {
