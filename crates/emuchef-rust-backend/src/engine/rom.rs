@@ -12473,7 +12473,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         );
         let exact_remote_command_was_reported = server
             .snapshot()
-            .shell_commands
+            .shell_service_commands
             .iter()
             .filter(|command| command.contains("publish-stream"))
             .any(|command| diagnostic.contains(&format!("command={command:?}")));

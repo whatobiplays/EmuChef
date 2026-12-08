@@ -292,6 +292,7 @@ pub(super) struct ServerSnapshot {
     pub(super) accepted_connections: usize,
     pub(super) host_requests: Vec<String>,
     pub(super) shell_commands: Vec<String>,
+    pub(super) shell_service_commands: Vec<String>,
     pub(super) transport_listing_requests: usize,
     pub(super) publish_dispatches: usize,
     pub(super) directory_dispatches: usize,
@@ -327,6 +328,7 @@ struct ServerState {
     accepted_connections: usize,
     host_requests: Vec<String>,
     shell_commands: Vec<String>,
+    shell_service_commands: Vec<String>,
     transport_listing_requests: usize,
     publish_dispatches: usize,
     directory_dispatches: usize,
@@ -419,6 +421,7 @@ impl FakeAdbServer {
             accepted_connections: 0,
             host_requests: Vec::new(),
             shell_commands: Vec::new(),
+            shell_service_commands: Vec::new(),
             transport_listing_requests: 0,
             publish_dispatches: 0,
             directory_dispatches: 0,
@@ -538,6 +541,7 @@ impl FakeAdbServer {
             accepted_connections: state.accepted_connections,
             host_requests: state.host_requests.clone(),
             shell_commands: state.shell_commands.clone(),
+            shell_service_commands: state.shell_service_commands.clone(),
             transport_listing_requests: state.transport_listing_requests,
             publish_dispatches: state.publish_dispatches,
             directory_dispatches: state.directory_dispatches,
@@ -719,12 +723,12 @@ fn handle_connection(
             }
             service if service.starts_with("shell,v2,raw:") => {
                 stream.write_all(b"OKAY")?;
-                let command = decode_service_command(service.trim_start_matches("shell,v2,raw:"))?;
-                shared_state
-                    .lock()
-                    .expect("lock fake ADB state")
-                    .shell_commands
-                    .push(command.clone());
+                let service_command = service.trim_start_matches("shell,v2,raw:").to_owned();
+                let command = decode_service_command(&service_command)?;
+                let mut state = shared_state.lock().expect("lock fake ADB state");
+                state.shell_service_commands.push(service_command);
+                state.shell_commands.push(command.clone());
+                drop(state);
                 if let Some(authorized) = parse_authorized_command(&command) {
                     handle_authorized_shell(stream, shared_state, &command, authorized)?;
                 } else {
