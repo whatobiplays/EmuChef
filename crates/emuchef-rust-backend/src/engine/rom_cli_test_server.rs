@@ -282,6 +282,7 @@ pub(super) enum ServerBehavior {
     CrashDuringLockRelease,
     TerminalEvidencePublicationFails,
     CancelAfterFirstFilePayload,
+    FileHelperResponseMismatch,
     CleanupRemainsPending,
     CleanupOwnerMismatch,
 }
@@ -987,6 +988,18 @@ fn handle_authorized_shell(
                 };
                 state.publish_dispatches += 1;
                 state.published_payloads.push(payload.clone());
+                if state.behavior == ServerBehavior::FileHelperResponseMismatch {
+                    if let Some(journal) = state.remote_journals.get_mut(&top_operation_id) {
+                        journal.invocations.insert(operation_id.clone(), Some(37));
+                    }
+                    state.remote_writer_active = false;
+                    return write_shell_result(
+                        stream,
+                        b"HELPER_STDOUT_MARKER",
+                        b"HELPER_STDERR_MARKER",
+                        37,
+                    );
+                }
                 materialize_publication_parents(&mut state, missing_parents);
                 let inode = state.next_inode;
                 state.next_inode += 1;

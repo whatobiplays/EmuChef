@@ -3561,7 +3561,7 @@ impl RomEffect {
                     cancellation,
                     &mut file_progress,
                 )
-                .map_err(|error| format!("ROM file helper failed: {error}"))?;
+                .map_err(|error| format!("ROM file helper failed: {error}; command={command:?}"))?;
             let expected_output = format!(
                 "READY {helper_operation_id}\nAPPLIED {expected_digest} {expected_length}\n"
             );
@@ -3570,8 +3570,11 @@ impl RomEffect {
                 || output.stdout != expected_output.as_bytes()
             {
                 return Err(format!(
-                    "ROM helper did not acknowledge the reviewed file {}",
-                    source.relative_path
+                    "ROM helper did not acknowledge the reviewed file {}; exit_code={}; stdout={:?}; stderr={:?}; command={command:?}",
+                    source.relative_path,
+                    output.exit_code,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
                 )
                 .into());
             }
@@ -3684,7 +3687,9 @@ impl RomEffect {
                     1024,
                     cancellation,
                 )
-                .map_err(|error| format!("ROM directory helper failed: {error}"))?;
+                .map_err(|error| {
+                    format!("ROM directory helper failed: {error}; command={command:?}")
+                })?;
             let expected_output =
                 format!("READY {helper_operation_id}\nDIRECTORY_CREATED {helper_operation_id}\n");
             if output.exit_code != 0
@@ -3692,8 +3697,11 @@ impl RomEffect {
                 || output.stdout != expected_output.as_bytes()
             {
                 return Err(format!(
-                    "ROM helper did not acknowledge directory {}",
-                    source.relative_path
+                    "ROM helper did not acknowledge directory {}; exit_code={}; stdout={:?}; stderr={:?}; command={command:?}",
+                    source.relative_path,
+                    output.exit_code,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
                 )
                 .into());
             }
@@ -12416,6 +12424,66 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 .iter()
                 .any(|command| command.contains("publish-directory")));
         }
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
+    fn cli_reports_remote_file_helper_command_and_output_on_failed_acknowledgement() {
+        let cli = IsolatedCli::new();
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
+        let server = FakeAdbServer::start(
+            serial,
+            ServerBehavior::FileHelperResponseMismatch,
+            Vec::new(),
+        );
+        assert_ne!(server.endpoint().port(), 5037);
+        let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
+
+        let mut review_args = cli_rom_args(RomOperation::Add, &request);
+        review_args.push("--review-only".to_owned());
+        let discovery_result = cli.run(&review_args, Some(server.endpoint()));
+        assert_eq!(discovery_result["exitCode"], 0, "{discovery_result}");
+        let discovery: Value =
+            serde_json::from_str(discovery_result["stdout"].as_str().unwrap()).unwrap();
+        cli.install_owner_approval(&discovery, RomOperation::Add);
+
+        let review_result = cli.run(&review_args, Some(server.endpoint()));
+        assert_eq!(review_result["exitCode"], 0, "{review_result}");
+        let review: Value =
+            serde_json::from_str(review_result["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(review["mutationEligible"], true);
+        let review_digest = review["reviewDigest"].as_str().unwrap();
+        let evidence_path = cli.root().join("failed-helper-evidence.json");
+        let mut mutation_args = cli_rom_args(RomOperation::Add, &request);
+        mutation_args.extend([
+            "--approve-review".to_owned(),
+            review_digest.to_owned(),
+            "--export-evidence".to_owned(),
+            evidence_path.to_string_lossy().into_owned(),
+        ]);
+
+        let mutation_result = cli.run(&mutation_args, Some(server.endpoint()));
+        assert_ne!(mutation_result["exitCode"], 0, "{mutation_result}");
+        let diagnostic = format!(
+            "{}{}",
+            mutation_result["stderr"].as_str().unwrap_or_default(),
+            mutation_result["processStderr"]
+                .as_str()
+                .unwrap_or_default()
+        );
+        let remote_command = server
+            .snapshot()
+            .shell_commands
+            .into_iter()
+            .find(|command| command.contains("publish-stream"))
+            .expect("fake ADB captured the generated file helper command");
+        assert!(
+            diagnostic.contains(&format!("command={remote_command:?}")),
+            "CLI diagnostic omitted the exact generated remote command: {diagnostic}"
+        );
+        assert!(diagnostic.contains("exit_code=37"), "{diagnostic}");
+        assert!(diagnostic.contains("HELPER_STDOUT_MARKER"), "{diagnostic}");
+        assert!(diagnostic.contains("HELPER_STDERR_MARKER"), "{diagnostic}");
     }
 
     #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
