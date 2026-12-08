@@ -152,6 +152,8 @@ impl HelperHarness {
             rollback_race,
             false,
             false,
+            false,
+            false,
         )
     }
 
@@ -166,6 +168,8 @@ impl HelperHarness {
         rollback_race: Option<&str>,
         disable_exchange: bool,
         crash_after_park: bool,
+        fail_noreplace_probe: bool,
+        crash_during_probe: bool,
     ) -> Output {
         let metadata = fs::metadata(&self.selected_root).unwrap();
         let selected_identity = format!("{}:{}", metadata.dev(), metadata.ino());
@@ -176,7 +180,9 @@ impl HelperHarness {
             .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_ABSENT_TARGET_RACE")
             .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE")
             .env_remove("EMU_CHEF_TEST_DISABLE_RENAME_EXCHANGE")
-            .env_remove("EMU_CHEF_TEST_EXIT_AFTER_ORIGINAL_PARK");
+            .env_remove("EMU_CHEF_TEST_EXIT_AFTER_ORIGINAL_PARK")
+            .env_remove("EMU_CHEF_TEST_FAIL_NOREPLACE_CAPABILITY_PROBE")
+            .env_remove("EMU_CHEF_TEST_EXIT_DURING_RENAME_PROBE");
         if replace_destination_before_publish {
             command.env("EMU_CHEF_TEST_PUBLISH_STREAM_DESTINATION_RACE", "1");
         }
@@ -191,6 +197,12 @@ impl HelperHarness {
         }
         if crash_after_park {
             command.env("EMU_CHEF_TEST_EXIT_AFTER_ORIGINAL_PARK", "1");
+        }
+        if fail_noreplace_probe {
+            command.env("EMU_CHEF_TEST_FAIL_NOREPLACE_CAPABILITY_PROBE", "1");
+        }
+        if crash_during_probe {
+            command.env("EMU_CHEF_TEST_EXIT_DURING_RENAME_PROBE", "1");
         }
         let mut child = command
             .arg(&self.selected_root)
@@ -868,6 +880,8 @@ fn selected_root_helper_records_interrupted_fallback_publish_for_reconciliation(
         None,
         true,
         true,
+        false,
+        false,
     );
 
     assert_eq!(output.status.code(), Some(93));
@@ -926,6 +940,8 @@ fn selected_root_helper_retains_the_displaced_rom_outside_the_destination_tree()
         None,
         true,
         false,
+        false,
+        false,
     );
 
     assert!(
@@ -973,6 +989,8 @@ fn selected_root_helper_fallback_refuses_an_occupied_destination_after_parking()
         false,
         Some("after-park"),
         true,
+        false,
+        false,
         false,
     );
 
@@ -1030,6 +1048,91 @@ fn selected_root_helper_preserves_destination_changed_after_final_precondition()
         !String::from_utf8_lossy(&output.stdout).contains("APPLIED "),
         "a stale destination must not receive a success receipt"
     );
+}
+
+#[test]
+fn failed_rename_capability_probe_removes_its_temporary_entries() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let operation_id = "rom-rename-capability-probe-failure";
+    let output = harness.invoke_stream_with_controls(
+        operation_id,
+        "library/game.rom",
+        "absent",
+        b"reviewed source bytes",
+        false,
+        false,
+        None,
+        false,
+        false,
+        true,
+        false,
+    );
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("probe successful no-replace publication"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !parent
+            .join(format!(".rename-capability-probe-{operation_id}"))
+            .exists(),
+        "failed capability probe must not leave an entry in the destination tree"
+    );
+    let recovery_root = harness.recovery_root(operation_id);
+    assert!(!recovery_root.join(".probe-exchange-target").exists());
+    assert!(!recovery_root.join(".probe-noreplace-target").exists());
+    assert!(!recovery_root
+        .join(format!(".rename-capability-probe-{operation_id}"))
+        .exists());
+    assert!(!parent.join("game.rom").exists());
+}
+
+#[test]
+fn interrupted_rename_capability_probe_stays_outside_the_rom_tree() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let operation_id = "rom-rename-capability-probe-interrupted";
+    let output = harness.invoke_stream_with_controls(
+        operation_id,
+        "library/game.rom",
+        "absent",
+        b"reviewed source bytes",
+        false,
+        false,
+        None,
+        false,
+        false,
+        false,
+        true,
+    );
+
+    assert_eq!(output.status.code(), Some(94));
+    assert!(
+        !parent
+            .join(format!(".rename-capability-probe-{operation_id}"))
+            .exists(),
+        "an interrupted capability probe must not add entries to the ROM tree"
+    );
+    let recovery_root = harness.recovery_root(operation_id);
+    assert_eq!(
+        fs::read(
+            recovery_root
+                .join(format!(".rename-capability-probe-{operation_id}"))
+                .join("exchange-source")
+        )
+        .unwrap(),
+        b"exchange-source\n"
+    );
+    assert_eq!(
+        fs::read(recovery_root.join(".probe-exchange-target")).unwrap(),
+        b"exchange-target\n"
+    );
+    assert!(!parent.join("game.rom").exists());
 }
 
 #[test]

@@ -592,6 +592,16 @@ static int rename_without_replacement_between(int source_directory_fd,
                                               const char *source,
                                               int destination_directory_fd,
                                               const char *destination) {
+#ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
+    const char *fail_probe =
+        getenv("EMU_CHEF_TEST_FAIL_NOREPLACE_CAPABILITY_PROBE");
+    if (fail_probe != NULL &&
+        strcmp(source, "noreplace-source") == 0 &&
+        strcmp(destination, ".probe-noreplace-target") == 0) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+#endif
 #if defined(__APPLE__)
     return renameatx_np(source_directory_fd, source, destination_directory_fd,
                         destination, RENAME_EXCL);
@@ -836,6 +846,110 @@ static bool entry_matches_stat(int directory_fd, const char *name,
            actual.st_ino == expected->st_ino;
 }
 
+struct rename_probe_entry {
+    struct stat identity;
+    bool created;
+    bool identity_valid;
+};
+
+static int unlink_owned_probe_entry(
+    int directory_fd, const char *name,
+    const struct rename_probe_entry *entries, size_t entry_count) {
+    struct stat actual;
+    if (fstatat(directory_fd, name, &actual, AT_SYMLINK_NOFOLLOW) < 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    if (!S_ISREG(actual.st_mode)) {
+        errno = ESTALE;
+        return -1;
+    }
+    bool owned = false;
+    for (size_t index = 0; index < entry_count; index++) {
+        if (entries[index].created && entries[index].identity_valid &&
+            actual.st_dev == entries[index].identity.st_dev &&
+            actual.st_ino == entries[index].identity.st_ino) {
+            owned = true;
+            break;
+        }
+    }
+    if (!owned) {
+        errno = ESTALE;
+        return -1;
+    }
+    return unlinkat(directory_fd, name, 0);
+}
+
+/* Keep changed or unrecognized entries; remove only files this probe created. */
+static int cleanup_rename_capability_probe(
+    int probe_parent_fd, int recovery_fd, int probe_fd,
+    const char *probe_directory_name, bool probe_directory_created,
+    bool probe_directory_identity_valid,
+    const struct stat *probe_directory_identity,
+    const struct rename_probe_entry *entries, size_t entry_count) {
+    int first_error = 0;
+    if (probe_fd >= 0) {
+        static const char *const probe_names[] = {
+            "exchange-source", "noreplace-source", "occupied-source"};
+        for (size_t index = 0;
+             index < sizeof(probe_names) / sizeof(probe_names[0]); index++) {
+            if (unlink_owned_probe_entry(probe_fd, probe_names[index], entries,
+                                         entry_count) < 0 &&
+                first_error == 0) {
+                first_error = errno;
+            }
+        }
+    }
+    static const char *const recovery_names[] = {
+        ".probe-exchange-target", ".probe-noreplace-target"};
+    for (size_t index = 0;
+         index < sizeof(recovery_names) / sizeof(recovery_names[0]); index++) {
+        if (unlink_owned_probe_entry(recovery_fd, recovery_names[index], entries,
+                                     entry_count) < 0 &&
+            first_error == 0) {
+            first_error = errno;
+        }
+    }
+    if (probe_fd >= 0 && flush_status_directory(probe_fd) < 0 &&
+        first_error == 0) {
+        first_error = errno;
+    }
+    if (flush_status_directory(recovery_fd) < 0 && first_error == 0) {
+        first_error = errno;
+    }
+    if (probe_fd >= 0 && close(probe_fd) < 0 && first_error == 0) {
+        first_error = errno;
+    }
+
+    if (probe_directory_created) {
+        struct stat actual_directory;
+        if (!probe_directory_identity_valid ||
+            fstatat(probe_parent_fd, probe_directory_name,
+                    &actual_directory, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (first_error == 0) {
+                first_error = errno == 0 ? ESTALE : errno;
+            }
+        } else if (!S_ISDIR(actual_directory.st_mode) ||
+                   actual_directory.st_dev != probe_directory_identity->st_dev ||
+                   actual_directory.st_ino != probe_directory_identity->st_ino) {
+            if (first_error == 0) {
+                first_error = ESTALE;
+            }
+        } else if (unlinkat(probe_parent_fd, probe_directory_name,
+                            AT_REMOVEDIR) < 0 &&
+                   first_error == 0) {
+            first_error = errno;
+        } else if (flush_status_directory(probe_parent_fd) < 0 &&
+                   first_error == 0) {
+            first_error = errno;
+        }
+    }
+    if (first_error != 0) {
+        errno = first_error;
+        return -1;
+    }
+    return 0;
+}
+
 static int open_recovery_directory(int root_fd, const char *relative,
                                    const char *owner_id,
                                    const char *selected_identity) {
@@ -965,21 +1079,38 @@ static int open_recovery_directory(int root_fd, const char *relative,
     return recovery_fd;
 }
 
-static void create_probe_file(int directory_fd, const char *name,
-                              const char *contents) {
+static int create_probe_file(int directory_fd, const char *name,
+                             const char *contents,
+                             struct rename_probe_entry *entry) {
+    entry->created = false;
+    entry->identity_valid = false;
     int descriptor = openat(directory_fd, name,
                             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
                                 O_CLOEXEC,
                             0600);
-    if (descriptor < 0 ||
-        write_all_status(descriptor, contents, strlen(contents)) < 0 ||
-        fsync(descriptor) < 0) {
-        if (descriptor >= 0) {
-            close(descriptor);
-        }
-        fail("create durable rename capability probe");
+    if (descriptor < 0) {
+        return -1;
     }
-    close(descriptor);
+    entry->created = true;
+    if (fstat(descriptor, &entry->identity) < 0 ||
+        !S_ISREG(entry->identity.st_mode)) {
+        int saved_errno = errno == 0 ? EINVAL : errno;
+        close(descriptor);
+        errno = saved_errno;
+        return -1;
+    }
+    entry->identity_valid = true;
+    int result = write_all_status(descriptor, contents, strlen(contents));
+    if (result == 0) {
+        result = fsync(descriptor);
+    }
+    int saved_errno = errno;
+    if (close(descriptor) < 0 && result == 0) {
+        result = -1;
+        saved_errno = errno;
+    }
+    errno = saved_errno;
+    return result;
 }
 
 static bool read_exact_file_at(int directory_fd, const char *name,
@@ -1079,34 +1210,87 @@ static int ensure_rename_capabilities(int destination_parent_fd,
     char probe_directory_name[192];
     int probe_name_length = snprintf(probe_directory_name, sizeof(probe_directory_name),
                                      ".rename-capability-probe-%s", operation_id);
-    /* The probe directory shares the actual destination parent's mount. */
+    /* Keep crash leftovers in this operation's recovery area. */
     if (probe_name_length <= 0 ||
         (size_t)probe_name_length >= sizeof(probe_directory_name) ||
-        mkdirat(destination_parent_fd, probe_directory_name, 0700) < 0) {
+        mkdirat(recovery_fd, probe_directory_name, 0700) < 0) {
         fail("create rename capability probe directory");
     }
-    sync_directory(destination_parent_fd, "flush rename capability probe directory");
-    int probe_fd = openat(destination_parent_fd, probe_directory_name,
-                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (probe_fd < 0) {
-        fail("open rename capability probe directory");
+
+    struct stat probe_directory_identity;
+    bool probe_directory_identity_valid = false;
+    bool probe_directory_created = true;
+    int probe_fd = -1;
+    struct rename_probe_entry probe_entries[4] = {0};
+    const char *probe_failure_action = NULL;
+    if (fstatat(recovery_fd, probe_directory_name,
+                &probe_directory_identity, AT_SYMLINK_NOFOLLOW) < 0) {
+        probe_failure_action = "inspect rename capability probe directory";
+        goto probe_failure;
+    }
+    if (!S_ISDIR(probe_directory_identity.st_mode)) {
+        errno = ESTALE;
+        probe_failure_action = "inspect rename capability probe directory";
+        goto probe_failure;
+    }
+    probe_directory_identity_valid = true;
+    if (flush_status_directory(recovery_fd) < 0) {
+        probe_failure_action = "flush rename capability probe directory";
+        goto probe_failure;
     }
 
-    create_probe_file(probe_fd, "exchange-source", "exchange-source\n");
-    create_probe_file(recovery_fd, ".probe-exchange-target", "exchange-target\n");
-    sync_directory(probe_fd, "flush rename exchange probe source");
-    sync_directory(recovery_fd, "flush rename exchange probe target");
-    struct stat exchange_source_status;
-    struct stat exchange_target_status;
-    if (fstatat(probe_fd, "exchange-source", &exchange_source_status,
-                AT_SYMLINK_NOFOLLOW) < 0 ||
-        fstatat(recovery_fd, ".probe-exchange-target", &exchange_target_status,
-                AT_SYMLINK_NOFOLLOW) < 0 ||
-        !S_ISREG(exchange_source_status.st_mode) ||
-        !S_ISREG(exchange_target_status.st_mode) ||
+    probe_fd = openat(recovery_fd, probe_directory_name,
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (probe_fd < 0) {
+        probe_failure_action = "open rename capability probe directory";
+        goto probe_failure;
+    }
+    struct stat opened_probe_directory;
+    if (fstat(probe_fd, &opened_probe_directory) < 0) {
+        probe_failure_action = "verify rename capability probe directory";
+        goto probe_failure;
+    }
+    if (!S_ISDIR(opened_probe_directory.st_mode) ||
+        opened_probe_directory.st_dev != probe_directory_identity.st_dev ||
+        opened_probe_directory.st_ino != probe_directory_identity.st_ino) {
+        errno = ESTALE;
+        probe_failure_action = "verify rename capability probe directory";
+        goto probe_failure;
+    }
+
+    if (create_probe_file(probe_fd, "exchange-source", "exchange-source\n",
+                          &probe_entries[0]) < 0) {
+        probe_failure_action = "create rename exchange probe source";
+        goto probe_failure;
+    }
+    if (create_probe_file(recovery_fd, ".probe-exchange-target",
+                          "exchange-target\n", &probe_entries[1]) < 0) {
+        probe_failure_action = "create rename exchange probe target";
+        goto probe_failure;
+    }
+    if (flush_status_directory(probe_fd) < 0) {
+        probe_failure_action = "flush rename exchange probe source";
+        goto probe_failure;
+    }
+    if (flush_status_directory(recovery_fd) < 0) {
+        probe_failure_action = "flush rename exchange probe target";
+        goto probe_failure;
+    }
+#ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
+    if (getenv("EMU_CHEF_TEST_EXIT_DURING_RENAME_PROBE") != NULL) {
+        _exit(94);
+    }
+#endif
+    struct stat exchange_source_status = probe_entries[0].identity;
+    struct stat exchange_target_status = probe_entries[1].identity;
+    if (!entry_matches_stat(probe_fd, "exchange-source",
+                            &exchange_source_status) ||
+        !entry_matches_stat(recovery_fd, ".probe-exchange-target",
+                            &exchange_target_status) ||
         exchange_source_status.st_dev != exchange_target_status.st_dev) {
-        errno = EINVAL;
-        fail("validate rename exchange probe operands");
+        errno = ESTALE;
+        probe_failure_action = "validate rename exchange probe operands";
+        goto probe_failure;
     }
     int exchange_supported = 0;
     if (exchange_entries_between(probe_fd, "exchange-source", recovery_fd,
@@ -1124,7 +1308,8 @@ static int ensure_rename_capabilities(int destination_parent_fd,
             exchange_entries_between(probe_fd, "exchange-source", recovery_fd,
                                      ".probe-exchange-target") < 0) {
             errno = ESTALE;
-            fail("verify and restore rename exchange probe");
+            probe_failure_action = "verify and restore rename exchange probe";
+            goto probe_failure;
         }
         exchange_supported = 1;
     } else {
@@ -1132,27 +1317,36 @@ static int ensure_rename_capabilities(int destination_parent_fd,
         if (exchange_errno != EINVAL && exchange_errno != ENOSYS &&
             exchange_errno != EOPNOTSUPP && exchange_errno != ENOTSUP) {
             errno = exchange_errno;
-            fail("probe rename exchange capability");
+            probe_failure_action = "probe rename exchange capability";
+            goto probe_failure;
         }
-        if (!entry_matches_stat(probe_fd, "exchange-source", &exchange_source_status) ||
+        if (!entry_matches_stat(probe_fd, "exchange-source",
+                                &exchange_source_status) ||
             !entry_matches_stat(recovery_fd, ".probe-exchange-target",
                                 &exchange_target_status)) {
             errno = ESTALE;
-            fail("verify unsupported rename exchange probe operands");
+            probe_failure_action = "verify unsupported rename exchange probe operands";
+            goto probe_failure;
         }
     }
-    if (unlinkat(probe_fd, "exchange-source", 0) < 0 ||
-        unlinkat(recovery_fd, ".probe-exchange-target", 0) < 0) {
-        fail("remove rename exchange probe entries");
-    }
 
-    create_probe_file(probe_fd, "noreplace-source", "noreplace-source\n");
-    struct stat noreplace_source_status;
-    if (fstatat(probe_fd, "noreplace-source", &noreplace_source_status,
-                AT_SYMLINK_NOFOLLOW) < 0 ||
-        rename_without_replacement_between(probe_fd, "noreplace-source",
-                                           recovery_fd, ".probe-noreplace-target") < 0) {
-        fail("probe successful no-replace publication");
+    if (create_probe_file(probe_fd, "noreplace-source", "noreplace-source\n",
+                          &probe_entries[2]) < 0) {
+        probe_failure_action = "create no-replace probe source";
+        goto probe_failure;
+    }
+    struct stat noreplace_source_status = probe_entries[2].identity;
+    if (!entry_matches_stat(probe_fd, "noreplace-source",
+                            &noreplace_source_status)) {
+        errno = ESTALE;
+        probe_failure_action = "inspect no-replace probe source";
+        goto probe_failure;
+    }
+    if (rename_without_replacement_between(probe_fd, "noreplace-source",
+                                          recovery_fd,
+                                          ".probe-noreplace-target") < 0) {
+        probe_failure_action = "probe successful no-replace publication";
+        goto probe_failure;
     }
     struct stat noreplace_target_status;
     if (fstatat(recovery_fd, ".probe-noreplace-target", &noreplace_target_status,
@@ -1160,38 +1354,48 @@ static int ensure_rename_capabilities(int destination_parent_fd,
         noreplace_target_status.st_dev != noreplace_source_status.st_dev ||
         noreplace_target_status.st_ino != noreplace_source_status.st_ino) {
         errno = ESTALE;
-        fail("verify successful no-replace publication");
+        probe_failure_action = "verify successful no-replace publication";
+        goto probe_failure;
     }
-    create_probe_file(probe_fd, "occupied-source", "occupied-source\n");
-    struct stat occupied_source_status;
-    if (fstatat(probe_fd, "occupied-source", &occupied_source_status,
-                AT_SYMLINK_NOFOLLOW) < 0) {
-        fail("inspect occupied no-replace source");
+    if (create_probe_file(probe_fd, "occupied-source", "occupied-source\n",
+                          &probe_entries[3]) < 0) {
+        probe_failure_action = "create occupied no-replace source";
+        goto probe_failure;
+    }
+    struct stat occupied_source_status = probe_entries[3].identity;
+    if (!entry_matches_stat(probe_fd, "occupied-source",
+                            &occupied_source_status)) {
+        errno = ESTALE;
+        probe_failure_action = "inspect occupied no-replace source";
+        goto probe_failure;
     }
     errno = 0;
     int occupied_result = rename_without_replacement_between(
         probe_fd, "occupied-source", recovery_fd, ".probe-noreplace-target");
     int occupied_errno = errno;
     if (occupied_result == 0 || occupied_errno != EEXIST ||
-        !entry_matches_stat(probe_fd, "occupied-source", &occupied_source_status) ||
+        !entry_matches_stat(probe_fd, "occupied-source",
+                            &occupied_source_status) ||
         !entry_matches_stat(recovery_fd, ".probe-noreplace-target",
                             &noreplace_target_status)) {
         errno = EINVAL;
-        fail("verify occupied no-replace rejection");
+        probe_failure_action = "verify occupied no-replace rejection";
+        goto probe_failure;
     }
     if (rename_without_replacement_between(recovery_fd, ".probe-noreplace-target",
-                                           probe_fd, "noreplace-source") < 0 ||
-        unlinkat(probe_fd, "noreplace-source", 0) < 0 ||
-        unlinkat(probe_fd, "occupied-source", 0) < 0) {
-        fail("restore no-replace capability probe entries");
+                                           probe_fd, "noreplace-source") < 0) {
+        probe_failure_action = "restore no-replace capability probe entries";
+        goto probe_failure;
     }
-    sync_directory(probe_fd, "flush rename capability probe cleanup");
-    sync_directory(recovery_fd, "flush rename capability probe cleanup");
-    close(probe_fd);
-    if (unlinkat(destination_parent_fd, probe_directory_name, AT_REMOVEDIR) < 0) {
+    if (cleanup_rename_capability_probe(
+            recovery_fd, recovery_fd, probe_fd, probe_directory_name,
+            probe_directory_created, probe_directory_identity_valid,
+            &probe_directory_identity, probe_entries,
+            sizeof(probe_entries) / sizeof(probe_entries[0])) < 0) {
         fail("remove rename capability probe directory");
     }
-    sync_directory(destination_parent_fd, "flush rename capability probe removal");
+    probe_fd = -1;
+    probe_directory_created = false;
 
     const char *marker = exchange_supported ? marker_supported : marker_unsupported;
     size_t marker_length = exchange_supported ? (size_t)supported_length
@@ -1210,6 +1414,23 @@ static int ensure_rename_capabilities(int destination_parent_fd,
     close(marker_fd);
     sync_directory(recovery_fd, "flush rename capability record");
     return exchange_supported;
+probe_failure: {
+        int failure_errno = errno;
+        if (cleanup_rename_capability_probe(
+                recovery_fd, recovery_fd, probe_fd,
+                probe_directory_name, probe_directory_created,
+                probe_directory_identity_valid, &probe_directory_identity,
+                probe_entries,
+                sizeof(probe_entries) / sizeof(probe_entries[0])) < 0) {
+            fprintf(stderr,
+                    "selected-root helper rename capability probe cleanup failed: %s\n",
+                    strerror(errno));
+        }
+        errno = failure_errno;
+        fail(probe_failure_action == NULL ? "probe rename capabilities"
+                                          : probe_failure_action);
+        return -1;
+    }
 }
 
 static int write_operation_status(int initial) {
