@@ -12482,12 +12482,9 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             "CLI diagnostic omitted the exact generated remote command: {diagnostic}"
         );
         assert!(diagnostic.contains("exit_code=37"), "{diagnostic}");
+        assert!(diagnostic.contains("stdout=\"READY "), "{diagnostic}");
         assert!(
-            diagnostic.contains("stdout=\"HELPER_STDOUT_MARKER\""),
-            "{diagnostic}"
-        );
-        assert!(
-            diagnostic.contains("stderr=\"HELPER_STDERR_MARKER\""),
+            diagnostic.contains("HELPER_STDOUT_MARKER\"; stderr=\"HELPER_STDERR_MARKER\""),
             "{diagnostic}"
         );
     }
