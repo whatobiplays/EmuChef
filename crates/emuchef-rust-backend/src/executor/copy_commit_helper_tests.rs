@@ -251,6 +251,63 @@ impl HelperHarness {
         }
     }
 
+    fn invoke_stream_with_recovery_owner(
+        &self,
+        invocation_id: &str,
+        recovery_owner_id: &str,
+        relative_path: &str,
+        payload: &[u8],
+    ) -> Output {
+        let metadata = fs::metadata(&self.selected_root).unwrap();
+        let selected_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let source_digest = crate::runtime_configuration::sha256_hex(payload);
+        let mut child = Command::new(&self.executable)
+            .arg(&self.selected_root)
+            .arg(&self.selected_root)
+            .arg(selected_identity)
+            .arg(&self.stage_root)
+            .arg("publish-stream")
+            .arg(relative_path)
+            .arg("absent")
+            .arg(source_digest)
+            .arg(invocation_id)
+            .arg(payload.len().to_string())
+            .arg(format!(".emuchef-rom-recovery/{recovery_owner_id}"))
+            .arg(recovery_owner_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ROM helper process should start");
+        let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+        let mut ready_frame = String::new();
+        stdout_reader.read_line(&mut ready_frame).unwrap();
+        let mut stdout = ready_frame.into_bytes();
+        if stdout.starts_with(format!("READY {invocation_id}\n").as_bytes()) {
+            let mut stdin = child.stdin.take().unwrap();
+            let mut committed_payload = format!("COMMIT {invocation_id}\n").into_bytes();
+            committed_payload.extend_from_slice(payload);
+            stdin.write_all(&committed_payload).unwrap();
+            drop(stdin);
+        } else {
+            drop(child.stdin.take());
+        }
+        stdout_reader.read_to_end(&mut stdout).unwrap();
+        let status = child.wait().unwrap();
+        let mut stderr = Vec::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr)
+            .unwrap();
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+
     fn invoke_directory(
         &self,
         operation_id: &str,
@@ -793,6 +850,30 @@ fn selected_root_helper_streams_and_journals_one_rom_after_matching_commit() {
 }
 
 #[test]
+fn v2_operation_status_distinguishes_missing_from_invalid_status() {
+    let harness = HelperHarness::new();
+    let missing_v2 = harness.operation_status_version("missing-operation", "v2");
+    assert!(
+        missing_v2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&missing_v2.stderr)
+    );
+    assert_eq!(String::from_utf8(missing_v2.stdout).unwrap(), "missing\n");
+
+    let missing_v1 = harness.operation_status_version("missing-operation", "v1");
+    assert!(!missing_v1.status.success());
+
+    fs::write(
+        harness.stage_root.join(".operation-corrupt-operation.v2"),
+        b"broken status\n",
+    )
+    .unwrap();
+    let corrupt_v2 = harness.operation_status_version("corrupt-operation", "v2");
+    assert!(!corrupt_v2.status.success());
+    assert_ne!(String::from_utf8(corrupt_v2.stdout).unwrap(), "missing\n");
+}
+
+#[test]
 fn selected_root_helper_publishes_absent_rom_when_hard_links_are_denied() {
     let harness = HelperHarness::new_with_linkat_denied();
     let payload = b"ROM bytes on shared storage";
@@ -1076,23 +1157,28 @@ fn failed_rename_capability_probe_removes_its_temporary_entries() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        !parent
-            .join(format!(".rename-capability-probe-{operation_id}"))
-            .exists(),
-        "failed capability probe must not leave an entry in the destination tree"
-    );
+    for probe_name in [
+        format!(".rename-probe-{operation_id}-exchange-source"),
+        format!(".rename-probe-{operation_id}-noreplace-source"),
+        format!(".rename-probe-{operation_id}-occupied-source"),
+    ] {
+        assert!(
+            !parent.join(probe_name).exists(),
+            "failed capability probe must clean its exact destination entries"
+        );
+    }
     let recovery_root = harness.recovery_root(operation_id);
-    assert!(!recovery_root.join(".probe-exchange-target").exists());
-    assert!(!recovery_root.join(".probe-noreplace-target").exists());
     assert!(!recovery_root
-        .join(format!(".rename-capability-probe-{operation_id}"))
+        .join(format!(".rename-probe-{operation_id}-exchange-target"))
+        .exists());
+    assert!(!recovery_root
+        .join(format!(".rename-probe-{operation_id}-noreplace-target"))
         .exists());
     assert!(!parent.join("game.rom").exists());
 }
 
 #[test]
-fn interrupted_rename_capability_probe_stays_outside_the_rom_tree() {
+fn interrupted_rename_capability_probe_leaves_exact_operation_entries() {
     let harness = HelperHarness::new();
     let parent = harness.selected_root.join("library");
     fs::create_dir(&parent).unwrap();
@@ -1112,27 +1198,72 @@ fn interrupted_rename_capability_probe_stays_outside_the_rom_tree() {
     );
 
     assert_eq!(output.status.code(), Some(94));
-    assert!(
-        !parent
-            .join(format!(".rename-capability-probe-{operation_id}"))
-            .exists(),
-        "an interrupted capability probe must not add entries to the ROM tree"
+    let operation_status = harness.operation_status_version(operation_id, "v2");
+    assert!(operation_status.status.success());
+    assert!(String::from_utf8(operation_status.stdout)
+        .unwrap()
+        .starts_with(&format!("STATUS 2 {operation_id} publish probe_pending ")));
+    assert_eq!(
+        fs::read(parent.join(format!(".rename-probe-{operation_id}-exchange-source"))).unwrap(),
+        b"exchange-source\n",
+        "the interrupted probe must leave its exact destination-side evidence"
     );
     let recovery_root = harness.recovery_root(operation_id);
     assert_eq!(
-        fs::read(
-            recovery_root
-                .join(format!(".rename-capability-probe-{operation_id}"))
-                .join("exchange-source")
-        )
-        .unwrap(),
-        b"exchange-source\n"
-    );
-    assert_eq!(
-        fs::read(recovery_root.join(".probe-exchange-target")).unwrap(),
+        fs::read(recovery_root.join(format!(".rename-probe-{operation_id}-exchange-target")))
+            .unwrap(),
         b"exchange-target\n"
     );
     assert!(!parent.join("game.rom").exists());
+}
+
+#[test]
+fn rename_capability_probe_is_reused_across_directories_on_one_filesystem() {
+    let harness = HelperHarness::new();
+    fs::create_dir(harness.selected_root.join("first")).unwrap();
+    fs::create_dir(harness.selected_root.join("second")).unwrap();
+    let recovery_owner_id = "rom-filesystem-capability-scope";
+
+    let first = harness.invoke_stream_with_recovery_owner(
+        "rom-filesystem-capability-scope-f000001",
+        recovery_owner_id,
+        "first/game.gb",
+        b"first payload",
+    );
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let second = harness.invoke_stream_with_recovery_owner(
+        "rom-filesystem-capability-scope-f000002",
+        recovery_owner_id,
+        "second/game.gb",
+        b"second payload",
+    );
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    let recovery_root = harness.recovery_root(recovery_owner_id);
+    let capability_records = fs::read_dir(&recovery_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".capabilities-"))
+        .collect::<Vec<_>>();
+    assert_eq!(capability_records.len(), 1);
+    assert!(capability_records[0].ends_with(".v4"));
+    assert_eq!(
+        fs::read(harness.selected_root.join("first/game.gb")).unwrap(),
+        b"first payload"
+    );
+    assert_eq!(
+        fs::read(harness.selected_root.join("second/game.gb")).unwrap(),
+        b"second payload"
+    );
 }
 
 #[test]
@@ -1192,7 +1323,7 @@ fn selected_root_helper_exchange_restores_a_raced_in_destination() {
         .filter(|name| name.starts_with(".capabilities-"))
         .collect::<Vec<_>>();
     assert_eq!(capability_records.len(), 1);
-    assert!(capability_records[0].ends_with(".v2"));
+    assert!(capability_records[0].ends_with(".v4"));
     let target_parent = target.parent().unwrap();
     let destination_metadata = fs::metadata(target_parent).unwrap();
     let recovery_metadata = fs::metadata(&recovery_root).unwrap();
@@ -1204,10 +1335,9 @@ fn selected_root_helper_exchange_restores_a_raced_in_destination() {
     assert_eq!(
         fs::read_to_string(recovery_root.join(&capability_records[0])).unwrap(),
         format!(
-            "CAPABILITIES 2 dev={} destination={} recovery={} exchange={} noreplace=1\n",
+            "CAPABILITIES 4 destination_fs={} recovery_fs={} exchange={} noreplace=1\n",
             destination_metadata.dev(),
-            destination_metadata.ino(),
-            recovery_metadata.ino(),
+            recovery_metadata.dev(),
             exchange,
         )
     );

@@ -465,6 +465,8 @@ struct RemotePublishEvidence {
     recovery_root_present: bool,
     staged_file: RemoteRecoveryFile,
     original_file: RemoteRecoveryFile,
+    probe_exchange_target: Option<RemoteRecoveryFile>,
+    probe_noreplace_target: Option<RemoteRecoveryFile>,
 }
 
 struct RemoteJournalStatusPages {
@@ -1439,11 +1441,20 @@ elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" 
       fi
 
       if [ "$phase" = publish-file ]; then
-        publish_status=$({helper_path} {selected_root} {selected_root} {selected_root_identity} {helper_journal_path} operation-status "$invocation_id" v2 2>/dev/null) || publish_status=missing
-        case "$publish_status" in
-          "STATUS 2 $invocation_id publish "*) ;;
-          *) publish_status=missing ;;
-        esac
+          if test ! -e {remote_root} && test ! -L {remote_root}; then
+            publish_status=missing
+          elif test -d {remote_root} && test ! -L {remote_root}; then
+            if test -f {helper_path} && test ! -L {helper_path} && test -x {helper_path}; then
+              publish_status=$({helper_path} {selected_root} {selected_root} {selected_root_identity} {helper_journal_path} operation-status "$invocation_id" v2 2>/dev/null) || publish_status=invalid
+              case "$publish_status" in
+                "STATUS 2 $invocation_id publish "*) ;;
+                missing) ;;
+                *) publish_status=invalid ;;
+              esac
+            else publish_status=invalid
+            fi
+          else publish_status=invalid
+          fi
         printf 'PUBLISH_STATUS %s %s\n' "$invocation_id" "$publish_status"
         recovery_directory={recovery_directory}
         recovery_owner_record={expected_recovery_owner}
@@ -1476,6 +1487,30 @@ elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" 
             printf 'RECOVERY_FILE %s %s invalid\n' "$invocation_id" "$recovery_role"
           fi
         done
+case "$publish_status" in
+"STATUS 2 $invocation_id publish probe_pending "*) probe_pending=1 ;;
+*) probe_pending=0 ;;
+esac
+if [ "$probe_pending" = 1 ]; then
+for probe_role in exchange-target noreplace-target; do
+recovery_file="$recovery_directory/.rename-probe-$invocation_id-$probe_role"
+recovery_record_role="probe-$probe_role"
+if [ "$recovery_root_state" = absent ]; then
+printf 'RECOVERY_FILE %s %s absent\n' "$invocation_id" "$recovery_record_role"
+elif [ "$recovery_root_state" != present ]; then
+printf 'RECOVERY_FILE %s %s invalid\n' "$invocation_id" "$recovery_record_role"
+elif test ! -e "$recovery_file" && test ! -L "$recovery_file"; then
+printf 'RECOVERY_FILE %s %s absent\n' "$invocation_id" "$recovery_record_role"
+elif test -f "$recovery_file" && test ! -L "$recovery_file"; then
+recovery_identity=$(toybox stat -c '%d:%i' "$recovery_file") || recovery_identity=invalid
+recovery_length=$(toybox stat -c '%s' "$recovery_file") || recovery_length=invalid
+recovery_sha=$(sha256sum "$recovery_file" | cut -d ' ' -f 1) || recovery_sha=invalid
+printf 'RECOVERY_FILE %s %s %s %s %s\n' "$invocation_id" "$recovery_record_role" "$recovery_identity" "$recovery_length" "$recovery_sha"
+else
+printf 'RECOVERY_FILE %s %s invalid\n' "$invocation_id" "$recovery_record_role"
+fi
+done
+fi
       fi
     else helpers=incomplete
     fi
@@ -1965,6 +2000,8 @@ fn parse_remote_publish_evidence_records(
         recovery_root_present: Option<bool>,
         staged_file: Option<RemoteRecoveryFile>,
         original_file: Option<RemoteRecoveryFile>,
+        probe_exchange_target: Option<RemoteRecoveryFile>,
+        probe_noreplace_target: Option<RemoteRecoveryFile>,
     }
 
     let mut builders = BTreeMap::<String, Builder>::new();
@@ -2015,6 +2052,8 @@ fn parse_remote_publish_evidence_records(
                 let slot = match fields[2] {
                     "stage" => &mut builder.staged_file,
                     "original" => &mut builder.original_file,
+                    "probe-exchange-target" => &mut builder.probe_exchange_target,
+                    "probe-noreplace-target" => &mut builder.probe_noreplace_target,
                     _ => return Err("remote ROM recovery file role is malformed".to_owned()),
                 };
                 if slot.is_some() {
@@ -2057,11 +2096,63 @@ fn parse_remote_publish_evidence_records(
         let Some(original_file) = builder.original_file else {
             return Err("remote ROM original-file evidence is missing".to_owned());
         };
+        let has_probe_evidence =
+            builder.probe_exchange_target.is_some() || builder.probe_noreplace_target.is_some();
+        let probe_pending = status
+            .as_ref()
+            .is_some_and(|status| status.phase == "probe_pending");
+        if probe_pending
+            != (builder.probe_exchange_target.is_some() && builder.probe_noreplace_target.is_some())
+        {
+            return Err("remote ROM rename-probe evidence does not match its phase".to_owned());
+        }
+        if has_probe_evidence && !probe_pending {
+            return Err("remote ROM rename-probe evidence is outside its pending phase".to_owned());
+        }
+        if probe_pending {
+            let exchange_target = builder
+                .probe_exchange_target
+                .as_ref()
+                .expect("pending probe evidence was checked above");
+            let noreplace_target = builder
+                .probe_noreplace_target
+                .as_ref()
+                .expect("pending probe evidence was checked above");
+            if !probe_recovery_file_matches(exchange_target, "exchange-target")
+                || !probe_recovery_file_matches(noreplace_target, "noreplace-target")
+            {
+                return Err("remote ROM rename-probe recovery file is unexpected".to_owned());
+            }
+        }
         if !recovery_root_present
             && (staged_file != RemoteRecoveryFile::Absent
-                || original_file != RemoteRecoveryFile::Absent)
+                || original_file != RemoteRecoveryFile::Absent
+                || builder
+                    .probe_exchange_target
+                    .as_ref()
+                    .is_some_and(|file| *file != RemoteRecoveryFile::Absent)
+                || builder
+                    .probe_noreplace_target
+                    .as_ref()
+                    .is_some_and(|file| *file != RemoteRecoveryFile::Absent))
         {
             return Err("remote ROM artifacts exist without their recovery directory".to_owned());
+        }
+        let mut recovery_identities = BTreeSet::new();
+        for file in [
+            Some(&staged_file),
+            Some(&original_file),
+            builder.probe_exchange_target.as_ref(),
+            builder.probe_noreplace_target.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let RemoteRecoveryFile::Present { identity, .. } = file {
+                if !recovery_identities.insert(identity) {
+                    return Err("remote ROM recovery entries share one file identity".to_owned());
+                }
+            }
         }
         if status.is_none() && recovery_root_present && !allow_statusless_recovery {
             return Err("remote ROM recovery directory lacks a matching durable status".to_owned());
@@ -2110,10 +2201,26 @@ fn parse_remote_publish_evidence_records(
                 recovery_root_present,
                 staged_file,
                 original_file,
+                probe_exchange_target: builder.probe_exchange_target,
+                probe_noreplace_target: builder.probe_noreplace_target,
             },
         );
     }
     Ok(evidence)
+}
+
+fn probe_recovery_file_matches(file: &RemoteRecoveryFile, role: &str) -> bool {
+    let RemoteRecoveryFile::Present { length, sha256, .. } = file else {
+        return true;
+    };
+    let payloads: &[&[u8]] = match role {
+        "exchange-target" => &[b"exchange-target\n", b"exchange-source\n"],
+        "noreplace-target" => &[b"noreplace-source\n"],
+        _ => return false,
+    };
+    payloads.iter().any(|payload| {
+        *length == payload.len() as u64 && *sha256 == hex::encode(Sha256::digest(payload))
+    })
 }
 
 fn parse_remote_publish_status(
@@ -2132,7 +2239,16 @@ fn parse_remote_publish_status(
     let phase = fields[4];
     if !matches!(
         phase,
-        "ready" | "prepared" | "original_parked" | "published" | "complete" | "aborted" | "failed"
+        "ready"
+            | "prepared"
+            | "probe_pending"
+            | "probe_complete"
+            | "commit_pending"
+            | "original_parked"
+            | "published"
+            | "complete"
+            | "aborted"
+            | "failed"
     ) {
         return Err("remote ROM publish status phase is unsupported".to_owned());
     }
@@ -5235,15 +5351,6 @@ impl RomEffect {
             return Ok(report);
         }
 
-        let destination_matches_source = verify_destination_union_readback(
-            &self.snapshot.destination_manifest,
-            &self.snapshot.source_entries,
-            &readback,
-        )
-        .is_ok();
-        let destination_matches_baseline =
-            verify_destination_matches_baseline(&self.snapshot.destination_manifest, &readback)
-                .is_ok();
         let recovered_original_paths = match verified_recovery_original_paths(
             &self.snapshot,
             &first_recovery_evidence,
@@ -5256,20 +5363,63 @@ impl RomEffect {
                 return Ok(report);
             }
         };
-        let destination_matches_partial_union = !destination_matches_source
-            && !destination_matches_baseline
-            && verify_destination_matches_partial_union_with_recovery(
-                &self.snapshot.destination_manifest,
-                &self.snapshot.source_entries,
-                &readback,
-                &recovered_original_paths,
-            )
-            .is_ok();
+        let ReconciliationDestinationVerification {
+            destination_matches_source,
+            destination_matches_baseline,
+            destination_matches_partial_union,
+            retained_probe_paths,
+        } = match verify_reconciliation_destination_readback(
+            &self.snapshot.setup_location.relative_path,
+            &self.snapshot.destination_manifest,
+            &self.snapshot.source_entries,
+            &first_recovery_evidence,
+            &recovered_original_paths,
+            &readback,
+        ) {
+            Ok(result) => result,
+            Err(reason) => {
+                report["settlementReason"] = serde_json::json!(reason);
+                return Ok(report);
+            }
+        };
         report["destinationMatchesSource"] = serde_json::json!(destination_matches_source);
         report["destinationMatchesBaseline"] = serde_json::json!(destination_matches_baseline);
         report["destinationMatchesPartialUnion"] =
             serde_json::json!(destination_matches_partial_union);
         report["verifiedRecoveryOriginalPaths"] = serde_json::json!(recovered_original_paths);
+        report["retainedRenameProbeDestinationArtifacts"] = serde_json::json!(retained_probe_paths);
+        let rename_probe_recovery = first_recovery_evidence
+            .iter()
+            .filter_map(|(invocation_id, evidence)| {
+                let status = evidence.status.as_ref()?;
+                (status.phase == "probe_pending").then(|| {
+                    serde_json::json!({
+                        "invocationId": invocation_id,
+                        "exchangeTarget": remote_recovery_file_report(
+                            evidence.probe_exchange_target.as_ref()
+                        ),
+                        "noReplaceTarget": remote_recovery_file_report(
+                            evidence.probe_noreplace_target.as_ref()
+                        ),
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        let probe_recovery_retained = rename_probe_recovery.iter().any(|record| {
+            ["exchangeTarget", "noReplaceTarget"]
+                .iter()
+                .any(|field| record[*field]["state"] == "present")
+        });
+        let probe_destination_retained = !report["retainedRenameProbeDestinationArtifacts"]
+            .as_array()
+            .is_some_and(Vec::is_empty);
+        report["renameProbeRecoveryEntries"] = serde_json::json!(rename_probe_recovery);
+        report["renameProbeCleanupDisposition"] =
+            serde_json::json!(if probe_recovery_retained || probe_destination_retained {
+                "pending"
+            } else {
+                "no retained artifacts"
+            });
         let destination_manifest = serde_json::to_value(&readback)
             .map_err(|error| format!("cannot encode current ROM destination: {error}"))?;
         report["currentDestination"] = destination_manifest.clone();
@@ -6077,6 +6227,278 @@ fn verify_destination_readback(
         }
     }
     Ok(())
+}
+
+/// Filters only operation-scoped probe files whose paths, identities, and contents match durable helper evidence.
+/// It leaves those files in place for separate cleanup accounting.
+struct ReconciliationDestinationVerification {
+    destination_matches_source: bool,
+    destination_matches_baseline: bool,
+    destination_matches_partial_union: bool,
+    retained_probe_paths: Vec<String>,
+}
+
+fn verify_reconciliation_destination_readback(
+    setup_location_root: &Path,
+    destination_baseline: &[ReviewedDestinationEntry],
+    source_entries: &[ReviewedSourceEntry],
+    recovery_evidence: &BTreeMap<String, RemotePublishEvidence>,
+    recovered_originals: &BTreeSet<String>,
+    readback: &[ReviewedDestinationEntry],
+) -> Result<ReconciliationDestinationVerification, String> {
+    let mut verified_readback = readback.to_vec();
+    let mut retained_paths = Vec::new();
+
+    for (invocation_id, evidence) in recovery_evidence {
+        let Some(status) = evidence.status.as_ref() else {
+            continue;
+        };
+        if status.phase != "probe_pending" {
+            continue;
+        }
+
+        validate_relative_source_path(&status.relative_path)?;
+        let target_parent = status
+            .relative_path
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent);
+        let setup_root = setup_location_root
+            .to_str()
+            .ok_or_else(|| "ROM setup location is not valid UTF-8".to_owned())?;
+        if setup_root.starts_with('/')
+            || setup_root.contains('\\')
+            || setup_root.chars().any(char::is_control)
+        {
+            return Err("ROM setup location is not a valid selected-root path".to_owned());
+        }
+        let mut probe_parent_components = Vec::new();
+        for component in setup_root.split('/') {
+            match component {
+                "" | "." => continue,
+                ".." => return Err("ROM setup location escapes its selected root".to_owned()),
+                _ if component.contains('\\') || component.chars().any(char::is_control) => {
+                    return Err("ROM setup location has an invalid path component".to_owned());
+                }
+                _ => probe_parent_components.push(component),
+            }
+        }
+        if !target_parent.is_empty() {
+            probe_parent_components.extend(target_parent.split('/'));
+        }
+        let probe_parent = probe_parent_components.join("/");
+
+        let names = [
+            (
+                "exchange-source",
+                format!(".rename-probe-{invocation_id}-exchange-source"),
+            ),
+            (
+                "noreplace-source",
+                format!(".rename-probe-{invocation_id}-noreplace-source"),
+            ),
+            (
+                "occupied-source",
+                format!(".rename-probe-{invocation_id}-occupied-source"),
+            ),
+        ];
+        let mut destination_variants = BTreeMap::new();
+        let mut observed_probe_identities = BTreeSet::new();
+        for (role, name) in names {
+            let relative_path = if probe_parent.is_empty() {
+                name
+            } else {
+                format!("{probe_parent}/{name}")
+            };
+            if destination_baseline
+                .iter()
+                .any(|entry| entry.relative_path == relative_path)
+                || source_entries
+                    .iter()
+                    .any(|entry| entry.relative_path == relative_path)
+            {
+                return Err("rename-probe path collides with reviewed ROM data".to_owned());
+            }
+
+            let matching_entries = readback
+                .iter()
+                .filter(|entry| entry.relative_path == relative_path)
+                .collect::<Vec<_>>();
+            if matching_entries.len() > 1 {
+                return Err("rename-probe path is duplicated in destination readback".to_owned());
+            }
+            let Some(entry) = matching_entries.first() else {
+                destination_variants.insert(role, None);
+                continue;
+            };
+            let DestinationEntryState::File {
+                identity,
+                length,
+                sha256,
+            } = &entry.state
+            else {
+                return Err("rename-probe path is not a regular file".to_owned());
+            };
+            if entry.kind != CopyEntryKind::File || !valid_filesystem_identity(identity) {
+                return Err("rename-probe file identity is malformed".to_owned());
+            }
+            if !observed_probe_identities.insert(identity.clone()) {
+                return Err("rename-probe files share one observed identity".to_owned());
+            }
+            let variant = probe_destination_payload_variant(role, *length, sha256)
+                .ok_or_else(|| "rename-probe file contents are unexpected".to_owned())?;
+            destination_variants.insert(role, Some((identity.as_str(), variant)));
+            retained_paths.push(relative_path);
+        }
+
+        let exchange_target = evidence
+            .probe_exchange_target
+            .as_ref()
+            .ok_or_else(|| "rename-probe exchange recovery record is missing".to_owned())?;
+        let noreplace_target = evidence
+            .probe_noreplace_target
+            .as_ref()
+            .ok_or_else(|| "rename-probe no-replace recovery record is missing".to_owned())?;
+        let exchange_recovery_variant =
+            probe_recovery_payload_variant(exchange_target, "exchange-target")?;
+        let noreplace_recovery_variant =
+            probe_recovery_payload_variant(noreplace_target, "noreplace-target")?;
+        for file in [exchange_target, noreplace_target] {
+            if let RemoteRecoveryFile::Present { identity, .. } = file {
+                if !observed_probe_identities.insert(identity.clone()) {
+                    return Err("rename-probe files share one observed identity".to_owned());
+                }
+            }
+        }
+        if noreplace_recovery_variant.is_some_and(|variant| variant != "noreplace-source") {
+            return Err("rename-probe no-replace recovery entry is unexpected".to_owned());
+        }
+
+        let exchange_destination = destination_variants
+            .get("exchange-source")
+            .copied()
+            .flatten();
+        let exchange_recovery = match exchange_target {
+            RemoteRecoveryFile::Present { identity, .. } => Some((
+                identity.as_str(),
+                exchange_recovery_variant.ok_or_else(|| {
+                    "rename-probe exchange recovery payload is missing".to_owned()
+                })?,
+            )),
+            RemoteRecoveryFile::Absent => None,
+        };
+        match (exchange_destination, exchange_recovery) {
+            (None, None) => {}
+            (
+                Some((destination_identity, destination_variant)),
+                Some((recovery_identity, recovery_variant)),
+            ) => {
+                let is_original_pair = destination_variant == "exchange-source"
+                    && recovery_variant == "exchange-target";
+                let is_exchanged_pair = destination_variant == "exchange-target"
+                    && recovery_variant == "exchange-source";
+                if destination_identity == recovery_identity
+                    || !(is_original_pair || is_exchanged_pair)
+                {
+                    return Err(
+                        "rename-probe exchange entries do not form a valid observed pair"
+                            .to_owned(),
+                    );
+                }
+            }
+            _ => return Err("rename-probe exchange evidence is incomplete".to_owned()),
+        }
+        if destination_variants
+            .get("noreplace-source")
+            .copied()
+            .flatten()
+            .is_some()
+            && matches!(noreplace_target, RemoteRecoveryFile::Present { .. })
+        {
+            return Err("rename-probe no-replace source exists at both names".to_owned());
+        }
+
+        verified_readback.retain(|entry| {
+            !retained_paths
+                .iter()
+                .any(|path| path == &entry.relative_path)
+        });
+    }
+
+    let destination_matches_source =
+        verify_destination_union_readback(destination_baseline, source_entries, &verified_readback)
+            .is_ok();
+    let destination_matches_baseline =
+        verify_destination_matches_baseline(destination_baseline, &verified_readback).is_ok();
+    let destination_matches_partial_union = !destination_matches_source
+        && !destination_matches_baseline
+        && verify_destination_matches_partial_union_with_recovery(
+            destination_baseline,
+            source_entries,
+            &verified_readback,
+            recovered_originals,
+        )
+        .is_ok();
+
+    Ok(ReconciliationDestinationVerification {
+        destination_matches_source,
+        destination_matches_baseline,
+        destination_matches_partial_union,
+        retained_probe_paths: retained_paths,
+    })
+}
+
+fn probe_destination_payload_variant(
+    role: &str,
+    length: u64,
+    sha256: &str,
+) -> Option<&'static str> {
+    let payloads: &[(&str, &[u8])] = match role {
+        "exchange-source" => &[
+            ("exchange-source", b"exchange-source\n"),
+            ("exchange-target", b"exchange-target\n"),
+        ],
+        "noreplace-source" => &[("noreplace-source", b"noreplace-source\n")],
+        "occupied-source" => &[("occupied-source", b"occupied-source\n")],
+        _ => return None,
+    };
+    payloads.iter().find_map(|(variant, payload)| {
+        (length == payload.len() as u64 && sha256 == hex::encode(Sha256::digest(payload)))
+            .then_some(*variant)
+    })
+}
+
+fn probe_recovery_payload_variant(
+    file: &RemoteRecoveryFile,
+    role: &str,
+) -> Result<Option<&'static str>, String> {
+    let RemoteRecoveryFile::Present { length, sha256, .. } = file else {
+        return Ok(None);
+    };
+    let role = match role {
+        "exchange-target" => "exchange-source",
+        "noreplace-target" => "noreplace-source",
+        _ => return Err("rename-probe recovery role is unsupported".to_owned()),
+    };
+    probe_destination_payload_variant(role, *length, sha256)
+        .map(Some)
+        .ok_or_else(|| "rename-probe recovery contents are unexpected".to_owned())
+}
+
+fn remote_recovery_file_report(file: Option<&RemoteRecoveryFile>) -> serde_json::Value {
+    match file {
+        Some(RemoteRecoveryFile::Absent) => serde_json::json!({ "state": "absent" }),
+        Some(RemoteRecoveryFile::Present {
+            identity,
+            length,
+            sha256,
+        }) => serde_json::json!({
+            "state": "present",
+            "identity": identity,
+            "length": length,
+            "sha256": sha256,
+        }),
+        None => serde_json::json!({ "state": "missing" }),
+    }
 }
 
 fn verify_destination_union_readback(
@@ -12028,6 +12450,240 @@ printf '%s' 'literal\slash café'"#;
         );
     }
 
+    fn interrupted_probe_records(invocation_id: &str) -> Vec<String> {
+        let source_sha256 = hex::encode(Sha256::digest(b"source bytes"));
+        let original_sha256 = hex::encode(Sha256::digest(b"original bytes"));
+        let target_path = hex::encode(b"library/overlap.gb");
+        let recovery_path = hex::encode(format!(".emuchef/recovery/{invocation_id}").as_bytes());
+        let status = format!(
+            "STATUS 2 {invocation_id} publish probe_pending {target_path} {recovery_path} {source_sha256} 12 {original_sha256} 14 .stage-{invocation_id} 1:200 .original-{invocation_id} 1:199 unknown 0 none none exchange=1"
+        );
+        vec![
+            format!("PUBLISH_STATUS {invocation_id} {status}"),
+            format!("RECOVERY_ROOT {invocation_id} present"),
+            format!("RECOVERY_FILE {invocation_id} stage absent"),
+            format!("RECOVERY_FILE {invocation_id} original absent"),
+            format!(
+                "RECOVERY_FILE {invocation_id} probe-exchange-target 1:300 16 {}",
+                hex::encode(Sha256::digest(b"exchange-source\n"))
+            ),
+            format!(
+                "RECOVERY_FILE {invocation_id} probe-noreplace-target 1:301 17 {}",
+                hex::encode(Sha256::digest(b"noreplace-source\n"))
+            ),
+        ]
+    }
+
+    #[test]
+    fn interrupted_probe_evidence_requires_exact_phase_and_payloads() {
+        let operation_id = "rom-operation-17";
+        let invocation_id = "rom-operation-17-f000003";
+        let records = interrupted_probe_records(invocation_id);
+        let record_refs = records.iter().map(String::as_str).collect::<Vec<_>>();
+        let evidence =
+            super::parse_remote_publish_evidence_records(&record_refs, operation_id, false)
+                .unwrap();
+        let publish = evidence.get(invocation_id).unwrap();
+        assert_eq!(publish.status.as_ref().unwrap().phase, "probe_pending");
+        assert!(matches!(
+            publish.probe_exchange_target,
+            Some(super::RemoteRecoveryFile::Present { .. })
+        ));
+
+        let mut tampered = records.clone();
+        tampered[4] = tampered[4].replace(
+            &hex::encode(Sha256::digest(b"exchange-source\n")),
+            &"f".repeat(64),
+        );
+        let tampered_refs = tampered.iter().map(String::as_str).collect::<Vec<_>>();
+        assert!(
+            super::parse_remote_publish_evidence_records(&tampered_refs, operation_id, false,)
+                .is_err()
+        );
+
+        let mut wrong_phase = records;
+        wrong_phase[0] = wrong_phase[0].replace("probe_pending", "prepared");
+        let wrong_phase_refs = wrong_phase.iter().map(String::as_str).collect::<Vec<_>>();
+        assert!(super::parse_remote_publish_evidence_records(
+            &wrong_phase_refs,
+            operation_id,
+            false,
+        )
+        .is_err());
+
+        let mut malformed_status = interrupted_probe_records(invocation_id);
+        malformed_status[0] = format!("PUBLISH_STATUS {invocation_id} invalid");
+        let malformed_status_refs = malformed_status
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert!(super::parse_remote_publish_evidence_records(
+            &malformed_status_refs,
+            operation_id,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reconciliation_filters_only_exact_interrupted_probe_entries() {
+        let operation_id = "rom-operation-17";
+        let invocation_id = "rom-operation-17-f000003";
+        let records = interrupted_probe_records(invocation_id);
+        let record_refs = records.iter().map(String::as_str).collect::<Vec<_>>();
+        let evidence =
+            super::parse_remote_publish_evidence_records(&record_refs, operation_id, false)
+                .unwrap();
+        let digest = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+        let readback = vec![
+            super::ReviewedDestinationEntry {
+                relative_path: format!(
+                    "roms/library/.rename-probe-{invocation_id}-exchange-source"
+                ),
+                kind: super::CopyEntryKind::File,
+                state: super::DestinationEntryState::File {
+                    identity: "1:302".to_owned(),
+                    length: 16,
+                    sha256: digest(b"exchange-target\n"),
+                },
+            },
+            super::ReviewedDestinationEntry {
+                relative_path: format!(
+                    "roms/library/.rename-probe-{invocation_id}-occupied-source"
+                ),
+                kind: super::CopyEntryKind::File,
+                state: super::DestinationEntryState::File {
+                    identity: "1:303".to_owned(),
+                    length: 16,
+                    sha256: digest(b"occupied-source\n"),
+                },
+            },
+            super::ReviewedDestinationEntry {
+                relative_path: "roms/library/.rename-probe-other-exchange-source".to_owned(),
+                kind: super::CopyEntryKind::File,
+                state: super::DestinationEntryState::File {
+                    identity: "1:304".to_owned(),
+                    length: 5,
+                    sha256: digest(b"other"),
+                },
+            },
+        ];
+        let verification = super::verify_reconciliation_destination_readback(
+            std::path::Path::new("roms"),
+            &[],
+            &[],
+            &evidence,
+            &std::collections::BTreeSet::new(),
+            &readback,
+        )
+        .unwrap();
+
+        assert_eq!(verification.retained_probe_paths.len(), 2);
+        assert!(!verification.destination_matches_source);
+        assert!(!verification.destination_matches_baseline);
+        assert!(!verification.destination_matches_partial_union);
+
+        let operation_probe_files = &readback[..2];
+        let verification = super::verify_reconciliation_destination_readback(
+            std::path::Path::new("roms"),
+            &[],
+            &[],
+            &evidence,
+            &std::collections::BTreeSet::new(),
+            operation_probe_files,
+        )
+        .unwrap();
+        assert_eq!(verification.retained_probe_paths.len(), 2);
+        assert!(verification.destination_matches_source);
+        assert!(verification.destination_matches_baseline);
+
+        let mut missing_exchange_recovery = records.clone();
+        missing_exchange_recovery[4] =
+            format!("RECOVERY_FILE {invocation_id} probe-exchange-target absent");
+        let missing_exchange_recovery = missing_exchange_recovery
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let incomplete_evidence = super::parse_remote_publish_evidence_records(
+            &missing_exchange_recovery,
+            operation_id,
+            false,
+        )
+        .unwrap();
+        assert!(super::verify_reconciliation_destination_readback(
+            std::path::Path::new("roms"),
+            &[],
+            &[],
+            &incomplete_evidence,
+            &std::collections::BTreeSet::new(),
+            operation_probe_files,
+        )
+        .is_err());
+
+        assert!(super::verify_reconciliation_destination_readback(
+            std::path::Path::new("roms"),
+            &[],
+            &[],
+            &evidence,
+            &std::collections::BTreeSet::new(),
+            &readback[1..2],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reconciliation_uses_android_path_separators_for_probe_locations() {
+        let operation_id = "rom-operation-18";
+        let invocation_id = "rom-operation-18-f000003";
+        let mut records = interrupted_probe_records(invocation_id);
+        records[0] = records[0].replace(
+            &hex::encode(b"library/overlap.gb"),
+            &hex::encode(b"C:/library/overlap.gb"),
+        );
+        let record_refs = records.iter().map(String::as_str).collect::<Vec<_>>();
+        let evidence =
+            super::parse_remote_publish_evidence_records(&record_refs, operation_id, false)
+                .unwrap();
+        let digest = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+        let readback = vec![
+            super::ReviewedDestinationEntry {
+                relative_path: format!(
+                    "roms/C:/library/.rename-probe-{invocation_id}-exchange-source"
+                ),
+                kind: super::CopyEntryKind::File,
+                state: super::DestinationEntryState::File {
+                    identity: "1:402".to_owned(),
+                    length: 16,
+                    sha256: digest(b"exchange-target\n"),
+                },
+            },
+            super::ReviewedDestinationEntry {
+                relative_path: format!(
+                    "roms/C:/library/.rename-probe-{invocation_id}-occupied-source"
+                ),
+                kind: super::CopyEntryKind::File,
+                state: super::DestinationEntryState::File {
+                    identity: "1:403".to_owned(),
+                    length: 16,
+                    sha256: digest(b"occupied-source\n"),
+                },
+            },
+        ];
+
+        let verification = super::verify_reconciliation_destination_readback(
+            std::path::Path::new("roms"),
+            &[],
+            &[],
+            &evidence,
+            &std::collections::BTreeSet::new(),
+            &readback,
+        )
+        .unwrap();
+        assert!(verification.destination_matches_source);
+        assert!(verification.destination_matches_baseline);
+        assert_eq!(verification.retained_probe_paths.len(), 2);
+    }
+
     #[test]
     fn quiescent_missing_status_uses_exact_partial_recovery_evidence() {
         let operation_id = "rom-operation-cleanup-status-missing";
@@ -12906,7 +13562,8 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             std::fs::create_dir_all(&remote_root).expect("create helper root");
             if !options.helper_file_missing {
                 let helper = remote_root.join("copy-commit");
-                std::fs::write(&helper, b"fixture helper").expect("write fixture helper");
+                let helper_script = "#!/bin/sh\nprintf 'missing\\n'\n";
+                std::fs::write(&helper, helper_script).expect("write fixture helper");
                 let mut permissions = std::fs::metadata(&helper)
                     .expect("read fixture helper permissions")
                     .permissions();
@@ -17300,9 +17957,16 @@ fn remote_journal_status_captures_exact_interrupted_publish_artifacts() {
         "recovery_directory='/storage/emulated/0/RetroArch/roms/.emuchef-rom-recovery/{operation_id}'"
     )));
     assert!(command.contains("operation-status \"$invocation_id\" v2"));
-    assert!(command.contains("if [ \"$phase\" = publish-file ]; then\n        publish_status=$("));
+    assert!(command.contains("|| publish_status=invalid"));
+    assert!(command.contains("missing) ;;"));
+    assert!(command.contains("*) publish_status=invalid ;;"));
+    assert!(command.contains("if [ \"$phase\" = publish-file ]; then\n          if test ! -e "));
+    assert!(command.contains("publish_status=$("));
     assert!(command.contains("RECOVERY_ROOT %s %s"));
     assert!(command.contains("RECOVERY_FILE %s %s %s %s %s"));
+    assert!(command.contains("STATUS 2 $invocation_id publish probe_pending"));
+    assert!(command.contains(".rename-probe-$invocation_id-$probe_role"));
+    assert!(command.contains("probe-$probe_role"));
     assert!(command.contains("$recovery_directory/.owner.v1"));
     assert!(!command.contains("$recovery_directory/owner.v1"));
     assert!(command.contains("for recovery_role in stage original"));
