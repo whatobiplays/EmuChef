@@ -51,6 +51,8 @@ Read-only reconciliation may settle an interrupted bootstrap as no change only a
 
 ### ROM Tree Transfer CLI
 
+Recovery reconciliation hashes the stored snapshot in its persisted JSON field order before rebuilding the remote transaction identity. Existing journal evidence stays valid as the typed recovery model evolves.
+
 The ROM CLI writes live phase and payload-transfer progress as `ROM_PROGRESS {JSON}` records to stderr. Its final machine-readable outcome stays on stdout with the existing response fields and progress array.
 
 Approval digests cover declared review bounds. They omit the fresh operation ID and the reviewed-input digest derived from its operation-bound recovery record. Durable obligations keep the actual ID and digest for admission and recovery.

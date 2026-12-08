@@ -185,9 +185,26 @@ fn remote_transaction_record(
     helper_abi: &str,
     helper_sha256: &str,
 ) -> Result<String, String> {
+    let recovery_evidence_digest = recovery_snapshot_digest(snapshot)?;
+    remote_transaction_record_with_recovery_digest(
+        snapshot,
+        helper_abi,
+        helper_sha256,
+        &recovery_evidence_digest,
+    )
+}
+
+fn remote_transaction_record_with_recovery_digest(
+    snapshot: &ReviewSnapshot,
+    helper_abi: &str,
+    helper_sha256: &str,
+    recovery_evidence_digest: &str,
+) -> Result<String, String> {
+    if !is_sha256(recovery_evidence_digest) {
+        return Err("ROM recovery snapshot digest is malformed".to_owned());
+    }
     let stable_identity_digest =
         stable_target_identity_digest(&snapshot.device_facts, &snapshot.emulator_identity)?;
-    let recovery_evidence_digest = recovery_snapshot_digest(snapshot)?;
     let mut record = serde_json::json!({
         "operationId": snapshot.operation_id,
         "writerOwnerId": writer_owner_id(snapshot),
@@ -214,13 +231,27 @@ fn remote_transaction_record(
 fn recovery_snapshot_digest(snapshot: &ReviewSnapshot) -> Result<String, String> {
     let mut evidence = serde_json::to_value(snapshot)
         .map_err(|error| format!("cannot encode ROM recovery snapshot: {error}"))?;
-    if snapshot.recovery_directory.is_empty() {
-        evidence
-            .as_object_mut()
-            .ok_or_else(|| "ROM recovery snapshot is not an object".to_owned())?
-            .remove("recovery_directory");
+    recovery_snapshot_digest_from_persisted_value(&mut evidence)
+}
+
+/// Hashes stored recovery evidence without changing its JSON field order.
+///
+/// The remote transaction identity includes the snapshot's persisted field
+/// order. The `serde_json` `preserve_order` feature keeps it intact so
+/// reconciliation can validate older records after the typed model changes.
+fn recovery_snapshot_digest_from_persisted_value(evidence: &mut Value) -> Result<String, String> {
+    let object = evidence
+        .as_object_mut()
+        .ok_or_else(|| "ROM recovery snapshot is not an object".to_owned())?;
+    match object.get("recovery_directory") {
+        None => {}
+        Some(Value::String(path)) if path.is_empty() => {
+            object.remove("recovery_directory");
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => return Err("ROM recovery directory is malformed".to_owned()),
     }
-    digest_json(&evidence)
+    digest_json(evidence)
 }
 
 /// Builds the post-authorization preamble that creates a missing mutex and locks it before READY.
@@ -284,8 +315,20 @@ fn remote_transaction_record_digest(
     snapshot: &ReviewSnapshot,
     helper_abi: &str,
     helper_sha256: &str,
+    persisted_recovery_evidence: &Value,
 ) -> Result<String, String> {
-    let record = remote_transaction_record(snapshot, helper_abi, helper_sha256)?;
+    let persisted_snapshot = persisted_recovery_evidence
+        .get("snapshot")
+        .ok_or_else(|| "stored ROM recovery evidence has no snapshot".to_owned())?;
+    let mut persisted_snapshot = persisted_snapshot.clone();
+    let recovery_evidence_digest =
+        recovery_snapshot_digest_from_persisted_value(&mut persisted_snapshot)?;
+    let record = remote_transaction_record_with_recovery_digest(
+        snapshot,
+        helper_abi,
+        helper_sha256,
+        &recovery_evidence_digest,
+    )?;
     Ok(transaction_record_digest(&record))
 }
 
@@ -4923,7 +4966,7 @@ impl RomEffect {
             .recovery_evidence()
             .cloned()
             .ok_or_else(|| "stored ROM obligation has no recovery evidence".to_owned())?;
-        let recovery: RomRecoveryEvidence = serde_json::from_value(evidence)
+        let recovery: RomRecoveryEvidence = serde_json::from_value(evidence.clone())
             .map_err(|error| format!("stored ROM recovery evidence is malformed: {error}"))?;
         if recovery.snapshot != self.snapshot
             || !is_sha256(&recovery.helper_sha256)
@@ -5069,6 +5112,7 @@ impl RomEffect {
             &self.snapshot,
             &recovery.helper_abi,
             &recovery.helper_sha256,
+            &evidence,
         )?;
         let journal_root = format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}");
         let remote_root = format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}");
@@ -8280,6 +8324,90 @@ pub(super) fn run_revalidation_cancellation_test_child() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconciliation_transaction_identity_preserves_stored_snapshot_encoding() {
+        let snapshot = super::ReviewSnapshot {
+            operation_id: "rom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            writer_owner_id: Some(format!("writer-{}", "b".repeat(32))),
+            operation: super::RomOperation::Add,
+            source_root: "/source".to_owned(),
+            source_manifest_digest: "c".repeat(64),
+            source_entries: Vec::new(),
+            source_bytes: 0,
+            profile_id: "profile".to_owned(),
+            profile_name: "Profile".to_owned(),
+            serial: crate::qualification_build::CONTROLLED_ROM_ANDROID_SERIAL.to_owned(),
+            transport_id: 1,
+            device_facts: crate::device_probe::DetectedDeviceFacts {
+                serial: Some(crate::qualification_build::CONTROLLED_ROM_ANDROID_SERIAL.to_owned()),
+                ..crate::device_probe::DetectedDeviceFacts::default()
+            },
+            emulator_identity: super::EmulatorIdentityObservation {
+                qemu_marker: "1".to_owned(),
+                avd_name: crate::qualification_build::CONTROLLED_ROM_AVD_NAME.to_owned(),
+            },
+            server_identity_digest: "d".repeat(64),
+            adb_executable_path: None,
+            selected_volume_identity_token: String::new(),
+            selected_volume_continuity_token: String::new(),
+            selected_root: "/storage/emulated/0".to_owned(),
+            selected_root_identity: "1:2".to_owned(),
+            recovery_directory: String::new(),
+            setup_location: super::SetupLocationRequest {
+                id: "internal".to_owned(),
+                name: "Internal shared storage".to_owned(),
+                volume_kind: super::VolumeKind::InternalShared,
+                volume_identity_token: None,
+                relative_path: std::path::PathBuf::from("roms"),
+            },
+            destination: "/storage/emulated/0/roms".to_owned(),
+            destination_entries: Vec::new(),
+            destination_manifest: Vec::new(),
+        };
+        let helper_abi = "arm64-v8a";
+        let helper_sha256 = "e".repeat(64);
+        let serialized = serde_json::to_value(&snapshot).unwrap();
+        let mut persisted_object = serde_json::Map::new();
+        for (key, value) in serialized.as_object().unwrap().iter().rev() {
+            persisted_object.insert(key.clone(), value.clone());
+        }
+        let persisted_snapshot = serde_json::Value::Object(persisted_object);
+        let persisted_snapshot_json = serde_json::to_string(&persisted_snapshot).unwrap();
+        let mut persisted_snapshot: serde_json::Value =
+            serde_json::from_str(&persisted_snapshot_json).unwrap();
+        let persisted_snapshot_digest = {
+            let object = persisted_snapshot.as_object_mut().unwrap();
+            object.remove("recovery_directory");
+            super::digest_json(&persisted_snapshot).unwrap()
+        };
+        assert_ne!(
+            persisted_snapshot_digest,
+            super::recovery_snapshot_digest(&snapshot).unwrap(),
+            "the fixture must distinguish stored field order from the current model"
+        );
+
+        let expected_record =
+            super::remote_transaction_record(&snapshot, helper_abi, &helper_sha256).unwrap();
+        let mut expected_record: serde_json::Value =
+            serde_json::from_str(&expected_record).unwrap();
+        expected_record["recoveryEvidenceSha256"] = serde_json::json!(persisted_snapshot_digest);
+        let expected_digest =
+            super::transaction_record_digest(&serde_json::to_string(&expected_record).unwrap());
+        let persisted_recovery_evidence = serde_json::json!({
+            "snapshot": persisted_snapshot,
+        });
+
+        // Keep the stored field order when validating an older transaction.
+        let actual_digest = super::remote_transaction_record_digest(
+            &snapshot,
+            helper_abi,
+            &helper_sha256,
+            &persisted_recovery_evidence,
+        )
+        .unwrap();
+        assert_eq!(actual_digest, expected_digest);
+    }
+
     #[test]
     fn settled_reconciliation_with_retained_mutex_exits_successfully() {
         let report = serde_json::json!({
