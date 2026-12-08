@@ -283,6 +283,7 @@ pub(super) enum ServerBehavior {
     TerminalEvidencePublicationFails,
     CancelAfterFirstFilePayload,
     FileHelperResponseMismatch,
+    PartialPublishFailureAfterWrite,
     CleanupRemainsPending,
     CleanupOwnerMismatch,
 }
@@ -873,18 +874,7 @@ fn handle_authorized_shell(
                                 .iter()
                                 .find(|(_, journal)| journal.owner_id.as_deref() == Some(owner))
                                 .map(|(operation, journal)| {
-                                    let cleanup_id = format!("{operation}-cleanup");
-                                    journal.transaction_digest.is_some()
-                                        && matches!(
-                                            journal.terminal.as_deref(),
-                                            Some("cleaned" | "pending")
-                                        )
-                                        && journal.started_invocations.contains(&cleanup_id)
-                                        && journal.started_invocations.iter().all(|invocation| {
-                                            invocation == &cleanup_id
-                                                || journal.invocations.get(invocation)
-                                                    == Some(&Some(0))
-                                        })
+                                    fake_journal_proves_stale_owner_quiescence(operation, journal)
                                 })
                         })
                         .unwrap_or(false);
@@ -990,6 +980,9 @@ fn handle_authorized_shell(
                         1,
                     );
                 };
+                let fail_after_publish = state.behavior
+                    == ServerBehavior::PartialPublishFailureAfterWrite
+                    && state.publish_dispatches == 0;
                 state.publish_dispatches += 1;
                 state.published_payloads.push(payload.clone());
                 if state.behavior == ServerBehavior::FileHelperResponseMismatch {
@@ -1019,9 +1012,16 @@ fn handle_authorized_shell(
                 );
                 if let Some(journal) = state.remote_journals.get_mut(&top_operation_id) {
                     journal.started_invocations.insert(operation_id.clone());
-                    journal
-                        .invocations
-                        .insert(operation_id, if writer_continues { None } else { Some(0) });
+                    journal.invocations.insert(
+                        operation_id,
+                        if writer_continues {
+                            None
+                        } else if fail_after_publish {
+                            Some(37)
+                        } else {
+                            Some(0)
+                        },
+                    );
                 }
                 if state.behavior == ServerBehavior::CancelAfterFirstFilePayload {
                     state
@@ -1029,6 +1029,15 @@ fn handle_authorized_shell(
                         .as_ref()
                         .expect("cancellation test installs the Engine token")
                         .request();
+                }
+                if fail_after_publish {
+                    state.remote_writer_active = false;
+                    return write_shell_result(
+                        stream,
+                        b"PARTIAL_PUBLISH_MARKER",
+                        b"simulated failure after publication",
+                        37,
+                    );
                 }
                 state.remote_writer_active = writer_continues;
                 (
@@ -1363,11 +1372,33 @@ fn handle_authorized_shell(
                         .and_then(|journal| journal.cleanup_lock_disposition.as_deref())
                         .unwrap_or("unknown")
                 };
+                let statusless_recovery_records = if state.behavior
+                    == ServerBehavior::PartialPublishFailureAfterWrite
+                {
+                    journal
+                            .into_iter()
+                            .flat_map(|journal| journal.invocations.iter())
+                            .filter(|(invocation_id, status)| {
+                                invocation_id.starts_with(&format!("{operation_id}-f"))
+                                    && invocation_ids
+                                        .iter()
+                                        .any(|requested| requested == *invocation_id)
+                                    && **status == Some(37)
+                            })
+                            .map(|(invocation_id, _)| {
+                                format!(
+                                    "PUBLISH_STATUS {invocation_id} missing\nRECOVERY_ROOT {invocation_id} present\nRECOVERY_FILE {invocation_id} stage absent\nRECOVERY_FILE {invocation_id} original absent\n"
+                                )
+                            })
+                            .collect::<String>()
+                } else {
+                    String::new()
+                };
                 (
-                    format!(
-        "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} helperArtifacts={helper_artifacts} foreignStagedOwners={foreign_staged_owners} transaction={transaction}\n"
-                    )
-                    .into_bytes(),
+                format!(
+                    "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} helperArtifacts={helper_artifacts} foreignStagedOwners={foreign_staged_owners} transaction={transaction}\n{statusless_recovery_records}"
+                )
+                .into_bytes(),
                     false,
                 )
             }
@@ -1505,6 +1536,59 @@ fn materialize_publication_parents(state: &mut ServerState, parents: Vec<String>
         };
         state.directories.insert(parent, identity);
     }
+}
+
+/// Matches the stale-owner evidence rules used after the Engine settles an operation.
+fn fake_journal_proves_stale_owner_quiescence(
+    operation_id: &str,
+    journal: &FakeRemoteJournal,
+) -> bool {
+    let bootstrap_id = format!("{operation_id}-bootstrap");
+    let cleanup_id = format!("{operation_id}-cleanup");
+    let file_prefix = format!("{operation_id}-f");
+    let directory_prefix = format!("{operation_id}-d");
+    let cleanup_started = journal.started_invocations.contains(&cleanup_id);
+    let cleanup_is_consistent = if cleanup_started {
+        matches!(journal.terminal.as_deref(), Some("cleaned" | "pending"))
+            && journal.invocations.get(&cleanup_id) == Some(&Some(0))
+            && matches!(
+                journal.cleanup_lock_disposition.as_deref(),
+                Some("released" | "retained")
+            )
+    } else {
+        journal.terminal.is_none()
+            && !journal.invocations.contains_key(&cleanup_id)
+            && journal.cleanup_lock_disposition.is_none()
+    };
+
+    journal
+        .transaction_digest
+        .as_deref()
+        .is_some_and(super::is_sha256)
+        && journal.started_invocations.contains(&bootstrap_id)
+        && journal.invocations.get(&bootstrap_id) == Some(&Some(0))
+        && cleanup_is_consistent
+        && journal
+            .invocations
+            .keys()
+            .all(|invocation| journal.started_invocations.contains(invocation))
+        && journal.started_invocations.iter().all(|invocation| {
+            if invocation == &bootstrap_id || invocation == &cleanup_id {
+                return journal.invocations.get(invocation) == Some(&Some(0));
+            }
+            let index = invocation
+                .strip_prefix(&file_prefix)
+                .or_else(|| invocation.strip_prefix(&directory_prefix));
+            index.is_some_and(|index| {
+                index.len() == 6
+                    && index.bytes().all(|byte| byte.is_ascii_digit())
+                    && match journal.invocations.get(invocation) {
+                        Some(None) => true,
+                        Some(Some(status)) => (0..=255).contains(status),
+                        None => false,
+                    }
+            })
+        })
 }
 
 /// Reports whether another file, directory, or cleanup mutation follows the first file publish.
@@ -2082,6 +2166,8 @@ mod authorized_command_tests {
             "/storage/emulated/0",
             "8:90",
             "/data/local/tmp/.emuchef-rom/stage",
+            ".emuchef-rom-recovery/rom-test-operation",
+            top_operation_id,
             "game.rom",
             "absent",
             &source_digest,
@@ -2302,6 +2388,9 @@ mod authorized_command_tests {
             &"c".repeat(64),
             &format!("/data/local/tmp/.emuchef-rom-journals/{operation_id}"),
             &format!("/data/local/tmp/emuchef-rom-{operation_id}"),
+            "/storage/emulated/0",
+            "1:2",
+            &format!("/storage/emulated/0/.emuchef-rom-recovery/{operation_id}"),
             &invocation_ids,
         )
         .unwrap();

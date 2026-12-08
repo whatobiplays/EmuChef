@@ -47,6 +47,7 @@ struct operation_status {
     int stage_fd;
     int mutation_started;
     int complete;
+    unsigned int version;
     unsigned int update_sequence;
     char operation_id[129];
     char action[16];
@@ -61,6 +62,14 @@ struct operation_status {
     char write_state[16];
     char flush_state[16];
     char status_name[160];
+    char recovery_path[256];
+    char stage_name[160];
+    char original_name[160];
+    uint64_t staged_device;
+    uint64_t staged_inode;
+    uint64_t original_device;
+    uint64_t original_inode;
+    int exchange_supported;
 };
 
 static struct operation_status current_operation_status = { .stage_fd = -1 };
@@ -542,6 +551,7 @@ static void sha256_from_fd(int file_fd, char output[65]) {
     output[64] = '\0';
 }
 
+#ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
 static int exchange_entries(int directory_fd, const char *first,
                             const char *second) {
 #if defined(__APPLE__)
@@ -557,22 +567,60 @@ static int exchange_entries(int directory_fd, const char *first,
     return -1;
 #endif
 }
+#endif
 
-static int rename_without_replacement(int directory_fd, const char *source,
-                                      const char *destination) {
+static int exchange_entries_between(int source_directory_fd, const char *source,
+                                    int destination_directory_fd,
+                                    const char *destination) {
 #if defined(__APPLE__)
-    return renameatx_np(directory_fd, source, directory_fd, destination,
-                        RENAME_EXCL);
+    return renameatx_np(source_directory_fd, source, destination_directory_fd,
+                        destination, RENAME_SWAP);
 #elif defined(__linux__) && defined(SYS_renameat2)
-    return (int)syscall(SYS_renameat2, directory_fd, source, directory_fd,
-                        destination, 1U);
+    return (int)syscall(SYS_renameat2, source_directory_fd, source,
+                        destination_directory_fd, destination, 2U);
 #else
-    (void)directory_fd;
+    (void)source_directory_fd;
     (void)source;
+    (void)destination_directory_fd;
     (void)destination;
     errno = ENOTSUP;
     return -1;
 #endif
+}
+
+static int rename_without_replacement_between(int source_directory_fd,
+                                              const char *source,
+                                              int destination_directory_fd,
+                                              const char *destination) {
+#if defined(__APPLE__)
+    return renameatx_np(source_directory_fd, source, destination_directory_fd,
+                        destination, RENAME_EXCL);
+#elif defined(__linux__) && defined(SYS_renameat2)
+    return (int)syscall(SYS_renameat2, source_directory_fd, source,
+                        destination_directory_fd, destination, 1U);
+#else
+    (void)source_directory_fd;
+    (void)source;
+    (void)destination_directory_fd;
+    (void)destination;
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
+
+static void hex_encode(const char *input, char *output, size_t output_size) {
+    static const char digits[] = "0123456789abcdef";
+    size_t input_length = strlen(input);
+    if (input_length > (output_size - 1) / 2) {
+        errno = EOVERFLOW;
+        fail("encode operation status path");
+    }
+    for (size_t index = 0; index < input_length; index++) {
+        unsigned char byte = (unsigned char)input[index];
+        output[index * 2] = digits[byte >> 4];
+        output[index * 2 + 1] = digits[byte & 0x0f];
+    }
+    output[input_length * 2] = '\0';
 }
 
 static bool entry_matches_open_file(int parent_fd, const char *name,
@@ -780,18 +828,437 @@ static int flush_status_directory(int directory_fd) {
     return result;
 }
 
+static bool entry_matches_stat(int directory_fd, const char *name,
+                               const struct stat *expected) {
+    struct stat actual;
+    return fstatat(directory_fd, name, &actual, AT_SYMLINK_NOFOLLOW) == 0 &&
+           S_ISREG(actual.st_mode) && actual.st_dev == expected->st_dev &&
+           actual.st_ino == expected->st_ino;
+}
+
+static int open_recovery_directory(int root_fd, const char *relative,
+                                   const char *owner_id,
+                                   const char *selected_identity) {
+    if (!valid_operation_id(owner_id) || relative[0] == '\0') {
+        errno = EINVAL;
+        fail("invalid reviewed ROM recovery owner");
+    }
+    struct path_parts path = split_relative(relative);
+    int parent = open_relative_parent_create(root_fd, &path);
+    const char *leaf = path.items[path.count - 1];
+    struct stat entry_status;
+    bool created = false;
+    if (fstatat(parent, leaf, &entry_status, AT_SYMLINK_NOFOLLOW) < 0) {
+        if (errno != ENOENT || mkdirat(parent, leaf, 0700) < 0) {
+            close(parent);
+            free(path.items);
+            free(path.storage);
+            fail("create operation recovery directory");
+        }
+        sync_directory(parent, "flush operation recovery directory creation");
+        created = true;
+    } else if (!S_ISDIR(entry_status.st_mode)) {
+        close(parent);
+        free(path.items);
+        free(path.storage);
+        errno = EINVAL;
+        fail("operation recovery path is not a directory");
+    }
+    int recovery_fd = openat(parent, leaf,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (recovery_fd < 0) {
+        close(parent);
+        free(path.items);
+        free(path.storage);
+        fail("open operation recovery directory");
+    }
+    struct stat recovery_status;
+    if (fstat(recovery_fd, &recovery_status) < 0 ||
+        !S_ISDIR(recovery_status.st_mode) || recovery_status.st_uid != getuid() ||
+        (recovery_status.st_mode & 077) != 0) {
+        close(recovery_fd);
+        close(parent);
+        free(path.items);
+        free(path.storage);
+        errno = EPERM;
+        fail("validate operation recovery directory ownership");
+    }
+
+    char expected[384];
+    int expected_length = snprintf(expected, sizeof(expected), "RECOVERY 1 %s %s\n",
+                                   owner_id, selected_identity);
+    if (expected_length <= 0 || (size_t)expected_length >= sizeof(expected)) {
+        close(recovery_fd);
+        close(parent);
+        free(path.items);
+        free(path.storage);
+        errno = EOVERFLOW;
+        fail("format operation recovery owner record");
+    }
+    if (created) {
+        int owner_fd = openat(recovery_fd, ".owner.v1",
+                              O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                                  O_CLOEXEC,
+                              0600);
+        if (owner_fd < 0 ||
+            write_all_status(owner_fd, expected, (size_t)expected_length) < 0 ||
+            fsync(owner_fd) < 0) {
+            if (owner_fd >= 0) {
+                close(owner_fd);
+            }
+            close(recovery_fd);
+            close(parent);
+            free(path.items);
+            free(path.storage);
+            fail("persist operation recovery owner record");
+        }
+        close(owner_fd);
+        sync_directory(recovery_fd, "flush operation recovery owner record");
+    } else {
+        int owner_fd = openat(recovery_fd, ".owner.v1", O_RDONLY | O_NOFOLLOW |
+                                                           O_CLOEXEC);
+        struct stat owner_status;
+        char actual[384];
+        size_t used = 0;
+        if (owner_fd < 0 || fstat(owner_fd, &owner_status) < 0 ||
+            !S_ISREG(owner_status.st_mode) || owner_status.st_size != expected_length) {
+            if (owner_fd >= 0) {
+                close(owner_fd);
+            }
+            close(recovery_fd);
+            close(parent);
+            free(path.items);
+            free(path.storage);
+            errno = EINVAL;
+            fail("validate operation recovery owner record");
+        }
+        while (used < (size_t)owner_status.st_size) {
+            ssize_t count = read(owner_fd, actual + used,
+                                 (size_t)owner_status.st_size - used);
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count <= 0) {
+                close(owner_fd);
+                close(recovery_fd);
+                close(parent);
+                free(path.items);
+                free(path.storage);
+                errno = EIO;
+                fail("read operation recovery owner record");
+            }
+            used += (size_t)count;
+        }
+        close(owner_fd);
+        if (memcmp(actual, expected, used) != 0) {
+            close(recovery_fd);
+            close(parent);
+            free(path.items);
+            free(path.storage);
+            errno = ESTALE;
+            fail("operation recovery owner identity changed");
+        }
+    }
+    close(parent);
+    free(path.items);
+    free(path.storage);
+    return recovery_fd;
+}
+
+static void create_probe_file(int directory_fd, const char *name,
+                              const char *contents) {
+    int descriptor = openat(directory_fd, name,
+                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                                O_CLOEXEC,
+                            0600);
+    if (descriptor < 0 ||
+        write_all_status(descriptor, contents, strlen(contents)) < 0 ||
+        fsync(descriptor) < 0) {
+        if (descriptor >= 0) {
+            close(descriptor);
+        }
+        fail("create durable rename capability probe");
+    }
+    close(descriptor);
+}
+
+static bool read_exact_file_at(int directory_fd, const char *name,
+                               const char *expected) {
+    int descriptor = openat(directory_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (descriptor < 0) {
+        return false;
+    }
+    struct stat status;
+    char contents[256];
+    if (fstat(descriptor, &status) < 0 || !S_ISREG(status.st_mode) ||
+        status.st_size < 0 || (size_t)status.st_size >= sizeof(contents)) {
+        close(descriptor);
+        return false;
+    }
+    size_t used = 0;
+    while (used < (size_t)status.st_size) {
+        ssize_t count = read(descriptor, contents + used,
+                             (size_t)status.st_size - used);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            close(descriptor);
+            return false;
+        }
+        used += (size_t)count;
+    }
+    close(descriptor);
+    return used == strlen(expected) && memcmp(contents, expected, used) == 0;
+}
+
+static int ensure_rename_capabilities(int destination_parent_fd,
+                                     int recovery_fd,
+                                     const char *operation_id) {
+    struct stat destination_directory_status;
+    struct stat recovery_directory_status;
+    if (fstat(destination_parent_fd, &destination_directory_status) < 0 ||
+        fstat(recovery_fd, &recovery_directory_status) < 0 ||
+        !S_ISDIR(destination_directory_status.st_mode) ||
+        !S_ISDIR(recovery_directory_status.st_mode) ||
+        destination_directory_status.st_dev != recovery_directory_status.st_dev) {
+        errno = EXDEV;
+        fail("ROM destination and recovery directories are not on one filesystem");
+    }
+    /* Reuse one probe result for this destination and recovery directory pair. */
+    char marker_name[192];
+    int marker_name_length = snprintf(marker_name, sizeof(marker_name),
+                                      ".capabilities-%" PRIuMAX "-%" PRIuMAX
+                                      "-%" PRIuMAX ".v2",
+                                      (uintmax_t)destination_directory_status.st_dev,
+                                      (uintmax_t)destination_directory_status.st_ino,
+                                      (uintmax_t)recovery_directory_status.st_ino);
+    if (marker_name_length <= 0 || (size_t)marker_name_length >= sizeof(marker_name)) {
+        errno = EOVERFLOW;
+        fail("format rename capability record");
+    }
+    char marker_supported[160];
+    char marker_unsupported[160];
+    int supported_length = snprintf(marker_supported, sizeof(marker_supported),
+                                    "CAPABILITIES 2 dev=%" PRIuMAX
+                                    " destination=%" PRIuMAX
+                                    " recovery=%" PRIuMAX
+                                    " exchange=1 noreplace=1\n",
+                                    (uintmax_t)destination_directory_status.st_dev,
+                                    (uintmax_t)destination_directory_status.st_ino,
+                                    (uintmax_t)recovery_directory_status.st_ino);
+    int unsupported_length = snprintf(marker_unsupported, sizeof(marker_unsupported),
+                                      "CAPABILITIES 2 dev=%" PRIuMAX
+                                      " destination=%" PRIuMAX
+                                      " recovery=%" PRIuMAX
+                                      " exchange=0 noreplace=1\n",
+                                      (uintmax_t)destination_directory_status.st_dev,
+                                      (uintmax_t)destination_directory_status.st_ino,
+                                      (uintmax_t)recovery_directory_status.st_ino);
+    if (supported_length <= 0 ||
+        (size_t)supported_length >= sizeof(marker_supported) ||
+        unsupported_length <= 0 ||
+        (size_t)unsupported_length >= sizeof(marker_unsupported)) {
+        errno = EOVERFLOW;
+        fail("format rename capability record contents");
+    }
+    struct stat marker_status;
+    if (fstatat(recovery_fd, marker_name, &marker_status, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(marker_status.st_mode) ||
+            (!read_exact_file_at(recovery_fd, marker_name, marker_supported) &&
+             !read_exact_file_at(recovery_fd, marker_name, marker_unsupported))) {
+            errno = EINVAL;
+            fail("validate existing rename capability record");
+        }
+        return read_exact_file_at(recovery_fd, marker_name, marker_supported) ? 1 : 0;
+    }
+    if (errno != ENOENT) {
+        fail("inspect rename capability record");
+    }
+
+    char probe_directory_name[192];
+    int probe_name_length = snprintf(probe_directory_name, sizeof(probe_directory_name),
+                                     ".rename-capability-probe-%s", operation_id);
+    /* The probe directory shares the actual destination parent's mount. */
+    if (probe_name_length <= 0 ||
+        (size_t)probe_name_length >= sizeof(probe_directory_name) ||
+        mkdirat(destination_parent_fd, probe_directory_name, 0700) < 0) {
+        fail("create rename capability probe directory");
+    }
+    sync_directory(destination_parent_fd, "flush rename capability probe directory");
+    int probe_fd = openat(destination_parent_fd, probe_directory_name,
+                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (probe_fd < 0) {
+        fail("open rename capability probe directory");
+    }
+
+    create_probe_file(probe_fd, "exchange-source", "exchange-source\n");
+    create_probe_file(recovery_fd, ".probe-exchange-target", "exchange-target\n");
+    sync_directory(probe_fd, "flush rename exchange probe source");
+    sync_directory(recovery_fd, "flush rename exchange probe target");
+    struct stat exchange_source_status;
+    struct stat exchange_target_status;
+    if (fstatat(probe_fd, "exchange-source", &exchange_source_status,
+                AT_SYMLINK_NOFOLLOW) < 0 ||
+        fstatat(recovery_fd, ".probe-exchange-target", &exchange_target_status,
+                AT_SYMLINK_NOFOLLOW) < 0 ||
+        !S_ISREG(exchange_source_status.st_mode) ||
+        !S_ISREG(exchange_target_status.st_mode) ||
+        exchange_source_status.st_dev != exchange_target_status.st_dev) {
+        errno = EINVAL;
+        fail("validate rename exchange probe operands");
+    }
+    int exchange_supported = 0;
+    if (exchange_entries_between(probe_fd, "exchange-source", recovery_fd,
+                                 ".probe-exchange-target") == 0) {
+        struct stat exchanged_source;
+        struct stat exchanged_target;
+        if (fstatat(probe_fd, "exchange-source", &exchanged_source,
+                    AT_SYMLINK_NOFOLLOW) < 0 ||
+            fstatat(recovery_fd, ".probe-exchange-target", &exchanged_target,
+                    AT_SYMLINK_NOFOLLOW) < 0 ||
+            exchanged_source.st_dev != exchange_target_status.st_dev ||
+            exchanged_source.st_ino != exchange_target_status.st_ino ||
+            exchanged_target.st_dev != exchange_source_status.st_dev ||
+            exchanged_target.st_ino != exchange_source_status.st_ino ||
+            exchange_entries_between(probe_fd, "exchange-source", recovery_fd,
+                                     ".probe-exchange-target") < 0) {
+            errno = ESTALE;
+            fail("verify and restore rename exchange probe");
+        }
+        exchange_supported = 1;
+    } else {
+        int exchange_errno = errno;
+        if (exchange_errno != EINVAL && exchange_errno != ENOSYS &&
+            exchange_errno != EOPNOTSUPP && exchange_errno != ENOTSUP) {
+            errno = exchange_errno;
+            fail("probe rename exchange capability");
+        }
+        if (!entry_matches_stat(probe_fd, "exchange-source", &exchange_source_status) ||
+            !entry_matches_stat(recovery_fd, ".probe-exchange-target",
+                                &exchange_target_status)) {
+            errno = ESTALE;
+            fail("verify unsupported rename exchange probe operands");
+        }
+    }
+    if (unlinkat(probe_fd, "exchange-source", 0) < 0 ||
+        unlinkat(recovery_fd, ".probe-exchange-target", 0) < 0) {
+        fail("remove rename exchange probe entries");
+    }
+
+    create_probe_file(probe_fd, "noreplace-source", "noreplace-source\n");
+    struct stat noreplace_source_status;
+    if (fstatat(probe_fd, "noreplace-source", &noreplace_source_status,
+                AT_SYMLINK_NOFOLLOW) < 0 ||
+        rename_without_replacement_between(probe_fd, "noreplace-source",
+                                           recovery_fd, ".probe-noreplace-target") < 0) {
+        fail("probe successful no-replace publication");
+    }
+    struct stat noreplace_target_status;
+    if (fstatat(recovery_fd, ".probe-noreplace-target", &noreplace_target_status,
+                AT_SYMLINK_NOFOLLOW) < 0 ||
+        noreplace_target_status.st_dev != noreplace_source_status.st_dev ||
+        noreplace_target_status.st_ino != noreplace_source_status.st_ino) {
+        errno = ESTALE;
+        fail("verify successful no-replace publication");
+    }
+    create_probe_file(probe_fd, "occupied-source", "occupied-source\n");
+    struct stat occupied_source_status;
+    if (fstatat(probe_fd, "occupied-source", &occupied_source_status,
+                AT_SYMLINK_NOFOLLOW) < 0) {
+        fail("inspect occupied no-replace source");
+    }
+    errno = 0;
+    int occupied_result = rename_without_replacement_between(
+        probe_fd, "occupied-source", recovery_fd, ".probe-noreplace-target");
+    int occupied_errno = errno;
+    if (occupied_result == 0 || occupied_errno != EEXIST ||
+        !entry_matches_stat(probe_fd, "occupied-source", &occupied_source_status) ||
+        !entry_matches_stat(recovery_fd, ".probe-noreplace-target",
+                            &noreplace_target_status)) {
+        errno = EINVAL;
+        fail("verify occupied no-replace rejection");
+    }
+    if (rename_without_replacement_between(recovery_fd, ".probe-noreplace-target",
+                                           probe_fd, "noreplace-source") < 0 ||
+        unlinkat(probe_fd, "noreplace-source", 0) < 0 ||
+        unlinkat(probe_fd, "occupied-source", 0) < 0) {
+        fail("restore no-replace capability probe entries");
+    }
+    sync_directory(probe_fd, "flush rename capability probe cleanup");
+    sync_directory(recovery_fd, "flush rename capability probe cleanup");
+    close(probe_fd);
+    if (unlinkat(destination_parent_fd, probe_directory_name, AT_REMOVEDIR) < 0) {
+        fail("remove rename capability probe directory");
+    }
+    sync_directory(destination_parent_fd, "flush rename capability probe removal");
+
+    const char *marker = exchange_supported ? marker_supported : marker_unsupported;
+    size_t marker_length = exchange_supported ? (size_t)supported_length
+                                               : (size_t)unsupported_length;
+    int marker_fd = openat(recovery_fd, marker_name,
+                           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                           0600);
+    if (marker_fd < 0 ||
+        write_all_status(marker_fd, marker, marker_length) < 0 ||
+        fsync(marker_fd) < 0) {
+        if (marker_fd >= 0) {
+            close(marker_fd);
+        }
+        fail("persist rename capability record");
+    }
+    close(marker_fd);
+    sync_directory(recovery_fd, "flush rename capability record");
+    return exchange_supported;
+}
+
 static int write_operation_status(int initial) {
     struct operation_status *status = &current_operation_status;
-    char line[1024];
-    int length = snprintf(
-        line, sizeof(line),
-        "STATUS 1 %s %s %s %s %s %" PRIu64 " %s %" PRIu64
-        " %s %" PRIu64 " %s %s\n",
-        status->operation_id, status->action, status->phase, status->relative_path,
-        status->source_sha256, status->source_length,
-        status->original_sha256, status->original_length,
-        status->result_sha256, status->result_length,
-        status->write_state, status->flush_state);
+    char line[2048];
+    int length;
+    if (status->version == 2) {
+        char relative_hex[513];
+        char recovery_hex[513];
+        char staged_identity[64];
+        char original_identity[64];
+        hex_encode(status->relative_path, relative_hex, sizeof(relative_hex));
+        hex_encode(status->recovery_path, recovery_hex, sizeof(recovery_hex));
+        int staged_length = snprintf(staged_identity, sizeof(staged_identity),
+                                     "%" PRIu64 ":%" PRIu64,
+                                     status->staged_device, status->staged_inode);
+        int original_length_text = snprintf(original_identity,
+                                            sizeof(original_identity),
+                                            "%" PRIu64 ":%" PRIu64,
+                                            status->original_device,
+                                            status->original_inode);
+        if (staged_length <= 0 || (size_t)staged_length >= sizeof(staged_identity) ||
+            original_length_text <= 0 ||
+            (size_t)original_length_text >= sizeof(original_identity)) {
+            errno = EOVERFLOW;
+            return -1;
+        }
+        length = snprintf(
+            line, sizeof(line),
+            "STATUS 2 %s publish %s %s %s %s %" PRIu64 " %s %" PRIu64
+            " %s %s %s %s %s %" PRIu64 " %s %s exchange=%d\n",
+            status->operation_id, status->phase, relative_hex, recovery_hex,
+            status->source_sha256, status->source_length,
+            status->original_sha256, status->original_length,
+            status->stage_name, staged_identity, status->original_name,
+            original_identity, status->result_sha256, status->result_length,
+            status->write_state, status->flush_state,
+            status->exchange_supported);
+    } else {
+        length = snprintf(
+            line, sizeof(line),
+            "STATUS 1 %s %s %s %s %s %" PRIu64 " %s %" PRIu64
+            " %s %" PRIu64 " %s %s\n",
+            status->operation_id, status->action, status->phase,
+            status->relative_path, status->source_sha256, status->source_length,
+            status->original_sha256, status->original_length,
+            status->result_sha256, status->result_length,
+            status->write_state, status->flush_state);
+    }
     if (length <= 0 || (size_t)length >= sizeof(line)) {
         errno = EOVERFLOW;
         return -1;
@@ -874,7 +1341,8 @@ static void finalize_operation_status(void) {
 static void begin_operation_status(const char *stage_root, const char *operation_id,
                                   const char *action, const char *source_sha256,
                                   uint64_t source_length, const char *original_sha256,
-                                  uint64_t original_length, const char *relative_path) {
+                                  uint64_t original_length, const char *relative_path,
+                                  const char *recovery_path) {
     struct operation_status *status = &current_operation_status;
     if (!valid_operation_id(operation_id) ||
         (strcmp(action, "create") != 0 && strcmp(action, "replace") != 0 &&
@@ -885,6 +1353,7 @@ static void begin_operation_status(const char *stage_root, const char *operation
         fail("invalid operation status identity");
     }
     status->stage_fd = open_absolute_directory(stage_root);
+    status->version = strcmp(action, "publish") == 0 ? 2U : 1U;
     snprintf(status->operation_id, sizeof(status->operation_id), "%s", operation_id);
     snprintf(status->action, sizeof(status->action), "%s", action);
     snprintf(status->relative_path, sizeof(status->relative_path), "%s", relative_path);
@@ -897,8 +1366,21 @@ static void begin_operation_status(const char *stage_root, const char *operation
     status->result_length = 0;
     snprintf(status->write_state, sizeof(status->write_state), "none");
     snprintf(status->flush_state, sizeof(status->flush_state), "none");
+    if (status->version == 2) {
+        if (recovery_path == NULL || strlen(recovery_path) >= sizeof(status->recovery_path)) {
+            errno = EINVAL;
+            fail("invalid reviewed ROM recovery path");
+        }
+        snprintf(status->recovery_path, sizeof(status->recovery_path), "%s",
+                 recovery_path);
+        snprintf(status->stage_name, sizeof(status->stage_name), ".stage-%s",
+                 operation_id);
+        snprintf(status->original_name, sizeof(status->original_name),
+                 ".original-%s", operation_id);
+    }
+    const char *version_suffix = status->version == 2 ? "v2" : "v1";
     int name_length = snprintf(status->status_name, sizeof(status->status_name),
-                               ".operation-%s.v1", operation_id);
+                               ".operation-%s.%s", operation_id, version_suffix);
     if (name_length <= 0 || (size_t)name_length >= sizeof(status->status_name) ||
         write_operation_status(1) < 0) {
         fail("persist initial operation status");
@@ -940,16 +1422,23 @@ static void complete_operation_status(const char *result_sha256,
     }
 }
 
-static void query_operation_status(const char *stage_root, const char *operation_id) {
+static void query_operation_status(const char *stage_root, const char *operation_id,
+                                   const char *version) {
     if (!valid_operation_id(operation_id)) {
         errno = EINVAL;
         fail("invalid operation status query identity");
     }
+    if (strcmp(version, "v1") != 0 && strcmp(version, "v2") != 0) {
+        errno = EINVAL;
+        fail("unsupported operation status query version");
+    }
     int stage_fd = open_absolute_directory(stage_root);
     char name[160];
     char prefix[160];
-    int name_length = snprintf(name, sizeof(name), ".operation-%s.v1", operation_id);
-    int prefix_length = snprintf(prefix, sizeof(prefix), "STATUS 1 %s ", operation_id);
+    int name_length = snprintf(name, sizeof(name), ".operation-%s.%s", operation_id,
+                               version);
+    int prefix_length = snprintf(prefix, sizeof(prefix), "STATUS %c %s ",
+                                 version[1], operation_id);
     if (name_length <= 0 || (size_t)name_length >= sizeof(name) ||
         prefix_length <= 0 || (size_t)prefix_length >= sizeof(prefix)) {
         close(stage_fd);
@@ -963,13 +1452,13 @@ static void query_operation_status(const char *stage_root, const char *operation
     }
     struct stat status;
     if (fstat(descriptor, &status) < 0 || !S_ISREG(status.st_mode) ||
-        status.st_size <= 0 || status.st_size > 1024) {
+        status.st_size <= 0 || status.st_size > 2048) {
         close(descriptor);
         close(stage_fd);
         errno = EINVAL;
         fail("validate durable operation status");
     }
-    char line[1025];
+    char line[2049];
     size_t used = 0;
     while (used < (size_t)status.st_size) {
         ssize_t count = read(descriptor, line + used, (size_t)status.st_size - used);
@@ -1028,7 +1517,7 @@ static void create_file_exclusive(int root_fd, const char *stage_root,
     }
 
     begin_operation_status(stage_root, operation_id, "create", expected_source_sha256,
-                           (uint64_t)source_status.st_size, "absent", 0, "retroarch.cfg");
+(uint64_t)source_status.st_size, "absent", 0, "retroarch.cfg", NULL);
 
     int destination_parent = open_relative_parent(root_fd, &path);
     struct stat existing_target;
@@ -1252,12 +1741,17 @@ static void write_fd_all(int descriptor, const unsigned char *bytes, size_t leng
     }
 }
 
-static void publish_stream(int root_fd, const char *stage_root, const char *relative,
-                           const char *expected, const char *expected_source_sha256,
+static void publish_stream(int root_fd, const char *selected_identity,
+                           const char *stage_root,
+                           const char *recovery_relative,
+                           const char *recovery_owner_id,
+                           const char *relative, const char *expected,
+                           const char *expected_source_sha256,
                            const char *operation_id, uint64_t source_length) {
     struct path_parts path = split_relative(relative);
     bool invalid_path = false;
-    for (const unsigned char *cursor = (const unsigned char *)relative; *cursor != '\0'; cursor++) {
+    for (const unsigned char *cursor = (const unsigned char *)relative;
+         *cursor != '\0'; cursor++) {
         if (*cursor < 0x20 || *cursor == 0x7f) {
             invalid_path = true;
             break;
@@ -1265,6 +1759,7 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
     }
     if (path.count == 0 || strlen(relative) >= 256 || invalid_path ||
         strlen(expected_source_sha256) != 64 || !valid_operation_id(operation_id) ||
+        !valid_operation_id(recovery_owner_id) ||
         (strcmp(expected, "absent") != 0 && strncmp(expected, "file|", 5) != 0)) {
         errno = EINVAL;
         fail("invalid reviewed ROM publication request");
@@ -1293,7 +1788,10 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
     char original_sha256[65] = "absent";
     uint64_t original_length = 0;
     int reviewed_destination = -1;
+    struct stat original_status;
+    memset(&original_status, 0, sizeof(original_status));
     struct stat reviewed_parent_status;
+    memset(&reviewed_parent_status, 0, sizeof(reviewed_parent_status));
     if (parent_was_present) {
         verify_entry_precondition(reviewed_parent, leaf, expected);
         if (strncmp(expected, "file|", 5) == 0) {
@@ -1308,10 +1806,9 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
             memcpy(original_sha256, digest + 1, sizeof(original_sha256));
             reviewed_destination = openat(reviewed_parent, leaf,
                                           O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            struct stat existing_status;
             if (reviewed_destination < 0 ||
-                fstat(reviewed_destination, &existing_status) < 0 ||
-                !S_ISREG(existing_status.st_mode) || existing_status.st_size < 0) {
+                fstat(reviewed_destination, &original_status) < 0 ||
+                !S_ISREG(original_status.st_mode) || original_status.st_size < 0) {
                 if (reviewed_destination >= 0) {
                     close(reviewed_destination);
                 }
@@ -1320,7 +1817,7 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
                 free(path.storage);
                 fail("inspect reviewed ROM destination length");
             }
-            original_length = (uint64_t)existing_status.st_size;
+            original_length = (uint64_t)original_status.st_size;
         }
         if (fstat(reviewed_parent, &reviewed_parent_status) < 0) {
             close(reviewed_parent);
@@ -1331,12 +1828,16 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
     }
 
     await_operation_commit(operation_id);
-    begin_operation_status(stage_root, operation_id, "publish", expected_source_sha256,
-                           source_length, original_sha256, original_length, relative);
+    begin_operation_status(stage_root, operation_id, "publish",
+                           expected_source_sha256, source_length,
+                           original_sha256, original_length, relative,
+                           recovery_relative);
     mark_operation_commit_pending();
     mark_operation_mutation_started();
 
-    /* Missing parents are part of this file publication and are created after COMMIT. */
+    int recovery_fd = open_recovery_directory(root_fd, recovery_relative,
+                                              recovery_owner_id,
+                                              selected_identity);
     int destination_parent = open_relative_parent_create(root_fd, &path);
     if (parent_was_present) {
         struct stat current_parent_status;
@@ -1344,6 +1845,7 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
             current_parent_status.st_dev != reviewed_parent_status.st_dev ||
             current_parent_status.st_ino != reviewed_parent_status.st_ino) {
             close(destination_parent);
+            close(recovery_fd);
             close(reviewed_parent);
             free(path.items);
             free(path.storage);
@@ -1352,6 +1854,17 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
         close(reviewed_parent);
     }
     verify_entry_precondition(destination_parent, leaf, expected);
+    int exchange_supported = ensure_rename_capabilities(
+        destination_parent, recovery_fd, operation_id);
+#ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
+    if (getenv("EMU_CHEF_TEST_DISABLE_RENAME_EXCHANGE") != NULL) {
+        exchange_supported = 0;
+    }
+#endif
+    current_operation_status.exchange_supported = exchange_supported;
+    if (write_operation_status(0) < 0) {
+        fail("persist ROM rename capability evidence");
+    }
 
 #ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
     const char *destination_race =
@@ -1375,47 +1888,33 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
         }
         static const unsigned char raced_payload[] = "concurrent ROM bytes";
         write_fd_all(raced_file, raced_payload, sizeof(raced_payload) - 1);
-        if (fsync(raced_file) < 0) {
-            int saved_errno = errno;
-            close(raced_file);
-            errno = saved_errno;
+        if (fsync(raced_file) < 0 || close(raced_file) < 0) {
             fail("flush test ROM destination replacement");
         }
-        if (close(raced_file) < 0) {
-            fail("close test ROM destination replacement");
-        }
-        if (renameat(destination_parent, raced_name, destination_parent, leaf) <
-            0) {
-            int saved_errno = errno;
-            unlinkat(destination_parent, raced_name, 0);
-            errno = saved_errno;
+        if (renameat(destination_parent, raced_name, destination_parent, leaf) < 0) {
             fail("replace test ROM destination");
         }
     }
 #endif
 
-    char temporary[96];
-    int destination = -1;
-    for (unsigned int attempt = 0; attempt < 32; attempt++) {
-        int length = snprintf(temporary, sizeof(temporary),
-                              ".emuchef-rom-%ld-%u", (long)getpid(), attempt);
-        if (length <= 0 || (size_t)length >= sizeof(temporary)) {
-            errno = EOVERFLOW;
-            fail("format ROM temporary file");
-        }
-        destination = openat(destination_parent, temporary,
-                             O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (destination >= 0 || errno != EEXIST) {
-            break;
-        }
+    struct stat unexpected_status;
+    if (fstatat(recovery_fd, current_operation_status.stage_name,
+                &unexpected_status, AT_SYMLINK_NOFOLLOW) == 0 ||
+        fstatat(recovery_fd, current_operation_status.original_name,
+                &unexpected_status, AT_SYMLINK_NOFOLLOW) == 0) {
+        errno = EEXIST;
+        fail("operation recovery entry already exists");
     }
-    if (destination < 0) {
-        close(destination_parent);
-        free(path.items);
-        free(path.storage);
-        fail("create ROM staging file");
+    if (errno != ENOENT) {
+        fail("inspect operation recovery entries");
     }
 
+    int destination = openat(recovery_fd, current_operation_status.stage_name,
+                             O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                             0600);
+    if (destination < 0) {
+        fail("create operation-owned ROM staging file");
+    }
     uint64_t received = 0;
     unsigned char buffer[65536];
     while (received < source_length) {
@@ -1429,10 +1928,6 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
         }
         if (count <= 0) {
             close(destination);
-            unlinkat(destination_parent, temporary, 0);
-            close(destination_parent);
-            free(path.items);
-            free(path.storage);
             errno = EIO;
             fail("receive complete reviewed ROM payload");
         }
@@ -1444,13 +1939,9 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
     do {
         extra_count = read(STDIN_FILENO, &extra, sizeof(extra));
     } while (extra_count < 0 && errno == EINTR);
-    if (extra_count != 0 || fchmod(destination, 0644) < 0 || fsync(destination) < 0 ||
-        lseek(destination, 0, SEEK_SET) < 0) {
+    if (extra_count != 0 || fchmod(destination, 0644) < 0 ||
+        fsync(destination) < 0 || lseek(destination, 0, SEEK_SET) < 0) {
         close(destination);
-        unlinkat(destination_parent, temporary, 0);
-        close(destination_parent);
-        free(path.items);
-        free(path.storage);
         errno = EIO;
         fail("validate and flush staged ROM payload");
     }
@@ -1460,14 +1951,25 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
     sha256_from_fd(destination, staged_digest);
     if (strcmp(staged_digest, expected_source_sha256) != 0 ||
         fstat(destination, &staged_status) < 0 || !S_ISREG(staged_status.st_mode) ||
-        staged_status.st_size < 0 || (uint64_t)staged_status.st_size != source_length) {
+        staged_status.st_size < 0 ||
+        (uint64_t)staged_status.st_size != source_length) {
         close(destination);
-        unlinkat(destination_parent, temporary, 0);
-        close(destination_parent);
-        free(path.items);
-        free(path.storage);
         errno = ESTALE;
         fail("staged ROM payload digest or length changed");
+    }
+    sync_directory(recovery_fd, "flush staged ROM entry");
+    current_operation_status.staged_device = (uint64_t)staged_status.st_dev;
+    current_operation_status.staged_inode = (uint64_t)staged_status.st_ino;
+    current_operation_status.original_device = (uint64_t)original_status.st_dev;
+    current_operation_status.original_inode = (uint64_t)original_status.st_ino;
+    snprintf(current_operation_status.phase,
+             sizeof(current_operation_status.phase), "prepared");
+    snprintf(current_operation_status.write_state,
+             sizeof(current_operation_status.write_state), "complete");
+    snprintf(current_operation_status.flush_state,
+             sizeof(current_operation_status.flush_state), "complete");
+    if (write_operation_status(0) < 0) {
+        fail("persist ROM replacement intent");
     }
     verify_entry_precondition(destination_parent, leaf, expected);
 
@@ -1483,207 +1985,295 @@ static void publish_stream(int root_fd, const char *stage_root, const char *rela
             fail("create test ROM target after precondition");
         }
         write_fd_all(raced, raced_payload, sizeof(raced_payload) - 1);
-        if (fsync(raced) < 0) {
-            int saved_errno = errno;
-            close(raced);
-            errno = saved_errno;
+        if (fsync(raced) < 0 || close(raced) < 0) {
             fail("flush test ROM target after precondition");
         }
-        if (close(raced) < 0) {
-            fail("close test ROM target after precondition");
+    }
+    const char *rollback_race =
+        getenv("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE");
+    if (rollback_race != NULL && strcmp(rollback_race, "after-park") != 0) {
+        static const unsigned char changed_payload[] =
+            "concurrent bytes before rollback";
+        if (strcmp(rollback_race, "identity-replacement") == 0) {
+            static const unsigned char identity_replacement_payload[] =
+                "concurrent ROM bytes";
+            const char *raced_name = ".test-raced-destination";
+            int changed = openat(destination_parent, raced_name,
+                                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                                     O_CLOEXEC,
+                                 0644);
+            if (changed < 0) {
+                fail("create test ROM destination replacement");
+            }
+            write_fd_all(changed, identity_replacement_payload,
+                         sizeof(identity_replacement_payload) - 1);
+            if (fsync(changed) < 0 || close(changed) < 0 ||
+                renameat(destination_parent, raced_name, destination_parent,
+                         leaf) < 0 ||
+                fsync(destination_parent) < 0) {
+                fail("publish test ROM destination replacement");
+            }
+        } else {
+            int changed = openat(destination_parent, leaf,
+                                 O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+            if (changed < 0) {
+                fail("open test ROM destination before rollback");
+            }
+            write_fd_all(changed, changed_payload, sizeof(changed_payload) - 1);
+            if (fsync(changed) < 0 || close(changed) < 0) {
+                fail("flush test ROM destination before rollback");
+            }
         }
     }
-const char *rollback_race =
-    getenv("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE");
-if (rollback_race != NULL) {
-    int changed = openat(destination_parent, leaf,
-                         O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
-    static const unsigned char changed_payload[] =
-        "concurrent bytes before rollback";
-    if (changed < 0) {
-        fail("open test ROM destination before rollback");
-    }
-    write_fd_all(changed, changed_payload, sizeof(changed_payload) - 1);
-    if (fsync(changed) < 0) {
-        int saved_errno = errno;
-        close(changed);
-        errno = saved_errno;
-        fail("flush test ROM destination before rollback");
-    }
-    if (close(changed) < 0) {
-        fail("close test ROM destination before rollback");
-    }
-}
 #endif
 
-    int publish_result;
+    int publish_result = -1;
     if (strcmp(expected, "absent") == 0) {
-        /* Android shared storage can reject hard links even when the directory is writable. */
-        publish_result = rename_without_replacement(destination_parent, temporary, leaf);
-    } else {
-        /* The swap leaves the old entry available for verification. */
-        publish_result = exchange_entries(destination_parent, temporary, leaf);
-        if (publish_result == 0 &&
-            (!entry_matches_open_file(destination_parent, temporary,
-                                      reviewed_destination) ||
-             !open_file_matches_digest(reviewed_destination,
-                                       original_sha256))) {
+        publish_result = rename_without_replacement_between(
+            recovery_fd, current_operation_status.stage_name,
+            destination_parent, leaf);
+        if (publish_result < 0) {
+            fail("publish reviewed absent ROM payload");
+        }
+        if (fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
+            fail("flush published ROM namespace");
+        }
 #ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
-if (rollback_race != NULL && strcmp(rollback_race, "during") == 0) {
-    char raced_name[96];
-    int raced_name_length = snprintf(raced_name, sizeof(raced_name),
-                                     ".emuchef-test-rollback-%ld",
-                                     (long)getpid());
-    if (raced_name_length <= 0 ||
-        (size_t)raced_name_length >= sizeof(raced_name)) {
-        errno = EOVERFLOW;
-        fail("format test ROM rollback replacement");
-    }
-    int raced_file = openat(destination_parent, raced_name,
-                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
-                                O_CLOEXEC,
-                            0600);
-    if (raced_file < 0) {
-        fail("create test ROM rollback replacement");
-    }
-    static const unsigned char raced_payload[] =
-        "concurrent bytes during rollback";
-    write_fd_all(raced_file, raced_payload, sizeof(raced_payload) - 1);
-    if (fsync(raced_file) < 0) {
-        int saved_errno = errno;
-        close(raced_file);
-        errno = saved_errno;
-        fail("flush test ROM rollback replacement");
-    }
-    if (close(raced_file) < 0) {
-        fail("close test ROM rollback replacement");
-    }
-    if (renameat(destination_parent, raced_name, destination_parent, leaf) < 0) {
-        int saved_errno = errno;
-        unlinkat(destination_parent, raced_name, 0);
-        errno = saved_errno;
-        fail("replace test ROM destination during rollback");
-    }
-}
+        if (getenv("EMU_CHEF_TEST_EXIT_AFTER_PUBLISH_RENAME") != NULL) {
+            _exit(91);
+        }
 #endif
-/* Move the current leaf aside so rollback cannot replace a newer entry. */
-char rollback_entry[96];
-bool rollback_entry_moved = false;
-for (unsigned int attempt = 0; attempt < 32; attempt++) {
-    int rollback_length = snprintf(
-        rollback_entry, sizeof(rollback_entry), ".emuchef-rom-rollback-%ld-%u",
-        (long)getpid(), attempt);
-    if (rollback_length <= 0 ||
-        (size_t)rollback_length >= sizeof(rollback_entry)) {
-        errno = EOVERFLOW;
-        break;
-    }
-    if (rename_without_replacement(destination_parent, leaf, rollback_entry) ==
-        0) {
-        rollback_entry_moved = true;
-        break;
-    }
-    if (errno != EEXIST) {
-        break;
-    }
-}
-if (!rollback_entry_moved) {
-                close(destination);
-                close(reviewed_destination);
-                close(destination_parent);
-                free(path.items);
-                free(path.storage);
-    fail("preserve ROM destination during rollback");
+    } else if (exchange_supported) {
+        publish_result = exchange_entries_between(
+            recovery_fd, current_operation_status.stage_name,
+            destination_parent, leaf);
+        if (publish_result < 0) {
+            fail("exchange reviewed ROM payload");
+        }
+        if (fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
+            fail("flush exchanged ROM namespace");
+        }
+#ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
+        if (getenv("EMU_CHEF_TEST_EXIT_AFTER_PUBLISH_RENAME") != NULL) {
+            _exit(92);
+        }
+        const char *during_rollback =
+            getenv("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE");
+        if (during_rollback != NULL &&
+            strcmp(during_rollback, "during") == 0) {
+            char raced_name[96];
+            int raced_name_length = snprintf(raced_name, sizeof(raced_name),
+                                             ".emuchef-test-during-%ld",
+                                             (long)getpid());
+            if (raced_name_length <= 0 ||
+                (size_t)raced_name_length >= sizeof(raced_name)) {
+                errno = EOVERFLOW;
+                fail("format test ROM rollback replacement");
             }
-if (entry_matches_open_file(destination_parent, rollback_entry,
-                            destination)) {
-    if (rename_without_replacement(destination_parent, temporary, leaf) < 0) {
-        close(destination);
-        close(reviewed_destination);
-        close(destination_parent);
-        free(path.items);
-        free(path.storage);
-        fail("restore changed ROM destination");
-    }
-    if (open_file_matches_digest(destination, expected_source_sha256) &&
-        unlinkat(destination_parent, rollback_entry, 0) < 0) {
-        close(destination);
-        close(reviewed_destination);
-        close(destination_parent);
-        free(path.items);
-        free(path.storage);
-        fail("remove staged ROM after restoring destination");
-    }
-} else if (rename_without_replacement(destination_parent, rollback_entry,
-                                      leaf) < 0) {
-                close(destination);
-                close(reviewed_destination);
-                close(destination_parent);
-                free(path.items);
-                free(path.storage);
-    fail("restore concurrent ROM destination");
+            int raced_file = openat(destination_parent, raced_name,
+                                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                                        O_CLOEXEC,
+                                    0600);
+            if (raced_file < 0) {
+                fail("create test ROM rollback replacement");
             }
-            close(destination);
-            close(reviewed_destination);
-            close(destination_parent);
-            free(path.items);
-            free(path.storage);
+            static const unsigned char raced_payload[] =
+                "concurrent bytes during rollback";
+            write_fd_all(raced_file, raced_payload, sizeof(raced_payload) - 1);
+            if (fsync(raced_file) < 0 || close(raced_file) < 0 ||
+                exchange_entries(destination_parent, raced_name, leaf) < 0) {
+                fail("replace test ROM destination during rollback");
+            }
+            char raced_candidate[160];
+            int candidate_length = snprintf(raced_candidate,
+                                            sizeof(raced_candidate),
+                                            ".candidate-%s", operation_id);
+            if (candidate_length <= 0 ||
+                (size_t)candidate_length >= sizeof(raced_candidate) ||
+                rename_without_replacement_between(
+                    destination_parent, raced_name, recovery_fd,
+                    raced_candidate) < 0 ||
+                fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
+                fail("retain test ROM candidate during rollback");
+            }
+        }
+#endif
+        if (!entry_matches_open_file(destination_parent, leaf, destination)) {
             errno = ESTALE;
-            fail("reviewed ROM destination changed before publication");
+            fail("published ROM destination changed during replacement");
         }
-        if (publish_result == 0 && unlinkat(destination_parent, temporary, 0) < 0) {
-            close(destination);
-            close(reviewed_destination);
-            close(destination_parent);
-            free(path.items);
-            free(path.storage);
-            fail("remove replaced ROM destination");
+        int parked = rename_without_replacement_between(
+            recovery_fd, current_operation_status.stage_name,
+            recovery_fd, current_operation_status.original_name);
+        if (parked < 0) {
+            fail("park exchanged ROM original without replacement");
+        }
+        if (reviewed_destination < 0 ||
+            !entry_matches_open_file(recovery_fd,
+                                     current_operation_status.original_name,
+                                     reviewed_destination) ||
+            !open_file_matches_digest(reviewed_destination, original_sha256)) {
+            /* Restore the exact entry displaced by this exchange, then return
+             * this invocation's candidate to staging. No earlier file is
+             * rolled back, and every reverse move is identity-checked. */
+            int displaced = openat(recovery_fd,
+                                   current_operation_status.original_name,
+                                   O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat displaced_status;
+            if (displaced < 0 || fstat(displaced, &displaced_status) < 0 ||
+                !S_ISREG(displaced_status.st_mode) ||
+                !entry_matches_open_file(recovery_fd,
+                                         current_operation_status.original_name,
+                                         displaced) ||
+                !entry_matches_open_file(destination_parent, leaf, destination)) {
+                if (displaced >= 0) {
+                    close(displaced);
+                }
+                errno = ESTALE;
+                fail("verify exchanged ROM entries before compensation");
+            }
+            if (exchange_entries_between(
+                    recovery_fd, current_operation_status.original_name,
+                    destination_parent, leaf) < 0) {
+                close(displaced);
+                fail("restore displaced ROM destination");
+            }
+            if (!entry_matches_open_file(destination_parent, leaf, displaced) ||
+                !entry_matches_open_file(recovery_fd,
+                                         current_operation_status.original_name,
+                                         destination) ||
+                fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
+                close(displaced);
+                fail("verify restored ROM destination");
+            }
+            if (rename_without_replacement_between(
+                    recovery_fd, current_operation_status.original_name,
+                    recovery_fd, current_operation_status.stage_name) < 0 ||
+                !entry_matches_open_file(recovery_fd,
+                                         current_operation_status.stage_name,
+                                         destination) ||
+                fsync(recovery_fd) < 0) {
+                close(displaced);
+                fail("return staged ROM candidate after compensation");
+            }
+            if (close(displaced) < 0) {
+                fail("close displaced ROM entry after compensation");
+            }
+            snprintf(current_operation_status.phase,
+                     sizeof(current_operation_status.phase), "aborted");
+            if (write_operation_status(0) < 0) {
+                fail("persist compensated ROM replacement");
+            }
+            errno = ESTALE;
+            fail("reviewed ROM original changed during exchange");
+        }
+        if (fsync(recovery_fd) < 0) {
+            fail("flush parked ROM original");
+        }
+    } else {
+        if (rename_without_replacement_between(
+                destination_parent, leaf, recovery_fd,
+                current_operation_status.original_name) < 0) {
+            fail("park reviewed ROM original without replacement");
+        }
+        if (fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
+            fail("flush parked ROM original namespace");
+        }
+#ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
+        if (getenv("EMU_CHEF_TEST_EXIT_AFTER_ORIGINAL_PARK") != NULL) {
+            _exit(93);
+        }
+#endif
+        if (reviewed_destination < 0 ||
+            !entry_matches_open_file(recovery_fd,
+                                     current_operation_status.original_name,
+                                     reviewed_destination) ||
+            !open_file_matches_digest(reviewed_destination, original_sha256)) {
+            struct stat absent;
+            if (fstatat(destination_parent, leaf, &absent, AT_SYMLINK_NOFOLLOW) < 0 &&
+                errno == ENOENT) {
+                (void)rename_without_replacement_between(
+                    recovery_fd, current_operation_status.original_name,
+                    destination_parent, leaf);
+                (void)fsync(destination_parent);
+                (void)fsync(recovery_fd);
+            }
+            errno = ESTALE;
+            fail("parked ROM original differs from reviewed identity");
+        }
+        snprintf(current_operation_status.phase,
+                 sizeof(current_operation_status.phase), "original_parked");
+        if (write_operation_status(0) < 0) {
+            fail("persist parked ROM original identity");
+        }
+#ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
+    if (rollback_race != NULL && strcmp(rollback_race, "after-park") == 0) {
+        static const unsigned char occupied_payload[] =
+            "unexpected destination after original park";
+        int occupied = openat(destination_parent, leaf,
+                              O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                                  O_CLOEXEC,
+                              0644);
+        if (occupied < 0) {
+            fail("create test ROM destination after original park");
+        }
+        write_fd_all(occupied, occupied_payload, sizeof(occupied_payload) - 1);
+        if (fsync(occupied) < 0 || close(occupied) < 0) {
+            fail("flush test ROM destination after original park");
         }
     }
-    if (publish_result < 0) {
-        close(destination);
-        if (reviewed_destination >= 0) {
-            close(reviewed_destination);
+#endif
+        publish_result = rename_without_replacement_between(
+            recovery_fd, current_operation_status.stage_name,
+            destination_parent, leaf);
+        if (publish_result < 0) {
+            int saved_errno = errno;
+            struct stat absent;
+            if (fstatat(destination_parent, leaf, &absent, AT_SYMLINK_NOFOLLOW) < 0 &&
+                errno == ENOENT &&
+                entry_matches_open_file(recovery_fd,
+                                        current_operation_status.original_name,
+                                        reviewed_destination)) {
+                if (rename_without_replacement_between(
+                        recovery_fd, current_operation_status.original_name,
+                        destination_parent, leaf) == 0) {
+                    (void)fsync(destination_parent);
+                    (void)fsync(recovery_fd);
+                    snprintf(current_operation_status.phase,
+                             sizeof(current_operation_status.phase), "aborted");
+                    (void)write_operation_status(0);
+                }
+            }
+            errno = saved_errno;
+            fail("publish replacement ROM without overwriting an entry");
         }
-        unlinkat(destination_parent, temporary, 0);
-        close(destination_parent);
-        free(path.items);
-        free(path.storage);
-        fail("publish reviewed ROM payload");
+        if (fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
+            fail("flush replacement ROM namespace");
+        }
     }
-    if (reviewed_destination >= 0) {
-        close(reviewed_destination);
-    }
-    if (fsync(destination_parent) < 0 || lseek(destination, 0, SEEK_SET) < 0) {
-        close(destination);
-        close(destination_parent);
-        free(path.items);
-        free(path.storage);
-        fail("flush published ROM directory");
+
+    snprintf(current_operation_status.phase,
+             sizeof(current_operation_status.phase), "published");
+    if (write_operation_status(0) < 0) {
+        fail("persist published ROM identity");
     }
 
     char readback_digest[65];
     struct stat readback_status;
-    int readback = openat(destination_parent, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int readback = openat(destination_parent, leaf,
+                          O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (readback < 0 || fstat(readback, &readback_status) < 0 ||
         !S_ISREG(readback_status.st_mode) || readback_status.st_size < 0 ||
-        (uint64_t)readback_status.st_size != source_length) {
+        (uint64_t)readback_status.st_size != source_length ||
+        !entry_matches_open_file(destination_parent, leaf, destination)) {
         if (readback >= 0) {
             close(readback);
         }
-        close(destination);
-        close(destination_parent);
-        free(path.items);
-        free(path.storage);
         fail("inspect published ROM readback");
     }
     sha256_from_fd(readback, readback_digest);
     if (strcmp(readback_digest, expected_source_sha256) != 0) {
         close(readback);
-        close(destination);
-        close(destination_parent);
-        free(path.items);
-        free(path.storage);
         errno = ESTALE;
         fail("published ROM readback digest changed");
     }
@@ -1694,11 +2284,14 @@ if (entry_matches_open_file(destination_parent, rollback_entry,
     }
     close(readback);
     close(destination);
+    if (reviewed_destination >= 0) {
+        close(reviewed_destination);
+    }
     close(destination_parent);
+    close(recovery_fd);
     free(path.items);
     free(path.storage);
 }
-
 static void read_configuration_base64(int root_fd, const char *relative_path,
                                       const char *precondition) {
     static const char alphabet[] =
@@ -1991,7 +2584,7 @@ static void replace_configuration_in_place(
     begin_operation_status(stage_root, operation_id, "replace",
                            expected_source_sha256, (uint64_t)source_length,
                            expected_original_sha256, (uint64_t)parsed_original_length,
-                           "retroarch.cfg");
+"retroarch.cfg", NULL);
     await_operation_commit(operation_id);
     mark_operation_commit_pending();
 
@@ -2059,10 +2652,10 @@ int main(int argc, char **argv) {
         (argc == 9 && (strcmp(argv[5], "publish") == 0 ||
                        strcmp(argv[5], "publish-directory") == 0)) ||
         (argc == 10 && strcmp(argv[5], "create-file") == 0) ||
-        (argc == 11 && (strcmp(argv[5], "replace-file") == 0 ||
-                        strcmp(argv[5], "publish-stream") == 0));
+ (argc == 11 && strcmp(argv[5], "replace-file") == 0) ||
+ (argc == 13 && strcmp(argv[5], "publish-stream") == 0);
     if (!valid_request) {
-        fprintf(stderr, "usage: helper ROOT CANONICAL_PATH SELECTED_IDENTITY STAGE_ROOT ACTION RELATIVE_PATH PRECONDITION [SOURCE_SHA256]\n");
+fprintf(stderr, "usage: helper ROOT CANONICAL_PATH SELECTED_IDENTITY STAGE_ROOT ACTION RELATIVE_PATH PRECONDITION [SOURCE_SHA256 ...]\n");
         return 64;
     }
     int selected_root_fd = open_reviewed_selected_root(argv[1], argv[2]);
@@ -2079,11 +2672,11 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[5], "remove-dir") == 0) {
         remove_entry(selected_root_fd, argv[6], true, argv[7]);
     } else if (strcmp(argv[5], "operation-status") == 0) {
-        if (strcmp(argv[7], "v1") != 0) {
+        if (strcmp(argv[7], "v1") != 0 && strcmp(argv[7], "v2") != 0) {
             errno = EINVAL;
             fail("unsupported operation status version");
         }
-        query_operation_status(argv[4], argv[6]);
+        query_operation_status(argv[4], argv[6], argv[7]);
     } else if (strcmp(argv[5], "publish") == 0) {
         publish_file(selected_root_fd, argv[4], argv[6], argv[7], argv[8]);
 } else if (strcmp(argv[5], "create-file") == 0) {
@@ -2099,8 +2692,9 @@ create_file_exclusive(selected_root_fd, argv[4], argv[6], argv[7], argv[8], argv
             errno = EINVAL;
             fail("invalid reviewed ROM payload length");
         }
-        publish_stream(selected_root_fd, argv[4], argv[6], argv[7], argv[8], argv[9],
-                       (uint64_t)source_length);
+ publish_stream(selected_root_fd, argv[3], argv[4], argv[11], argv[12],
+                argv[6], argv[7], argv[8], argv[9],
+                (uint64_t)source_length);
     } else {
         fprintf(stderr, "selected-root helper rejected unsupported action\n");
         close(selected_root_fd);

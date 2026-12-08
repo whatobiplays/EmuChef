@@ -142,6 +142,31 @@ impl HelperHarness {
         insert_absent_target_after_precondition: bool,
         rollback_race: Option<&str>,
     ) -> Output {
+        self.invoke_stream_with_controls(
+            operation_id,
+            relative_path,
+            precondition,
+            payload,
+            replace_destination_before_publish,
+            insert_absent_target_after_precondition,
+            rollback_race,
+            false,
+            false,
+        )
+    }
+
+    fn invoke_stream_with_controls(
+        &self,
+        operation_id: &str,
+        relative_path: &str,
+        precondition: &str,
+        payload: &[u8],
+        replace_destination_before_publish: bool,
+        insert_absent_target_after_precondition: bool,
+        rollback_race: Option<&str>,
+        disable_exchange: bool,
+        crash_after_park: bool,
+    ) -> Output {
         let metadata = fs::metadata(&self.selected_root).unwrap();
         let selected_identity = format!("{}:{}", metadata.dev(), metadata.ino());
         let source_digest = crate::runtime_configuration::sha256_hex(payload);
@@ -149,7 +174,9 @@ impl HelperHarness {
         command
             .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_DESTINATION_RACE")
             .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_ABSENT_TARGET_RACE")
-            .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE");
+            .env_remove("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE")
+            .env_remove("EMU_CHEF_TEST_DISABLE_RENAME_EXCHANGE")
+            .env_remove("EMU_CHEF_TEST_EXIT_AFTER_ORIGINAL_PARK");
         if replace_destination_before_publish {
             command.env("EMU_CHEF_TEST_PUBLISH_STREAM_DESTINATION_RACE", "1");
         }
@@ -158,6 +185,12 @@ impl HelperHarness {
         }
         if let Some(rollback_race) = rollback_race {
             command.env("EMU_CHEF_TEST_PUBLISH_STREAM_ROLLBACK_RACE", rollback_race);
+        }
+        if disable_exchange {
+            command.env("EMU_CHEF_TEST_DISABLE_RENAME_EXCHANGE", "1");
+        }
+        if crash_after_park {
+            command.env("EMU_CHEF_TEST_EXIT_AFTER_ORIGINAL_PARK", "1");
         }
         let mut child = command
             .arg(&self.selected_root)
@@ -170,6 +203,8 @@ impl HelperHarness {
             .arg(source_digest)
             .arg(operation_id)
             .arg(payload.len().to_string())
+            .arg(format!(".emuchef-rom-recovery/{operation_id}"))
+            .arg(operation_id)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -358,7 +393,17 @@ impl HelperHarness {
         self.selected_root.join("retroarch.cfg")
     }
 
+    fn recovery_root(&self, operation_id: &str) -> PathBuf {
+        self.selected_root
+            .join(".emuchef-rom-recovery")
+            .join(operation_id)
+    }
+
     fn operation_status(&self, operation_id: &str) -> Output {
+        self.operation_status_version(operation_id, "v1")
+    }
+
+    fn operation_status_version(&self, operation_id: &str, version: &str) -> Output {
         let metadata = fs::metadata(&self.selected_root).unwrap();
         let expected_identity = format!("{}:{}", metadata.dev(), metadata.ino());
         Command::new(&self.executable)
@@ -368,7 +413,7 @@ impl HelperHarness {
             .arg(&self.stage_root)
             .arg("operation-status")
             .arg(operation_id)
-            .arg("v1")
+            .arg(version)
             .output()
             .expect("operation status query should complete")
     }
@@ -719,15 +764,20 @@ fn selected_root_helper_streams_and_journals_one_rom_after_matching_commit() {
         b"keep destination-only data"
     );
 
-    let status = harness.operation_status("rom-operation-1");
+    let status = harness.operation_status_version("rom-operation-1", "v2");
     assert!(
         status.status.success(),
         "{}",
         String::from_utf8_lossy(&status.stderr)
     );
     let status = String::from_utf8(status.stdout).unwrap();
-    assert!(status.contains(" publish complete nested/game.rom "));
-    assert!(status.ends_with(" complete complete\n"));
+    assert!(status.starts_with("STATUS 2 rom-operation-1 publish complete "));
+    assert!(status.contains(" .stage-rom-operation-1 "));
+    assert!(status.contains(" .original-rom-operation-1 "));
+    assert!(
+        status.ends_with(" complete complete exchange=0\n")
+            || status.ends_with(" complete complete exchange=1\n")
+    );
 }
 
 #[test]
@@ -791,6 +841,159 @@ fn selected_root_helper_updates_only_the_reviewed_existing_rom() {
 }
 
 #[test]
+fn selected_root_helper_records_interrupted_fallback_publish_for_reconciliation() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("game.gb");
+    let original = b"reviewed destination bytes";
+    let replacement = b"reviewed source bytes";
+    fs::write(&target, original).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    let precondition = format!(
+        "file|{}:{}|{}",
+        metadata.dev(),
+        metadata.ino(),
+        crate::runtime_configuration::sha256_hex(original)
+    );
+    let operation_id = "rom-interrupted-fallback-publish";
+
+    let output = harness.invoke_stream_with_controls(
+        operation_id,
+        "library/game.gb",
+        &precondition,
+        replacement,
+        false,
+        false,
+        None,
+        true,
+        true,
+    );
+
+    assert_eq!(output.status.code(), Some(93));
+    assert!(
+        !target.exists(),
+        "fallback interruption leaves a temporary gap"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("APPLIED "));
+    let recovery_root = harness.recovery_root(operation_id);
+    assert_eq!(
+        fs::read(recovery_root.join(format!(".stage-{operation_id}"))).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        fs::read(recovery_root.join(format!(".original-{operation_id}"))).unwrap(),
+        original
+    );
+
+    let status = harness.operation_status_version(operation_id, "v2");
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(status.starts_with(&format!("STATUS 2 {operation_id} publish prepared ")));
+    assert!(status.contains(&format!(".stage-{operation_id}")));
+    assert!(status.contains(&format!(".original-{operation_id}")));
+}
+
+#[test]
+fn selected_root_helper_retains_the_displaced_rom_outside_the_destination_tree() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("game.rom");
+    let original = b"original ROM bytes retained until union verification";
+    let replacement = b"reviewed replacement ROM bytes";
+    fs::write(&target, original).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    let precondition = format!(
+        "file|{}:{}|{}",
+        metadata.dev(),
+        metadata.ino(),
+        crate::runtime_configuration::sha256_hex(original)
+    );
+    let operation_id = "rom-update-retained-original";
+
+    let output = harness.invoke_stream_with_controls(
+        operation_id,
+        "library/game.rom",
+        &precondition,
+        replacement,
+        false,
+        false,
+        None,
+        true,
+        false,
+    );
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(target).unwrap(), replacement);
+    assert_eq!(
+        fs::read(
+            harness
+                .recovery_root(operation_id)
+                .join(format!(".original-{operation_id}"))
+        )
+        .unwrap(),
+        original
+    );
+}
+
+#[test]
+fn selected_root_helper_fallback_refuses_an_occupied_destination_after_parking() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("game.rom");
+    let original = b"reviewed original ROM bytes";
+    let replacement = b"reviewed replacement ROM bytes";
+    let occupied = b"unexpected destination after original park";
+    fs::write(&target, original).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    let precondition = format!(
+        "file|{}:{}|{}",
+        metadata.dev(),
+        metadata.ino(),
+        crate::runtime_configuration::sha256_hex(original)
+    );
+    let operation_id = "rom-update-no-replace-occupied";
+
+    let output = harness.invoke_stream_with_controls(
+        operation_id,
+        "library/game.rom",
+        &precondition,
+        replacement,
+        false,
+        false,
+        Some("after-park"),
+        true,
+        false,
+    );
+
+    assert!(
+        !output.status.success(),
+        "no-replace publication must reject an occupied destination"
+    );
+    assert_eq!(fs::read(&target).unwrap(), occupied);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("APPLIED "));
+    let recovery_root = harness.recovery_root(operation_id);
+    assert_eq!(
+        fs::read(recovery_root.join(format!(".original-{operation_id}"))).unwrap(),
+        original
+    );
+    assert_eq!(
+        fs::read(recovery_root.join(format!(".stage-{operation_id}"))).unwrap(),
+        replacement
+    );
+}
+
+#[test]
 fn selected_root_helper_preserves_destination_changed_after_final_precondition() {
     let harness = HelperHarness::new();
     let parent = harness.selected_root.join("library");
@@ -827,6 +1030,91 @@ fn selected_root_helper_preserves_destination_changed_after_final_precondition()
         !String::from_utf8_lossy(&output.stdout).contains("APPLIED "),
         "a stale destination must not receive a success receipt"
     );
+}
+
+#[test]
+fn selected_root_helper_exchange_restores_a_raced_in_destination() {
+    let harness = HelperHarness::new();
+    let parent = harness.selected_root.join("library");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("game.rom");
+    let reviewed = b"reviewed ROM bytes";
+    let concurrent = b"concurrent ROM bytes";
+    let replacement = b"candidate ROM bytes";
+    fs::write(&target, reviewed).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    let precondition = format!(
+        "file|{}:{}|{}",
+        metadata.dev(),
+        metadata.ino(),
+        crate::runtime_configuration::sha256_hex(reviewed)
+    );
+    let operation_id = "rom-update-exchange-raced";
+
+    let output = harness.invoke_stream(
+        operation_id,
+        "library/game.rom",
+        &precondition,
+        replacement,
+        false,
+        false,
+        Some("identity-replacement"),
+    );
+    let operation_status = fs::read_to_string(
+        harness
+            .stage_root
+            .join(format!(".operation-{operation_id}.v2")),
+    )
+    .unwrap();
+    if operation_status.contains("exchange=0") {
+        eprintln!("rename exchange is unsupported on this filesystem; fallback race path ran");
+    } else {
+        assert!(operation_status.contains("exchange=1"));
+    }
+
+    assert!(!output.status.success());
+    assert_eq!(fs::read(&target).unwrap(), concurrent);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("APPLIED "));
+    let recovery_root = harness.recovery_root(operation_id);
+    assert_eq!(
+        fs::read(recovery_root.join(format!(".stage-{operation_id}"))).unwrap(),
+        replacement
+    );
+    assert!(!recovery_root
+        .join(format!(".original-{operation_id}"))
+        .exists());
+    let capability_records = fs::read_dir(&recovery_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".capabilities-"))
+        .collect::<Vec<_>>();
+    assert_eq!(capability_records.len(), 1);
+    assert!(capability_records[0].ends_with(".v2"));
+    let target_parent = target.parent().unwrap();
+    let destination_metadata = fs::metadata(target_parent).unwrap();
+    let recovery_metadata = fs::metadata(&recovery_root).unwrap();
+    let exchange = if operation_status.contains("exchange=1") {
+        "1"
+    } else {
+        "0"
+    };
+    assert_eq!(
+        fs::read_to_string(recovery_root.join(&capability_records[0])).unwrap(),
+        format!(
+            "CAPABILITIES 2 dev={} destination={} recovery={} exchange={} noreplace=1\n",
+            destination_metadata.dev(),
+            destination_metadata.ino(),
+            recovery_metadata.ino(),
+            exchange,
+        )
+    );
+    assert!(!fs::read_dir(target_parent).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".rename-capability-probe-")
+    }));
 }
 
 #[test]
@@ -894,13 +1182,14 @@ fn selected_root_helper_preserves_destination_changed_during_rollback() {
         !String::from_utf8_lossy(&output.stdout).contains("APPLIED "),
         "a destination changed during rollback must not receive a success receipt"
     );
-    let retained_entry = fs::read_dir(&parent)
+    let recovery_root = harness.recovery_root("rom-update-rollback-raced");
+    let retained_entry = fs::read_dir(&recovery_root)
         .unwrap()
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .find(|path| fs::read(path).is_ok_and(|bytes| bytes == before_rollback))
         .expect("the pre-rollback destination must remain recoverable");
-    assert!(retained_entry.exists());
+    assert_eq!(fs::read(retained_entry).unwrap(), before_rollback);
 }
 
 #[test]

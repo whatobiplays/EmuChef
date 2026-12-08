@@ -38,6 +38,8 @@ use crate::{catalog_source::CatalogSnapshot, device_probe::DetectedDeviceFacts};
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 const MAX_DESTINATION_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+const REMOTE_JOURNAL_STATUS_PAGE_INVOCATIONS: usize = 16;
+const MAX_REMOTE_JOURNAL_STATUS_PAGE_BYTES: usize = 8 * 1024;
 /// Keeps operator-supplied legacy marker inventory checks bounded.
 const MAX_ADDITIONAL_LEGACY_ROOTS: usize = 32;
 
@@ -185,8 +187,8 @@ fn remote_transaction_record(
 ) -> Result<String, String> {
     let stable_identity_digest =
         stable_target_identity_digest(&snapshot.device_facts, &snapshot.emulator_identity)?;
-    let recovery_evidence_digest = digest_json(snapshot)?;
-    serde_json::to_string(&serde_json::json!({
+    let recovery_evidence_digest = recovery_snapshot_digest(snapshot)?;
+    let mut record = serde_json::json!({
         "operationId": snapshot.operation_id,
         "writerOwnerId": writer_owner_id(snapshot),
         "profileId": snapshot.profile_id,
@@ -201,8 +203,24 @@ fn remote_transaction_record(
         "helperSha256": helper_sha256,
         "helperAbi": helper_abi,
         "recoveryEvidenceSha256": recovery_evidence_digest,
-    }))
-    .map_err(|error| format!("cannot encode remote ROM transaction record: {error}"))
+    });
+    if !snapshot.recovery_directory.is_empty() {
+        record["recoveryDirectory"] = serde_json::json!(snapshot.recovery_directory);
+    }
+    serde_json::to_string(&record)
+        .map_err(|error| format!("cannot encode remote ROM transaction record: {error}"))
+}
+
+fn recovery_snapshot_digest(snapshot: &ReviewSnapshot) -> Result<String, String> {
+    let mut evidence = serde_json::to_value(snapshot)
+        .map_err(|error| format!("cannot encode ROM recovery snapshot: {error}"))?;
+    if snapshot.recovery_directory.is_empty() {
+        evidence
+            .as_object_mut()
+            .ok_or_else(|| "ROM recovery snapshot is not an object".to_owned())?
+            .remove("recovery_directory");
+    }
+    digest_json(&evidence)
 }
 
 /// Builds the post-authorization preamble that creates a missing mutex and locks it before READY.
@@ -245,6 +263,9 @@ fn target_authority_digest(snapshot: &ReviewSnapshot) -> Result<String, String> 
         "destinationEntries": snapshot.destination_entries,
         "destinationManifest": snapshot.destination_manifest,
     });
+    if !snapshot.recovery_directory.is_empty() {
+        authority["recoveryDirectory"] = serde_json::json!(snapshot.recovery_directory);
+    }
     if let Some(adb_executable_path) = &snapshot.adb_executable_path {
         authority["adbExecutablePath"] = serde_json::json!(adb_executable_path);
     }
@@ -408,23 +429,93 @@ struct RemoteJournalObservation {
     writer_lock_disposition: RemoteWriterLockDisposition,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RemotePublishStatus {
+    phase: String,
+    relative_path: String,
+    recovery_path: String,
+    source_sha256: String,
+    source_length: u64,
+    original_sha256: String,
+    original_length: u64,
+    stage_name: String,
+    staged_identity: String,
+    original_name: String,
+    original_identity: String,
+    result_sha256: String,
+    result_length: u64,
+    write_state: String,
+    flush_state: String,
+    exchange_supported: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RemoteRecoveryFile {
+    Absent,
+    Present {
+        identity: String,
+        length: u64,
+        sha256: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RemotePublishEvidence {
+    status: Option<RemotePublishStatus>,
+    recovery_root_present: bool,
+    staged_file: RemoteRecoveryFile,
+    original_file: RemoteRecoveryFile,
+}
+
+struct RemoteJournalStatusPages {
+    observation: RemoteJournalObservation,
+    journal_record: String,
+    recovery_evidence: BTreeMap<String, RemotePublishEvidence>,
+    status_text: String,
+}
+
 /// Confirms that the durable phase log proves no remote writer command was dispatched.
 fn phase_proves_no_remote_dispatch<E>(phase: Result<Option<RomPhase>, E>) -> bool {
     matches!(phase, Ok(None))
 }
 
-/// Returns the JOURNAL row without the per-query READY correlation line.
+/// Returns normalized journal and helper recovery rows without the query nonce.
+fn remote_status_evidence_records(output: &str) -> Option<Vec<&str>> {
+    let mut ready_records = 0;
+    let mut journal_records = Vec::new();
+    let mut supplemental_records = Vec::new();
+    for line in output.lines() {
+        if line.starts_with("READY ") {
+            ready_records += 1;
+        } else if line.starts_with("JOURNAL ") {
+            journal_records.push(line);
+        } else if line.starts_with("PUBLISH_STATUS ")
+            || line.starts_with("RECOVERY_ROOT ")
+            || line.starts_with("RECOVERY_FILE ")
+        {
+            supplemental_records.push(line);
+        } else {
+            return None;
+        }
+    }
+    if ready_records == 0
+        || journal_records.is_empty()
+        || journal_records
+            .iter()
+            .any(|record| *record != journal_records[0])
+    {
+        return None;
+    }
+    supplemental_records.sort_unstable();
+    let mut records = Vec::with_capacity(supplemental_records.len() + 1);
+    records.push(journal_records[0].trim());
+    records.extend(supplemental_records.into_iter().map(str::trim));
+    Some(records)
+}
+
+/// Returns the JOURNAL row without per-query READY correlation data.
 fn remote_journal_record_line(output: &str) -> Option<&str> {
-    let mut lines = output.lines();
-    let ready = lines.next()?;
-    if !ready.starts_with("READY ") {
-        return None;
-    }
-    let record = lines.next()?;
-    if !record.starts_with("JOURNAL ") || lines.next().is_some() {
-        return None;
-    }
-    Some(record.trim())
+    remote_status_evidence_records(output)?.first().copied()
 }
 
 struct ReconciliationEvidence<'a> {
@@ -439,14 +530,18 @@ struct ReconciliationEvidence<'a> {
     lock_name: &'a str,
 }
 
-/// Hashes stable device and transaction evidence; current server and transport stay in the report.
+/// Hashes journal and recovery evidence; current server and transport stay in the report.
 fn reconciliation_evidence_digest(evidence: &ReconciliationEvidence<'_>) -> Result<String, String> {
+    let first_records = remote_status_evidence_records(evidence.first_status)
+        .ok_or_else(|| "remote evidence before readback is malformed".to_owned())?;
+    let second_records = remote_status_evidence_records(evidence.second_status)
+        .ok_or_else(|| "remote evidence after readback is malformed".to_owned())?;
     digest_json(&serde_json::json!({
         "stableDeviceIdentitySha256": evidence.stable_device_identity,
         "selectedRootIdentity": evidence.selected_root_identity,
         "remoteTransactionSha256": evidence.transaction_digest,
-        "remoteJournalRecordBeforeReadback": remote_journal_record_line(evidence.first_status),
-        "remoteJournalRecordAfterReadback": remote_journal_record_line(evidence.second_status),
+        "remoteEvidenceRecordsBeforeReadback": first_records,
+        "remoteEvidenceRecordsAfterReadback": second_records,
         "destinationManifest": evidence.destination_manifest,
         "outcome": evidence.outcome,
         "remoteArtifactCleanup": evidence.cleanup_name,
@@ -476,6 +571,40 @@ fn invocation_phase(operation_id: &str, invocation_id: &str) -> Option<&'static 
     } else {
         None
     }
+}
+
+/// Builds bounded journal queries while retaining shared lifecycle invocations in each page.
+fn reconciliation_status_invocation_batches(
+    operation_id: &str,
+    invocation_ids: &[String],
+) -> Result<Vec<Vec<String>>, String> {
+    let mut file_invocations = Vec::new();
+    for invocation_id in invocation_ids {
+        match invocation_phase(operation_id, invocation_id) {
+            Some("publish-file") => file_invocations.push(invocation_id.clone()),
+            Some(_) => {}
+            None => return Err("remote ROM invocation identity is malformed".to_owned()),
+        }
+    }
+
+    if file_invocations.is_empty() {
+        return Ok(vec![invocation_ids.to_vec()]);
+    }
+
+    let mut batches = Vec::new();
+    for file_page in file_invocations.chunks(REMOTE_JOURNAL_STATUS_PAGE_INVOCATIONS) {
+        let selected_files = file_page.iter().cloned().collect::<BTreeSet<_>>();
+        let batch = invocation_ids
+            .iter()
+            .filter(|invocation_id| {
+                invocation_phase(operation_id, invocation_id) != Some("publish-file")
+                    || selected_files.contains(*invocation_id)
+            })
+            .cloned()
+            .collect();
+        batches.push(batch);
+    }
+    Ok(batches)
 }
 
 /// Compresses consecutive six digit invocation indexes without changing their order or identity.
@@ -983,8 +1112,12 @@ test "$started_encoding" != legacy || test "$stale_transaction_encoding" = legac
     esac
     test "$6" = "$expected_phase" || exit 156
     rom_recovery_record_matches "$started" "DISPATCH $stale_operation_id $stale_owner $stale_digest $invocation_id $expected_phase" "$started_encoding" || exit 156
-    invocation_terminal="$stale_journal/invocation-$invocation_id.terminal"
-    test -f "$invocation_terminal" && test ! -L "$invocation_terminal" || exit 157
+invocation_terminal="$stale_journal/invocation-$invocation_id.terminal"
+if test ! -e "$invocation_terminal" && test ! -L "$invocation_terminal"; then
+  # Engine admission already settled this owner; a missing helper terminal stays missing.
+  case "$expected_phase" in publish-file|publish-directory) continue ;; *) exit 157 ;; esac
+fi
+test -f "$invocation_terminal" && test ! -L "$invocation_terminal" || exit 157
     if test "$expected_phase" = cleanup; then
 if rom_recovery_record_matches "$invocation_terminal" "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=released" "$stale_later_record_encoding" \
 || rom_recovery_record_matches "$invocation_terminal" "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0 lock=retained" "$stale_later_record_encoding"; then
@@ -1049,6 +1182,9 @@ fn remote_journal_status_command(
     expected_helper_digest: &str,
     journal_root: &str,
     remote_root: &str,
+    selected_root: &str,
+    selected_root_identity: &str,
+    recovery_directory: &str,
     invocation_ids: &[String],
 ) -> Result<String, String> {
     if !valid_operation_id(operation_id)
@@ -1056,6 +1192,10 @@ fn remote_journal_status_command(
         || !valid_operation_id(query_id)
         || !is_sha256(expected_transaction_digest)
         || !is_sha256(expected_helper_digest)
+        || !selected_root.starts_with('/')
+        || selected_root.contains(['\0', '\r', '\n'])
+        || !valid_filesystem_identity(selected_root_identity)
+        || !recovery_directory_is_operation_scoped(selected_root, recovery_directory, operation_id)
         || invocation_ids.is_empty()
         || invocation_ids
             .iter()
@@ -1080,6 +1220,12 @@ fn remote_journal_status_command(
     let cleanup_record_path = shell_quote(&format!("{journal_root_path}/cleanup.started"));
     let helper_path = shell_quote(&format!("{remote_root}/copy-commit"));
     let helper_journal_path = shell_quote(&format!("{remote_root}/journal"));
+    let expected_recovery_owner = shell_quote(&format!(
+        "RECOVERY 1 {operation_id} {selected_root_identity}"
+    ));
+    let selected_root = shell_quote(selected_root);
+    let selected_root_identity = shell_quote(selected_root_identity);
+    let recovery_directory = shell_quote(recovery_directory);
     let remote_root_prefix = shell_quote(remote_root_prefix_path);
     let staged_owner_prefix = shell_quote(&format!("{ROM_WRITER_LOCK_PATH}.staged-owner-"));
     let remote_root = shell_quote(remote_root);
@@ -1265,26 +1411,71 @@ elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" 
   else
     nonbootstrap_invocation_record=1
     if test -f "$invocation_started_path" && test ! -L "$invocation_started_path" \
-      && rom_recovery_record_matches "$invocation_started_path" "$started_record" "$later_record_encoding" \
-      && test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then
-      if rom_recovery_record_matches "$invocation_terminal_path" "$invocation_terminal_record" "$later_record_encoding"; then :
-      elif [ "$phase" = publish-file ] || [ "$phase" = publish-directory ]; then
-        terminal_record=$(cat "$invocation_terminal_path") || terminal_record=invalid
-        terminal_prefix="TERMINAL $operation_id_value $owner_id_value $transaction_digest_value $invocation_id "
-        case "$terminal_record" in
-        "$terminal_prefix"*)
-          terminal_exit_status=${{terminal_record#"$terminal_prefix"}}
-          case "$terminal_exit_status" in
-          [1-9]|[1-9][0-9]|[1-9][0-9][0-9])
-            if [ "$terminal_exit_status" -le 255 ] \
-              && rom_recovery_record_matches "$invocation_terminal_path" "$terminal_prefix$terminal_exit_status" "$later_record_encoding"; then :
-            else helpers=incomplete
-            fi ;;
+      && rom_recovery_record_matches "$invocation_started_path" "$started_record" "$later_record_encoding"; then
+      if test -f "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then
+        if rom_recovery_record_matches "$invocation_terminal_path" "$invocation_terminal_record" "$later_record_encoding"; then :
+        elif [ "$phase" = publish-file ] || [ "$phase" = publish-directory ]; then
+          terminal_record=$(cat "$invocation_terminal_path") || terminal_record=invalid
+          terminal_prefix="TERMINAL $operation_id_value $owner_id_value $transaction_digest_value $invocation_id "
+          case "$terminal_record" in
+          "$terminal_prefix"*)
+            terminal_exit_status=${{terminal_record#"$terminal_prefix"}}
+            case "$terminal_exit_status" in
+            [1-9]|[1-9][0-9]|[1-9][0-9][0-9])
+              if [ "$terminal_exit_status" -le 255 ] \
+                && rom_recovery_record_matches "$invocation_terminal_path" "$terminal_prefix$terminal_exit_status" "$later_record_encoding"; then :
+              else helpers=incomplete
+              fi ;;
+            *) helpers=incomplete ;;
+            esac ;;
           *) helpers=incomplete ;;
-          esac ;;
-        *) helpers=incomplete ;;
-        esac
+          esac
+        else helpers=incomplete
+        fi
+      elif [ "$phase" = publish-file ] \
+        && test ! -e "$invocation_terminal_path" && test ! -L "$invocation_terminal_path"; then
+        helpers=incomplete
       else helpers=incomplete
+      fi
+
+      if [ "$phase" = publish-file ]; then
+        publish_status=$({helper_path} {selected_root} {selected_root} {selected_root_identity} {helper_journal_path} operation-status "$invocation_id" v2 2>/dev/null) || publish_status=missing
+        case "$publish_status" in
+          "STATUS 2 $invocation_id publish "*) ;;
+          *) publish_status=missing ;;
+        esac
+        printf 'PUBLISH_STATUS %s %s\n' "$invocation_id" "$publish_status"
+        recovery_directory={recovery_directory}
+        recovery_owner_record={expected_recovery_owner}
+        recovery_root_state=absent
+        if test -e "$recovery_directory" || test -L "$recovery_directory"; then
+          if test -d "$recovery_directory" && test ! -L "$recovery_directory" \
+            && test -f "$recovery_directory/.owner.v1" && test ! -L "$recovery_directory/.owner.v1"; then
+            recovery_owner=$(cat "$recovery_directory/.owner.v1") || recovery_owner=invalid
+            if [ "$recovery_owner" = "$recovery_owner_record" ]; then recovery_root_state=present
+            else recovery_root_state=invalid
+            fi
+          else recovery_root_state=invalid
+          fi
+        fi
+        printf 'RECOVERY_ROOT %s %s\n' "$invocation_id" "$recovery_root_state"
+        for recovery_role in stage original; do
+          recovery_file="$recovery_directory/.$recovery_role-$invocation_id"
+          if [ "$recovery_root_state" = absent ]; then
+            printf 'RECOVERY_FILE %s %s absent\n' "$invocation_id" "$recovery_role"
+          elif [ "$recovery_root_state" != present ]; then
+            printf 'RECOVERY_FILE %s %s invalid\n' "$invocation_id" "$recovery_role"
+          elif test ! -e "$recovery_file" && test ! -L "$recovery_file"; then
+            printf 'RECOVERY_FILE %s %s absent\n' "$invocation_id" "$recovery_role"
+          elif test -f "$recovery_file" && test ! -L "$recovery_file"; then
+            recovery_identity=$(toybox stat -c '%d:%i' "$recovery_file") || recovery_identity=invalid
+            recovery_length=$(toybox stat -c '%s' "$recovery_file") || recovery_length=invalid
+            recovery_sha=$(sha256sum "$recovery_file" | cut -d ' ' -f 1) || recovery_sha=invalid
+            printf 'RECOVERY_FILE %s %s %s %s %s\n' "$invocation_id" "$recovery_role" "$recovery_identity" "$recovery_length" "$recovery_sha"
+          else
+            printf 'RECOVERY_FILE %s %s invalid\n' "$invocation_id" "$recovery_role"
+          fi
+        done
       fi
     else helpers=incomplete
     fi
@@ -1597,17 +1788,20 @@ fn parse_remote_journal_status(
     {
         return Err("expected remote ROM journal identity is malformed".to_owned());
     }
-    let mut lines = output.lines();
     let expected_ready = format!("READY {query_id}");
-    if lines.next() != Some(expected_ready.as_str()) {
+    if output.lines().next() != Some(expected_ready.as_str()) {
         return Err("remote ROM journal readiness identity is malformed".to_owned());
     }
-    let line = lines
-        .next()
+    let response_records = remote_status_evidence_records(output)
+        .ok_or_else(|| "remote ROM journal response records are malformed".to_owned())?;
+    let line = response_records
+        .first()
+        .copied()
         .ok_or_else(|| "remote ROM journal response is empty".to_owned())?;
-    if lines.next().is_some() {
-        return Err("remote ROM journal response contains extra records".to_owned());
-    }
+    let auxiliary_records = &response_records[1..];
+    // The collector rechecks these records against the quiescence result before
+    // using them for settlement.
+    let _ = parse_remote_publish_evidence_records(auxiliary_records, operation_id, true)?;
     let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
     if fields.len() != 13 || fields[0] != "JOURNAL" || fields[1] != operation_id {
         return Err("remote ROM journal response identity is malformed".to_owned());
@@ -1661,7 +1855,7 @@ fn parse_remote_journal_status(
     }
     if values["transaction"] != expected_transaction_digest
         || values["writer"] != "idle"
-        || values["helpers"] != "complete"
+        || !matches!(values["helpers"], "complete" | "incomplete")
         || !matches!(values["helperArtifacts"], "complete" | "absent" | "invalid")
     {
         return Ok(None);
@@ -1669,6 +1863,7 @@ fn parse_remote_journal_status(
     // A stopped bootstrap must retain its exact owner record or prove it never
     // published one, with no later dispatch or helper artifacts.
     let bootstrap_stopped_before_owner_publication = values["terminal"] == "missing"
+        && values["helpers"] == "complete"
         && values["cleanupInvocation"] == "not_started"
         && values["cleanupLock"] == "not_applicable"
         && values["helperRoot"] == "absent"
@@ -1685,6 +1880,7 @@ fn parse_remote_journal_status(
     // A no-create settlement also accepts an exact staged or retired owner
     // when the writer mutex is idle and no competing operation can mutate.
     let bootstrap_stopped_before_activation = values["terminal"] == "missing"
+        && values["helpers"] == "complete"
         && values["cleanupInvocation"] == "not_started"
         && values["cleanupLock"] == "not_applicable"
         && values["helperRoot"] == "absent"
@@ -1723,7 +1919,8 @@ fn parse_remote_journal_status(
             },
         }));
     }
-    if values["cleanupInvocation"] != "complete"
+    if values["helpers"] != "complete"
+        || values["cleanupInvocation"] != "complete"
         || !matches!(values["cleanupLock"], "released" | "retained")
     {
         return Ok(None);
@@ -1757,11 +1954,612 @@ fn parse_remote_journal_status(
     }))
 }
 
+fn parse_remote_publish_evidence_records(
+    records: &[&str],
+    operation_id: &str,
+    allow_statusless_recovery: bool,
+) -> Result<BTreeMap<String, RemotePublishEvidence>, String> {
+    #[derive(Default)]
+    struct Builder {
+        status: Option<Option<RemotePublishStatus>>,
+        recovery_root_present: Option<bool>,
+        staged_file: Option<RemoteRecoveryFile>,
+        original_file: Option<RemoteRecoveryFile>,
+    }
+
+    let mut builders = BTreeMap::<String, Builder>::new();
+    for record in records {
+        let fields = record.split_ascii_whitespace().collect::<Vec<_>>();
+        let (kind, invocation_id) = match fields.as_slice() {
+            ["PUBLISH_STATUS", invocation_id, ..]
+            | ["RECOVERY_ROOT", invocation_id, ..]
+            | ["RECOVERY_FILE", invocation_id, ..] => (*fields.first().unwrap(), *invocation_id),
+            _ => return Err("remote ROM recovery evidence record is malformed".to_owned()),
+        };
+        if !valid_operation_id(invocation_id)
+            || invocation_phase(operation_id, invocation_id) != Some("publish-file")
+        {
+            return Err("remote ROM recovery evidence identity is malformed".to_owned());
+        }
+        let builder = builders.entry(invocation_id.to_owned()).or_default();
+        match kind {
+            "PUBLISH_STATUS" => {
+                if builder.status.is_some() {
+                    return Err("remote ROM operation status is duplicated".to_owned());
+                }
+                let status = match fields.as_slice() {
+                    ["PUBLISH_STATUS", _, "missing"] => None,
+                    ["PUBLISH_STATUS", _, "STATUS", ..] => Some(parse_remote_publish_status(
+                        &record["PUBLISH_STATUS ".len() + invocation_id.len() + 1..],
+                        invocation_id,
+                    )?),
+                    _ => return Err("remote ROM operation status is malformed".to_owned()),
+                };
+                builder.status = Some(status);
+            }
+            "RECOVERY_ROOT" => {
+                if builder.recovery_root_present.is_some() {
+                    return Err("remote ROM recovery directory record is duplicated".to_owned());
+                }
+                let present = match fields.as_slice() {
+                    ["RECOVERY_ROOT", _, "present"] => true,
+                    ["RECOVERY_ROOT", _, "absent"] => false,
+                    _ => return Err("remote ROM recovery directory record is malformed".to_owned()),
+                };
+                builder.recovery_root_present = Some(present);
+            }
+            "RECOVERY_FILE" => {
+                if fields.len() < 4 {
+                    return Err("remote ROM recovery file record is incomplete".to_owned());
+                }
+                let slot = match fields[2] {
+                    "stage" => &mut builder.staged_file,
+                    "original" => &mut builder.original_file,
+                    _ => return Err("remote ROM recovery file role is malformed".to_owned()),
+                };
+                if slot.is_some() {
+                    return Err("remote ROM recovery file record is duplicated".to_owned());
+                }
+                let file = match fields.as_slice() {
+                    ["RECOVERY_FILE", _, _, "absent"] => RemoteRecoveryFile::Absent,
+                    ["RECOVERY_FILE", _, _, identity, length, sha256]
+                        if valid_filesystem_identity(identity)
+                            && length.parse::<u64>().is_ok()
+                            && is_sha256(sha256) =>
+                    {
+                        RemoteRecoveryFile::Present {
+                            identity: (*identity).to_owned(),
+                            length: length
+                                .parse::<u64>()
+                                .map_err(|_| "remote ROM recovery file length is malformed")?,
+                            sha256: (*sha256).to_owned(),
+                        }
+                    }
+                    _ => return Err("remote ROM recovery file record is malformed".to_owned()),
+                };
+                *slot = Some(file);
+            }
+            _ => return Err("remote ROM recovery evidence type is unsupported".to_owned()),
+        }
+    }
+
+    let mut evidence = BTreeMap::new();
+    for (invocation_id, builder) in builders {
+        let Some(status) = builder.status else {
+            return Err("remote ROM recovery status record is missing".to_owned());
+        };
+        let Some(recovery_root_present) = builder.recovery_root_present else {
+            return Err("remote ROM recovery directory evidence is missing".to_owned());
+        };
+        let Some(staged_file) = builder.staged_file else {
+            return Err("remote ROM staged-file evidence is missing".to_owned());
+        };
+        let Some(original_file) = builder.original_file else {
+            return Err("remote ROM original-file evidence is missing".to_owned());
+        };
+        if !recovery_root_present
+            && (staged_file != RemoteRecoveryFile::Absent
+                || original_file != RemoteRecoveryFile::Absent)
+        {
+            return Err("remote ROM artifacts exist without their recovery directory".to_owned());
+        }
+        if status.is_none() && recovery_root_present && !allow_statusless_recovery {
+            return Err("remote ROM recovery directory lacks a matching durable status".to_owned());
+        }
+        if let Some(status) = &status {
+            for file in [&staged_file, &original_file] {
+                let RemoteRecoveryFile::Present {
+                    identity,
+                    length,
+                    sha256,
+                } = file
+                else {
+                    continue;
+                };
+                let matches_staged = identity == &status.staged_identity
+                    && length == &status.source_length
+                    && sha256 == &status.source_sha256;
+                let matches_original = status.original_sha256 != "absent"
+                    && identity == &status.original_identity
+                    && length == &status.original_length
+                    && sha256 == &status.original_sha256;
+                if !matches_staged && !matches_original {
+                    return Err(
+                        "remote ROM recovery file differs from its durable identity".to_owned()
+                    );
+                }
+            }
+            if let (
+                RemoteRecoveryFile::Present {
+                    identity: first, ..
+                },
+                RemoteRecoveryFile::Present {
+                    identity: second, ..
+                },
+            ) = (&staged_file, &original_file)
+            {
+                if first == second {
+                    return Err("remote ROM recovery entries share one file identity".to_owned());
+                }
+            }
+        }
+        evidence.insert(
+            invocation_id,
+            RemotePublishEvidence {
+                status,
+                recovery_root_present,
+                staged_file,
+                original_file,
+            },
+        );
+    }
+    Ok(evidence)
+}
+
+fn parse_remote_publish_status(
+    line: &str,
+    expected_invocation_id: &str,
+) -> Result<RemotePublishStatus, String> {
+    let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+    if !matches!(fields.len(), 19 | 20)
+        || fields[0] != "STATUS"
+        || fields[1] != "2"
+        || fields[2] != expected_invocation_id
+        || fields[3] != "publish"
+    {
+        return Err("remote ROM publish status identity is malformed".to_owned());
+    }
+    let phase = fields[4];
+    if !matches!(
+        phase,
+        "ready" | "prepared" | "original_parked" | "published" | "complete" | "aborted" | "failed"
+    ) {
+        return Err("remote ROM publish status phase is unsupported".to_owned());
+    }
+    let relative_path = decode_status_path(fields[5])?;
+    let recovery_path = decode_status_path(fields[6])?;
+    if !is_sha256(fields[7]) {
+        return Err("remote ROM publish source digest is malformed".to_owned());
+    }
+    let source_length = fields[8]
+        .parse::<u64>()
+        .map_err(|_| "remote ROM publish source length is malformed")?;
+    let (original_sha256, original_length, stage_index) = if fields.len() == 20 {
+        let original_sha256 = fields[9];
+        if original_sha256 != "absent" && !is_sha256(original_sha256) {
+            return Err("remote ROM publish original digest is malformed".to_owned());
+        }
+        (
+            original_sha256.to_owned(),
+            fields[10]
+                .parse::<u64>()
+                .map_err(|_| "remote ROM publish original length is malformed")?,
+            11,
+        )
+    } else {
+        (
+            "absent".to_owned(),
+            fields[9]
+                .parse::<u64>()
+                .map_err(|_| "remote ROM publish original length is malformed")?,
+            10,
+        )
+    };
+    let stage_name = fields[stage_index];
+    let staged_identity = fields[stage_index + 1];
+    let original_name = fields[stage_index + 2];
+    let original_identity = fields[stage_index + 3];
+    let result_sha256 = fields[stage_index + 4];
+    let result_length = fields[stage_index + 5]
+        .parse::<u64>()
+        .map_err(|_| "remote ROM publish result length is malformed")?;
+    let write_state = fields[stage_index + 6];
+    let flush_state = fields[stage_index + 7];
+    let exchange = fields[stage_index + 8];
+    if stage_name != format!(".stage-{expected_invocation_id}")
+        || original_name != format!(".original-{expected_invocation_id}")
+        || !is_status_identity(staged_identity)
+        || !is_status_identity(original_identity)
+        || (original_sha256 == "absent") != (original_identity == "0:0")
+        || (original_sha256 == "absent" && original_length != 0)
+        || (result_sha256 != "unknown" && !is_sha256(result_sha256))
+        || !matches!(write_state, "none" | "complete" | "unknown")
+        || !matches!(flush_state, "none" | "complete" | "unknown")
+    {
+        return Err("remote ROM publish status fields are inconsistent".to_owned());
+    }
+    let exchange_supported = match exchange {
+        "exchange=0" => false,
+        "exchange=1" => true,
+        _ => return Err("remote ROM rename capability status is malformed".to_owned()),
+    };
+    Ok(RemotePublishStatus {
+        phase: phase.to_owned(),
+        relative_path,
+        recovery_path,
+        source_sha256: fields[7].to_owned(),
+        source_length,
+        original_sha256,
+        original_length,
+        stage_name: stage_name.to_owned(),
+        staged_identity: staged_identity.to_owned(),
+        original_name: original_name.to_owned(),
+        original_identity: original_identity.to_owned(),
+        result_sha256: result_sha256.to_owned(),
+        result_length,
+        write_state: write_state.to_owned(),
+        flush_state: flush_state.to_owned(),
+        exchange_supported,
+    })
+}
+
+fn is_status_identity(identity: &str) -> bool {
+    identity == "0:0" || valid_filesystem_identity(identity)
+}
+
+fn decode_status_path(encoded: &str) -> Result<String, String> {
+    if encoded.is_empty() || encoded.len() % 2 != 0 {
+        return Err("remote ROM operation status path is malformed".to_owned());
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().chunks_exact(2) {
+        let high = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "remote ROM operation status path is not hexadecimal".to_owned())?;
+        let low = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "remote ROM operation status path is not hexadecimal".to_owned())?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+    let path = String::from_utf8(bytes)
+        .map_err(|_| "remote ROM operation status path is not UTF-8".to_owned())?;
+    if path.starts_with('/')
+        || path.contains(['\0', '\r', '\n'])
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("remote ROM operation status path escapes its selected root".to_owned());
+    }
+    Ok(path)
+}
+
+fn parse_remote_publish_evidence(
+    output: &str,
+    operation_id: &str,
+) -> Result<BTreeMap<String, RemotePublishEvidence>, String> {
+    parse_remote_publish_evidence_with_status_policy(output, operation_id, false)
+}
+
+fn parse_remote_publish_evidence_with_status_policy(
+    output: &str,
+    operation_id: &str,
+    allow_statusless_recovery: bool,
+) -> Result<BTreeMap<String, RemotePublishEvidence>, String> {
+    let records = remote_status_evidence_records(output)
+        .ok_or_else(|| "remote ROM journal response is incomplete".to_owned())?;
+    parse_remote_publish_evidence_records(&records[1..], operation_id, allow_statusless_recovery)
+}
+
+fn verified_recovery_original_paths(
+    snapshot: &ReviewSnapshot,
+    evidence: &BTreeMap<String, RemotePublishEvidence>,
+    readback: &[ReviewedDestinationEntry],
+    allow_statusless_recovery: bool,
+) -> Result<BTreeSet<String>, String> {
+    let expected_recovery_path = if snapshot.recovery_directory.is_empty() {
+        format!(".emuchef-rom-recovery/{}", snapshot.operation_id)
+    } else {
+        recovery_directory_relative(snapshot)?
+    };
+    verified_recovery_original_paths_for_review(
+        &snapshot.operation_id,
+        &expected_recovery_path,
+        &snapshot.source_entries,
+        &snapshot.destination_entries,
+        evidence,
+        readback,
+        allow_statusless_recovery,
+    )
+}
+
+fn verified_recovery_original_paths_for_review(
+    operation_id: &str,
+    expected_recovery_path: &str,
+    source_entries: &[ReviewedSourceEntry],
+    destination_entries: &[ReviewedDestinationEntry],
+    evidence: &BTreeMap<String, RemotePublishEvidence>,
+    readback: &[ReviewedDestinationEntry],
+    allow_statusless_recovery: bool,
+) -> Result<BTreeSet<String>, String> {
+    let mut recovered_originals = BTreeSet::new();
+    for (invocation_id, observation) in evidence {
+        let suffix = invocation_id
+            .strip_prefix(&format!("{operation_id}-f"))
+            .ok_or_else(|| "remote ROM publish invocation is outside the review".to_owned())?;
+        let file_index = suffix
+            .parse::<usize>()
+            .map_err(|_| "remote ROM publish invocation index is malformed")?;
+        let source = source_entries
+            .get(file_index)
+            .ok_or_else(|| "remote ROM publish invocation has no reviewed source".to_owned())?;
+        let destination = destination_entries.get(file_index).ok_or_else(|| {
+            "remote ROM publish invocation has no reviewed destination".to_owned()
+        })?;
+        if source.kind != CopyEntryKind::File || source.relative_path != destination.relative_path {
+            return Err(
+                "remote ROM publish invocation does not match the reviewed file".to_owned(),
+            );
+        }
+        let Some(status) = &observation.status else {
+            // Cleanup can remove per-file status; reconstruct only states that
+            // the reviewed source, baseline, readback, and retained files prove.
+            if !allow_statusless_recovery {
+                return Err(
+                    "remote ROM publish status is missing without quiescent journal evidence"
+                        .to_owned(),
+                );
+            }
+
+            let source_sha256 = source
+                .sha256
+                .as_deref()
+                .ok_or_else(|| "reviewed ROM source digest is missing".to_owned())?;
+            let source_length = source
+                .length
+                .ok_or_else(|| "reviewed ROM source length is missing".to_owned())?;
+            let readback_entry = readback
+                .iter()
+                .find(|entry| entry.relative_path == destination.relative_path);
+            if readback_entry.is_some_and(|entry| entry.kind != CopyEntryKind::File) {
+                return Err("remote ROM publish readback differs from the reviewed file".to_owned());
+            }
+
+            let destination_is_source = matches!(
+                readback_entry.map(|entry| &entry.state),
+                Some(DestinationEntryState::File { length, sha256, .. })
+                    if *length == source_length && sha256 == source_sha256
+            );
+            let destination_is_baseline =
+                match (&destination.state, readback_entry.map(|entry| &entry.state)) {
+                    (DestinationEntryState::Absent, None) => true,
+                    (
+                        DestinationEntryState::File {
+                            identity,
+                            length,
+                            sha256,
+                        },
+                        Some(DestinationEntryState::File {
+                            identity: actual_identity,
+                            length: actual_length,
+                            sha256: actual_sha256,
+                        }),
+                    ) => {
+                        identity == actual_identity
+                            && length == actual_length
+                            && sha256 == actual_sha256
+                    }
+                    _ => false,
+                };
+            let recovered_original = match (&destination.state, &observation.original_file) {
+                (
+                    DestinationEntryState::File {
+                        identity,
+                        length,
+                        sha256,
+                    },
+                    RemoteRecoveryFile::Present {
+                        identity: actual_identity,
+                        length: actual_length,
+                        sha256: actual_sha256,
+                    },
+                ) => {
+                    identity == actual_identity
+                        && length == actual_length
+                        && sha256 == actual_sha256
+                }
+                (DestinationEntryState::Absent, RemoteRecoveryFile::Absent) => false,
+                _ => false,
+            };
+            let staged_source_matches = match &observation.staged_file {
+                RemoteRecoveryFile::Absent => true,
+                RemoteRecoveryFile::Present { length, sha256, .. } => {
+                    *length == source_length && sha256 == source_sha256
+                }
+            };
+            let baseline_is_absent = matches!(&destination.state, DestinationEntryState::Absent);
+            let destination_is_parked = readback_entry.is_none() && recovered_original;
+            let original_file_is_absent =
+                matches!(&observation.original_file, RemoteRecoveryFile::Absent);
+            let baseline_is_preserved = if baseline_is_absent {
+                original_file_is_absent
+            } else {
+                recovered_original || (original_file_is_absent && destination_is_baseline)
+            };
+            if !staged_source_matches
+                || (!destination_is_source && !destination_is_baseline && !destination_is_parked)
+                || !baseline_is_preserved
+            {
+                return Err(
+                    "status-less remote ROM evidence does not match the reviewed source, baseline, and retained artifacts"
+                        .to_owned(),
+                );
+            }
+            if recovered_original {
+                recovered_originals.insert(source.relative_path.clone());
+            }
+            continue;
+        };
+        let source_sha256 = source
+            .sha256
+            .as_deref()
+            .ok_or_else(|| "reviewed ROM source digest is missing".to_owned())?;
+        let source_length = source
+            .length
+            .ok_or_else(|| "reviewed ROM source length is missing".to_owned())?;
+        if status.relative_path != source.relative_path
+            || status.recovery_path != expected_recovery_path
+            || status.source_sha256 != source_sha256
+            || status.source_length != source_length
+        {
+            return Err(
+                "remote ROM publish status differs from the reviewed file bounds".to_owned(),
+            );
+        }
+
+        let (expected_original_sha256, expected_original_length, expected_original_identity) =
+            match &destination.state {
+                DestinationEntryState::Absent => ("absent", 0, "0:0"),
+                DestinationEntryState::File {
+                    identity,
+                    length,
+                    sha256,
+                } => (sha256.as_str(), *length, identity.as_str()),
+                DestinationEntryState::Directory { .. } => {
+                    return Err("reviewed ROM file destination was a directory".to_owned());
+                }
+            };
+        if status.original_sha256 != expected_original_sha256
+            || status.original_length != expected_original_length
+            || status.original_identity != expected_original_identity
+        {
+            return Err(
+                "remote ROM publish original differs from the reviewed baseline".to_owned(),
+            );
+        }
+        if status.phase == "complete"
+            && (status.result_sha256 != source_sha256
+                || status.result_length != source_length
+                || status.write_state != "complete"
+                || status.flush_state != "complete")
+        {
+            return Err(
+                "remote ROM completed status lacks matching durable transfer evidence".to_owned(),
+            );
+        }
+        let staged_at_destination = readback
+            .iter()
+            .find(|entry| entry.relative_path == source.relative_path)
+            .is_some_and(|entry| {
+                destination_matches_source_entry(source, entry)
+                    && matches!(
+                        &entry.state,
+                        DestinationEntryState::File { identity, .. }
+                            if identity == &status.staged_identity
+                    )
+            });
+        if !observation.recovery_root_present
+            && (status.phase != "ready"
+                || observation.staged_file != RemoteRecoveryFile::Absent
+                || observation.original_file != RemoteRecoveryFile::Absent)
+        {
+            return Err(
+                "remote ROM recovery directory disappeared after publication began".to_owned(),
+            );
+        }
+
+        let mut recovered_source = false;
+        let mut recovered_original = false;
+        for file in [&observation.staged_file, &observation.original_file] {
+            let RemoteRecoveryFile::Present {
+                identity,
+                length,
+                sha256,
+            } = file
+            else {
+                continue;
+            };
+            if identity == &status.staged_identity
+                && length == &source_length
+                && sha256 == source_sha256
+            {
+                recovered_source = true;
+            } else if expected_original_sha256 != "absent"
+                && identity == &status.original_identity
+                && length == &expected_original_length
+                && sha256 == expected_original_sha256
+            {
+                recovered_original = true;
+            } else {
+                return Err("remote ROM recovery file differs from its durable identity".to_owned());
+            }
+        }
+        if let (
+            RemoteRecoveryFile::Present {
+                identity: first, ..
+            },
+            RemoteRecoveryFile::Present {
+                identity: second, ..
+            },
+        ) = (&observation.staged_file, &observation.original_file)
+        {
+            if first == second {
+                return Err("remote ROM recovery entries share one file identity".to_owned());
+            }
+        }
+        if matches!(
+            status.phase.as_str(),
+            "prepared" | "original_parked" | "published" | "complete"
+        ) && status.staged_identity != "0:0"
+            && !recovered_source
+            && !staged_at_destination
+        {
+            return Err("remote ROM staged bytes are not present at the reviewed destination or in recovery".to_owned());
+        }
+        if expected_original_sha256 != "absent" && recovered_original {
+            recovered_originals.insert(source.relative_path.clone());
+        }
+    }
+    Ok(recovered_originals)
+}
+
+fn verify_destination_matches_partial_union_with_recovery(
+    baseline: &[ReviewedDestinationEntry],
+    sources: &[ReviewedSourceEntry],
+    readback: &[ReviewedDestinationEntry],
+    recovered_originals: &BTreeSet<String>,
+) -> Result<(), String> {
+    let actual_paths = readback
+        .iter()
+        .map(|entry| entry.relative_path.as_str())
+        .collect::<BTreeSet<_>>();
+    let effective_baseline = baseline
+        .iter()
+        .filter(|entry| {
+            !recovered_originals.contains(&entry.relative_path)
+                || actual_paths.contains(entry.relative_path.as_str())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    verify_destination_matches_partial_union(&effective_baseline, sources, readback)
+}
+
 /// Selects a settled outcome without treating an unchanged bootstrap as a transfer.
 fn reconciled_outcome(
     artifact_cleanup: RemoteArtifactCleanup,
     destination_matches_source: bool,
     destination_matches_baseline: bool,
+    destination_matches_partial_union: bool,
 ) -> Option<SettledOutcome> {
     if artifact_cleanup == RemoteArtifactCleanup::NotCreated {
         return destination_matches_baseline.then_some(SettledOutcome::NoChange);
@@ -1770,6 +2568,8 @@ fn reconciled_outcome(
         Some(SettledOutcome::Applied)
     } else if destination_matches_baseline {
         Some(SettledOutcome::NoChange)
+    } else if destination_matches_partial_union {
+        Some(SettledOutcome::Failed)
     } else {
         None
     }
@@ -2067,6 +2867,8 @@ struct ReviewSnapshot {
     selected_volume_continuity_token: String,
     selected_root: String,
     selected_root_identity: String,
+    #[serde(default)]
+    recovery_directory: String,
     setup_location: SetupLocationRequest,
     destination: String,
     destination_entries: Vec<ReviewedDestinationEntry>,
@@ -2078,6 +2880,95 @@ fn writer_owner_id(snapshot: &ReviewSnapshot) -> &str {
         .writer_owner_id
         .as_deref()
         .unwrap_or(&snapshot.operation_id)
+}
+
+fn recovery_directory_is_operation_scoped(
+    selected_root: &str,
+    recovery_directory: &str,
+    operation_id: &str,
+) -> bool {
+    let Ok(relative) = Path::new(recovery_directory).strip_prefix(selected_root) else {
+        return false;
+    };
+    let components = relative.components().collect::<Vec<_>>();
+    let Some(recovery_component) = components.len().checked_sub(2) else {
+        return false;
+    };
+
+    components[..recovery_component]
+        .iter()
+        .all(|component| matches!(component, Component::Normal(_)))
+        && matches!(
+            components[recovery_component],
+            Component::Normal(name) if name == std::ffi::OsStr::new(".emuchef-rom-recovery")
+        )
+        && matches!(
+            components[recovery_component + 1],
+            Component::Normal(name) if name == std::ffi::OsStr::new(operation_id)
+        )
+}
+
+/// Places operation-owned recovery storage beside the reviewed ROM tree.
+fn reviewed_recovery_directory(
+    selected_root: &str,
+    destination: &str,
+    operation_id: &str,
+) -> Result<String, String> {
+    if !Path::new(selected_root).is_absolute()
+        || !Path::new(destination).is_absolute()
+        || !valid_operation_id(operation_id)
+    {
+        return Err("ROM recovery path identity is malformed".to_owned());
+    }
+    let root = Path::new(selected_root);
+    let destination = Path::new(destination);
+    let parent = destination
+        .parent()
+        .ok_or_else(|| "ROM destination has no recovery parent".to_owned())?;
+    let relative_parent = parent
+        .strip_prefix(root)
+        .map_err(|_| "ROM recovery location is outside the selected storage root".to_owned())?;
+    if relative_parent
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("ROM recovery path contains an unsafe component".to_owned());
+    }
+    let relative = relative_parent
+        .join(".emuchef-rom-recovery")
+        .join(operation_id);
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("ROM recovery path contains an unsafe component".to_owned());
+    }
+    let recovery = root.join(relative);
+    if recovery.starts_with(destination) || destination.starts_with(&recovery) {
+        return Err("ROM recovery storage overlaps the destination tree".to_owned());
+    }
+    recovery
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "ROM recovery path is not valid UTF-8".to_owned())
+}
+
+fn recovery_directory_relative(snapshot: &ReviewSnapshot) -> Result<String, String> {
+    let expected = reviewed_recovery_directory(
+        &snapshot.selected_root,
+        &snapshot.destination,
+        &snapshot.operation_id,
+    )?;
+    if expected != snapshot.recovery_directory {
+        return Err("reviewed ROM recovery path changed".to_owned());
+    }
+    let relative = Path::new(&snapshot.recovery_directory)
+        .strip_prefix(&snapshot.selected_root)
+        .map_err(|_| "reviewed ROM recovery path escaped the selected root".to_owned())?;
+    relative
+        .to_str()
+        .map(|path| path.replace('\\', "/"))
+        .ok_or_else(|| "reviewed ROM recovery path is not valid UTF-8".to_owned())
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2842,6 +3733,8 @@ impl RomEffect {
             "selected Setup Location volume has no verified mount root".to_owned()
         })?;
         let destination = resolve_destination(&selected_root, &request.setup_location)?;
+        let recovery_directory =
+            reviewed_recovery_directory(&selected_root, &destination, &operation_id)?;
         let selected_root_identity = inspect_selected_root(&server, &transport, &selected_root)?;
         let source_entries = collect_source_entries(&source)?;
         let source_bytes = total_source_bytes(&source_entries)?;
@@ -2850,10 +3743,16 @@ impl RomEffect {
             &server,
             &transport,
             &selected_root,
+            &selected_root_identity,
             &request.setup_location,
         )?;
         let destination_entries = inspect_destination_entries(
             &request.setup_location,
+            &source_entries,
+            &destination_manifest,
+        )?;
+        validate_destination_filesystem_context(
+            &selected_root_identity,
             &source_entries,
             &destination_manifest,
         )?;
@@ -2877,6 +3776,7 @@ impl RomEffect {
             selected_volume_continuity_token,
             selected_root,
             selected_root_identity,
+            recovery_directory,
             setup_location: request.setup_location.clone(),
             destination,
             destination_entries,
@@ -3004,6 +3904,7 @@ impl RomEffect {
                 "entries": self.snapshot.source_entries,
             },
             "setupLocation": self.snapshot.setup_location,
+        "recoveryDirectory": self.snapshot.recovery_directory,
             "destination": {
                 "path": self.snapshot.destination,
                 "reviewedEntries": self.snapshot.destination_entries,
@@ -3315,6 +4216,7 @@ impl RomEffect {
         let remote_root = format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}");
         let helper_path = format!("{remote_root}/copy-commit");
         let stage_root = format!("{remote_root}/journal");
+        let recovery_relative = recovery_directory_relative(&self.snapshot)?;
         let journal_root = format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}");
         let transaction_record = remote_transaction_record(&self.snapshot, abi, &helper_digest)?;
         let transaction_digest = transaction_record_digest(&transaction_record);
@@ -3503,6 +4405,8 @@ impl RomEffect {
                 &self.snapshot.selected_root,
                 &self.snapshot.selected_root_identity,
                 &stage_root,
+                &recovery_relative,
+                operation_id,
                 &destination.relative_path,
                 &expected_precondition,
                 expected_digest,
@@ -3728,6 +4632,7 @@ impl RomEffect {
             &self.server,
             &transport,
             &self.snapshot.selected_root,
+            &self.snapshot.selected_root_identity,
             &self.snapshot.setup_location,
             Some(cancellation),
         )?;
@@ -4035,7 +4940,17 @@ impl RomEffect {
         )?;
         let journal_root = format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}");
         let remote_root = format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}");
-        let observe_remote_journal = |query_id: &str| -> Result<String, String> {
+        let recovery_directory = if self.snapshot.recovery_directory.is_empty() {
+            format!(
+                "{}/.emuchef-rom-recovery/{operation_id}",
+                self.snapshot.selected_root.trim_end_matches('/')
+            )
+        } else {
+            self.snapshot.recovery_directory.clone()
+        };
+        let invocation_batches =
+            reconciliation_status_invocation_batches(operation_id, &invocation_ids)?;
+        let observe_remote_journal = |query_id: &str, batch: &[String]| -> Result<String, String> {
             let command = remote_journal_status_command(
                 operation_id,
                 writer_owner_id(&self.snapshot),
@@ -4044,7 +4959,10 @@ impl RomEffect {
                 &recovery.helper_sha256,
                 &journal_root,
                 &remote_root,
-                &invocation_ids,
+                &self.snapshot.selected_root,
+                &self.snapshot.selected_root_identity,
+                &recovery_directory,
+                batch,
             )?;
             let (authorized_command, authority_frame) = read_only_service_command(
                 &command,
@@ -4059,7 +4977,7 @@ impl RomEffect {
                     &authorized_command,
                     query_id,
                     &authority_frame,
-                    8192,
+                    MAX_REMOTE_JOURNAL_STATUS_PAGE_BYTES,
                     4096,
                     cancellation,
                 )
@@ -4074,36 +4992,97 @@ impl RomEffect {
             String::from_utf8(output.stdout)
                 .map_err(|_| "remote transaction journal response was not valid text".to_owned())
         };
+        let collect_remote_journal_status = || -> Result<RemoteJournalStatusPages, String> {
+            let mut stable_observation = None;
+            let mut stable_journal_record: Option<String> = None;
+            let mut recovery_evidence = BTreeMap::new();
+            let mut status_pages = Vec::with_capacity(invocation_batches.len());
+
+            for batch in &invocation_batches {
+                if cancellation.is_requested() {
+                    return Err("reconciliation was cancelled".to_owned());
+                }
+                let query_id = next_operation_id()?;
+                let status = observe_remote_journal(&query_id, batch)?;
+                let observation = match parse_remote_journal_status(
+                    &status,
+                    &query_id,
+                    operation_id,
+                    writer_owner_id(&self.snapshot),
+                    &transaction_digest,
+                ) {
+                    Ok(Some(observation)) => observation,
+                    Ok(None) | Err(_) => {
+                        return Err(
+                            "remote journal does not prove quiescence or an active writer remains"
+                                .to_owned(),
+                        );
+                    }
+                };
+                // A statusless file record is usable only after this journal page proves
+                // the writer is quiescent. Destination and recovery identities are then
+                // checked independently before settlement.
+                let allow_statusless_recovery = true;
+                let journal_record = remote_journal_record_line(&status)
+                    .ok_or_else(|| "remote journal status record is malformed".to_owned())?
+                    .to_owned();
+                if stable_observation
+                    .as_ref()
+                    .is_some_and(|current| current != &observation)
+                    || stable_journal_record
+                        .as_ref()
+                        .is_some_and(|current| current != &journal_record)
+                {
+                    return Err(
+                        "remote writer or journal state changed while reading status pages"
+                            .to_owned(),
+                    );
+                }
+                stable_observation.get_or_insert(observation);
+                stable_journal_record.get_or_insert(journal_record);
+
+                let page_evidence = parse_remote_publish_evidence_with_status_policy(
+                    &status,
+                    operation_id,
+                    allow_statusless_recovery,
+                )?;
+                for (invocation_id, evidence) in page_evidence {
+                    if recovery_evidence.insert(invocation_id, evidence).is_some() {
+                        return Err(
+                            "remote recovery evidence was duplicated across pages".to_owned()
+                        );
+                    }
+                }
+                status_pages.push(status.trim_end().to_owned());
+            }
+
+            Ok(RemoteJournalStatusPages {
+                observation: stable_observation
+                    .ok_or_else(|| "remote journal status pages are empty".to_owned())?,
+                journal_record: stable_journal_record
+                    .ok_or_else(|| "remote journal status record is missing".to_owned())?,
+                recovery_evidence,
+                status_text: status_pages.join("\n"),
+            })
+        };
 
         if cancellation.is_requested() {
             report["settlementReason"] = serde_json::json!("reconciliation was cancelled");
             return Ok(report);
         }
-        let first_query_id = next_operation_id()?;
-        let first_status = match observe_remote_journal(&first_query_id) {
-            Ok(status) => status,
+        let first_pages = match collect_remote_journal_status() {
+            Ok(pages) => pages,
             Err(reason) => {
                 report["settlementReason"] = serde_json::json!(reason);
                 return Ok(report);
             }
         };
+        let first_status = first_pages.status_text;
         report["remoteJournalStatus"] = serde_json::json!(first_status.trim());
         report["remoteTransactionSha256"] = serde_json::json!(transaction_digest);
-        let first_observation = match parse_remote_journal_status(
-            &first_status,
-            &first_query_id,
-            operation_id,
-            writer_owner_id(&self.snapshot),
-            &transaction_digest,
-        ) {
-            Ok(Some(observation)) => observation,
-            Ok(None) | Err(_) => {
-                report["settlementReason"] = serde_json::json!(
-                    "remote journal does not prove quiescence or an active writer remains"
-                );
-                return Ok(report);
-            }
-        };
+        let first_observation = first_pages.observation;
+        let first_journal_record = first_pages.journal_record;
+        let first_recovery_evidence = first_pages.recovery_evidence;
         let cleanup_name = match first_observation.artifact_cleanup {
             RemoteArtifactCleanup::NotCreated => "not_created",
             RemoteArtifactCleanup::Cleaned => "cleaned",
@@ -4130,6 +5109,7 @@ impl RomEffect {
             &self.server,
             &transport,
             &self.snapshot.selected_root,
+            &self.snapshot.selected_root_identity,
             &self.snapshot.setup_location,
             Some(cancellation),
         ) {
@@ -4204,33 +5184,18 @@ impl RomEffect {
             report["settlementReason"] = serde_json::json!("reconciliation was cancelled");
             return Ok(report);
         }
-        let second_query_id = next_operation_id()?;
-        let second_status = match observe_remote_journal(&second_query_id) {
-            Ok(status) => status,
+        let second_pages = match collect_remote_journal_status() {
+            Ok(pages) => pages,
             Err(reason) => {
                 report["settlementReason"] = serde_json::json!(reason);
                 return Ok(report);
             }
         };
+        let second_status = second_pages.status_text;
         report["remoteJournalStatusAfterReadback"] = serde_json::json!(second_status.trim());
-        let second_observation = match parse_remote_journal_status(
-            &second_status,
-            &second_query_id,
-            operation_id,
-            writer_owner_id(&self.snapshot),
-            &transaction_digest,
-        ) {
-            Ok(Some(observation)) => observation,
-            Ok(None) | Err(_) => {
-                report["settlementReason"] = serde_json::json!(
-                    "remote writer activity or journal evidence changed during reconciliation"
-                );
-                return Ok(report);
-            }
-        };
-        if second_observation != first_observation
-            || remote_journal_record_line(&first_status)
-                != remote_journal_record_line(&second_status)
+        if second_pages.observation != first_observation
+            || second_pages.journal_record != first_journal_record
+            || second_pages.recovery_evidence != first_recovery_evidence
         {
             report["settlementReason"] = serde_json::json!(
                 "remote journal or writer-lock disposition changed during reconciliation"
@@ -4247,8 +5212,32 @@ impl RomEffect {
         let destination_matches_baseline =
             verify_destination_matches_baseline(&self.snapshot.destination_manifest, &readback)
                 .is_ok();
+        let recovered_original_paths = match verified_recovery_original_paths(
+            &self.snapshot,
+            &first_recovery_evidence,
+            &readback,
+            true,
+        ) {
+            Ok(paths) => paths,
+            Err(reason) => {
+                report["settlementReason"] = serde_json::json!(reason);
+                return Ok(report);
+            }
+        };
+        let destination_matches_partial_union = !destination_matches_source
+            && !destination_matches_baseline
+            && verify_destination_matches_partial_union_with_recovery(
+                &self.snapshot.destination_manifest,
+                &self.snapshot.source_entries,
+                &readback,
+                &recovered_original_paths,
+            )
+            .is_ok();
         report["destinationMatchesSource"] = serde_json::json!(destination_matches_source);
         report["destinationMatchesBaseline"] = serde_json::json!(destination_matches_baseline);
+        report["destinationMatchesPartialUnion"] =
+            serde_json::json!(destination_matches_partial_union);
+        report["verifiedRecoveryOriginalPaths"] = serde_json::json!(recovered_original_paths);
         let destination_manifest = serde_json::to_value(&readback)
             .map_err(|error| format!("cannot encode current ROM destination: {error}"))?;
         report["currentDestination"] = destination_manifest.clone();
@@ -4256,12 +5245,13 @@ impl RomEffect {
             first_observation.artifact_cleanup,
             destination_matches_source,
             destination_matches_baseline,
+            destination_matches_partial_union,
         ) else {
             let reason = if first_observation.artifact_cleanup == RemoteArtifactCleanup::NotCreated
             {
                 "destination differs from the admitted baseline before helper publication"
             } else {
-                "destination matches neither the admitted baseline nor the completed transfer"
+                "destination is not an exact reviewed baseline, result, or partial Copy state"
             };
             report["settlementReason"] = serde_json::json!(reason);
             return Ok(report);
@@ -4512,6 +5502,11 @@ impl RomEffect {
         let profile_name = require_profile_match(&self.request.profile_id, &device_facts)?;
         let destination =
             resolve_destination(&self.snapshot.selected_root, &self.request.setup_location)?;
+        let recovery_directory = reviewed_recovery_directory(
+            &self.snapshot.selected_root,
+            &destination,
+            &self.snapshot.operation_id,
+        )?;
         let selected_root_identity = inspect_selected_root_cancellable(
             &self.server,
             &transport,
@@ -4529,11 +5524,17 @@ impl RomEffect {
             &self.server,
             &transport,
             &self.snapshot.selected_root,
+            &selected_root_identity,
             &self.request.setup_location,
             cancellation,
         )?;
         let destination_entries = inspect_destination_entries(
             &self.request.setup_location,
+            &source_entries,
+            &destination_manifest,
+        )?;
+        validate_destination_filesystem_context(
+            &selected_root_identity,
             &source_entries,
             &destination_manifest,
         )?;
@@ -4560,6 +5561,7 @@ impl RomEffect {
                 .clone(),
             selected_root: self.snapshot.selected_root.clone(),
             selected_root_identity,
+            recovery_directory,
             setup_location: self.request.setup_location.clone(),
             destination,
             destination_entries,
@@ -4714,6 +5716,8 @@ fn helper_publish_stream_command(
     selected_root: &str,
     selected_identity: &str,
     stage_root: &str,
+    recovery_relative: &str,
+    recovery_owner_id: &str,
     relative_path: &str,
     precondition: &str,
     source_digest: &str,
@@ -4721,7 +5725,7 @@ fn helper_publish_stream_command(
     source_length: u64,
 ) -> String {
     format!(
-        "{} {} {} {} {} publish-stream {} {} {} {} {}",
+        "{} {} {} {} {} publish-stream {} {} {} {} {} {} {}",
         shell_quote(helper_path),
         shell_quote(selected_root),
         shell_quote(selected_root),
@@ -4732,6 +5736,8 @@ fn helper_publish_stream_command(
         source_digest,
         operation_id,
         source_length,
+        shell_quote(recovery_relative),
+        recovery_owner_id,
     )
 }
 
@@ -5109,6 +6115,127 @@ fn verify_destination_union_readback(
     Ok(())
 }
 
+/// Verifies a quiescent partial Copy against only reviewed baseline and source entries.
+fn verify_destination_matches_partial_union(
+    baseline: &[ReviewedDestinationEntry],
+    source_entries: &[ReviewedSourceEntry],
+    readback: &[ReviewedDestinationEntry],
+) -> Result<(), String> {
+    let mut baseline_by_path = BTreeMap::new();
+    for entry in baseline {
+        if baseline_by_path
+            .insert(entry.relative_path.as_str(), entry)
+            .is_some()
+        {
+            return Err("reviewed ROM baseline contains a duplicate path".to_owned());
+        }
+    }
+    let mut source_by_path = BTreeMap::new();
+    for entry in source_entries {
+        if source_by_path
+            .insert(entry.relative_path.as_str(), entry)
+            .is_some()
+        {
+            return Err("reviewed ROM source contains a duplicate path".to_owned());
+        }
+    }
+    let mut actual_by_path = BTreeMap::new();
+    for entry in readback {
+        if actual_by_path
+            .insert(entry.relative_path.as_str(), entry)
+            .is_some()
+        {
+            return Err("ROM destination readback contains a duplicate path".to_owned());
+        }
+    }
+
+    for (path, original) in &baseline_by_path {
+        let actual = actual_by_path
+            .get(path)
+            .ok_or_else(|| format!("ROM destination lost reviewed entry {path}"))?;
+        if let Some(source) = source_by_path.get(path) {
+            if original.kind != source.kind {
+                return Err(format!("ROM source conflicts with reviewed entry {path}"));
+            }
+            let matches_source = destination_matches_source_entry(source, actual);
+            let matches_original = destination_matches_reviewed_entry(original, actual);
+            if !matches_source && !matches_original {
+                return Err(format!("ROM destination has unreviewed content at {path}"));
+            }
+        } else if !destination_matches_reviewed_entry(original, actual) {
+            return Err(format!("ROM destination changed retained entry {path}"));
+        }
+    }
+
+    for (path, source) in &source_by_path {
+        if baseline_by_path.contains_key(path) {
+            continue;
+        }
+        if let Some(actual) = actual_by_path.get(path) {
+            if !destination_matches_source_entry(source, actual) {
+                return Err(format!("ROM destination has unreviewed content at {path}"));
+            }
+        } else if source.kind == CopyEntryKind::Directory
+            && actual_by_path
+                .keys()
+                .any(|actual_path| actual_path.starts_with(&format!("{path}/")))
+        {
+            return Err(format!(
+                "ROM destination is missing parent directory {path}"
+            ));
+        }
+    }
+
+    if actual_by_path
+        .keys()
+        .any(|path| !baseline_by_path.contains_key(path) && !source_by_path.contains_key(path))
+    {
+        return Err("ROM destination contains an unreviewed entry".to_owned());
+    }
+    Ok(())
+}
+
+fn destination_matches_source_entry(
+    source: &ReviewedSourceEntry,
+    actual: &ReviewedDestinationEntry,
+) -> bool {
+    if source.kind != actual.kind {
+        return false;
+    }
+    match (&source.kind, &actual.state) {
+        (CopyEntryKind::Directory, DestinationEntryState::Directory { .. }) => true,
+        (CopyEntryKind::File, DestinationEntryState::File { length, sha256, .. }) => {
+            source.length == Some(*length) && source.sha256.as_ref() == Some(sha256)
+        }
+        _ => false,
+    }
+}
+
+fn destination_matches_reviewed_entry(
+    expected: &ReviewedDestinationEntry,
+    actual: &ReviewedDestinationEntry,
+) -> bool {
+    if expected.relative_path != actual.relative_path || expected.kind != actual.kind {
+        return false;
+    }
+    match (&expected.state, &actual.state) {
+        (DestinationEntryState::Directory { .. }, DestinationEntryState::Directory { .. }) => true,
+        (
+            DestinationEntryState::File {
+                length: expected_length,
+                sha256: expected_digest,
+                ..
+            },
+            DestinationEntryState::File {
+                length: actual_length,
+                sha256: actual_digest,
+                ..
+            },
+        ) => expected_length == actual_length && expected_digest == actual_digest,
+        _ => false,
+    }
+}
+
 fn total_source_bytes(entries: &[ReviewedSourceEntry]) -> Result<u64, String> {
     entries
         .iter()
@@ -5285,23 +6412,98 @@ fn inspect_destination_entries(
     Ok(reviewed)
 }
 
+fn validate_destination_filesystem_context(
+    selected_root_identity: &str,
+    source_entries: &[ReviewedSourceEntry],
+    destination_manifest: &[ReviewedDestinationEntry],
+) -> Result<(), String> {
+    let root_device = filesystem_device(selected_root_identity)
+        .ok_or_else(|| "selected storage root has an invalid filesystem identity".to_owned())?;
+    let destination_by_path = destination_manifest
+        .iter()
+        .map(|entry| (entry.relative_path.as_str(), entry))
+        .collect::<BTreeMap<_, _>>();
+
+    for source in source_entries
+        .iter()
+        .filter(|entry| entry.kind == CopyEntryKind::File)
+    {
+        let parent_components = source.relative_path.split('/').count().saturating_sub(1);
+        let mut parent = String::new();
+        for component in source.relative_path.split('/').take(parent_components) {
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(component);
+            if let Some(entry) = destination_by_path.get(parent.as_str()) {
+                match (&entry.kind, &entry.state) {
+                    (CopyEntryKind::Directory, DestinationEntryState::Directory { identity })
+                        if filesystem_device(identity) == Some(root_device) => {}
+                    (CopyEntryKind::Directory, DestinationEntryState::Directory { .. }) => {
+                        return Err(format!(
+                            "ROM destination parent crosses the selected storage filesystem at: {parent}"
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "ROM destination parent has an incompatible state: {parent}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(entry) = destination_by_path.get(source.relative_path.as_str()) {
+            match (&entry.kind, &entry.state) {
+                (CopyEntryKind::File, DestinationEntryState::File { identity, .. })
+                    if filesystem_device(identity) == Some(root_device) => {}
+                (CopyEntryKind::File, DestinationEntryState::File { .. }) => {
+                    return Err(format!(
+                        "ROM destination file crosses the selected storage filesystem at: {}",
+                        source.relative_path
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "ROM destination file has an incompatible state: {}",
+                        source.relative_path
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Reads the complete destination subtree so readback can verify retained files too.
 fn inspect_destination_manifest(
     server: &DirectAdbServer,
     transport: &SelectedTransport,
     selected_root: &str,
+    selected_root_identity: &str,
     location: &SetupLocationRequest,
 ) -> Result<Vec<ReviewedDestinationEntry>, String> {
-    inspect_destination_manifest_cancellable(server, transport, selected_root, location, None)
+    inspect_destination_manifest_cancellable(
+        server,
+        transport,
+        selected_root,
+        selected_root_identity,
+        location,
+        None,
+    )
 }
 
 fn inspect_destination_manifest_cancellable(
     server: &DirectAdbServer,
     transport: &SelectedTransport,
     selected_root: &str,
+    selected_root_identity: &str,
     location: &SetupLocationRequest,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Vec<ReviewedDestinationEntry>, String> {
+    let root_device = filesystem_device(selected_root_identity)
+        .ok_or_else(|| "selected storage root has an invalid filesystem identity".to_owned())?;
     let location_relative = location
         .relative_path
         .to_str()
@@ -5319,7 +6521,13 @@ fn inspect_destination_manifest_cancellable(
             &prefix,
             cancellation,
         )? {
-            DestinationEntryState::Directory { .. } => {}
+            DestinationEntryState::Directory { identity } => {
+                if filesystem_device(&identity) != Some(root_device) {
+                    return Err(format!(
+                        "Setup Location crosses the selected storage filesystem at: {prefix}"
+                    ));
+                }
+            }
             DestinationEntryState::Absent => return Ok(Vec::new()),
             DestinationEntryState::File { .. } => {
                 return Err(format!(
@@ -5624,6 +6832,12 @@ fn valid_filesystem_identity(identity: &str) -> bool {
         && inode.len() <= 20
         && device.bytes().all(|byte| byte.is_ascii_digit())
         && inode.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn filesystem_device(identity: &str) -> Option<&str> {
+    valid_filesystem_identity(identity)
+        .then(|| identity.split_once(':').map(|(device, _)| device))
+        .flatten()
 }
 
 fn is_sha256(digest: &str) -> bool {
@@ -6766,6 +7980,7 @@ mod tests {
             selected_volume_continuity_token: String::new(),
             selected_root: String::new(),
             selected_root_identity: String::new(),
+            recovery_directory: String::new(),
             setup_location: super::SetupLocationRequest {
                 id: String::new(),
                 name: String::new(),
@@ -6825,6 +8040,9 @@ mod tests {
             &"b".repeat(64),
             "/data/local/tmp/.emuchef-rom-journals/rom-operation-17",
             "/data/local/tmp/emuchef-rom-rom-operation-17",
+            "/storage/emulated/0",
+            "1:2",
+            "/storage/emulated/0/.emuchef-rom-recovery/rom-operation-17",
             &invocation_ids,
         )
         .unwrap();
@@ -6836,6 +8054,24 @@ mod tests {
         assert!(status.contains(
             r#"invocation_terminal_path="$journal_root/invocation-$invocation_id.terminal""#
         ));
+
+        let mut legacy_snapshot_value = serde_json::to_value(&snapshot).unwrap();
+        legacy_snapshot_value
+            .as_object_mut()
+            .unwrap()
+            .remove("recovery_directory");
+        assert_eq!(
+            super::recovery_snapshot_digest(&snapshot).unwrap(),
+            super::digest_json(&legacy_snapshot_value).unwrap(),
+            "older durable obligations must retain their original evidence digest"
+        );
+        let mut current_snapshot = snapshot.clone();
+        current_snapshot.recovery_directory =
+            "/storage/emulated/0/.emuchef-rom-recovery/rom-operation-17".to_owned();
+        assert_eq!(
+            super::recovery_snapshot_digest(&current_snapshot).unwrap(),
+            super::digest_json(&current_snapshot).unwrap()
+        );
     }
 
     #[test]
@@ -7769,6 +9005,157 @@ mod tests {
         assert!(!journal.join("terminal.v1").exists());
         assert!(!journal.join("cleanup.started").exists());
         assert!(!std::path::Path::new(&replacement_stage).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_owner_takeover_preserves_a_settled_interrupted_publish() {
+        let temporary = tempfile::tempdir().expect("create interrupted-owner fixture");
+        let lock_root = temporary.path().join("writer-lock");
+        let journal_parent = temporary.path().join("journal");
+        let remote_root_prefix = temporary.path().join("remote-helper-");
+        let operation_id = format!("rom-{}", "a".repeat(32));
+        let owner_id = format!("writer-{}", "b".repeat(64));
+        let replacement_operation_id = format!("rom-{}", "c".repeat(32));
+        let replacement_owner_id = format!("writer-{}", "d".repeat(64));
+        let transaction = serde_json::json!({
+            "operationId": operation_id,
+            "writerOwnerId": owner_id,
+        })
+        .to_string();
+        let digest = super::transaction_record_digest(&transaction);
+        let journal = journal_parent.join(&operation_id);
+        let active_owner = lock_root.join("active");
+        std::fs::create_dir_all(&active_owner).expect("create retained owner");
+        std::fs::create_dir_all(&journal).expect("create retained journal");
+        std::fs::write(
+            active_owner.join("owner.v1"),
+            format!(
+                "{}\n",
+                super::writer_owner_record(&operation_id, &owner_id, &digest)
+            ),
+        )
+        .expect("write retained owner record");
+        std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
+            .expect("write retained transaction");
+        let bootstrap_id = format!("{operation_id}-bootstrap");
+        for (id, phase) in [(&bootstrap_id, "bootstrap")] {
+            std::fs::write(
+                journal.join(format!("invocation-{id}.started")),
+                format!(
+                    "{}\n",
+                    super::invocation_started_record(&operation_id, &owner_id, &digest, id, phase)
+                ),
+            )
+            .expect("write bootstrap dispatch record");
+            std::fs::write(
+                journal.join(format!("invocation-{id}.terminal")),
+                format!(
+                    "{}\n",
+                    super::invocation_terminal_record(&operation_id, &owner_id, &digest, id)
+                ),
+            )
+            .expect("write bootstrap terminal record");
+        }
+        let interrupted_id = format!("{operation_id}-f000000");
+        std::fs::write(
+            journal.join(format!("invocation-{interrupted_id}.started")),
+            format!(
+                "{}\n",
+                super::invocation_started_record(
+                    &operation_id,
+                    &owner_id,
+                    &digest,
+                    &interrupted_id,
+                    "publish-file",
+                )
+            ),
+        )
+        .expect("write interrupted publish intent");
+
+        let replacement_transaction = serde_json::json!({
+            "operationId": replacement_operation_id,
+            "writerOwnerId": replacement_owner_id,
+        })
+        .to_string();
+        let replacement_digest = super::transaction_record_digest(&replacement_transaction);
+        let replacement_journal = journal_parent.join(&replacement_operation_id);
+        std::fs::create_dir_all(&replacement_journal).expect("create replacement journal");
+        std::fs::write(
+            replacement_journal.join("transaction.v1"),
+            format!("{replacement_transaction}\n"),
+        )
+        .expect("write replacement transaction");
+        let replacement_bootstrap_id = format!("{replacement_operation_id}-bootstrap");
+        std::fs::write(
+            replacement_journal.join(format!("invocation-{replacement_bootstrap_id}.started")),
+            format!(
+                "{}\n",
+                super::invocation_started_record(
+                    &replacement_operation_id,
+                    &replacement_owner_id,
+                    &replacement_digest,
+                    &replacement_bootstrap_id,
+                    "bootstrap",
+                )
+            ),
+        )
+        .expect("write replacement bootstrap dispatch");
+        let staged_owner =
+            super::writer_owner_directory(&lock_root.to_string_lossy(), &replacement_owner_id);
+        std::fs::create_dir_all(&staged_owner).expect("stage replacement owner");
+        std::fs::write(
+            std::path::Path::new(&staged_owner).join("owner.v1"),
+            format!(
+                "{}\n",
+                super::writer_owner_record(
+                    &replacement_operation_id,
+                    &replacement_owner_id,
+                    &replacement_digest,
+                )
+            ),
+        )
+        .expect("write replacement owner record");
+
+        let script = super::writer_lock_takeover_script(
+            &lock_root.to_string_lossy(),
+            &remote_root_prefix.to_string_lossy(),
+            &journal_parent.to_string_lossy(),
+            &replacement_operation_id,
+            &replacement_owner_id,
+            &replacement_digest,
+        );
+        let command = format!(
+            "toybox() {{ if [ \"$1\" = sha256sum ]; then shift; command -v sha256sum >/dev/null 2>&1; command sha256sum \"$@\"; else command \"$@\"; fi; }}\n{script}"
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .output()
+            .expect("run owner transition fixture");
+
+        assert!(
+            output.status.success(),
+            "a settled interrupted publish should permit stale-owner retirement: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            temporary
+                .path()
+                .join(format!("writer-lock.retired-owner-{owner_id}"))
+                .join("owner.v1")
+                .exists(),
+            "the prior owner evidence must remain available"
+        );
+        assert!(journal
+            .join(format!("invocation-{interrupted_id}.started"))
+            .exists());
+        assert!(
+            !journal
+                .join(format!("invocation-{interrupted_id}.terminal"))
+                .exists(),
+            "takeover must not fabricate an invocation terminal"
+        );
     }
 
     #[cfg(unix)]
@@ -8893,7 +10280,16 @@ mod tests {
         serial: &str,
     ) -> (Value, Value) {
         let request = write_cli_request(cli, operation, serial, test_adb_path());
-        let mut review_args = cli_rom_args(operation, &request);
+        run_reviewed_cli_request(cli, server, operation, &request)
+    }
+
+    fn run_reviewed_cli_request(
+        cli: &IsolatedCli,
+        server: &FakeAdbServer,
+        operation: RomOperation,
+        request: &Path,
+    ) -> (Value, Value) {
+        let mut review_args = cli_rom_args(operation, request);
         review_args.push("--review-only".to_owned());
         let review = approved_cli_review(cli, &review_args, server.endpoint(), None, operation);
         assert_eq!(
@@ -8901,7 +10297,7 @@ mod tests {
             cfg!(restricted_execution_copy_commit_helper)
         );
 
-        let mut mutation_args = cli_rom_args(operation, &request);
+        let mut mutation_args = cli_rom_args(operation, request);
         mutation_args.extend([
             "--approve-review".to_owned(),
             review["reviewDigest"].as_str().unwrap().to_owned(),
@@ -9370,6 +10766,45 @@ mod tests {
     }
 
     #[test]
+    fn partial_union_readback_accepts_only_reviewed_source_or_baseline_contents() {
+        let original_digest = "a".repeat(64);
+        let source_digest = "b".repeat(64);
+        let retained_digest = "c".repeat(64);
+        let new_digest = "d".repeat(64);
+
+        let mut original_overlap = reviewed_destination_file(8, &original_digest);
+        original_overlap.relative_path = "overlap.gb".to_owned();
+        let mut destination_only = reviewed_destination_file(9, &retained_digest);
+        destination_only.relative_path = "destination-only.gb".to_owned();
+        let mut sentinel = reviewed_destination_file(10, &retained_digest);
+        sentinel.relative_path = "sentinel.txt".to_owned();
+        let baseline = vec![original_overlap, destination_only, sentinel];
+
+        let mut source_overlap = reviewed_source_file(11, &source_digest);
+        source_overlap.relative_path = "overlap.gb".to_owned();
+        let mut source_only = reviewed_source_file(12, &new_digest);
+        source_only.relative_path = "source-only.gb".to_owned();
+        let sources = vec![source_overlap, source_only];
+
+        let mut applied_overlap = reviewed_destination_file(11, &source_digest);
+        applied_overlap.relative_path = "overlap.gb".to_owned();
+        let readback = vec![applied_overlap, baseline[1].clone(), baseline[2].clone()];
+
+        verify_destination_matches_partial_union(&baseline, &sources, &readback).unwrap();
+        assert!(verify_destination_union_readback(&baseline, &sources, &readback).is_err());
+        assert!(verify_destination_matches_baseline(&baseline, &readback).is_err());
+
+        let mut unexpected = reviewed_destination_file(1, &"e".repeat(64));
+        unexpected.relative_path = "unexpected.gb".to_owned();
+        let mut invalid_readback = readback;
+        invalid_readback.push(unexpected);
+        assert!(
+            verify_destination_matches_partial_union(&baseline, &sources, &invalid_readback)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn destination_preconditions_come_from_the_reviewed_tree_manifest() {
         let digest = "a".repeat(64);
         let source = reviewed_source_file(42, &digest);
@@ -9391,6 +10826,27 @@ mod tests {
     }
 
     #[test]
+    fn recovery_directory_is_bound_as_a_sibling_of_the_rom_tree() {
+        let recovery = reviewed_recovery_directory(
+            "/storage/emulated/0",
+            "/storage/emulated/0/RetroArch/roms",
+            "rom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap();
+
+        assert_eq!(
+            recovery,
+            "/storage/emulated/0/RetroArch/.emuchef-rom-recovery/rom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert!(reviewed_recovery_directory(
+            "/storage/emulated/0",
+            "/storage/emulated/0/../private/roms",
+            "rom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .is_err());
+    }
+
+    #[test]
     fn destination_preconditions_reject_a_file_in_a_source_parent_path() {
         let mut source = reviewed_source_file(42, &"a".repeat(64));
         source.relative_path = "nested/game.rom".to_owned();
@@ -9401,6 +10857,59 @@ mod tests {
         let error = inspect_destination_entries(&location, &[source], &[parent]).unwrap_err();
 
         assert_eq!(error, "ROM destination parent is a file: EmuChef/nested");
+    }
+
+    #[test]
+    fn destination_filesystem_gate_checks_source_paths_before_publication() {
+        let digest = "a".repeat(64);
+        let mut source = reviewed_source_file(42, &digest);
+        source.relative_path = "nested/game.rom".to_owned();
+        let mut nested = ReviewedDestinationEntry {
+            relative_path: "nested".to_owned(),
+            kind: CopyEntryKind::Directory,
+            state: DestinationEntryState::Directory {
+                identity: "1:3".to_owned(),
+            },
+        };
+        let mut overlap = reviewed_destination_file(42, &digest);
+        overlap.relative_path = source.relative_path.clone();
+        let unrelated = ReviewedDestinationEntry {
+            relative_path: "archive".to_owned(),
+            kind: CopyEntryKind::Directory,
+            state: DestinationEntryState::Directory {
+                identity: "2:9".to_owned(),
+            },
+        };
+
+        validate_destination_filesystem_context(
+            "1:1",
+            std::slice::from_ref(&source),
+            &[nested.clone(), overlap.clone(), unrelated.clone()],
+        )
+        .expect("unrelated destination-only filesystem does not block publication");
+
+        nested.state = DestinationEntryState::Directory {
+            identity: "2:3".to_owned(),
+        };
+        assert!(validate_destination_filesystem_context(
+            "1:1",
+            std::slice::from_ref(&source),
+            &[nested.clone(), overlap.clone(), unrelated.clone()],
+        )
+        .is_err());
+
+        nested.state = DestinationEntryState::Directory {
+            identity: "1:3".to_owned(),
+        };
+        if let DestinationEntryState::File { identity, .. } = &mut overlap.state {
+            *identity = "2:4".to_owned();
+        }
+        assert!(validate_destination_filesystem_context(
+            "1:1",
+            std::slice::from_ref(&source),
+            &[nested, overlap, unrelated],
+        )
+        .is_err());
     }
 
     #[test]
@@ -9783,6 +11292,9 @@ mod tests {
             &"c".repeat(64),
             &format!("{}/{}", super::ROM_JOURNAL_PARENT_PATH, operation_id),
             &format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}"),
+            "/storage/emulated/0",
+            "1:2",
+            &format!("/storage/emulated/0/.emuchef-rom-recovery/{operation_id}"),
             &invocation_ids,
         )
         .unwrap();
@@ -10293,6 +11805,271 @@ printf '%s' 'literal\slash café'"#;
     }
 
     #[test]
+    fn interrupted_publish_without_terminal_is_quiescent_only_with_matching_owner_and_idle_writer()
+    {
+        let query_id = "reconcile-query-interrupted-publish";
+        let operation_id = "rom-operation-interrupted-publish";
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let transaction_digest = "a".repeat(64);
+        let interrupted = format!(
+        "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=incomplete cleanupInvocation=not_started cleanupLock=not_applicable helperRoot=present helperArtifacts=complete foreignStagedOwners=none transaction={transaction_digest}\n"
+    );
+
+        let observation = super::parse_remote_journal_status(
+            &interrupted,
+            query_id,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .expect("parse interrupted but otherwise bounded journal evidence");
+
+        assert_eq!(
+            observation,
+            Some(super::RemoteJournalObservation {
+                artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
+            })
+        );
+        assert_eq!(
+            super::reconciled_outcome(super::RemoteArtifactCleanup::Pending, false, false, true,),
+            Some(super::SettledOutcome::Failed)
+        );
+
+        for unresolved in [
+            interrupted.replace("writer=idle", "writer=busy"),
+            interrupted.replace("lock=owned", "lock=ambiguous"),
+            interrupted.replace(
+                "owner=writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "owner=other",
+            ),
+            interrupted.replace(
+                "cleanupInvocation=not_started",
+                "cleanupInvocation=incomplete",
+            ),
+            interrupted.replace("helperArtifacts=complete", "helperArtifacts=invalid"),
+        ] {
+            assert_eq!(
+                super::parse_remote_journal_status(
+                    &unresolved,
+                    query_id,
+                    operation_id,
+                    owner_id,
+                    &transaction_digest,
+                )
+                .expect("parse non-settleable interrupted journal"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_publish_status_binds_staged_and_displaced_file_evidence() {
+        let query_id = "reconcile-query-interrupted-publish";
+        let operation_id = "rom-operation-interrupted-publish";
+        let invocation_id = format!("{operation_id}-f000000");
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let transaction_digest = "a".repeat(64);
+        let source_sha256 = "b".repeat(64);
+        let original_sha256 = "c".repeat(64);
+        let relative_path = hex::encode(b"library/game.gb");
+        let recovery_path = hex::encode(format!(".emuchef-rom-recovery/{operation_id}").as_bytes());
+        let status = format!(
+        "STATUS 2 {invocation_id} publish prepared {relative_path} {recovery_path} {source_sha256} 9 {original_sha256} 8 .stage-{invocation_id} 100:200 .original-{invocation_id} 100:199 unknown 0 none none exchange=0"
+    );
+        let output = format!(
+        "READY {query_id}\nJOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=incomplete cleanupInvocation=not_started cleanupLock=not_applicable helperRoot=present helperArtifacts=complete foreignStagedOwners=none transaction={transaction_digest}\nPUBLISH_STATUS {invocation_id} {status}\nRECOVERY_ROOT {invocation_id} present\nRECOVERY_FILE {invocation_id} stage 100:200 9 {source_sha256}\nRECOVERY_FILE {invocation_id} original 100:199 8 {original_sha256}\n"
+    );
+
+        let observation = parse_remote_journal_status(
+            &output,
+            query_id,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .expect("parse interrupted publish and recovery evidence");
+        assert!(observation.is_some());
+        let evidence = parse_remote_publish_evidence(&output, operation_id).unwrap();
+        let publish = &evidence[&invocation_id];
+        let status = publish.status.as_ref().unwrap();
+        assert_eq!(status.phase, "prepared");
+        assert_eq!(status.relative_path, "library/game.gb");
+        assert_eq!(
+            status.recovery_path,
+            format!(".emuchef-rom-recovery/{operation_id}")
+        );
+        assert!(matches!(
+            publish.staged_file,
+            RemoteRecoveryFile::Present { ref identity, ref sha256, .. }
+                if identity == "100:200" && sha256 == &source_sha256
+        ));
+        assert!(matches!(
+            publish.original_file,
+            RemoteRecoveryFile::Present { ref identity, ref sha256, .. }
+                if identity == "100:199" && sha256 == &original_sha256
+        ));
+
+        let malformed = output.replace("100:199 8", "100:200 8");
+        assert!(parse_remote_journal_status(
+            &malformed,
+            query_id,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .is_err());
+        let missing_recovery = output.replace(
+            &format!("RECOVERY_FILE {invocation_id} original 100:199 8 {original_sha256}\n"),
+            "",
+        );
+        assert!(parse_remote_journal_status(
+            &missing_recovery,
+            query_id,
+            operation_id,
+            owner_id,
+            &transaction_digest,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn exact_recovery_original_allows_partial_settlement_without_restoring_the_destination() {
+        let operation_id = "rom-operation-interrupted-publish";
+        let invocation_id = format!("{operation_id}-f000000");
+        let source_sha256 = "b".repeat(64);
+        let original_sha256 = "c".repeat(64);
+        let relative_path = hex::encode(b"library/game.gb");
+        let recovery_path = hex::encode(format!(".emuchef-rom-recovery/{operation_id}").as_bytes());
+        let status = format!(
+        "STATUS 2 {invocation_id} publish prepared {relative_path} {recovery_path} {source_sha256} 9 {original_sha256} 8 .stage-{invocation_id} 100:200 .original-{invocation_id} 100:199 unknown 0 none none exchange=0"
+    );
+        let records = [
+            format!("PUBLISH_STATUS {invocation_id} {status}"),
+            format!("RECOVERY_ROOT {invocation_id} present"),
+            format!("RECOVERY_FILE {invocation_id} stage 100:200 9 {source_sha256}"),
+            format!("RECOVERY_FILE {invocation_id} original 100:199 8 {original_sha256}"),
+        ];
+        let records = records.iter().map(String::as_str).collect::<Vec<_>>();
+        let evidence =
+            parse_remote_publish_evidence_records(&records, operation_id, false).unwrap();
+        let source = ReviewedSourceEntry {
+            relative_path: "library/game.gb".to_owned(),
+            kind: CopyEntryKind::File,
+            sha256: Some(source_sha256),
+            length: Some(9),
+        };
+        let baseline = ReviewedDestinationEntry {
+            relative_path: "library/game.gb".to_owned(),
+            kind: CopyEntryKind::File,
+            state: DestinationEntryState::File {
+                identity: "100:199".to_owned(),
+                length: 8,
+                sha256: original_sha256,
+            },
+        };
+        let readback = Vec::new();
+        let recovered_originals = verified_recovery_original_paths_for_review(
+            operation_id,
+            &format!(".emuchef-rom-recovery/{operation_id}"),
+            &[source.clone()],
+            &[baseline.clone()],
+            &evidence,
+            &readback,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            recovered_originals,
+            BTreeSet::from(["library/game.gb".to_owned()])
+        );
+        assert!(verify_destination_matches_partial_union_with_recovery(
+            &[baseline.clone()],
+            &[source.clone()],
+            &readback,
+            &recovered_originals,
+        )
+        .is_ok());
+        assert!(
+            verify_destination_matches_partial_union(&[baseline], &[source], &readback).is_err()
+        );
+    }
+
+    #[test]
+    fn quiescent_missing_status_uses_exact_partial_recovery_evidence() {
+        let operation_id = "rom-operation-cleanup-status-missing";
+        let invocation_id = format!("{operation_id}-f000000");
+        let source_sha256 = "b".repeat(64);
+        let original_sha256 = "c".repeat(64);
+        let records = vec![
+            format!("PUBLISH_STATUS {invocation_id} missing"),
+            format!("RECOVERY_ROOT {invocation_id} present"),
+            format!("RECOVERY_FILE {invocation_id} stage 100:200 9 {source_sha256}"),
+            format!("RECOVERY_FILE {invocation_id} original 100:199 8 {original_sha256}"),
+        ];
+        let records = records.iter().map(String::as_str).collect::<Vec<_>>();
+        assert!(parse_remote_publish_evidence_records(&records, operation_id, false).is_err());
+        let evidence = parse_remote_publish_evidence_records(&records, operation_id, true).unwrap();
+        assert!(evidence[&invocation_id].status.is_none());
+
+        let source = ReviewedSourceEntry {
+            relative_path: "library/game.gb".to_owned(),
+            kind: CopyEntryKind::File,
+            sha256: Some(source_sha256),
+            length: Some(9),
+        };
+        let baseline = ReviewedDestinationEntry {
+            relative_path: "library/game.gb".to_owned(),
+            kind: CopyEntryKind::File,
+            state: DestinationEntryState::File {
+                identity: "100:199".to_owned(),
+                length: 8,
+                sha256: original_sha256,
+            },
+        };
+        let readback = Vec::new();
+        let recovery_path = format!(".emuchef-rom-recovery/{operation_id}");
+        let recovered_originals = verified_recovery_original_paths_for_review(
+            operation_id,
+            &recovery_path,
+            &[source.clone()],
+            &[baseline.clone()],
+            &evidence,
+            &readback,
+            true,
+        )
+        .unwrap();
+        assert!(recovered_originals.contains("library/game.gb"));
+        assert!(verify_destination_matches_partial_union_with_recovery(
+            &[baseline.clone()],
+            &[source.clone()],
+            &readback,
+            &recovered_originals,
+        )
+        .is_ok());
+
+        let mut wrong_original = evidence.clone();
+        let RemoteRecoveryFile::Present { identity, .. } = &mut wrong_original
+            .get_mut(&invocation_id)
+            .unwrap()
+            .original_file
+        else {
+            panic!("test fixture must retain the displaced original");
+        };
+        *identity = "100:201".to_owned();
+        assert!(verified_recovery_original_paths_for_review(
+            operation_id,
+            &recovery_path,
+            &[source],
+            &[baseline],
+            &wrong_original,
+            &readback,
+            true,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn remote_journal_status_requires_quiescence_and_matching_transaction() {
         let query_id = "reconcile-query-17";
         let operation_id = "rom-operation-17";
@@ -10550,6 +12327,54 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     }
 
     #[test]
+    fn reconciliation_evidence_digest_binds_helper_status_and_recovery_inventory() {
+        let operation_id = "rom-operation-20";
+        let invocation_id = "rom-operation-20-f000000";
+        let owner_id = "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let transaction_digest = "e".repeat(64);
+        let source_digest = "a".repeat(64);
+        let original_digest = "b".repeat(64);
+        let journal = format!(
+        "JOURNAL {operation_id} owner={owner_id} lock=owned writer=idle terminal=missing helpers=incomplete cleanupInvocation=not_started cleanupLock=not_applicable helperRoot=present helperArtifacts=complete foreignStagedOwners=none transaction={transaction_digest}"
+    );
+        let status = format!(
+        "READY query-before\nPUBLISH_STATUS {invocation_id} STATUS 2 {invocation_id} publish\nRECOVERY_ROOT {invocation_id} present\nRECOVERY_FILE {invocation_id} stage 1:42 123 {source_digest}\nRECOVERY_FILE {invocation_id} original 1:41 99 {original_digest}\n{journal}\n"
+    );
+        let same_evidence_with_new_query = status.replace("query-before", "query-after");
+        let changed_publish_status = status.replace(
+            &format!("PUBLISH_STATUS {invocation_id} STATUS 2"),
+            &format!("PUBLISH_STATUS {invocation_id} STATUS 3"),
+        );
+        let changed_recovery_identity = status.replace("1:41 99", "1:43 99");
+        let journal_first = format!(
+        "READY query-before\n{journal}\nPUBLISH_STATUS {invocation_id} STATUS 2 {invocation_id} publish\nRECOVERY_ROOT {invocation_id} present\nRECOVERY_FILE {invocation_id} stage 1:42 123 {source_digest}\nRECOVERY_FILE {invocation_id} original 1:41 99 {original_digest}\n"
+    );
+        let stable_identity = "c".repeat(64);
+        let selected_root_identity = "d:17";
+        let destination_manifest = serde_json::json!({"files": []});
+        let digest_for = |first_status: &str, second_status: &str| {
+            super::reconciliation_evidence_digest(&super::ReconciliationEvidence {
+                stable_device_identity: &stable_identity,
+                selected_root_identity,
+                transaction_digest: &transaction_digest,
+                first_status,
+                second_status,
+                destination_manifest: &destination_manifest,
+                outcome: "failed",
+                cleanup_name: "retained",
+                lock_name: "retained",
+            })
+            .unwrap()
+        };
+
+        let baseline = digest_for(&status, &same_evidence_with_new_query);
+        assert_eq!(baseline, digest_for(&same_evidence_with_new_query, &status));
+        assert_eq!(baseline, digest_for(&journal_first, &status));
+        assert_ne!(baseline, digest_for(&changed_publish_status, &status));
+        assert_ne!(baseline, digest_for(&changed_recovery_identity, &status));
+    }
+
+    #[test]
     fn ambiguous_mutex_probe_response_cannot_settle_an_obligation() {
         let query_id = "reconcile-query-19";
         let operation_id = "rom-operation-19";
@@ -10574,9 +12399,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                     observation.writer_lock_disposition,
                     RemoteWriterLockDisposition::Retained
                 );
-                assert!(
-                    super::reconciled_outcome(observation.artifact_cleanup, false, true).is_none()
-                );
+                assert!(super::reconciled_outcome(
+                    observation.artifact_cleanup,
+                    false,
+                    true,
+                    false
+                )
+                .is_none());
             }
             Ok(None) | Err(_) => {}
         }
@@ -10591,11 +12420,114 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         .ok()
         .flatten()
         .and_then(|observation| {
-            super::reconciled_outcome(observation.artifact_cleanup, false, true)
+            super::reconciled_outcome(observation.artifact_cleanup, false, true, false)
         });
         assert!(
             possible_settlement.is_none(),
             "an ambiguous mutex probe response must not settle an obligation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn many_publish_invocation_records_fit_the_reconciliation_response_bound() {
+        let operation_id = "rom-operation-many-statuses";
+        let owner_id = format!("writer-{}", "a".repeat(32));
+        let transaction_digest = "b".repeat(64);
+        let mut invocation_ids = vec![format!("{operation_id}-bootstrap")];
+        invocation_ids.extend((0..80).map(|index| format!("{operation_id}-f{index:06}")));
+        invocation_ids.push(format!("{operation_id}-cleanup"));
+        let batches =
+            super::reconciliation_status_invocation_batches(operation_id, &invocation_ids)
+                .expect("partition recovery invocations into bounded pages");
+        assert_eq!(batches.len(), 5);
+
+        let expected_files = invocation_ids
+            .iter()
+            .filter(|id| super::invocation_phase(operation_id, id) == Some("publish-file"))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let mut observed_files = BTreeSet::new();
+        let mut stable_journal_record = None;
+        let mut status_pages = Vec::new();
+        let mut recovery_evidence = BTreeMap::new();
+        for (page_index, batch) in batches.iter().enumerate() {
+            let file_ids = batch
+                .iter()
+                .filter(|id| super::invocation_phase(operation_id, id) == Some("publish-file"))
+                .collect::<Vec<_>>();
+            assert!(file_ids.len() <= super::REMOTE_JOURNAL_STATUS_PAGE_INVOCATIONS);
+            assert!(batch.contains(&format!("{operation_id}-bootstrap")));
+            assert!(batch.contains(&format!("{operation_id}-cleanup")));
+            for id in file_ids {
+                assert!(
+                    observed_files.insert(id.clone()),
+                    "duplicate file page: {id}"
+                );
+            }
+
+            let query_id = format!("reconcile-many-statuses-{page_index:02}");
+            let status = run_remote_journal_status_fixture(
+                &query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+                batch,
+                RemoteJournalStatusFixtureOptions::default(),
+            );
+            assert!(
+                status.len() <= super::MAX_REMOTE_JOURNAL_STATUS_PAGE_BYTES,
+                "reconciliation status page exceeded its bound: {}",
+                status.len()
+            );
+            assert!(super::parse_remote_journal_status(
+                &status,
+                &query_id,
+                operation_id,
+                &owner_id,
+                &transaction_digest,
+            )
+            .unwrap()
+            .is_some());
+            let journal_record = super::remote_journal_record_line(&status)
+                .expect("status page includes a journal record")
+                .to_owned();
+            if let Some(stable) = &stable_journal_record {
+                assert_eq!(stable, &journal_record);
+            } else {
+                stable_journal_record = Some(journal_record);
+            }
+            for (id, evidence) in
+                super::parse_remote_publish_evidence(&status, operation_id).unwrap()
+            {
+                assert!(recovery_evidence.insert(id.clone(), evidence).is_none());
+            }
+            status_pages.push(status.trim_end().to_owned());
+        }
+
+        assert_eq!(observed_files, expected_files);
+        assert_eq!(recovery_evidence.len(), expected_files.len());
+        let combined_status = status_pages.join("\n");
+        assert!(
+            combined_status.len() > super::MAX_REMOTE_JOURNAL_STATUS_PAGE_BYTES,
+            "fixture must exceed one bounded status response"
+        );
+        let records = super::remote_status_evidence_records(&combined_status)
+            .expect("combined status pages retain normalized evidence");
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.starts_with("JOURNAL "))
+                .count(),
+            1,
+            "matching page journals normalize to one shared record"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.starts_with("PUBLISH_STATUS "))
+                .count(),
+            expected_files.len()
         );
     }
 
@@ -11132,6 +13064,9 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             &helper_digest,
             &journal_root.to_string_lossy(),
             &remote_root.to_string_lossy(),
+            "/storage/emulated/0",
+            "1:2",
+            &format!("/storage/emulated/0/.emuchef-rom-recovery/{operation_id}"),
             invocation_ids,
         )
         .expect("build remote status command");
@@ -11760,6 +13695,8 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 "/storage/emulated/0",
                 "1:2",
                 "/tmp/stage",
+            ".emuchef-rom-recovery/op-1",
+            "op-1",
                 "roms/game.rom",
                 "absent",
                 &digest,
@@ -11767,7 +13704,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 42,
             ),
             format!(
-                "'/tmp/helper' '/storage/emulated/0' '/storage/emulated/0' '1:2' '/tmp/stage' publish-stream 'roms/game.rom' 'absent' {digest} op-1 42"
+            "'/tmp/helper' '/storage/emulated/0' '/storage/emulated/0' '1:2' '/tmp/stage' publish-stream 'roms/game.rom' 'absent' {digest} op-1 42 '.emuchef-rom-recovery/op-1' op-1"
             )
         );
         assert_eq!(
@@ -12229,6 +14166,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_ne!(
             first["operationObligation"]["reviewedInputDigest"],
             second["operationObligation"]["reviewedInputDigest"]
+        );
+        let first_recovery_directory = first["recoveryDirectory"].as_str().unwrap();
+        let second_recovery_directory = second["recoveryDirectory"].as_str().unwrap();
+        assert_ne!(first_recovery_directory, second_recovery_directory);
+        assert_eq!(
+            Path::new(first_recovery_directory).parent(),
+            Path::new(second_recovery_directory).parent()
         );
         assert_eq!(
             first["reviewSnapshotSha256"],
@@ -13257,6 +15201,140 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_eq!(next_mutation["exitCode"], 0, "{next_mutation}");
         assert_eq!(next_outcome["outcome"], "settled", "{next_outcome}");
         assert!(next_server.snapshot().publish_dispatches > 0);
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
+    fn cli_settles_quiescent_partial_add_and_admits_a_fresh_add() {
+        let cli = IsolatedCli::new();
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
+        let server = FakeAdbServer::start(
+            serial,
+            ServerBehavior::PartialPublishFailureAfterWrite,
+            vec![(
+                "EmuChef/keep.bin".to_owned(),
+                b"preserve destination-only data".to_vec(),
+            )],
+        );
+        let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
+        std::fs::write(
+            cli.root().join("rom-source/second.rom"),
+            b"second reviewed ROM bytes",
+        )
+        .expect("add a second reviewed source file");
+
+        let (failed_mutation, failed_outcome) =
+            run_reviewed_cli_request(&cli, &server, RomOperation::Add, &request);
+        assert_eq!(failed_mutation["exitCode"], 1, "{failed_mutation}");
+        assert_eq!(failed_outcome["outcome"], "unresolved", "{failed_outcome}");
+        let failed_operation_id = failed_outcome["operation"]["operationId"]
+            .as_str()
+            .expect("admitted partial Add identity")
+            .to_owned();
+
+        let partial = server.snapshot();
+        assert!(!partial.remote_writer_active);
+        assert!(partial.remote_writer_lock_root_exists);
+        assert!(partial.remote_writer_lock_owner.is_some());
+        assert!(!partial
+            .remote_journal_terminals
+            .contains_key(&failed_operation_id));
+        assert_eq!(
+            partial.files.get("EmuChef/game.rom").map(Vec::as_slice),
+            Some(b"reviewed ROM bytes".as_slice())
+        );
+        assert_eq!(
+            partial.files.get("EmuChef/keep.bin").map(Vec::as_slice),
+            Some(b"preserve destination-only data".as_slice())
+        );
+        assert!(!partial.files.contains_key("EmuChef/second.rom"));
+
+        let reconciliation = cli.run(
+            &[
+                "rom".to_owned(),
+                "reconcile".to_owned(),
+                "--operation-id".to_owned(),
+                failed_operation_id.clone(),
+            ],
+            Some(server.endpoint()),
+        );
+        assert_eq!(reconciliation["exitCode"], 1, "{reconciliation}");
+        let report: Value =
+            serde_json::from_str(reconciliation["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(report["settlementCompleted"], true, "{report}");
+        assert_eq!(report["settlementOutcome"], "failed", "{report}");
+        assert_eq!(report["destinationMatchesPartialUnion"], true, "{report}");
+        let recovery_status = report["remoteJournalStatus"]
+            .as_str()
+            .expect("reconciliation returns the observed recovery evidence");
+        let first_publish = format!("{failed_operation_id}-f000000");
+        assert!(
+            recovery_status.contains(&format!("PUBLISH_STATUS {first_publish} missing")),
+            "{recovery_status}"
+        );
+        assert!(
+            recovery_status.contains(&format!("RECOVERY_ROOT {first_publish} present")),
+            "{recovery_status}"
+        );
+        assert!(
+            recovery_status.contains(&format!("RECOVERY_FILE {first_publish} stage absent")),
+            "{recovery_status}"
+        );
+        assert!(
+            recovery_status.contains(&format!("RECOVERY_FILE {first_publish} original absent")),
+            "{recovery_status}"
+        );
+        assert_eq!(
+            report["remoteWriterLockDisposition"], "retained",
+            "{report}"
+        );
+
+        let safety_root = cli.engine_state_root();
+        let safety = super::super::safety_state::SafetyState::open_existing(&safety_root)
+            .expect("open durable Engine state after partial settlement");
+        let receipt_path = safety_root
+            .join("receipts")
+            .join(format!("{failed_operation_id}.json"));
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(&receipt_path).expect("read failed settlement receipt"),
+        )
+        .expect("parse failed settlement receipt");
+        assert_eq!(receipt["operationId"], failed_operation_id);
+        assert!(receipt["phaseChainDigest"].as_str().is_some());
+        safety
+            .ensure_admission_clear()
+            .expect("durable Failed settlement clears ordinary Engine admission");
+        let failed_owner = server.snapshot().remote_journal_owner_ids[&failed_operation_id].clone();
+        drop(safety);
+
+        let (next_mutation, next_outcome) =
+            run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
+        assert_eq!(next_mutation["exitCode"], 0, "{next_mutation}");
+        assert_eq!(next_outcome["outcome"], "settled", "{next_outcome}");
+        assert_eq!(next_outcome["transferOutcome"], "applied", "{next_outcome}");
+
+        let completed = server.snapshot();
+        assert_eq!(
+            completed.files.len(),
+            3,
+            "unexpected destination union: {completed:?}"
+        );
+        assert_eq!(
+            completed.files.get("EmuChef/game.rom").map(Vec::as_slice),
+            Some(b"reviewed ROM bytes".as_slice())
+        );
+        assert_eq!(
+            completed.files.get("EmuChef/second.rom").map(Vec::as_slice),
+            Some(b"second reviewed ROM bytes".as_slice())
+        );
+        assert_eq!(
+            completed.files.get("EmuChef/keep.bin").map(Vec::as_slice),
+            Some(b"preserve destination-only data".as_slice())
+        );
+        assert!(completed.retired_writer_lock_owners.contains(&failed_owner));
+        assert!(!completed.remote_writer_active);
+        assert!(!completed.remote_writer_lock_root_exists);
+        assert!(completed.failures.is_empty(), "{completed:?}");
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -14861,15 +16939,18 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             "{output}"
         );
         assert!(output.contains("writer=idle"), "{output}");
+        let parsed = super::parse_remote_journal_status(
+            &output,
+            query_id,
+            operation_id,
+            &owner_id,
+            &transaction_digest,
+        )
+        .unwrap_or_else(|error| {
+            panic!("parse pre-cleanup status for a retired owner: {error}; output={output:?}")
+        });
         assert_eq!(
-            super::parse_remote_journal_status(
-                &output,
-                query_id,
-                operation_id,
-                &owner_id,
-                &transaction_digest,
-            )
-            .expect("parse pre-cleanup status for a retired owner"),
+            parsed,
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Pending,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
@@ -14923,13 +17004,18 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             }
         );
         assert_eq!(
-            super::reconciled_outcome(observation.artifact_cleanup, false, true),
+            super::reconciled_outcome(observation.artifact_cleanup, false, true, false),
             Some(super::SettledOutcome::NoChange),
             "a baseline readback can settle a quiescent failed invocation as no change"
         );
         assert!(
-            super::reconciled_outcome(observation.artifact_cleanup, false, false).is_none(),
-            "a partial destination must remain unresolved"
+            super::reconciled_outcome(observation.artifact_cleanup, false, false, false).is_none(),
+            "unverified partial effects must remain unresolved"
+        );
+        assert_eq!(
+            super::reconciled_outcome(observation.artifact_cleanup, false, false, true),
+            Some(super::SettledOutcome::Failed),
+            "an exact reviewed partial Copy state settles as failed"
         );
     }
 
@@ -15125,20 +17211,65 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     #[test]
     fn reconciliation_does_not_claim_transfer_before_helper_publication() {
         assert_eq!(
-            super::reconciled_outcome(super::RemoteArtifactCleanup::NotCreated, true, false,),
+            super::reconciled_outcome(super::RemoteArtifactCleanup::NotCreated, true, false, false,),
             None,
             "matching source bytes alone cannot prove a transfer before bootstrap completed"
         );
         assert_eq!(
-            super::reconciled_outcome(super::RemoteArtifactCleanup::NotCreated, true, true,),
+            super::reconciled_outcome(super::RemoteArtifactCleanup::NotCreated, true, true, false,),
             Some(super::SettledOutcome::NoChange),
             "an unchanged destination settles as no change even if it matches the source"
         );
         assert_eq!(
-            super::reconciled_outcome(super::RemoteArtifactCleanup::Cleaned, true, false,),
+            super::reconciled_outcome(super::RemoteArtifactCleanup::Cleaned, true, false, false,),
             Some(super::SettledOutcome::Applied)
         );
     }
+}
+
+#[test]
+fn remote_journal_status_captures_exact_interrupted_publish_artifacts() {
+    let operation_id = "rom-operation-recovery-query";
+    let invocation_ids = vec![
+        format!("{operation_id}-bootstrap"),
+        format!("{operation_id}-f000000"),
+    ];
+    let command = remote_journal_status_command(
+        operation_id,
+        "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "reconcile-recovery-query",
+        &"a".repeat(64),
+        &"b".repeat(64),
+        &format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}"),
+        &format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}"),
+        "/storage/emulated/0",
+        "1:2",
+        &format!("/storage/emulated/0/RetroArch/roms/.emuchef-rom-recovery/{operation_id}"),
+        &invocation_ids,
+    )
+    .unwrap();
+    assert!(command.contains(&format!(
+        "recovery_directory='/storage/emulated/0/RetroArch/roms/.emuchef-rom-recovery/{operation_id}'"
+    )));
+    assert!(command.contains("operation-status \"$invocation_id\" v2"));
+    assert!(command.contains("if [ \"$phase\" = publish-file ]; then\n        publish_status=$("));
+    assert!(command.contains("RECOVERY_ROOT %s %s"));
+    assert!(command.contains("RECOVERY_FILE %s %s %s %s %s"));
+    assert!(command.contains("$recovery_directory/.owner.v1"));
+    assert!(!command.contains("$recovery_directory/owner.v1"));
+    assert!(command.contains("for recovery_role in stage original"));
+    assert!(command.contains("/.$recovery_role-$invocation_id"));
+
+    let syntax = std::process::Command::new("sh")
+        .arg("-n")
+        .arg("-c")
+        .arg(command)
+        .status()
+        .expect("shell syntax checker should start");
+    assert!(
+        syntax.success(),
+        "generated recovery query shell must parse"
+    );
 }
 
 #[test]
@@ -15158,6 +17289,9 @@ fn remote_journal_status_uses_a_read_only_nonblocking_mutex_probe() {
         &"d".repeat(64),
         &format!("/data/local/tmp/.emuchef-rom-journals/{operation_id}"),
         &format!("/data/local/tmp/emuchef-rom-{operation_id}"),
+        "/storage/emulated/0",
+        "1:2",
+        &format!("/storage/emulated/0/.emuchef-rom-recovery/{operation_id}"),
         &invocation_ids,
     )
     .expect("build remote journal status command");
@@ -15178,6 +17312,27 @@ fn remote_journal_status_uses_a_read_only_nonblocking_mutex_probe() {
         .find(": JOURNAL_STATUS")
         .expect("journal observation");
     assert!(ready < commit && commit < open && open < probe && probe < journal);
+}
+
+#[test]
+fn remote_journal_status_rejects_unbound_recovery_directory() {
+    let operation_id = "rom-operation-recovery-query";
+    let invocation_ids = vec![format!("{operation_id}-bootstrap")];
+    let status = remote_journal_status_command(
+        operation_id,
+        "writer-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "reconcile-recovery-query",
+        &"a".repeat(64),
+        &"b".repeat(64),
+        &format!("{ROM_JOURNAL_PARENT_PATH}/{operation_id}"),
+        &format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}"),
+        "/storage/emulated/0",
+        "1:2",
+        "/storage/emulated/0/RetroArch/roms/recovery/rom-operation-recovery-query",
+        &invocation_ids,
+    );
+
+    assert!(status.is_err(), "unbound recovery storage must fail closed");
 }
 
 #[test]
