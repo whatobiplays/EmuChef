@@ -2267,6 +2267,11 @@ fn verified_recovery_original_paths(
     readback: &[ReviewedDestinationEntry],
     allow_statusless_recovery: bool,
 ) -> Result<BTreeSet<String>, String> {
+    let setup_location_prefix = snapshot
+        .setup_location
+        .relative_path
+        .to_str()
+        .ok_or_else(|| "setupLocation.relativePath is not valid UTF-8".to_owned())?;
     let expected_recovery_path = if snapshot.recovery_directory.is_empty() {
         format!(".emuchef-rom-recovery/{}", snapshot.operation_id)
     } else {
@@ -2275,6 +2280,7 @@ fn verified_recovery_original_paths(
     verified_recovery_original_paths_for_review(
         &snapshot.operation_id,
         &expected_recovery_path,
+        setup_location_prefix,
         &snapshot.source_entries,
         &snapshot.destination_entries,
         evidence,
@@ -2286,10 +2292,11 @@ fn verified_recovery_original_paths(
 fn verified_recovery_original_paths_for_review(
     operation_id: &str,
     expected_recovery_path: &str,
+    setup_location_prefix: &str,
     source_entries: &[ReviewedSourceEntry],
     destination_entries: &[ReviewedDestinationEntry],
     evidence: &BTreeMap<String, RemotePublishEvidence>,
-    readback: &[ReviewedDestinationEntry],
+    location_readback: &[ReviewedDestinationEntry],
     allow_statusless_recovery: bool,
 ) -> Result<BTreeSet<String>, String> {
     let mut recovered_originals = BTreeSet::new();
@@ -2303,10 +2310,18 @@ fn verified_recovery_original_paths_for_review(
         let source = source_entries
             .get(file_index)
             .ok_or_else(|| "remote ROM publish invocation has no reviewed source".to_owned())?;
+        let destination_relative_path = if setup_location_prefix.is_empty() {
+            source.relative_path.clone()
+        } else {
+            format!("{setup_location_prefix}/{}", source.relative_path)
+        };
         let destination = destination_entries.get(file_index).ok_or_else(|| {
             "remote ROM publish invocation has no reviewed destination".to_owned()
         })?;
-        if source.kind != CopyEntryKind::File || source.relative_path != destination.relative_path {
+        if source.kind != CopyEntryKind::File
+            || destination.kind != CopyEntryKind::File
+            || destination_relative_path != destination.relative_path
+        {
             return Err(
                 "remote ROM publish invocation does not match the reviewed file".to_owned(),
             );
@@ -2328,9 +2343,10 @@ fn verified_recovery_original_paths_for_review(
             let source_length = source
                 .length
                 .ok_or_else(|| "reviewed ROM source length is missing".to_owned())?;
-            let readback_entry = readback
+            // Helper paths include Setup Location; readback paths are relative to it.
+            let readback_entry = location_readback
                 .iter()
-                .find(|entry| entry.relative_path == destination.relative_path);
+                .find(|entry| entry.relative_path == source.relative_path);
             if readback_entry.is_some_and(|entry| entry.kind != CopyEntryKind::File) {
                 return Err("remote ROM publish readback differs from the reviewed file".to_owned());
             }
@@ -2417,7 +2433,7 @@ fn verified_recovery_original_paths_for_review(
         let source_length = source
             .length
             .ok_or_else(|| "reviewed ROM source length is missing".to_owned())?;
-        if status.relative_path != source.relative_path
+        if status.relative_path != destination_relative_path
             || status.recovery_path != expected_recovery_path
             || status.source_sha256 != source_sha256
             || status.source_length != source_length
@@ -2457,7 +2473,7 @@ fn verified_recovery_original_paths_for_review(
                 "remote ROM completed status lacks matching durable transfer evidence".to_owned(),
             );
         }
-        let staged_at_destination = readback
+        let staged_at_destination = location_readback
             .iter()
             .find(|entry| entry.relative_path == source.relative_path)
             .is_some_and(|entry| {
@@ -4992,6 +5008,7 @@ impl RomEffect {
             String::from_utf8(output.stdout)
                 .map_err(|_| "remote transaction journal response was not valid text".to_owned())
         };
+        let unquiescent_status = std::cell::RefCell::new(None);
         let collect_remote_journal_status = || -> Result<RemoteJournalStatusPages, String> {
             let mut stable_observation = None;
             let mut stable_journal_record: Option<String> = None;
@@ -5012,7 +5029,16 @@ impl RomEffect {
                     &transaction_digest,
                 ) {
                     Ok(Some(observation)) => observation,
-                    Ok(None) | Err(_) => {
+                    Ok(None) => {
+                        // Keep the observed status for diagnosis; it cannot authorize
+                        // settlement without quiescence evidence.
+                        unquiescent_status.replace(Some(status));
+                        return Err(
+                            "remote journal does not prove quiescence or an active writer remains"
+                                .to_owned(),
+                        );
+                    }
+                    Err(_) => {
                         return Err(
                             "remote journal does not prove quiescence or an active writer remains"
                                 .to_owned(),
@@ -5073,6 +5099,9 @@ impl RomEffect {
         let first_pages = match collect_remote_journal_status() {
             Ok(pages) => pages,
             Err(reason) => {
+                if let Some(status) = unquiescent_status.borrow_mut().take() {
+                    report["remoteJournalStatus"] = serde_json::json!(status.trim());
+                }
                 report["settlementReason"] = serde_json::json!(reason);
                 return Ok(report);
             }
@@ -5187,6 +5216,9 @@ impl RomEffect {
         let second_pages = match collect_remote_journal_status() {
             Ok(pages) => pages,
             Err(reason) => {
+                if let Some(status) = unquiescent_status.borrow_mut().take() {
+                    report["remoteJournalStatusAfterReadback"] = serde_json::json!(status.trim());
+                }
                 report["settlementReason"] = serde_json::json!(reason);
                 return Ok(report);
             }
@@ -11956,7 +11988,7 @@ printf '%s' 'literal\slash café'"#;
         let source = ReviewedSourceEntry {
             relative_path: "library/game.gb".to_owned(),
             kind: CopyEntryKind::File,
-            sha256: Some(source_sha256),
+            sha256: Some(source_sha256.clone()),
             length: Some(9),
         };
         let baseline = ReviewedDestinationEntry {
@@ -11972,6 +12004,7 @@ printf '%s' 'literal\slash café'"#;
         let recovered_originals = verified_recovery_original_paths_for_review(
             operation_id,
             &format!(".emuchef-rom-recovery/{operation_id}"),
+            "",
             &[source.clone()],
             &[baseline.clone()],
             &evidence,
@@ -12015,7 +12048,7 @@ printf '%s' 'literal\slash café'"#;
         let source = ReviewedSourceEntry {
             relative_path: "library/game.gb".to_owned(),
             kind: CopyEntryKind::File,
-            sha256: Some(source_sha256),
+            sha256: Some(source_sha256.clone()),
             length: Some(9),
         };
         let baseline = ReviewedDestinationEntry {
@@ -12027,13 +12060,27 @@ printf '%s' 'literal\slash café'"#;
                 sha256: original_sha256,
             },
         };
-        let readback = Vec::new();
+        let destination = ReviewedDestinationEntry {
+            relative_path: "EmuChef/library/game.gb".to_owned(),
+            kind: CopyEntryKind::File,
+            state: baseline.state.clone(),
+        };
+        let readback = vec![ReviewedDestinationEntry {
+            relative_path: "library/game.gb".to_owned(),
+            kind: CopyEntryKind::File,
+            state: DestinationEntryState::File {
+                identity: "100:200".to_owned(),
+                length: 9,
+                sha256: source_sha256.clone(),
+            },
+        }];
         let recovery_path = format!(".emuchef-rom-recovery/{operation_id}");
         let recovered_originals = verified_recovery_original_paths_for_review(
             operation_id,
             &recovery_path,
+            "EmuChef",
             &[source.clone()],
-            &[baseline.clone()],
+            &[destination.clone()],
             &evidence,
             &readback,
             true,
@@ -12060,8 +12107,9 @@ printf '%s' 'literal\slash café'"#;
         assert!(verified_recovery_original_paths_for_review(
             operation_id,
             &recovery_path,
+            "EmuChef",
             &[source],
-            &[baseline],
+            &[destination],
             &wrong_original,
             &readback,
             true,
