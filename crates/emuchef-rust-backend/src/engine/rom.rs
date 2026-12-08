@@ -991,8 +991,25 @@ if rom_recovery_record_matches "$invocation_terminal" "TERMINAL $stale_operation
         cleanup_complete=1
       else exit 159
       fi
+    elif test "$expected_phase" = bootstrap; then
+      rom_recovery_record_matches "$invocation_terminal" "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0" "$stale_later_record_encoding" || exit 160
     else
-rom_recovery_record_matches "$invocation_terminal" "TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id 0" "$stale_later_record_encoding" || exit 160
+# A terminal record proves the helper returned; its status does not prove transfer success.
+      terminal_record=$(cat "$invocation_terminal") || exit 158
+      case "$terminal_record" in
+        *"$legacy_newline_suffix")
+          terminal_record=${{terminal_record%"$legacy_newline_suffix"}} ;;
+      esac
+      terminal_prefix="TERMINAL $stale_operation_id $stale_owner $stale_digest $invocation_id "
+      case "$terminal_record" in
+        "$terminal_prefix"*) terminal_status=${{terminal_record#"$terminal_prefix"}} ;;
+        *) exit 160 ;;
+      esac
+      case "$terminal_status" in
+        0|[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5]) ;;
+        *) exit 160 ;;
+      esac
+      rom_recovery_record_matches "$invocation_terminal" "$terminal_prefix$terminal_status" "$stale_later_record_encoding" || exit 160
     fi
   done
   test "$bootstrap_complete" -eq 1 || exit 161
@@ -7759,39 +7776,100 @@ mod tests {
             extra_owner_newline,
             extra_transaction_newline,
             missing_transaction_newline,
+            publish_terminal_tail,
         ) in [
             (
-                true, "cleaned", false, false, false, false, false, false, false,
+                true,
+                "cleaned",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Some("1"),
             ),
             (
-                true, "pending", false, false, false, false, false, false, false,
+                true,
+                "cleaned",
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                Some("1"),
             ),
             (
-                false, "cleaned", false, false, false, false, false, false, false,
+                true,
+                "cleaned",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Some("256"),
             ),
             (
-                false, "pending", false, false, false, false, false, false, false,
+                true,
+                "cleaned",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Some("1 lock=retained"),
             ),
             (
-                true, "cleaned", true, false, false, false, false, false, false,
+                true,
+                "cleaned",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Some("1 lock=released"),
             ),
             (
-                true, "cleaned", false, true, false, false, false, false, false,
+                true, "cleaned", false, false, false, false, false, false, false, None,
             ),
             (
-                true, "cleaned", false, false, true, false, false, false, false,
+                true, "pending", false, false, false, false, false, false, false, None,
             ),
             (
-                true, "cleaned", false, false, true, false, true, false, false,
+                false, "cleaned", false, false, false, false, false, false, false, None,
             ),
             (
-                true, "cleaned", false, false, true, true, false, false, false,
+                false, "pending", false, false, false, false, false, false, false, None,
             ),
             (
-                true, "cleaned", false, false, false, false, false, true, false,
+                true, "cleaned", true, false, false, false, false, false, false, None,
             ),
             (
-                true, "cleaned", false, false, false, false, false, false, true,
+                true, "cleaned", false, true, false, false, false, false, false, None,
+            ),
+            (
+                true, "cleaned", false, false, true, false, false, false, false, None,
+            ),
+            (
+                true, "cleaned", false, false, true, false, true, false, false, None,
+            ),
+            (
+                true, "cleaned", false, false, true, true, false, false, false, None,
+            ),
+            (
+                true, "cleaned", false, false, false, false, false, true, false, None,
+            ),
+            (
+                true, "cleaned", false, false, false, false, false, false, true, None,
             ),
         ] {
             let persisted = |record: &str, use_legacy_encoding: bool| {
@@ -7894,6 +7972,34 @@ mod tests {
                 ),
             )
             .expect("write bootstrap terminal evidence");
+
+            if let Some(terminal_tail) = publish_terminal_tail {
+                let publish_id = format!("{operation_id}-f000001");
+                std::fs::write(
+                    journal.join(format!("invocation-{publish_id}.started")),
+                    persisted(
+                        &super::invocation_started_record(
+                            &operation_id,
+                            &stale_owner_id,
+                            &digest,
+                            &publish_id,
+                            "publish-file",
+                        ),
+                        legacy_later_records,
+                    ),
+                )
+                .expect("write publish dispatch evidence");
+                std::fs::write(
+                    journal.join(format!("invocation-{publish_id}.terminal")),
+                    persisted(
+                        &format!(
+                            "TERMINAL {operation_id} {stale_owner_id} {digest} {publish_id} {terminal_tail}"
+                        ),
+                        legacy_later_records,
+                    ),
+                )
+                .expect("write publish terminal evidence");
+            }
 
             if complete_evidence {
                 std::fs::write(
@@ -8009,12 +8115,16 @@ mod tests {
             let retired_owner_dir = temporary
                 .path()
                 .join(format!("writer-lock.retired-owner-{stale_owner_id}"));
+            let publish_status_is_valid = publish_terminal_tail.map_or(true, |tail| {
+                matches!(tail.parse::<u16>(), Ok(code) if code <= 255 && tail == code.to_string())
+            });
             if complete_evidence
                 && !stale_root_reappeared
                 && !unexpected_entry
                 && !extra_owner_newline
                 && !extra_transaction_newline
                 && !missing_transaction_newline
+                && publish_status_is_valid
             {
                 assert!(
                     output.status.success(),
