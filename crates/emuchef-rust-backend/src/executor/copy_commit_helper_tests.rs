@@ -20,13 +20,28 @@ struct HelperHarness {
 
 impl HelperHarness {
     fn new() -> Self {
+        Self::build(false)
+    }
+
+    fn new_with_linkat_denied() -> Self {
+        Self::build(true)
+    }
+
+    fn build(linkat_denied: bool) -> Self {
         let directory = tempfile::tempdir().expect("helper test directory should be created");
         let executable = directory.path().join("copy-commit-helper");
         let source =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/executor/copy_commit_helper.c");
-        let status = Command::new("cc")
+        let mut compiler = Command::new("cc");
+        compiler
             .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
-            .arg("-DEMUCHEF_COPY_COMMIT_HELPER_TEST")
+            .arg("-DEMUCHEF_COPY_COMMIT_HELPER_TEST");
+        if linkat_denied {
+            compiler
+                .arg("-Dlinkat=emuchef_test_linkat")
+                .arg("-DEMUCHEF_COPY_COMMIT_HELPER_TEST_DENY_LINKAT");
+        }
+        let status = compiler
             .arg(source)
             .arg("-o")
             .arg(&executable)
@@ -713,6 +728,31 @@ fn selected_root_helper_streams_and_journals_one_rom_after_matching_commit() {
     let status = String::from_utf8(status.stdout).unwrap();
     assert!(status.contains(" publish complete nested/game.rom "));
     assert!(status.ends_with(" complete complete\n"));
+}
+
+#[test]
+fn selected_root_helper_publishes_absent_rom_when_hard_links_are_denied() {
+    let harness = HelperHarness::new_with_linkat_denied();
+    let payload = b"ROM bytes on shared storage";
+    let target = harness.selected_root.join("nested/game.rom");
+
+    let output = harness.invoke_stream(
+        "rom-add-hardlink-denied",
+        "nested/game.rom",
+        "absent",
+        payload,
+        false,
+        false,
+        None,
+    );
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(target).unwrap(), payload);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("APPLIED "));
 }
 
 #[test]

@@ -17,6 +17,19 @@
 #include <sys/syscall.h>
 #endif
 
+#ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST_DENY_LINKAT
+int emuchef_test_linkat(int old_directory_fd, const char *old_path,
+                        int new_directory_fd, const char *new_path, int flags) {
+    (void)old_directory_fd;
+    (void)old_path;
+    (void)new_directory_fd;
+    (void)new_path;
+    (void)flags;
+    errno = EACCES;
+    return -1;
+}
+#endif
+
 #ifdef O_PATH
 #define DIRECTORY_OPEN_FLAGS O_PATH
 #else
@@ -1505,11 +1518,8 @@ if (rollback_race != NULL) {
 
     int publish_result;
     if (strcmp(expected, "absent") == 0) {
-        /* linkat creates the leaf only if it is still absent. */
-        publish_result = linkat(destination_parent, temporary, destination_parent, leaf, 0);
-        if (publish_result == 0) {
-            publish_result = unlinkat(destination_parent, temporary, 0);
-        }
+        /* Android shared storage can reject hard links even when the directory is writable. */
+        publish_result = rename_without_replacement(destination_parent, temporary, leaf);
     } else {
         /* The swap leaves the old entry available for verification. */
         publish_result = exchange_entries(destination_parent, temporary, leaf);
