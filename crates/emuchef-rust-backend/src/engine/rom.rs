@@ -12471,14 +12471,14 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 .as_str()
                 .unwrap_or_default()
         );
-        let remote_command = server
+        let exact_remote_command_was_reported = server
             .snapshot()
             .shell_commands
-            .into_iter()
-            .find(|command| command.contains("publish-stream"))
-            .expect("fake ADB captured the generated file helper command");
+            .iter()
+            .filter(|command| command.contains("publish-stream"))
+            .any(|command| diagnostic.contains(&format!("command={command:?}")));
         assert!(
-            diagnostic.contains(&format!("command={remote_command:?}")),
+            exact_remote_command_was_reported,
             "CLI diagnostic omitted the exact generated remote command: {diagnostic}"
         );
         assert!(diagnostic.contains("exit_code=37"), "{diagnostic}");
