@@ -5198,11 +5198,9 @@ impl RomEffect {
                                 .to_owned(),
                         );
                     }
-                    Err(_) => {
-                        return Err(
-                            "remote journal does not prove quiescence or an active writer remains"
-                                .to_owned(),
-                        );
+                    Err(reason) => {
+                        unquiescent_status.replace(Some(status));
+                        return Err(format!("remote journal status is malformed: {reason}"));
                     }
                 };
                 // A statusless file record is usable only after this journal page proves
