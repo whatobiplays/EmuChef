@@ -5229,28 +5229,14 @@ impl RomEffect {
                 cancellation,
             )
             .map_err(|error| format!("ROM cleanup service failed: {error}"))?;
-        let cleanup_cleaned_released = format!(
-"READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_record} cleaned lock=released\n"
-        );
-        let cleanup_cleaned_retained = format!(
-"READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_record} cleaned lock=retained\n"
-        );
-        let cleanup_pending_released = format!(
-"READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_record} pending lock=released\n"
-        );
-        let cleanup_pending_retained = format!(
-"READY {cleanup_id}\nQUIESCENT {operation_id} {cleanup_owner_record} pending lock=retained\n"
-        );
-        if cleanup.exit_code != 0
-            || !cleanup.stderr.is_empty()
-            || ![
-                cleanup_cleaned_released.as_bytes(),
-                cleanup_cleaned_retained.as_bytes(),
-                cleanup_pending_released.as_bytes(),
-                cleanup_pending_retained.as_bytes(),
-            ]
-            .contains(&cleanup.stdout.as_slice())
-        {
+        let Some((cleanup_disposition, writer_lock_disposition)) = validate_cleanup_acknowledgment(
+            cleanup.exit_code,
+            &cleanup.stdout,
+            &cleanup.stderr,
+            operation_id,
+            &cleanup_id,
+            &cleanup_owner_record,
+        ) else {
             #[cfg(test)]
             if std::env::var_os("EMUCHEF_TEST_TRACE_ROM_FAILURES").is_some() {
                 eprintln!(
@@ -5261,20 +5247,6 @@ impl RomEffect {
             return Err("remote ROM cleanup did not prove a terminal journal state"
                 .to_owned()
                 .into());
-        }
-        let cleanup_disposition = if cleanup.stdout == cleanup_cleaned_released.as_bytes()
-            || cleanup.stdout == cleanup_cleaned_retained.as_bytes()
-        {
-            RemoteArtifactCleanup::Cleaned
-        } else {
-            RemoteArtifactCleanup::Pending
-        };
-        let writer_lock_disposition = if cleanup.stdout == cleanup_cleaned_retained.as_bytes()
-            || cleanup.stdout == cleanup_pending_retained.as_bytes()
-        {
-            RemoteWriterLockDisposition::Retained
-        } else {
-            RemoteWriterLockDisposition::Released
         };
         append_rom_phase(
             safety,
@@ -6614,7 +6586,56 @@ fn cleanup_command(
          sync || exit 93; \\
          writer_lock_disposition=retained; \\
          if [ \"$cleanup\" = cleaned ]; then {release_script}; fi; \\
-         printf 'QUIESCENT %s %s %s lock=%s\\n' {operation} \"$owner\" \"$cleanup\" \"$writer_lock_disposition\""    )
+         printf 'QUIESCENT %s %s %s lock=%s\\n' {operation} {owner_record} \"$cleanup\" \"$writer_lock_disposition\""    )
+}
+
+/// Accepts only an exact cleanup acknowledgment with a successful exit and empty stderr.
+fn validate_cleanup_acknowledgment(
+    exit_code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+    operation_id: &str,
+    cleanup_id: &str,
+    owner_record: &str,
+) -> Option<(RemoteArtifactCleanup, RemoteWriterLockDisposition)> {
+    if exit_code != 0 || !stderr.is_empty() {
+        return None;
+    }
+
+    let accepted = [
+        (
+            format!(
+                "READY {cleanup_id}\nQUIESCENT {operation_id} {owner_record} cleaned lock=released\n"
+            ),
+            RemoteArtifactCleanup::Cleaned,
+            RemoteWriterLockDisposition::Released,
+        ),
+        (
+            format!(
+                "READY {cleanup_id}\nQUIESCENT {operation_id} {owner_record} cleaned lock=retained\n"
+            ),
+            RemoteArtifactCleanup::Cleaned,
+            RemoteWriterLockDisposition::Retained,
+        ),
+        (
+            format!(
+                "READY {cleanup_id}\nQUIESCENT {operation_id} {owner_record} pending lock=released\n"
+            ),
+            RemoteArtifactCleanup::Pending,
+            RemoteWriterLockDisposition::Released,
+        ),
+        (
+            format!(
+                "READY {cleanup_id}\nQUIESCENT {operation_id} {owner_record} pending lock=retained\n"
+            ),
+            RemoteArtifactCleanup::Pending,
+            RemoteWriterLockDisposition::Retained,
+        ),
+    ];
+    accepted
+        .into_iter()
+        .find(|(expected, _, _)| stdout == expected.as_bytes())
+        .map(|(_, cleanup, writer_lock)| (cleanup, writer_lock))
 }
 
 fn append_rom_phase(
@@ -15129,6 +15150,165 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert!(active_owner.join("owner.v1").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn generated_cleanup_command_emits_host_validated_owner_acknowledgment() {
+        use std::io::Write;
+
+        let temporary = tempfile::tempdir().expect("create cleanup fixture");
+        let operation_id = format!("rom-{}", "a".repeat(32));
+        let owner_id = format!("writer-{}", "b".repeat(64));
+        let cleanup_id = format!("{operation_id}-cleanup");
+        let transaction = serde_json::json!({
+            "operationId": operation_id,
+            "writerOwnerId": owner_id,
+        })
+        .to_string();
+        let transaction_digest = super::transaction_record_digest(&transaction);
+        let journal = temporary.path().join("journal").join(&operation_id);
+        let writer_lock = temporary.path().join("writer-lock");
+        let active_owner = writer_lock.join("active");
+        let remote_root = temporary.path().join("remote");
+        std::fs::create_dir_all(&journal).expect("create operation journal");
+        std::fs::create_dir_all(&active_owner).expect("create active owner");
+        std::fs::create_dir_all(&remote_root).expect("create helper root");
+        std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
+            .expect("write transaction record");
+        let owner_record =
+            super::writer_owner_record(&operation_id, &owner_id, &transaction_digest);
+        std::fs::write(active_owner.join("owner.v1"), format!("{owner_record}\n"))
+            .expect("write owner record");
+        std::fs::write(remote_root.join("helper.sh"), "verified helper")
+            .expect("write helper fixture");
+
+        let bootstrap_id = format!("{operation_id}-bootstrap");
+        std::fs::write(
+            journal.join(format!("invocation-{bootstrap_id}.started")),
+            format!(
+                "{}\n",
+                super::invocation_started_record(
+                    &operation_id,
+                    &owner_id,
+                    &transaction_digest,
+                    &bootstrap_id,
+                    "bootstrap",
+                )
+            ),
+        )
+        .expect("write bootstrap start record");
+        std::fs::write(
+            journal.join(format!("invocation-{bootstrap_id}.terminal")),
+            format!(
+                "{}\n",
+                super::invocation_terminal_record(
+                    &operation_id,
+                    &owner_id,
+                    &transaction_digest,
+                    &bootstrap_id,
+                )
+            ),
+        )
+        .expect("write bootstrap terminal record");
+
+        let generated = super::cleanup_command(
+            &remote_root.to_string_lossy(),
+            "1:2",
+            &operation_id,
+            &cleanup_id,
+            &journal.to_string_lossy(),
+            &writer_lock.to_string_lossy(),
+            &owner_id,
+            &[bootstrap_id],
+            &transaction_digest,
+        );
+        let command = format!(
+            "toybox() {{ if [ \"$1\" = stat ]; then printf '1:2\\n'; else command \"$@\"; fi; }}\n\
+             sha256sum() {{ if command -v shasum >/dev/null 2>&1; then command shasum -a 256 \"$@\"; else command sha256sum \"$@\"; fi; }}\n\
+             {generated}"
+        );
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run generated cleanup command");
+        writeln!(
+            child.stdin.as_mut().expect("open cleanup command input"),
+            "COMMIT {cleanup_id}"
+        )
+        .expect("send cleanup commit");
+        let output = child
+            .wait_with_output()
+            .expect("wait for generated cleanup command");
+        let expected = format!(
+            "READY {cleanup_id}\nQUIESCENT {operation_id} {owner_record} cleaned lock=released\n"
+        );
+
+        assert!(
+            output.status.success(),
+            "cleanup exited {:?}; stdout: {:?}; stderr: {:?}",
+            output.status.code(),
+            output.stdout,
+            output.stderr
+        );
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(matches!(
+            super::validate_cleanup_acknowledgment(
+                output.status.code().unwrap_or(-1),
+                &output.stdout,
+                &output.stderr,
+                &operation_id,
+                &cleanup_id,
+                &owner_record,
+            ),
+            Some((
+                super::RemoteArtifactCleanup::Cleaned,
+                super::RemoteWriterLockDisposition::Released,
+            ))
+        ));
+        let other_owner_record = format!(
+            "OWNER {operation_id} writer-{} {transaction_digest}",
+            "c".repeat(64)
+        );
+        assert!(super::validate_cleanup_acknowledgment(
+            0,
+            &output.stdout,
+            &[],
+            &operation_id,
+            &cleanup_id,
+            &other_owner_record,
+        )
+        .is_none());
+        assert!(super::validate_cleanup_acknowledgment(
+            0,
+            &output.stdout,
+            b"unexpected stderr",
+            &operation_id,
+            &cleanup_id,
+            &owner_record,
+        )
+        .is_none());
+        assert!(super::validate_cleanup_acknowledgment(
+            1,
+            &output.stdout,
+            &[],
+            &operation_id,
+            &cleanup_id,
+            &owner_record,
+        )
+        .is_none());
+        assert!(!remote_root.exists(), "cleanup did not remove helper root");
+        assert!(
+            writer_lock
+                .with_file_name(format!("writer-lock.retired-owner-{owner_id}"))
+                .join("owner.v1")
+                .is_file(),
+            "cleanup did not retire the exact owner record"
+        );
+    }
+
     #[test]
     fn destination_baseline_comparison_uses_paths_and_content_not_inode_numbers() {
         let baseline = vec![super::ReviewedDestinationEntry {
@@ -15218,7 +15398,12 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert!(cleanup.contains("toybox rm -r '/tmp/remote'"));
         assert!(cleanup.contains("QUIESCENT %s %s %s lock=%s"));
         assert!(!cleanup.contains("set -- $owner"));
-        assert!(cleanup.contains("printf 'QUIESCENT %s %s %s lock=%s\\n' 'op-1' \"$owner\""));
+        let expected_owner_record =
+            shell_quote(&writer_owner_record("op-1", "op-1", &transaction_digest));
+        assert!(cleanup.contains(&format!(
+            "printf 'QUIESCENT %s %s %s lock=%s\\n' 'op-1' {expected_owner_record} \"$cleanup\""
+        )));
+        assert!(!cleanup.contains("\"$owner\""));
         assert!(cleanup.contains(
             "for completed_invocation in 'op-1-bootstrap:bootstrap' 'op-1-f000000:publish-file';"
         ));
