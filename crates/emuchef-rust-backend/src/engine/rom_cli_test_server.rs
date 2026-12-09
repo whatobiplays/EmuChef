@@ -1481,7 +1481,7 @@ fn handle_authorized_shell(
                             .filter_map(|invocation_id| {
                                 let status = journal.publish_statuses.get(invocation_id)?;
                                 Some(format!(
-                                    "PUBLISH_STATUS {invocation_id} {status}\nRECOVERY_ROOT {invocation_id} present\nRECOVERY_FILE {invocation_id} stage absent\nRECOVERY_FILE {invocation_id} original absent\n"
+ "PUBLISH_STATUS {invocation_id} {status}\nRECOVERY_ROOT {invocation_id} present\nRECOVERY_FILE {invocation_id} stage absent\nRECOVERY_FILE {invocation_id} original absent\n"
                                 ))
                             })
                             .collect::<String>()

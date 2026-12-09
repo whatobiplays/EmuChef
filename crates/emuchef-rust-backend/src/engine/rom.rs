@@ -2795,8 +2795,9 @@ fn verified_recovery_original_paths_for_review(
             );
         }
         if status.protocol_version == 1 {
-            if observation.recovery_root_present
-                || observation.staged_file != RemoteRecoveryFile::Absent
+            // V1 does not inventory recovery-directory contents. Keep cleanup pending.
+            // Settle only after quiescence and exact readback show both invocation files absent.
+            if observation.staged_file != RemoteRecoveryFile::Absent
                 || observation.original_file != RemoteRecoveryFile::Absent
             {
                 return Err(
