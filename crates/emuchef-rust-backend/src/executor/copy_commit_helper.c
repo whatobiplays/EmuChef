@@ -960,6 +960,49 @@ static int cleanup_rename_capability_probe(
     return 0;
 }
 
+static bool recovery_directory_metadata_is_safe(const struct stat *parent_status,
+                                                const struct stat *recovery_status) {
+    if (!S_ISDIR(recovery_status->st_mode)) {
+        return false;
+    }
+#if defined(__ANDROID__) || defined(EMUCHEF_COPY_COMMIT_HELPER_TEST_SHARED_STORAGE)
+    /* Android's FUSE storage view maps shell-created entries to the app-owned parent. */
+    mode_t parent_mode = parent_status->st_mode & 07777;
+    mode_t recovery_mode = recovery_status->st_mode & 07777;
+    return recovery_status->st_uid == parent_status->st_uid &&
+           recovery_status->st_gid == parent_status->st_gid &&
+           (recovery_mode & (mode_t)~parent_mode) == 0 &&
+           (recovery_mode & 0007) == 0;
+#else
+    (void)parent_status;
+    return recovery_status->st_uid == getuid() &&
+           (recovery_status->st_mode & 077) == 0;
+#endif
+}
+
+static bool recovery_owner_metadata_is_safe(const struct stat *recovery_status,
+                                            const struct stat *owner_status) {
+    if (!S_ISREG(owner_status->st_mode)) {
+        return false;
+    }
+#if defined(__ANDROID__) || defined(EMUCHEF_COPY_COMMIT_HELPER_TEST_SHARED_STORAGE)
+    mode_t recovery_mode = recovery_status->st_mode & 0777;
+    mode_t owner_mode = owner_status->st_mode & 07777;
+    return owner_status->st_uid == recovery_status->st_uid &&
+           owner_status->st_gid == recovery_status->st_gid &&
+           (owner_mode & (mode_t)~(recovery_mode & 0666)) == 0 &&
+           (owner_mode & 0007) == 0 &&
+           (owner_mode & 0400) != 0 &&
+           (owner_mode & 0111) == 0;
+#else
+    (void)recovery_status;
+    return owner_status->st_uid == getuid() &&
+           (owner_status->st_mode & 077) == 0 &&
+           (owner_status->st_mode & 0400) != 0 &&
+           (owner_status->st_mode & 0111) == 0;
+#endif
+}
+
 static int open_recovery_directory(int root_fd, const char *relative,
                                    const char *owner_id,
                                    const char *selected_identity) {
@@ -970,6 +1013,14 @@ static int open_recovery_directory(int root_fd, const char *relative,
     struct path_parts path = split_relative(relative);
     int parent = open_relative_parent_create(root_fd, &path);
     const char *leaf = path.items[path.count - 1];
+    struct stat parent_status;
+    if (fstat(parent, &parent_status) < 0 || !S_ISDIR(parent_status.st_mode)) {
+        close(parent);
+        free(path.items);
+        free(path.storage);
+        errno = ENOTDIR;
+        fail("inspect operation recovery parent");
+    }
     struct stat entry_status;
     bool created = false;
     if (fstatat(parent, leaf, &entry_status, AT_SYMLINK_NOFOLLOW) < 0) {
@@ -998,8 +1049,7 @@ static int open_recovery_directory(int root_fd, const char *relative,
     }
     struct stat recovery_status;
     if (fstat(recovery_fd, &recovery_status) < 0 ||
-        !S_ISDIR(recovery_status.st_mode) || recovery_status.st_uid != getuid() ||
-        (recovery_status.st_mode & 077) != 0) {
+        !recovery_directory_metadata_is_safe(&parent_status, &recovery_status)) {
         close(recovery_fd);
         close(parent);
         free(path.items);
@@ -1024,7 +1074,9 @@ static int open_recovery_directory(int root_fd, const char *relative,
                               O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
                                   O_CLOEXEC,
                               0600);
-        if (owner_fd < 0 ||
+        struct stat owner_status;
+        if (owner_fd < 0 || fstat(owner_fd, &owner_status) < 0 ||
+            !recovery_owner_metadata_is_safe(&recovery_status, &owner_status) ||
             write_all_status(owner_fd, expected, (size_t)expected_length) < 0 ||
             fsync(owner_fd) < 0) {
             if (owner_fd >= 0) {
@@ -1045,7 +1097,8 @@ static int open_recovery_directory(int root_fd, const char *relative,
         char actual[384];
         size_t used = 0;
         if (owner_fd < 0 || fstat(owner_fd, &owner_status) < 0 ||
-            !S_ISREG(owner_status.st_mode) || owner_status.st_size != expected_length) {
+            !recovery_owner_metadata_is_safe(&recovery_status, &owner_status) ||
+            owner_status.st_size != expected_length) {
             if (owner_fd >= 0) {
                 close(owner_fd);
             }

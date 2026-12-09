@@ -1481,7 +1481,7 @@ fn handle_authorized_shell(
                             .filter_map(|invocation_id| {
                                 let status = journal.publish_statuses.get(invocation_id)?;
                                 Some(format!(
-                                    "PUBLISH_STATUS {invocation_id} {status}\nRECOVERY_ROOT {invocation_id} absent\nRECOVERY_FILE {invocation_id} stage absent\nRECOVERY_FILE {invocation_id} original absent\n"
+                                    "PUBLISH_STATUS {invocation_id} {status}\nRECOVERY_ROOT {invocation_id} present\nRECOVERY_FILE {invocation_id} stage absent\nRECOVERY_FILE {invocation_id} original absent\n"
                                 ))
                             })
                             .collect::<String>()
@@ -1981,6 +1981,30 @@ impl ServerState {
     }
 
     fn read_only_output(&mut self, command: &str) -> io::Result<Vec<u8>> {
+        if command.contains("EMUCHEF_ROM_OWNER_PROBE") {
+            let Some(owner_id) = self.remote_writer_lock_owner.as_deref() else {
+                return Ok(b"NONE\n".to_vec());
+            };
+            let Some((operation_id, journal)) = self
+                .remote_journals
+                .iter()
+                .find(|(_, journal)| journal.owner_id.as_deref() == Some(owner_id))
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "active fake writer owner has no transaction journal",
+                ));
+            };
+            let Some(transaction_digest) = journal.transaction_digest.as_deref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "active fake writer owner has no transaction digest",
+                ));
+            };
+            return Ok(
+                format!("OWNER {operation_id} {owner_id} {transaction_digest}\n").into_bytes(),
+            );
+        }
         if command == super::DEVICE_AVD_IDENTITY_COMMAND {
             if self.behavior == ServerBehavior::IdentityObservationIncomplete {
                 return Ok(b"QEMU=1\n".to_vec());

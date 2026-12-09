@@ -107,6 +107,74 @@ fn versioned_rom_obligation_loads_as_a_domain_obligation_for_reconciliation() {
 }
 
 #[test]
+fn settled_remote_journal_lookup_requires_a_validated_reconciliation_receipt() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let reconciled = rom_obligation("rom-settled-reconciliation-owner");
+    store
+        .admit(reconciled.clone())
+        .expect("publish reconciled ROM obligation");
+    assert_eq!(
+        store
+            .settled_remote_journal_rom_obligation("rom-settled-reconciliation-owner")
+            .expect("query unresolved operation"),
+        None
+    );
+    for phase in [RomPhase::BootstrapStarted, RomPhase::RemoteQuiescent] {
+        store
+            .append_rom_phase(&reconciled, phase, "d".repeat(64))
+            .expect("record reconciliation phase");
+    }
+    store
+        .settle_rom_verified(
+            super::reviewed::VerifiedRomTerminal::remote_journal_reconciliation(
+                reconciled.clone(),
+                SettledOutcome::NoChange,
+                "d".repeat(64),
+                RemoteArtifactCleanup::NotCreated,
+                super::safety_state::RemoteWriterLockDisposition::NotCreated,
+            ),
+        )
+        .expect("settle from remote journal reconciliation");
+    assert_eq!(
+        store
+            .settled_remote_journal_rom_obligation("rom-settled-reconciliation-owner")
+            .expect("query settled reconciliation"),
+        Some(reconciled)
+    );
+
+    let helper_terminal = rom_obligation("rom-settled-helper-terminal");
+    store
+        .admit(helper_terminal.clone())
+        .expect("publish helper-terminal ROM obligation");
+    for phase in [
+        RomPhase::BootstrapStarted,
+        RomPhase::HelperReady,
+        RomPhase::TransactionStarted,
+        RomPhase::PayloadApplied,
+        RomPhase::DestinationVerified,
+        RomPhase::RemoteQuiescent,
+    ] {
+        store
+            .append_rom_phase(&helper_terminal, phase, "e".repeat(64))
+            .expect("record helper-terminal phase");
+    }
+    store
+        .settle_rom_verified(super::reviewed::VerifiedRomTerminal::for_test(
+            helper_terminal,
+            quiescence_evidence(),
+            RemoteArtifactCleanup::Pending,
+        ))
+        .expect("settle from helper terminal acknowledgement");
+    assert_eq!(
+        store
+            .settled_remote_journal_rom_obligation("rom-settled-helper-terminal")
+            .expect("query helper-terminal receipt"),
+        None
+    );
+}
+
+#[test]
 fn rom_phases_are_append_only_and_receipts_bind_phase_chain_and_lock_disposition() {
     let root = TempDir::new().expect("temporary safety-state root");
     let store = SafetyState::initialize(root.path()).expect("initialize safety state");
@@ -136,7 +204,7 @@ fn rom_phases_are_append_only_and_receipts_bind_phase_chain_and_lock_disposition
         .expect("publish ROM receipt");
     let receipt = std::fs::read_to_string(root.path().join("receipts/rom-operation-a.json"))
         .expect("read ROM receipt");
-    assert!(receipt.contains("\"version\":5"));
+    assert!(receipt.contains("\"version\":6"));
     assert!(receipt.contains("\"remoteArtifactCleanup\":\"pending\""));
     assert!(receipt.contains("\"remoteWriterLockDisposition\":\"released\""));
     store

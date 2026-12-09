@@ -12,7 +12,8 @@ const ROM_RECEIPT_VERSION_WITHOUT_WRITER_LOCK_DISPOSITION: u8 = 3;
 // Version 4 records only locks released by the operation.
 const ROM_RECEIPT_VERSION_WITH_RELEASED_LOCK: u8 = 4;
 // Version 5 can record a safely retained stale lock separately from device settlement.
-const ROM_RECEIPT_VERSION: u8 = 5;
+const ROM_RECEIPT_VERSION_WITHOUT_RECOVERY_ARTIFACT_CLEANUP: u8 = 5;
+const ROM_RECEIPT_VERSION: u8 = 6;
 const PHASE_VERSION: u8 = 1;
 /// Keeps complete ROM manifests available for reconciliation after restart.
 pub(super) const MAX_ROM_RECOVERY_EVIDENCE_BYTES: usize = 128 * 1024 * 1024;
@@ -226,6 +227,14 @@ pub(super) enum RemoteArtifactCleanup {
     NotCreated,
     Pending,
     Cleaned,
+}
+
+/// Records whether operation-owned recovery files remain beside the ROM tree.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RemoteRecoveryArtifactCleanup {
+    NotCreated,
+    Pending,
 }
 
 /// Records the durable disposition of a ROM transaction's remote writer lock.
@@ -468,6 +477,8 @@ struct StoredReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_artifact_cleanup: Option<RemoteArtifactCleanup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_recovery_artifact_cleanup: Option<RemoteRecoveryArtifactCleanup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_writer_lock_disposition: Option<RemoteWriterLockDisposition>,
 }
 
@@ -491,11 +502,17 @@ impl StoredReceipt {
             ));
         }
         self.evidence.validate()?;
+        if self.version != ROM_RECEIPT_VERSION && self.remote_recovery_artifact_cleanup.is_some() {
+            return Err(SafetyStateError::InvalidState(
+                "legacy receipt contains recovery artifact cleanup status".to_owned(),
+            ));
+        }
         match self.version {
             RECEIPT_VERSION if obligation.rom.is_none() => {
                 if !phase_chain.records.is_empty()
                     || self.phase_chain_digest.is_some()
                     || self.remote_artifact_cleanup.is_some()
+                    || self.remote_recovery_artifact_cleanup.is_some()
                     || self.remote_writer_lock_disposition.is_some()
                 {
                     return Err(SafetyStateError::InvalidState(
@@ -527,7 +544,7 @@ impl StoredReceipt {
                 }
                 self.validate_rom_fields(phase_chain)?;
             }
-            ROM_RECEIPT_VERSION if obligation.rom.is_some() => {
+            ROM_RECEIPT_VERSION_WITHOUT_RECOVERY_ARTIFACT_CLEANUP if obligation.rom.is_some() => {
                 let disposition_matches_evidence = self
                     .remote_artifact_cleanup
                     .zip(self.remote_writer_lock_disposition)
@@ -546,6 +563,38 @@ impl StoredReceipt {
                     ));
                 }
                 self.validate_rom_fields(phase_chain)?;
+            }
+            ROM_RECEIPT_VERSION if obligation.rom.is_some() => {
+                let disposition_matches_evidence = self
+                    .remote_artifact_cleanup
+                    .zip(self.remote_writer_lock_disposition)
+                    .is_some_and(|(cleanup, disposition)| {
+                        rom_writer_lock_disposition_matches_terminal_evidence(
+                            &self.evidence,
+                            cleanup,
+                            disposition,
+                            phase_chain,
+                        )
+                    });
+                if !disposition_matches_evidence {
+                    return Err(SafetyStateError::InvalidState(
+                        "ROM receipt writer-lock disposition conflicts with terminal evidence"
+                            .to_owned(),
+                    ));
+                }
+                self.validate_rom_fields(phase_chain)?;
+                let recovery_cleanup = self.remote_recovery_artifact_cleanup.ok_or_else(|| {
+                    SafetyStateError::InvalidState(
+                        "ROM receipt is missing recovery artifact cleanup status".to_owned(),
+                    )
+                })?;
+                if matches!(self.evidence, SettlementEvidence::NotDispatched { .. })
+                    && recovery_cleanup != RemoteRecoveryArtifactCleanup::NotCreated
+                {
+                    return Err(SafetyStateError::InvalidState(
+                        "non-dispatched ROM receipt reports recovery artifacts".to_owned(),
+                    ));
+                }
             }
             _ => {
                 return Err(SafetyStateError::InvalidState(
@@ -845,12 +894,19 @@ impl SafetyState {
         &self,
         proof: super::reviewed::VerifiedRomTerminal,
     ) -> Result<(), SafetyStateError> {
-        let (obligation, evidence, remote_artifact_cleanup, writer_lock_disposition) =
-            proof.into_record();
+        let (
+            obligation,
+            evidence,
+            remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
+            _remote_recovery_directory,
+            writer_lock_disposition,
+        ) = proof.into_record();
         self.write_rom_receipt(
             &obligation,
             evidence,
             remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
             writer_lock_disposition,
         )
     }
@@ -902,6 +958,7 @@ impl SafetyState {
             evidence,
             phase_chain_digest: None,
             remote_artifact_cleanup: None,
+            remote_recovery_artifact_cleanup: None,
             remote_writer_lock_disposition: None,
         };
         let bytes = canonical_json(&receipt)?;
@@ -914,6 +971,7 @@ impl SafetyState {
         expected_obligation: &OperationObligation,
         evidence: SettlementEvidence,
         remote_artifact_cleanup: RemoteArtifactCleanup,
+        remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup,
         remote_writer_lock_disposition: RemoteWriterLockDisposition,
     ) -> Result<(), SafetyStateError> {
         expected_obligation.validate()?;
@@ -934,6 +992,13 @@ impl SafetyState {
         }
         let phase_chain = read_phase_chain(&self.root, operation_id)?;
         validate_rom_terminal(&evidence, remote_artifact_cleanup, &phase_chain)?;
+        if matches!(evidence, SettlementEvidence::NotDispatched { .. })
+            && remote_recovery_artifact_cleanup != RemoteRecoveryArtifactCleanup::NotCreated
+        {
+            return Err(SafetyStateError::InvalidEvidence(
+                "non-dispatched ROM terminal reports recovery artifacts".to_owned(),
+            ));
+        }
         if !rom_writer_lock_disposition_matches_terminal_evidence(
             &evidence,
             remote_artifact_cleanup,
@@ -955,6 +1020,7 @@ impl SafetyState {
             evidence,
             phase_chain_digest: Some(phase_chain.digest),
             remote_artifact_cleanup: Some(remote_artifact_cleanup),
+            remote_recovery_artifact_cleanup: Some(remote_recovery_artifact_cleanup),
             remote_writer_lock_disposition: Some(remote_writer_lock_disposition),
         };
         let bytes = canonical_json(&receipt)?;
@@ -1075,6 +1141,47 @@ impl SafetyState {
     }
 
     /// Loads a validated ROM obligation as its domain type for reconciliation.
+    /// Returns the ROM obligation after validating its receipt and confirming remote journal reconciliation.
+    pub(super) fn settled_remote_journal_rom_obligation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<OperationObligation>, SafetyStateError> {
+        if !valid_identifier(operation_id) {
+            return Err(SafetyStateError::InvalidState(
+                "ROM operation identifier invalid".to_owned(),
+            ));
+        }
+        let obligation = read_stored_obligation(&self.obligation_path(operation_id))?;
+        obligation.validate(operation_id)?;
+        if obligation.rom.is_none() {
+            return Err(SafetyStateError::InvalidState(
+                "operation does not contain ROM obligation".to_owned(),
+            ));
+        }
+        let phase_chain = read_phase_chain(&self.root, operation_id)?;
+        let receipt_path = self.receipt_path(operation_id);
+        let receipt = match fs::symlink_metadata(&receipt_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(SafetyStateError::Io(error)),
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(SafetyStateError::InvalidState(
+                    "ROM receipt is not a regular file".to_owned(),
+                ));
+            }
+            Ok(_) => read_canonical_json::<StoredReceipt>(&receipt_path)?,
+        };
+        receipt.validate(&obligation, operation_id, &phase_chain)?;
+        match &receipt.evidence {
+            SettlementEvidence::RemoteQuiescent {
+                source,
+                host_cleanup_complete: true,
+                ..
+            } if source == "remote_journal_reconciliation" => {
+                Ok(Some(obligation.operation_obligation()))
+            }
+            _ => Ok(None),
+        }
+    }
     pub(super) fn rom_obligation(
         &self,
         operation_id: &str,

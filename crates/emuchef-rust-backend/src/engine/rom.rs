@@ -27,8 +27,8 @@ use super::{
     reviewed::{CompletionEvidence, ExecutionResult, VerifiedRomTerminal},
     rom_approval::current_executable_sha256,
     safety_state::{
-        OperationObligation, RemoteArtifactCleanup, RemoteWriterLockDisposition,
-        RomOperationDescriptor, RomPhase, SafetyState, SettledOutcome,
+        OperationObligation, RemoteArtifactCleanup, RemoteRecoveryArtifactCleanup,
+        RemoteWriterLockDisposition, RomOperationDescriptor, RomPhase, SafetyState, SettledOutcome,
         MAX_ROM_RECOVERY_EVIDENCE_BYTES,
     },
     CancellationToken, Engine, EngineError,
@@ -469,7 +469,22 @@ fn ordered_directory_entries<'a>(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RemoteJournalObservation {
     artifact_cleanup: RemoteArtifactCleanup,
+    recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup,
     writer_lock_disposition: RemoteWriterLockDisposition,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RemoteWriterOwner {
+    operation_id: String,
+    owner_id: String,
+    transaction_digest: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SettledRemoteOwnerProof {
+    operation_id: String,
+    owner_id: String,
+    transaction_digest: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -573,6 +588,8 @@ struct ReconciliationEvidence<'a> {
     destination_manifest: &'a serde_json::Value,
     outcome: &'a str,
     cleanup_name: &'a str,
+    recovery_cleanup_name: &'a str,
+    recovery_directory: &'a str,
     lock_name: &'a str,
 }
 
@@ -591,6 +608,8 @@ fn reconciliation_evidence_digest(evidence: &ReconciliationEvidence<'_>) -> Resu
         "destinationManifest": evidence.destination_manifest,
         "outcome": evidence.outcome,
         "remoteArtifactCleanup": evidence.cleanup_name,
+        "remoteRecoveryArtifactCleanup": evidence.recovery_cleanup_name,
+        "recoveryDirectory": evidence.recovery_directory,
         "remoteWriterLockDisposition": evidence.lock_name,
     }))
 }
@@ -856,6 +875,26 @@ fn writer_lock_takeover_script(
     new_owner_id: &str,
     new_transaction_digest: &str,
 ) -> String {
+    writer_lock_takeover_script_with_proof(
+        writer_lock_path,
+        remote_root_prefix_path,
+        journal_parent_path,
+        new_operation_id,
+        new_owner_id,
+        new_transaction_digest,
+        None,
+    )
+}
+
+fn writer_lock_takeover_script_with_proof(
+    writer_lock_path: &str,
+    remote_root_prefix_path: &str,
+    journal_parent_path: &str,
+    new_operation_id: &str,
+    new_owner_id: &str,
+    new_transaction_digest: &str,
+    settled_owner_proof: Option<&SettledRemoteOwnerProof>,
+) -> String {
     let writer_lock = shell_quote(writer_lock_path);
     let active_owner_dir = shell_quote(&format!("{writer_lock_path}/active"));
     let staged_owner_dir = shell_quote(&writer_owner_directory(writer_lock_path, new_owner_id));
@@ -888,9 +927,18 @@ fn writer_lock_takeover_script(
     let retired_owner_prefix = shell_quote(&format!("{writer_lock_path}.retired-owner-"));
     let new_retired_owner_dir =
         shell_quote(&format!("{writer_lock_path}.retired-owner-{new_owner_id}"));
+    let settled_operation_id =
+        shell_quote(settled_owner_proof.map_or("", |proof| proof.operation_id.as_str()));
+    let settled_owner_id =
+        shell_quote(settled_owner_proof.map_or("", |proof| proof.owner_id.as_str()));
+    let settled_transaction_digest =
+        shell_quote(settled_owner_proof.map_or("", |proof| proof.transaction_digest.as_str()));
     format!(
         r#"{record_matching_shell}
 {transaction_encoding_shell}
+settled_operation_id={settled_operation_id}
+settled_owner_id={settled_owner_id}
+settled_transaction_digest={settled_transaction_digest}
 toybox mkdir -p {writer_lock} || exit 109
 test -d {writer_lock} && test ! -L {writer_lock} || exit 110
 for lock_entry in {writer_lock}/* {writer_lock}/.[!.]* {writer_lock}/..?*; do
@@ -1160,8 +1208,14 @@ test "$started_encoding" != legacy || test "$stale_transaction_encoding" = legac
     rom_recovery_record_matches "$started" "DISPATCH $stale_operation_id $stale_owner $stale_digest $invocation_id $expected_phase" "$started_encoding" || exit 156
 invocation_terminal="$stale_journal/invocation-$invocation_id.terminal"
 if test ! -e "$invocation_terminal" && test ! -L "$invocation_terminal"; then
-  # Engine admission already settled this owner; a missing helper terminal stays missing.
-  case "$expected_phase" in publish-file|publish-directory) continue ;; *) exit 157 ;; esac
+  case "$expected_phase" in
+    publish-file|publish-directory)
+      test "$settled_operation_id" = "$stale_operation_id" || exit 157
+      test "$settled_owner_id" = "$stale_owner" || exit 157
+      test "$settled_transaction_digest" = "$stale_digest" || exit 157
+      continue ;;
+    *) exit 157 ;;
+  esac
 fi
 test -f "$invocation_terminal" && test ! -L "$invocation_terminal" || exit 157
     if test "$expected_phase" = cleanup; then
@@ -1892,7 +1946,16 @@ fn parse_remote_journal_status(
     let auxiliary_records = &response_records[1..];
     // The collector rechecks these records against the quiescence result before
     // using them for settlement.
-    let _ = parse_remote_publish_evidence_records(auxiliary_records, operation_id, true)?;
+    let publish_evidence =
+        parse_remote_publish_evidence_records(auxiliary_records, operation_id, true)?;
+    let recovery_artifact_cleanup = if publish_evidence
+        .values()
+        .any(|evidence| evidence.recovery_root_present)
+    {
+        RemoteRecoveryArtifactCleanup::Pending
+    } else {
+        RemoteRecoveryArtifactCleanup::NotCreated
+    };
     let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
     if fields.len() != 13 || fields[0] != "JOURNAL" || fields[1] != operation_id {
         return Err("remote ROM journal response identity is malformed".to_owned());
@@ -1941,6 +2004,7 @@ fn parse_remote_journal_status(
     if no_remote_dispatch {
         return Ok(Some(RemoteJournalObservation {
             artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+            recovery_artifact_cleanup,
             writer_lock_disposition: RemoteWriterLockDisposition::NotCreated,
         }));
     }
@@ -1965,6 +2029,7 @@ fn parse_remote_journal_status(
     if bootstrap_stopped_before_owner_publication {
         return Ok(Some(RemoteJournalObservation {
             artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+            recovery_artifact_cleanup,
             writer_lock_disposition: RemoteWriterLockDisposition::NotCreated,
         }));
     }
@@ -1985,6 +2050,7 @@ fn parse_remote_journal_status(
     if bootstrap_stopped_before_activation {
         return Ok(Some(RemoteJournalObservation {
             artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+            recovery_artifact_cleanup,
             writer_lock_disposition: RemoteWriterLockDisposition::Retained,
         }));
     }
@@ -2003,6 +2069,7 @@ fn parse_remote_journal_status(
     if cleanup_was_never_started {
         return Ok(Some(RemoteJournalObservation {
             artifact_cleanup: RemoteArtifactCleanup::Pending,
+            recovery_artifact_cleanup,
             writer_lock_disposition: match values["lock"] {
                 "owned" => RemoteWriterLockDisposition::Retained,
                 "retired" => RemoteWriterLockDisposition::Released,
@@ -2041,6 +2108,7 @@ fn parse_remote_journal_status(
     }
     Ok(Some(RemoteJournalObservation {
         artifact_cleanup,
+        recovery_artifact_cleanup,
         writer_lock_disposition,
     }))
 }
@@ -3339,6 +3407,97 @@ struct RomRecoveryEvidence {
     helper_sha256: String,
 }
 
+fn remote_writer_owner_probe_command(writer_lock_path: &str) -> String {
+    let writer_lock = shell_quote(writer_lock_path);
+    let active_owner = shell_quote(&format!("{writer_lock_path}/active"));
+    let owner_record = shell_quote(&format!("{writer_lock_path}/active/owner.v1"));
+    format!(
+        r#"# EMUCHEF_ROM_OWNER_PROBE
+if test ! -e {writer_lock} && test ! -L {writer_lock}; then printf 'NONE\n'; exit 0; fi
+test -d {writer_lock} && test ! -L {writer_lock} || exit 2
+if test ! -e {active_owner} && test ! -L {active_owner}; then printf 'NONE\n'; exit 0; fi
+test -d {active_owner} && test ! -L {active_owner} || exit 3
+if test ! -e {owner_record} && test ! -L {owner_record}; then printf 'NONE\n'; exit 0; fi
+test -f {owner_record} && test ! -L {owner_record} || exit 4
+cat {owner_record}"#
+    )
+}
+
+fn parse_remote_writer_owner(output: &str) -> Result<Option<RemoteWriterOwner>, String> {
+    let record = output.strip_suffix('\n').unwrap_or(output);
+    if record.contains(['\n', '\r', '\0']) {
+        return Err("remote ROM writer owner probe returned multiple records".to_owned());
+    }
+    if record == "NONE" {
+        return Ok(None);
+    }
+    let fields = record.split_ascii_whitespace().collect::<Vec<_>>();
+    if fields.len() != 4 || fields[0] != "OWNER" {
+        return Err("remote ROM writer owner record is malformed".to_owned());
+    }
+    let owner = RemoteWriterOwner {
+        operation_id: fields[1].to_owned(),
+        owner_id: fields[2].to_owned(),
+        transaction_digest: fields[3].to_owned(),
+    };
+    if !valid_operation_id(&owner.operation_id)
+        || !valid_writer_owner_id(&owner.owner_id)
+        || !is_sha256(&owner.transaction_digest)
+        || writer_owner_record(
+            &owner.operation_id,
+            &owner.owner_id,
+            &owner.transaction_digest,
+        ) != record
+    {
+        return Err("remote ROM writer owner identity is invalid".to_owned());
+    }
+    Ok(Some(owner))
+}
+
+fn settled_remote_owner_proof(
+    safety: &SafetyState,
+    remote_owner: &RemoteWriterOwner,
+) -> Option<SettledRemoteOwnerProof> {
+    let obligation = safety
+        .settled_remote_journal_rom_obligation(&remote_owner.operation_id)
+        .ok()??;
+    if obligation.operation_id() != remote_owner.operation_id {
+        return None;
+    }
+    let persisted_recovery = obligation.rom_descriptor()?.recovery_evidence()?.clone();
+    let recovery: RomRecoveryEvidence = serde_json::from_value(persisted_recovery).ok()?;
+    if recovery.snapshot.operation_id != remote_owner.operation_id
+        || writer_owner_id(&recovery.snapshot) != remote_owner.owner_id
+    {
+        return None;
+    }
+    let transaction = remote_transaction_record(
+        &recovery.snapshot,
+        &recovery.helper_abi,
+        &recovery.helper_sha256,
+    )
+    .ok()?;
+    if transaction_record_digest(&transaction) != remote_owner.transaction_digest {
+        return None;
+    }
+    Some(SettledRemoteOwnerProof {
+        operation_id: remote_owner.operation_id.clone(),
+        owner_id: remote_owner.owner_id.clone(),
+        transaction_digest: remote_owner.transaction_digest.clone(),
+    })
+}
+
+fn read_remote_writer_owner(
+    server: &DirectAdbServer,
+    transport: &SelectedTransport,
+    cancellation: &CancellationToken,
+) -> Result<Option<RemoteWriterOwner>, String> {
+    let command = remote_writer_owner_probe_command(ROM_WRITER_LOCK_PATH);
+    let output =
+        run_read_only_shell_cancellable(server, transport, &command, 1024, Some(cancellation))?;
+    parse_remote_writer_owner(&output)
+}
+
 /// Retains the read-only identities needed to recheck one ROM review.
 /// Keeps the operator diagnostic with the evidence needed to classify a failed ROM invocation.
 #[derive(Debug)]
@@ -3743,6 +3902,8 @@ fn run_cli_with_operation_id(
     let operation_outcome = finished.outcome();
     let transfer_outcome = finished.transfer_outcome();
     let remote_artifact_cleanup = finished.remote_artifact_cleanup();
+    let remote_recovery_artifact_cleanup = finished.remote_recovery_artifact_cleanup();
+    let remote_recovery_directory = finished.remote_recovery_directory();
     progress.push(serde_json::json!({
         "sequence": progress.len() + 1,
         "phase": "engineExecution",
@@ -3784,6 +3945,24 @@ fn run_cli_with_operation_id(
         "remoteArtifactCleanup",
         cleanup_state,
         serde_json::json!({}),
+    );
+    let recovery_cleanup_state = match remote_recovery_artifact_cleanup {
+        Some(RemoteRecoveryArtifactCleanup::NotCreated) => "notCreated",
+        Some(RemoteRecoveryArtifactCleanup::Pending) => "pending",
+        None => "notReported",
+    };
+    progress.push(serde_json::json!({
+        "sequence": progress.len() + 1,
+        "phase": "recoveryArtifactCleanup",
+        "state": recovery_cleanup_state,
+        "recoveryDirectory": remote_recovery_directory,
+    }));
+    reporter.emit(
+        "recoveryArtifactCleanup",
+        recovery_cleanup_state,
+        serde_json::json!({
+            "recoveryDirectory": remote_recovery_directory,
+        }),
     );
     reporter.emit(
         "evidenceExport",
@@ -3840,6 +4019,8 @@ fn run_cli_with_operation_id(
         "outcome": operation_outcome,
     "transferOutcome": transfer_outcome,
     "remoteArtifactCleanup": remote_artifact_cleanup,
+        "remoteRecoveryArtifactCleanup": remote_recovery_artifact_cleanup,
+        "recoveryDirectory": remote_recovery_directory,
         "operation": finished.operation(),
         "evidenceExported": options.evidence_path.is_some() && export_error.is_none(),
         "progress": progress,
@@ -4586,7 +4767,16 @@ impl RomEffect {
                 .to_owned()
                 .into());
         }
-        let bootstrap_command = bootstrap_command(
+        let mutation_transport = SelectedTransport {
+            serial: self.snapshot.serial.clone(),
+            transport_id: self.snapshot.transport_id,
+        };
+        let remote_owner =
+            read_remote_writer_owner(&self.server, &mutation_transport, cancellation)?;
+        let settled_owner_proof = remote_owner
+            .as_ref()
+            .and_then(|owner| settled_remote_owner_proof(safety, owner));
+        let bootstrap_command = bootstrap_command_with_proof(
             &remote_root,
             &helper_path,
             &stage_root,
@@ -4598,6 +4788,7 @@ impl RomEffect {
             &transaction_record,
             &helper_digest,
             abi,
+            settled_owner_proof.as_ref(),
         );
         let (bootstrap_command, bootstrap_authority) = mutation_service_command(
             &bootstrap_command,
@@ -5096,14 +5287,20 @@ impl RomEffect {
             obligation,
             RomPhase::RemoteQuiescent,
             &serde_json::json!({
-                "operationId": operation_id,
-                "journalRoot": &journal_root,
-                "transportId": self.snapshot.transport_id,
-                "serverIdentitySha256": self.snapshot.server_identity_digest,
-                "helperTerminals": &helper_terminals,
-                "cleanupDisposition": cleanup_disposition,
-                "writerLockDisposition": writer_lock_disposition,
-            }),
+                    "operationId": operation_id,
+                    "journalRoot": &journal_root,
+                    "transportId": self.snapshot.transport_id,
+                    "serverIdentitySha256": self.snapshot.server_identity_digest,
+                    "helperTerminals": &helper_terminals,
+                    "cleanupDisposition": cleanup_disposition,
+            "recoveryArtifactCleanup": if helper_terminals.is_empty() {
+                RemoteRecoveryArtifactCleanup::NotCreated
+            } else {
+                RemoteRecoveryArtifactCleanup::Pending
+            },
+            "recoveryDirectory": &self.snapshot.recovery_directory,
+                    "writerLockDisposition": writer_lock_disposition,
+                }),
         )?;
         if cleanup_disposition == RemoteArtifactCleanup::Cleaned {
             append_rom_phase(
@@ -5128,6 +5325,12 @@ impl RomEffect {
             SettledOutcome::Applied,
             evidence_digest,
             cleanup_disposition,
+            if helper_terminals.is_empty() {
+                RemoteRecoveryArtifactCleanup::NotCreated
+            } else {
+                RemoteRecoveryArtifactCleanup::Pending
+            },
+            self.snapshot.recovery_directory.clone(),
             writer_lock_disposition,
         ))
     }
@@ -5460,6 +5663,13 @@ impl RomEffect {
             RemoteArtifactCleanup::Cleaned => "cleaned",
             RemoteArtifactCleanup::Pending => "pending",
         };
+        let recovery_cleanup_name = match first_observation.recovery_artifact_cleanup {
+            RemoteRecoveryArtifactCleanup::NotCreated => "not_created",
+            RemoteRecoveryArtifactCleanup::Pending => "pending",
+        };
+        report["remoteRecoveryArtifactCleanup"] =
+            serde_json::json!(first_observation.recovery_artifact_cleanup);
+        report["recoveryDirectory"] = serde_json::json!(&recovery_directory);
         let lock_name = match first_observation.writer_lock_disposition {
             RemoteWriterLockDisposition::Released => "released",
             RemoteWriterLockDisposition::Retained => "retained",
@@ -5680,6 +5890,8 @@ impl RomEffect {
             destination_manifest: &destination_manifest,
             outcome: outcome_name,
             cleanup_name,
+            recovery_cleanup_name,
+            recovery_directory: &recovery_directory,
             lock_name,
         })?;
 
@@ -5776,13 +5988,17 @@ impl RomEffect {
         }
 
         safety
-            .settle_rom_verified(VerifiedRomTerminal::remote_journal_reconciliation(
-                stored_obligation.clone(),
-                outcome,
-                evidence_digest,
-                first_observation.artifact_cleanup,
-                first_observation.writer_lock_disposition,
-            ))
+            .settle_rom_verified(
+                VerifiedRomTerminal::remote_journal_reconciliation_with_recovery(
+                    stored_obligation.clone(),
+                    outcome,
+                    evidence_digest,
+                    first_observation.artifact_cleanup,
+                    first_observation.recovery_artifact_cleanup,
+                    Some(self.snapshot.recovery_directory.clone()),
+                    first_observation.writer_lock_disposition,
+                ),
+            )
             .map_err(|error| format!("cannot settle reconciled ROM operation: {error}"))?;
         report["settlementCompleted"] = serde_json::json!(true);
         report["settlementOutcome"] = serde_json::json!(outcome_name);
@@ -6024,14 +6240,45 @@ fn bootstrap_command(
     helper_digest: &str,
     abi: &str,
 ) -> String {
+    bootstrap_command_with_proof(
+        remote_root,
+        helper_path,
+        stage_root,
+        writer_lock,
+        owner_id,
+        journal_root,
+        top_operation_id,
+        operation_id,
+        transaction_record,
+        helper_digest,
+        abi,
+        None,
+    )
+}
+
+fn bootstrap_command_with_proof(
+    remote_root: &str,
+    helper_path: &str,
+    stage_root: &str,
+    writer_lock: &str,
+    owner_id: &str,
+    journal_root: &str,
+    top_operation_id: &str,
+    operation_id: &str,
+    transaction_record: &str,
+    helper_digest: &str,
+    abi: &str,
+    settled_owner_proof: Option<&SettledRemoteOwnerProof>,
+) -> String {
     let transaction_digest = transaction_record_digest(transaction_record);
-    let lock_acquisition = writer_lock_takeover_script(
+    let lock_acquisition = writer_lock_takeover_script_with_proof(
         writer_lock,
         ROM_REMOTE_ROOT_PREFIX,
         ROM_JOURNAL_PARENT_PATH,
         top_operation_id,
         owner_id,
         &transaction_digest,
+        settled_owner_proof,
     );
     let owner_dir = writer_owner_directory(writer_lock, owner_id);
     let owner_path = format!("{owner_dir}/owner.v1");
@@ -9457,6 +9704,7 @@ mod tests {
             .unwrap(),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Cleaned,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
             })
         );
@@ -9774,6 +10022,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn remote_writer_owner_probe_parses_one_exact_record_without_mutating_remote_state() {
+        let operation_id = format!("rom-{}", "a".repeat(32));
+        let owner_id = format!("writer-{}", "b".repeat(64));
+        let transaction_digest = "c".repeat(64);
+        let command = super::remote_writer_owner_probe_command("/data/local/tmp/writer-lock");
+        assert!(command.contains("cat '/data/local/tmp/writer-lock/active/owner.v1'"));
+        assert!(!command.contains("mkdir"));
+        assert!(!command.contains("rm "));
+        assert!(!command.contains("mv "));
+
+        assert_eq!(super::parse_remote_writer_owner("NONE\n").unwrap(), None);
+        assert_eq!(
+            super::parse_remote_writer_owner(&format!(
+                "OWNER {operation_id} {owner_id} {transaction_digest}\n"
+            ))
+            .unwrap(),
+            Some(super::RemoteWriterOwner {
+                operation_id: operation_id.clone(),
+                owner_id: owner_id.clone(),
+                transaction_digest: transaction_digest.clone(),
+            })
+        );
+        assert!(super::parse_remote_writer_owner(&format!(
+            "OWNER {operation_id} {owner_id} {transaction_digest}\nextra\n"
+        ))
+        .is_err());
+        assert!(super::parse_remote_writer_owner(&format!(
+            "OWNER {operation_id}  {owner_id} {transaction_digest}\n"
+        ))
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn stale_owner_takeover_preserves_a_settled_interrupted_publish() {
         let temporary = tempfile::tempdir().expect("create interrupted-owner fixture");
         let lock_root = temporary.path().join("writer-lock");
@@ -9837,6 +10119,11 @@ mod tests {
             ),
         )
         .expect("write interrupted publish intent");
+        let historical_transaction_record =
+            std::fs::read(journal.join("transaction.v1")).expect("read historical transaction");
+        let historical_publish_intent =
+            std::fs::read(journal.join(format!("invocation-{interrupted_id}.started")))
+                .expect("read historical publish intent");
 
         let replacement_transaction = serde_json::json!({
             "operationId": replacement_operation_id,
@@ -9882,7 +10169,17 @@ mod tests {
         )
         .expect("write replacement owner record");
 
-        let script = super::writer_lock_takeover_script(
+        let run_script = |script: String| {
+            let command = format!(
+                "toybox() {{ if [ \"$1\" = sha256sum ]; then shift; command -v sha256sum >/dev/null 2>&1; command sha256sum \"$@\"; else command \"$@\"; fi; }}\n{script}"
+            );
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(command)
+                .output()
+                .expect("run owner transition fixture")
+        };
+        let script_without_proof = super::writer_lock_takeover_script(
             &lock_root.to_string_lossy(),
             &remote_root_prefix.to_string_lossy(),
             &journal_parent.to_string_lossy(),
@@ -9890,14 +10187,55 @@ mod tests {
             &replacement_owner_id,
             &replacement_digest,
         );
-        let command = format!(
-            "toybox() {{ if [ \"$1\" = sha256sum ]; then shift; command -v sha256sum >/dev/null 2>&1; command sha256sum \"$@\"; else command \"$@\"; fi; }}\n{script}"
+        let refused = run_script(script_without_proof);
+        assert_eq!(refused.status.code(), Some(157));
+        assert!(active_owner.join("owner.v1").exists());
+
+        for mismatched_proof in [
+            super::SettledRemoteOwnerProof {
+                operation_id: format!("rom-{}", "e".repeat(32)),
+                owner_id: owner_id.clone(),
+                transaction_digest: digest.clone(),
+            },
+            super::SettledRemoteOwnerProof {
+                operation_id: operation_id.clone(),
+                owner_id: format!("writer-{}", "e".repeat(64)),
+                transaction_digest: digest.clone(),
+            },
+            super::SettledRemoteOwnerProof {
+                operation_id: operation_id.clone(),
+                owner_id: owner_id.clone(),
+                transaction_digest: "e".repeat(64),
+            },
+        ] {
+            let mismatched_script = super::writer_lock_takeover_script_with_proof(
+                &lock_root.to_string_lossy(),
+                &remote_root_prefix.to_string_lossy(),
+                &journal_parent.to_string_lossy(),
+                &replacement_operation_id,
+                &replacement_owner_id,
+                &replacement_digest,
+                Some(&mismatched_proof),
+            );
+            assert_eq!(run_script(mismatched_script).status.code(), Some(157));
+            assert!(active_owner.join("owner.v1").exists());
+        }
+
+        let settled_proof = super::SettledRemoteOwnerProof {
+            operation_id: operation_id.clone(),
+            owner_id: owner_id.clone(),
+            transaction_digest: digest.clone(),
+        };
+        let script = super::writer_lock_takeover_script_with_proof(
+            &lock_root.to_string_lossy(),
+            &remote_root_prefix.to_string_lossy(),
+            &journal_parent.to_string_lossy(),
+            &replacement_operation_id,
+            &replacement_owner_id,
+            &replacement_digest,
+            Some(&settled_proof),
         );
-        let output = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(command)
-            .output()
-            .expect("run owner transition fixture");
+        let output = run_script(script);
 
         assert!(
             output.status.success(),
@@ -9915,6 +10253,16 @@ mod tests {
         assert!(journal
             .join(format!("invocation-{interrupted_id}.started"))
             .exists());
+        assert_eq!(
+            std::fs::read(journal.join("transaction.v1"))
+                .expect("historical transaction remains available"),
+            historical_transaction_record
+        );
+        assert_eq!(
+            std::fs::read(journal.join(format!("invocation-{interrupted_id}.started")))
+                .expect("historical publish intent remains available"),
+            historical_publish_intent
+        );
         assert!(
             !journal
                 .join(format!("invocation-{interrupted_id}.terminal"))
@@ -10354,6 +10702,7 @@ mod tests {
                     .unwrap(),
                     Some(super::RemoteJournalObservation {
                         artifact_cleanup,
+                        recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                         writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
                     }),
                     "settled device outcome and retained artifacts remain separate"
@@ -12038,6 +12387,7 @@ mod tests {
             .unwrap(),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Cleaned,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             })
         );
@@ -12649,6 +12999,7 @@ printf '%s' 'literal\slash café'"#;
             observation,
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             })
         );
@@ -13208,6 +13559,7 @@ printf '%s' 'literal\slash café'"#;
             .expect("parse complete remote journal status"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Cleaned,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
             })
         );
@@ -13226,6 +13578,7 @@ printf '%s' 'literal\slash café'"#;
             .expect("parse quiescent journal with retained artifacts"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             })
         );
@@ -13244,6 +13597,7 @@ printf '%s' 'literal\slash café'"#;
             .expect("parse a quiescent transaction before cleanup dispatch"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             })
         );
@@ -13424,6 +13778,8 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 destination_manifest: &destination_manifest,
                 outcome: "no_change",
                 cleanup_name: "not_created",
+                recovery_cleanup_name: "not_created",
+                recovery_directory: "",
                 lock_name: "not_created",
             })
         };
@@ -13481,6 +13837,8 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 destination_manifest: &destination_manifest,
                 outcome: "failed",
                 cleanup_name: "retained",
+                recovery_cleanup_name: "pending",
+                recovery_directory: "/storage/emulated/0/RetroArch/roms/.emuchef-rom-recovery/test",
                 lock_name: "retained",
             })
             .unwrap()
@@ -15644,6 +16002,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_eq!(outcome["outcome"], "settled");
         assert_eq!(outcome["transferOutcome"], "applied");
         assert_eq!(outcome["remoteArtifactCleanup"], "pending");
+        assert_eq!(outcome["remoteRecoveryArtifactCleanup"], "pending");
         assert_eq!(outcome["evidenceExported"], true);
         let progress = outcome["progress"].as_array().unwrap();
         let transfer_verification = progress
@@ -15656,11 +16015,22 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .find(|event| event["phase"] == "remoteArtifactCleanup")
             .expect("remote cleanup progress is reported");
         assert_eq!(cleanup["state"], "pending");
+        let recovery_cleanup = progress
+            .iter()
+            .find(|event| event["phase"] == "recoveryArtifactCleanup")
+            .expect("recovery cleanup progress is reported separately");
+        assert_eq!(recovery_cleanup["state"], "pending");
+        let operation_id = outcome["operation"]["operationId"].as_str().unwrap();
+        assert!(recovery_cleanup["recoveryDirectory"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/.emuchef-rom-recovery/{operation_id}")));
 
         let evidence: Value =
             serde_json::from_slice(&std::fs::read(&evidence_path).unwrap()).unwrap();
         assert_eq!(evidence["transferOutcome"], "applied");
         assert_eq!(evidence["remoteArtifactCleanup"], "pending");
+        assert_eq!(evidence["remoteRecoveryArtifactCleanup"], "pending");
         assert!(server.snapshot().files.contains_key("EmuChef/game.rom"));
         let operation_id = outcome["operation"]["operationId"]
             .as_str()
@@ -16455,6 +16825,11 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_eq!(report["settlementCompleted"], true, "{report}");
         assert_eq!(report["settlementOutcome"], "failed", "{report}");
         assert_eq!(report["destinationMatchesPartialUnion"], true, "{report}");
+        assert_eq!(report["remoteRecoveryArtifactCleanup"], "pending");
+        assert!(report["recoveryDirectory"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/.emuchef-rom-recovery/{failed_operation_id}")));
         let recovery_status = report["remoteJournalStatus"]
             .as_str()
             .expect("reconciliation returns the observed recovery evidence");
@@ -16474,11 +16849,11 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 "{recovery_status}"
             );
             assert!(
-                recovery_status.contains(&format!("RECOVERY_ROOT {first_publish} absent")),
+                recovery_status.contains(&format!("RECOVERY_ROOT {first_publish} present")),
                 "{recovery_status}"
             );
             assert!(
-                recovery_status.contains(&format!("RECOVERY_ROOT {second_publish} absent")),
+                recovery_status.contains(&format!("RECOVERY_ROOT {second_publish} present")),
                 "{recovery_status}"
             );
         } else {
@@ -16510,12 +16885,14 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let receipt_path = safety_root
             .join("receipts")
             .join(format!("{failed_operation_id}.json"));
-        let receipt: Value = serde_json::from_slice(
-            &std::fs::read(&receipt_path).expect("read failed settlement receipt"),
-        )
-        .expect("parse failed settlement receipt");
+        let historical_receipt =
+            std::fs::read(&receipt_path).expect("read failed settlement receipt");
+        let receipt: Value =
+            serde_json::from_slice(&historical_receipt).expect("parse failed settlement receipt");
         assert_eq!(receipt["operationId"], failed_operation_id);
         assert!(receipt["phaseChainDigest"].as_str().is_some());
+        assert_eq!(receipt["version"], 6);
+        assert_eq!(receipt["remoteRecoveryArtifactCleanup"], "pending");
         safety
             .ensure_admission_clear()
             .expect("durable Failed settlement clears ordinary Engine admission");
@@ -16527,6 +16904,12 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert_eq!(next_mutation["exitCode"], 0, "{next_mutation}");
         assert_eq!(next_outcome["outcome"], "settled", "{next_outcome}");
         assert_eq!(next_outcome["transferOutcome"], "applied", "{next_outcome}");
+        assert_eq!(next_outcome["remoteRecoveryArtifactCleanup"], "pending");
+        assert_eq!(
+            std::fs::read(&receipt_path).expect("historical receipt remains available"),
+            historical_receipt,
+            "stale-owner retirement must not revise the settled operation's evidence"
+        );
 
         let completed = server.snapshot();
         assert_eq!(
@@ -17382,6 +17765,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("parse exact legacy escaped bootstrap status"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             }),
             "{output}"
@@ -17665,6 +18049,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("parse exact retired legacy owner status"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             }),
             "{output}"
@@ -17793,6 +18178,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("parse completed legacy bootstrap status"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             }),
             "exact legacy bootstrap start and terminal records must remain interpretable: {output}"
@@ -17842,6 +18228,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("parse staged bootstrap status"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             }),
             "{output}"
@@ -17890,6 +18277,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("parse staged bootstrap status with a foreign owner"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             }),
             "{output}"
@@ -17954,6 +18342,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("parse status with an exact legacy foreign staged owner"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: RemoteWriterLockDisposition::Retained,
             }),
             "settlement retains the current staged owner and reports no operation artifact cleanup"
@@ -18086,6 +18475,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("parse matching legacy foreign owner"),
             Some(RemoteJournalObservation {
                 artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: RemoteWriterLockDisposition::Retained,
             }),
             "exact matching legacy transaction and owner framing remain valid"
@@ -18135,6 +18525,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("parse retired bootstrap status with a foreign owner"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             }),
             "{output}"
@@ -18186,6 +18577,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             parsed,
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Released,
             }),
             "{output}"
@@ -18233,6 +18625,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             observation,
             super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::Pending,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::Retained,
             }
         );
@@ -18435,6 +18828,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .expect("parse ownerless bootstrap status"),
             Some(super::RemoteJournalObservation {
                 artifact_cleanup: super::RemoteArtifactCleanup::NotCreated,
+                recovery_artifact_cleanup: super::RemoteRecoveryArtifactCleanup::NotCreated,
                 writer_lock_disposition: super::RemoteWriterLockDisposition::NotCreated,
             }),
             "the idle mutex and complete bootstrap-only journal prove no ROM dispatch"
@@ -18751,6 +19145,7 @@ fn remote_journal_status_accepts_exact_escaped_later_records_for_legacy_transact
         observation,
         Some(RemoteJournalObservation {
             artifact_cleanup: RemoteArtifactCleanup::Cleaned,
+            recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup::NotCreated,
             writer_lock_disposition: RemoteWriterLockDisposition::Released,
         }),
         "exact escaped later records remain valid under a legacy transaction: {output}"
@@ -18875,6 +19270,7 @@ fn remote_journal_status_accepts_legacy_transaction_with_canonical_later_records
         observation,
         Some(RemoteJournalObservation {
             artifact_cleanup: RemoteArtifactCleanup::Cleaned,
+            recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup::NotCreated,
             writer_lock_disposition: RemoteWriterLockDisposition::Released,
         }),
         "canonical later records remain valid under a legacy transaction: {output}"

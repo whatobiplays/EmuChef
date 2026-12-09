@@ -8,8 +8,8 @@ use std::{io, path::Path, sync::Arc};
 
 use super::{
     safety_state::{
-        OperationObligation, RemoteArtifactCleanup, RemoteWriterLockDisposition, SafetyState,
-        SettledOutcome, SettlementEvidence,
+        OperationObligation, RemoteArtifactCleanup, RemoteRecoveryArtifactCleanup,
+        RemoteWriterLockDisposition, SafetyState, SettledOutcome, SettlementEvidence,
     },
     Engine, EngineError,
 };
@@ -73,6 +73,8 @@ pub(super) struct VerifiedRomTerminal {
     obligation: OperationObligation,
     evidence: SettlementEvidence,
     remote_artifact_cleanup: RemoteArtifactCleanup,
+    remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup,
+    remote_recovery_directory: Option<String>,
     remote_writer_lock_disposition: RemoteWriterLockDisposition,
 }
 
@@ -89,18 +91,30 @@ impl VerifiedRomTerminal {
         self.remote_artifact_cleanup
     }
 
+    pub(super) fn remote_recovery_artifact_cleanup(&self) -> RemoteRecoveryArtifactCleanup {
+        self.remote_recovery_artifact_cleanup
+    }
+
+    pub(super) fn remote_recovery_directory(&self) -> Option<&str> {
+        self.remote_recovery_directory.as_deref()
+    }
+
     pub(super) fn into_record(
         self,
     ) -> (
         OperationObligation,
         SettlementEvidence,
         RemoteArtifactCleanup,
+        RemoteRecoveryArtifactCleanup,
+        Option<String>,
         RemoteWriterLockDisposition,
     ) {
         (
             self.obligation,
             self.evidence,
             self.remote_artifact_cleanup,
+            self.remote_recovery_artifact_cleanup,
+            self.remote_recovery_directory,
             self.remote_writer_lock_disposition,
         )
     }
@@ -115,6 +129,8 @@ impl VerifiedRomTerminal {
                 reason: reason.into(),
             },
             remote_artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+            remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup::NotCreated,
+            remote_recovery_directory: None,
             remote_writer_lock_disposition: RemoteWriterLockDisposition::NotCreated,
         }
     }
@@ -124,6 +140,8 @@ impl VerifiedRomTerminal {
         outcome: SettledOutcome,
         evidence_digest: String,
         remote_artifact_cleanup: RemoteArtifactCleanup,
+        remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup,
+        remote_recovery_directory: String,
         remote_writer_lock_disposition: RemoteWriterLockDisposition,
     ) -> Self {
         Self {
@@ -135,6 +153,8 @@ impl VerifiedRomTerminal {
                 host_cleanup_complete: true,
             },
             remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
+            remote_recovery_directory: Some(remote_recovery_directory),
             remote_writer_lock_disposition,
         }
     }
@@ -147,6 +167,26 @@ impl VerifiedRomTerminal {
         remote_artifact_cleanup: RemoteArtifactCleanup,
         remote_writer_lock_disposition: RemoteWriterLockDisposition,
     ) -> Self {
+        Self::remote_journal_reconciliation_with_recovery(
+            obligation,
+            outcome,
+            evidence_digest,
+            remote_artifact_cleanup,
+            RemoteRecoveryArtifactCleanup::NotCreated,
+            None,
+            remote_writer_lock_disposition,
+        )
+    }
+
+    pub(super) fn remote_journal_reconciliation_with_recovery(
+        obligation: OperationObligation,
+        outcome: SettledOutcome,
+        evidence_digest: String,
+        remote_artifact_cleanup: RemoteArtifactCleanup,
+        remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup,
+        remote_recovery_directory: Option<String>,
+        remote_writer_lock_disposition: RemoteWriterLockDisposition,
+    ) -> Self {
         Self {
             obligation,
             evidence: SettlementEvidence::RemoteQuiescent {
@@ -156,6 +196,8 @@ impl VerifiedRomTerminal {
                 host_cleanup_complete: true,
             },
             remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
+            remote_recovery_directory,
             remote_writer_lock_disposition,
         }
     }
@@ -170,6 +212,8 @@ impl VerifiedRomTerminal {
             obligation,
             evidence,
             remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup::NotCreated,
+            remote_recovery_directory: None,
             remote_writer_lock_disposition: RemoteWriterLockDisposition::Released,
         }
     }
@@ -228,6 +272,9 @@ pub(super) struct FinishedOperation {
     transfer_outcome: Option<SettledOutcome>,
     /// The helper cleanup state recorded by ROM settlement.
     remote_artifact_cleanup: Option<RemoteArtifactCleanup>,
+    /// The separately retained recovery directory state recorded by ROM settlement.
+    remote_recovery_artifact_cleanup: Option<RemoteRecoveryArtifactCleanup>,
+    remote_recovery_directory: Option<String>,
 }
 
 impl FinishedOperation {
@@ -250,6 +297,14 @@ impl FinishedOperation {
 
     pub(super) fn remote_artifact_cleanup(&self) -> Option<RemoteArtifactCleanup> {
         self.remote_artifact_cleanup
+    }
+
+    pub(super) fn remote_recovery_artifact_cleanup(&self) -> Option<RemoteRecoveryArtifactCleanup> {
+        self.remote_recovery_artifact_cleanup
+    }
+
+    pub(super) fn remote_recovery_directory(&self) -> Option<&str> {
+        self.remote_recovery_directory.as_deref()
     }
 }
 
@@ -351,6 +406,8 @@ impl Engine {
                 "outcome": finished.outcome,
                 "transferOutcome": finished.transfer_outcome,
                 "remoteArtifactCleanup": finished.remote_artifact_cleanup,
+                "remoteRecoveryArtifactCleanup": finished.remote_recovery_artifact_cleanup,
+                "recoveryDirectory": finished.remote_recovery_directory,
             }),
         )
         .map_err(io::Error::other)
@@ -391,7 +448,12 @@ impl Engine {
                 .effect
                 .execute(&reviewed.obligation, &self.cancellation, &locked.safety)
         };
-        let (transfer_outcome, remote_artifact_cleanup) = match settlement {
+        let (
+            transfer_outcome,
+            remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
+            remote_recovery_directory,
+        ) = match settlement {
             Some(CompletionEvidence::Terminal(observation)) => {
                 locked
                     .safety
@@ -400,18 +462,27 @@ impl Engine {
                         observation,
                     })
                     .map_err(EngineError::safety_state)?;
-                (None, None)
+                (None, None, None, None)
             }
             Some(CompletionEvidence::Rom(proof)) => {
                 let transfer_outcome = proof.transfer_outcome();
                 let remote_artifact_cleanup = Some(proof.remote_artifact_cleanup());
+                let remote_recovery_artifact_cleanup =
+                    Some(proof.remote_recovery_artifact_cleanup());
+                let remote_recovery_directory =
+                    proof.remote_recovery_directory().map(str::to_owned);
                 locked
                     .safety
                     .settle_rom_verified(proof)
                     .map_err(EngineError::safety_state)?;
-                (transfer_outcome, remote_artifact_cleanup)
+                (
+                    transfer_outcome,
+                    remote_artifact_cleanup,
+                    remote_recovery_artifact_cleanup,
+                    remote_recovery_directory,
+                )
             }
-            None => (None, None),
+            None => (None, None, None, None),
         };
         Ok(FinishedOperation {
             operation: reviewed.obligation,
@@ -419,6 +490,8 @@ impl Engine {
             execution_diagnostic,
             transfer_outcome,
             remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
+            remote_recovery_directory,
         })
     }
 }

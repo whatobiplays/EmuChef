@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -20,14 +20,18 @@ struct HelperHarness {
 
 impl HelperHarness {
     fn new() -> Self {
-        Self::build(false)
+        Self::build(false, false)
     }
 
     fn new_with_linkat_denied() -> Self {
-        Self::build(true)
+        Self::build(true, false)
     }
 
-    fn build(linkat_denied: bool) -> Self {
+    fn new_shared_storage() -> Self {
+        Self::build(false, true)
+    }
+
+    fn build(linkat_denied: bool, shared_storage: bool) -> Self {
         let directory = tempfile::tempdir().expect("helper test directory should be created");
         let executable = directory.path().join("copy-commit-helper");
         let source =
@@ -40,6 +44,9 @@ impl HelperHarness {
             compiler
                 .arg("-Dlinkat=emuchef_test_linkat")
                 .arg("-DEMUCHEF_COPY_COMMIT_HELPER_TEST_DENY_LINKAT");
+        }
+        if shared_storage {
+            compiler.arg("-DEMUCHEF_COPY_COMMIT_HELPER_TEST_SHARED_STORAGE");
         }
         let status = compiler
             .arg(source)
@@ -846,6 +853,51 @@ fn selected_root_helper_streams_and_journals_one_rom_after_matching_commit() {
     assert!(
         status.ends_with(" complete complete exchange=0\n")
             || status.ends_with(" complete complete exchange=1\n")
+    );
+}
+
+#[test]
+fn selected_root_helper_accepts_parent_bound_shared_storage_recovery_permissions() {
+    let harness = HelperHarness::new_shared_storage();
+    let recovery_parent = harness.selected_root.join(".emuchef-rom-recovery");
+    fs::create_dir(&recovery_parent).unwrap();
+    fs::set_permissions(&recovery_parent, fs::Permissions::from_mode(0o2770)).unwrap();
+
+    let target = harness.selected_root.join("game.gb");
+    let original = b"original shared-storage ROM";
+    let replacement = b"replacement shared-storage ROM";
+    fs::write(&target, original).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    let precondition = format!(
+        "file|{}:{}|{}",
+        metadata.dev(),
+        metadata.ino(),
+        crate::runtime_configuration::sha256_hex(original)
+    );
+    let operation_id = "rom-shared-storage-recovery";
+    let output = harness.invoke_stream(
+        operation_id,
+        "game.gb",
+        &precondition,
+        replacement,
+        false,
+        false,
+        None,
+    );
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(target).unwrap(), replacement);
+    let recovery = harness.recovery_root(operation_id);
+    let recovery_metadata = fs::metadata(&recovery).unwrap();
+    assert_eq!(recovery_metadata.uid(), metadata.uid());
+    assert_eq!(recovery_metadata.gid(), metadata.gid());
+    assert_eq!(
+        fs::read(recovery.join(format!(".original-{operation_id}"))).unwrap(),
+        original
     );
 }
 
