@@ -2328,10 +2328,11 @@ static void publish_stream(int root_fd, const char *selected_identity,
                          sizeof(identity_replacement_payload) - 1);
             if (fsync(changed) < 0 || close(changed) < 0 ||
                 renameat(destination_parent, raced_name, destination_parent,
-                         leaf) < 0 ||
-                fsync(destination_parent) < 0) {
+                         leaf) < 0) {
                 fail("publish test ROM destination replacement");
             }
+            sync_directory(destination_parent,
+                           "flush test ROM destination replacement");
         } else {
             int changed = openat(destination_parent, leaf,
                                  O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
@@ -2354,9 +2355,8 @@ static void publish_stream(int root_fd, const char *selected_identity,
         if (publish_result < 0) {
             fail("publish reviewed absent ROM payload");
         }
-        if (fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
-            fail("flush published ROM namespace");
-        }
+        sync_directory(destination_parent, "flush published ROM destination");
+        sync_directory(recovery_fd, "flush published ROM recovery directory");
 #ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
         if (getenv("EMU_CHEF_TEST_EXIT_AFTER_PUBLISH_RENAME") != NULL) {
             _exit(91);
@@ -2369,9 +2369,8 @@ static void publish_stream(int root_fd, const char *selected_identity,
         if (publish_result < 0) {
             fail("exchange reviewed ROM payload");
         }
-        if (fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
-            fail("flush exchanged ROM namespace");
-        }
+        sync_directory(destination_parent, "flush exchanged ROM destination");
+        sync_directory(recovery_fd, "flush exchanged ROM recovery directory");
 #ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
         if (getenv("EMU_CHEF_TEST_EXIT_AFTER_PUBLISH_RENAME") != NULL) {
             _exit(92);
@@ -2411,10 +2410,13 @@ static void publish_stream(int root_fd, const char *selected_identity,
                 (size_t)candidate_length >= sizeof(raced_candidate) ||
                 rename_without_replacement_between(
                     destination_parent, raced_name, recovery_fd,
-                    raced_candidate) < 0 ||
-                fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
+                    raced_candidate) < 0) {
                 fail("retain test ROM candidate during rollback");
             }
+            sync_directory(destination_parent,
+                           "flush test ROM destination after rollback race");
+            sync_directory(recovery_fd,
+                           "flush test ROM recovery after rollback race");
         }
 #endif
         if (!entry_matches_open_file(destination_parent, leaf, destination)) {
@@ -2460,21 +2462,25 @@ static void publish_stream(int root_fd, const char *selected_identity,
             if (!entry_matches_open_file(destination_parent, leaf, displaced) ||
                 !entry_matches_open_file(recovery_fd,
                                          current_operation_status.original_name,
-                                         destination) ||
-                fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
+                                         destination)) {
                 close(displaced);
                 fail("verify restored ROM destination");
             }
+            sync_directory(destination_parent,
+                           "flush restored ROM destination");
+            sync_directory(recovery_fd,
+                           "flush restored ROM recovery directory");
             if (rename_without_replacement_between(
                     recovery_fd, current_operation_status.original_name,
                     recovery_fd, current_operation_status.stage_name) < 0 ||
                 !entry_matches_open_file(recovery_fd,
                                          current_operation_status.stage_name,
-                                         destination) ||
-                fsync(recovery_fd) < 0) {
+                                         destination)) {
                 close(displaced);
                 fail("return staged ROM candidate after compensation");
             }
+            sync_directory(recovery_fd,
+                           "flush staged ROM candidate after compensation");
             if (close(displaced) < 0) {
                 fail("close displaced ROM entry after compensation");
             }
@@ -2486,18 +2492,15 @@ static void publish_stream(int root_fd, const char *selected_identity,
             errno = ESTALE;
             fail("reviewed ROM original changed during exchange");
         }
-        if (fsync(recovery_fd) < 0) {
-            fail("flush parked ROM original");
-        }
+        sync_directory(recovery_fd, "flush parked ROM original");
     } else {
         if (rename_without_replacement_between(
                 destination_parent, leaf, recovery_fd,
                 current_operation_status.original_name) < 0) {
             fail("park reviewed ROM original without replacement");
         }
-        if (fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
-            fail("flush parked ROM original namespace");
-        }
+        sync_directory(destination_parent, "flush parked ROM destination");
+        sync_directory(recovery_fd, "flush parked ROM recovery directory");
 #ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST
         if (getenv("EMU_CHEF_TEST_EXIT_AFTER_ORIGINAL_PARK") != NULL) {
             _exit(93);
@@ -2514,8 +2517,10 @@ static void publish_stream(int root_fd, const char *selected_identity,
                 (void)rename_without_replacement_between(
                     recovery_fd, current_operation_status.original_name,
                     destination_parent, leaf);
-                (void)fsync(destination_parent);
-                (void)fsync(recovery_fd);
+                sync_directory(destination_parent,
+                               "flush restored ROM destination after mismatch");
+                sync_directory(recovery_fd,
+                               "flush restored ROM original after mismatch");
             }
             errno = ESTALE;
             fail("parked ROM original differs from reviewed identity");
@@ -2556,8 +2561,10 @@ static void publish_stream(int root_fd, const char *selected_identity,
                 if (rename_without_replacement_between(
                         recovery_fd, current_operation_status.original_name,
                         destination_parent, leaf) == 0) {
-                    (void)fsync(destination_parent);
-                    (void)fsync(recovery_fd);
+                    sync_directory(destination_parent,
+                                   "flush restored ROM destination after publish refusal");
+                    sync_directory(recovery_fd,
+                                   "flush restored ROM original after publish refusal");
                     snprintf(current_operation_status.phase,
                              sizeof(current_operation_status.phase), "aborted");
                     (void)write_operation_status(0);
@@ -2566,9 +2573,8 @@ static void publish_stream(int root_fd, const char *selected_identity,
             errno = saved_errno;
             fail("publish replacement ROM without overwriting an entry");
         }
-        if (fsync(destination_parent) < 0 || fsync(recovery_fd) < 0) {
-            fail("flush replacement ROM namespace");
-        }
+        sync_directory(destination_parent, "flush replacement ROM destination");
+        sync_directory(recovery_fd, "flush replacement ROM recovery directory");
     }
 
     snprintf(current_operation_status.phase,
