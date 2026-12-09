@@ -286,6 +286,7 @@ pub(super) enum ServerBehavior {
     CancelAfterFirstFilePayload,
     FileHelperResponseMismatch,
     PartialPublishFailureAfterWrite,
+    LegacyV1PartialPublishFailureOnSecondDispatch,
     CleanupRemainsPending,
     CleanupOwnerMismatch,
 }
@@ -361,10 +362,39 @@ struct ServerState {
 struct FakeRemoteJournal {
     owner_id: Option<String>,
     invocations: BTreeMap<String, Option<i32>>,
+    publish_statuses: BTreeMap<String, String>,
     started_invocations: std::collections::BTreeSet<String>,
     transaction_digest: Option<String>,
     terminal: Option<String>,
     cleanup_lock_disposition: Option<String>,
+}
+
+fn legacy_v1_publish_status(
+    invocation_id: &str,
+    phase: &str,
+    relative_path: &str,
+    payload: &[u8],
+    original: Option<&[u8]>,
+) -> String {
+    let source_sha256 = hex::encode(Sha256::digest(payload));
+    let (original_sha256, original_length) = original.map_or_else(
+        || ("absent".to_owned(), 0),
+        |bytes| (hex::encode(Sha256::digest(bytes)), bytes.len()),
+    );
+    let (result_sha256, result_length, write_state, flush_state) = if phase == "complete" {
+        (
+            source_sha256.as_str(),
+            payload.len(),
+            "complete",
+            "complete",
+        )
+    } else {
+        ("unknown", 0, "unknown", "unknown")
+    };
+    format!(
+        "STATUS 1 {invocation_id} publish {phase} {relative_path} {source_sha256} {} {original_sha256} {original_length} {result_sha256} {result_length} {write_state} {flush_state}",
+        payload.len()
+    )
 }
 
 enum AuthorizedCommand {
@@ -990,6 +1020,24 @@ fn handle_authorized_shell(
                 let fail_after_publish = state.behavior
                     == ServerBehavior::PartialPublishFailureAfterWrite
                     && state.publish_dispatches == 0;
+                let fail_before_publish = state.behavior
+                    == ServerBehavior::LegacyV1PartialPublishFailureOnSecondDispatch
+                    && state.publish_dispatches == 1;
+                let legacy_v1_status = (state.behavior
+                    == ServerBehavior::LegacyV1PartialPublishFailureOnSecondDispatch)
+                    .then(|| {
+                        legacy_v1_publish_status(
+                            &operation_id,
+                            if fail_before_publish {
+                                "failed"
+                            } else {
+                                "complete"
+                            },
+                            &path,
+                            &payload,
+                            state.files.get(&path).map(Vec::as_slice),
+                        )
+                    });
                 state.publish_dispatches += 1;
                 state.published_payloads.push(payload.clone());
                 if state.behavior == ServerBehavior::FileHelperResponseMismatch {
@@ -1001,6 +1049,24 @@ fn handle_authorized_shell(
                         stream,
                         b"HELPER_STDOUT_MARKER",
                         b"HELPER_STDERR_MARKER",
+                        37,
+                    );
+                }
+                if fail_before_publish {
+                    if let Some(journal) = state.remote_journals.get_mut(&top_operation_id) {
+                        journal.started_invocations.insert(operation_id.clone());
+                        journal.invocations.insert(operation_id.clone(), Some(37));
+                        journal.publish_statuses.insert(
+                            operation_id.clone(),
+                            legacy_v1_status
+                                .expect("legacy status is recorded for this invocation"),
+                        );
+                    }
+                    state.remote_writer_active = false;
+                    return write_shell_result(
+                        stream,
+                        b"LEGACY_PARTIAL_PUBLISH_MARKER",
+                        b"simulated failure before the second publication",
                         37,
                     );
                 }
@@ -1020,7 +1086,7 @@ fn handle_authorized_shell(
                 if let Some(journal) = state.remote_journals.get_mut(&top_operation_id) {
                     journal.started_invocations.insert(operation_id.clone());
                     journal.invocations.insert(
-                        operation_id,
+                        operation_id.clone(),
                         if writer_continues {
                             None
                         } else if fail_after_publish {
@@ -1029,6 +1095,9 @@ fn handle_authorized_shell(
                             Some(0)
                         },
                     );
+                    if let Some(status) = legacy_v1_status {
+                        journal.publish_statuses.insert(operation_id, status);
+                    }
                 }
                 if state.behavior == ServerBehavior::CancelAfterFirstFilePayload {
                     state
@@ -1405,9 +1474,22 @@ fn handle_authorized_shell(
                 } else {
                     String::new()
                 };
+                let legacy_publish_status_records = journal
+                    .map(|journal| {
+                        invocation_ids
+                            .iter()
+                            .filter_map(|invocation_id| {
+                                let status = journal.publish_statuses.get(invocation_id)?;
+                                Some(format!(
+                                    "PUBLISH_STATUS {invocation_id} {status}\nRECOVERY_ROOT {invocation_id} absent\nRECOVERY_FILE {invocation_id} stage absent\nRECOVERY_FILE {invocation_id} original absent\n"
+                                ))
+                            })
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
                 (
                 format!(
-                    "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} helperArtifacts={helper_artifacts} foreignStagedOwners={foreign_staged_owners} transaction={transaction}\n{statusless_recovery_records}"
+                    "JOURNAL {operation_id} owner={owner} lock={lock} writer={writer} terminal={terminal} helpers={helpers} cleanupInvocation={cleanup_invocation} cleanupLock={cleanup_lock} helperRoot={helper_root} helperArtifacts={helper_artifacts} foreignStagedOwners={foreign_staged_owners} transaction={transaction}\n{legacy_publish_status_records}{statusless_recovery_records}"
                 )
                 .into_bytes(),
                     false,

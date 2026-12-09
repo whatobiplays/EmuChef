@@ -474,22 +474,23 @@ struct RemoteJournalObservation {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RemotePublishStatus {
+    protocol_version: u8,
     phase: String,
     relative_path: String,
-    recovery_path: String,
+    recovery_path: Option<String>,
     source_sha256: String,
     source_length: u64,
     original_sha256: String,
     original_length: u64,
-    stage_name: String,
-    staged_identity: String,
-    original_name: String,
-    original_identity: String,
+    stage_name: Option<String>,
+    staged_identity: Option<String>,
+    original_name: Option<String>,
+    original_identity: Option<String>,
     result_sha256: String,
     result_length: u64,
     write_state: String,
     flush_state: String,
-    exchange_supported: bool,
+    exchange_supported: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1488,12 +1489,24 @@ elif test -f "$invocation_started_path" && test ! -L "$invocation_started_path" 
             publish_status=missing
           elif test -d {remote_root} && test ! -L {remote_root}; then
             if test -f {helper_path} && test ! -L {helper_path} && test -x {helper_path}; then
-              publish_status=$({helper_path} {selected_root} {selected_root} {selected_root_identity} {helper_journal_path} operation-status "$invocation_id" v2 2>/dev/null) || publish_status=invalid
-              case "$publish_status" in
-                "STATUS 2 $invocation_id publish "*) ;;
-                missing) ;;
-                *) publish_status=invalid ;;
-              esac
+              if publish_status=$({helper_path} {selected_root} {selected_root} {selected_root_identity} {helper_journal_path} operation-status "$invocation_id" v2 2>&1); then
+                case "$publish_status" in
+                  "STATUS 2 $invocation_id publish "*|missing) ;;
+                  *) publish_status=invalid ;;
+                esac
+              else
+                case "$publish_status" in
+                  "selected-root helper unsupported operation status version: Invalid argument")
+                    if publish_status=$({helper_path} {selected_root} {selected_root} {selected_root_identity} {helper_journal_path} operation-status "$invocation_id" v1 2>&1); then
+                      case "$publish_status" in
+                        "STATUS 1 $invocation_id publish "*|missing) ;;
+                        *) publish_status=invalid ;;
+                      esac
+                    else publish_status=invalid
+                    fi ;;
+                  *) publish_status=invalid ;;
+                esac
+              fi
             else publish_status=invalid
             fi
           else publish_status=invalid
@@ -2210,11 +2223,11 @@ fn parse_remote_publish_evidence_records(
                 else {
                     continue;
                 };
-                let matches_staged = identity == &status.staged_identity
+                let matches_staged = status.staged_identity.as_deref() == Some(identity.as_str())
                     && length == &status.source_length
                     && sha256 == &status.source_sha256;
                 let matches_original = status.original_sha256 != "absent"
-                    && identity == &status.original_identity
+                    && status.original_identity.as_deref() == Some(identity.as_str())
                     && length == &status.original_length
                     && sha256 == &status.original_sha256;
                 if !matches_staged && !matches_original {
@@ -2271,6 +2284,9 @@ fn parse_remote_publish_status(
     expected_invocation_id: &str,
 ) -> Result<RemotePublishStatus, String> {
     let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+    if fields.get(1).copied() == Some("1") {
+        return parse_legacy_remote_publish_status(&fields, expected_invocation_id);
+    }
     if !matches!(fields.len(), 19 | 20)
         || fields[0] != "STATUS"
         || fields[1] != "2"
@@ -2353,22 +2369,103 @@ fn parse_remote_publish_status(
         _ => return Err("remote ROM rename capability status is malformed".to_owned()),
     };
     Ok(RemotePublishStatus {
+        protocol_version: 2,
         phase: phase.to_owned(),
         relative_path,
-        recovery_path,
+        recovery_path: Some(recovery_path),
         source_sha256: fields[7].to_owned(),
         source_length,
         original_sha256,
         original_length,
-        stage_name: stage_name.to_owned(),
-        staged_identity: staged_identity.to_owned(),
-        original_name: original_name.to_owned(),
-        original_identity: original_identity.to_owned(),
+        stage_name: Some(stage_name.to_owned()),
+        staged_identity: Some(staged_identity.to_owned()),
+        original_name: Some(original_name.to_owned()),
+        original_identity: Some(original_identity.to_owned()),
         result_sha256: result_sha256.to_owned(),
         result_length,
         write_state: write_state.to_owned(),
         flush_state: flush_state.to_owned(),
-        exchange_supported,
+        exchange_supported: Some(exchange_supported),
+    })
+}
+
+/// Parses the older helper status format, which omits recovery-file identities.
+/// Reconciliation checks the observed destination before accepting its outcome.
+fn parse_legacy_remote_publish_status(
+    fields: &[&str],
+    expected_invocation_id: &str,
+) -> Result<RemotePublishStatus, String> {
+    if fields.len() != 14
+        || fields[0] != "STATUS"
+        || fields[1] != "1"
+        || fields[2] != expected_invocation_id
+        || fields[3] != "publish"
+    {
+        return Err("legacy remote ROM publish status identity is malformed".to_owned());
+    }
+    let phase = fields[4];
+    if !matches!(phase, "complete" | "failed") {
+        return Err("legacy remote ROM publish status phase is unsupported".to_owned());
+    }
+    let relative_path = validate_status_path(fields[5])?;
+    if !is_sha256(fields[6]) {
+        return Err("legacy remote ROM publish source digest is malformed".to_owned());
+    }
+    let source_length = fields[7]
+        .parse::<u64>()
+        .map_err(|_| "legacy remote ROM publish source length is malformed")?;
+    let original_sha256 = fields[8];
+    if original_sha256 != "absent" && !is_sha256(original_sha256) {
+        return Err("legacy remote ROM publish original digest is malformed".to_owned());
+    }
+    let original_length = fields[9]
+        .parse::<u64>()
+        .map_err(|_| "legacy remote ROM publish original length is malformed")?;
+    if (original_sha256 == "absent") != (original_length == 0) {
+        return Err("legacy remote ROM publish original fields are inconsistent".to_owned());
+    }
+    let result_sha256 = fields[10];
+    if result_sha256 != "unknown" && !is_sha256(result_sha256) {
+        return Err("legacy remote ROM publish result digest is malformed".to_owned());
+    }
+    let result_length = fields[11]
+        .parse::<u64>()
+        .map_err(|_| "legacy remote ROM publish result length is malformed")?;
+    let write_state = fields[12];
+    let flush_state = fields[13];
+    if !matches!(write_state, "none" | "complete" | "unknown")
+        || !matches!(flush_state, "none" | "complete" | "unknown")
+        || (result_sha256 == "unknown" && result_length != 0)
+    {
+        return Err("legacy remote ROM publish result fields are inconsistent".to_owned());
+    }
+    if phase == "complete"
+        && (result_sha256 != fields[6]
+            || result_length != source_length
+            || write_state != "complete"
+            || flush_state != "complete")
+    {
+        return Err("legacy completed ROM status lacks durable transfer evidence".to_owned());
+    }
+
+    Ok(RemotePublishStatus {
+        protocol_version: 1,
+        phase: phase.to_owned(),
+        relative_path,
+        recovery_path: None,
+        source_sha256: fields[6].to_owned(),
+        source_length,
+        original_sha256: original_sha256.to_owned(),
+        original_length,
+        stage_name: None,
+        staged_identity: None,
+        original_name: None,
+        original_identity: None,
+        result_sha256: result_sha256.to_owned(),
+        result_length,
+        write_state: write_state.to_owned(),
+        flush_state: flush_state.to_owned(),
+        exchange_supported: None,
     })
 }
 
@@ -2392,7 +2489,12 @@ fn decode_status_path(encoded: &str) -> Result<String, String> {
     }
     let path = String::from_utf8(bytes)
         .map_err(|_| "remote ROM operation status path is not UTF-8".to_owned())?;
-    if path.starts_with('/')
+    validate_status_path(&path)
+}
+
+fn validate_status_path(path: &str) -> Result<String, String> {
+    if path.is_empty()
+        || path.starts_with('/')
         || path.contains(['\0', '\r', '\n'])
         || path
             .split('/')
@@ -2400,7 +2502,7 @@ fn decode_status_path(encoded: &str) -> Result<String, String> {
     {
         return Err("remote ROM operation status path escapes its selected root".to_owned());
     }
-    Ok(path)
+    Ok(path.to_owned())
 }
 
 fn parse_remote_publish_evidence(
@@ -2593,7 +2695,8 @@ fn verified_recovery_original_paths_for_review(
             .length
             .ok_or_else(|| "reviewed ROM source length is missing".to_owned())?;
         if status.relative_path != destination_relative_path
-            || status.recovery_path != expected_recovery_path
+            || (status.protocol_version == 2
+                && status.recovery_path.as_deref() != Some(expected_recovery_path))
             || status.source_sha256 != source_sha256
             || status.source_length != source_length
         {
@@ -2616,11 +2719,63 @@ fn verified_recovery_original_paths_for_review(
             };
         if status.original_sha256 != expected_original_sha256
             || status.original_length != expected_original_length
-            || status.original_identity != expected_original_identity
+            || (status.protocol_version == 2
+                && status.original_identity.as_deref() != Some(expected_original_identity))
         {
             return Err(
                 "remote ROM publish original differs from the reviewed baseline".to_owned(),
             );
+        }
+        if status.protocol_version == 1 {
+            if observation.recovery_root_present
+                || observation.staged_file != RemoteRecoveryFile::Absent
+                || observation.original_file != RemoteRecoveryFile::Absent
+            {
+                return Err(
+                    "legacy remote ROM status cannot identify retained recovery artifacts"
+                        .to_owned(),
+                );
+            }
+            let readback_entry = location_readback
+                .iter()
+                .find(|entry| entry.relative_path == source.relative_path);
+            if readback_entry.is_some_and(|entry| entry.kind != CopyEntryKind::File) {
+                return Err(
+                    "legacy remote ROM status readback differs from the reviewed file".to_owned(),
+                );
+            }
+            let destination_is_source =
+                readback_entry.is_some_and(|entry| destination_matches_source_entry(source, entry));
+            let destination_is_reviewed_baseline =
+                match (&destination.state, readback_entry.map(|entry| &entry.state)) {
+                    (DestinationEntryState::Absent, None) => true,
+                    (
+                        DestinationEntryState::File {
+                            identity,
+                            length,
+                            sha256,
+                        },
+                        Some(DestinationEntryState::File {
+                            identity: actual_identity,
+                            length: actual_length,
+                            sha256: actual_sha256,
+                        }),
+                    ) => {
+                        identity == actual_identity
+                            && length == actual_length
+                            && sha256 == actual_sha256
+                    }
+                    _ => false,
+                };
+            if (!destination_is_source && !destination_is_reviewed_baseline)
+                || (status.phase == "complete" && !destination_is_source)
+            {
+                return Err(
+                    "legacy remote ROM status does not match the reviewed source or exact destination baseline"
+                        .to_owned(),
+                );
+            }
+            continue;
         }
         if status.phase == "complete"
             && (status.result_sha256 != source_sha256
@@ -2640,10 +2795,11 @@ fn verified_recovery_original_paths_for_review(
                     && matches!(
                         &entry.state,
                         DestinationEntryState::File { identity, .. }
-                            if identity == &status.staged_identity
+                            if status.staged_identity.as_deref() == Some(identity.as_str())
                     )
             });
-        if !observation.recovery_root_present
+        if status.protocol_version == 2
+            && !observation.recovery_root_present
             && (status.phase != "ready"
                 || observation.staged_file != RemoteRecoveryFile::Absent
                 || observation.original_file != RemoteRecoveryFile::Absent)
@@ -2664,13 +2820,13 @@ fn verified_recovery_original_paths_for_review(
             else {
                 continue;
             };
-            if identity == &status.staged_identity
+            if status.staged_identity.as_deref() == Some(identity.as_str())
                 && length == &source_length
                 && sha256 == source_sha256
             {
                 recovered_source = true;
             } else if expected_original_sha256 != "absent"
-                && identity == &status.original_identity
+                && status.original_identity.as_deref() == Some(identity.as_str())
                 && length == &expected_original_length
                 && sha256 == expected_original_sha256
             {
@@ -2695,7 +2851,11 @@ fn verified_recovery_original_paths_for_review(
         if matches!(
             status.phase.as_str(),
             "prepared" | "original_parked" | "published" | "complete"
-        ) && status.staged_identity != "0:0"
+        ) && status.protocol_version == 2
+            && status
+                .staged_identity
+                .as_deref()
+                .is_some_and(|identity| identity != "0:0")
             && !recovered_source
             && !staged_at_destination
         {
@@ -12444,6 +12604,52 @@ printf '%s' 'literal\slash café'"#;
     }
 
     #[test]
+    fn legacy_v1_publish_status_preserves_reviewed_transfer_evidence() {
+        let invocation_id = "rom-0123456789abcdef0123456789abcdef-f000001";
+        let status_line = format!(
+            "STATUS 1 {invocation_id} publish failed RetroArch/roms/qualification/overlap.gb 477ad4d1374a7b4c6c76b3176f4369356073cbe2dfc26a578054652fe481e55d 32768 04f9670bd875ed73c5bd9983db1c2f778dafe603933db8f1b17eaeb498c6f82c 32768 unknown 0 unknown unknown"
+        );
+
+        let status = parse_remote_publish_status(&status_line, invocation_id)
+            .expect("the retained v1 helper status is valid recovery evidence");
+
+        assert_eq!(status.protocol_version, 1);
+        assert_eq!(status.phase, "failed");
+        assert_eq!(
+            status.relative_path,
+            "RetroArch/roms/qualification/overlap.gb"
+        );
+        assert_eq!(
+            status.source_sha256,
+            "477ad4d1374a7b4c6c76b3176f4369356073cbe2dfc26a578054652fe481e55d"
+        );
+        assert_eq!(status.source_length, 32768);
+        assert_eq!(
+            status.original_sha256,
+            "04f9670bd875ed73c5bd9983db1c2f778dafe603933db8f1b17eaeb498c6f82c"
+        );
+        assert_eq!(status.original_length, 32768);
+        assert_eq!(status.result_sha256, "unknown");
+        assert_eq!(status.write_state, "unknown");
+        assert_eq!(status.flush_state, "unknown");
+        assert!(status.recovery_path.is_none());
+        assert!(status.staged_identity.is_none());
+        assert!(status.original_identity.is_none());
+
+        let completed_line = format!(
+            "STATUS 1 {invocation_id} publish complete RetroArch/roms/qualification/overlap.gb 477ad4d1374a7b4c6c76b3176f4369356073cbe2dfc26a578054652fe481e55d 32768 absent 0 477ad4d1374a7b4c6c76b3176f4369356073cbe2dfc26a578054652fe481e55d 32768 complete complete"
+        );
+        let completed_status = parse_remote_publish_status(&completed_line, invocation_id)
+            .expect("a v1 completion must include durable matching result data");
+        assert_eq!(completed_status.phase, "complete");
+        assert_eq!(completed_status.protocol_version, 1);
+
+        let unsafe_path_line =
+            status_line.replace("RetroArch/roms/qualification/overlap.gb", "../overlap.gb");
+        assert!(parse_remote_publish_status(&unsafe_path_line, invocation_id).is_err());
+    }
+
+    #[test]
     fn interrupted_publish_status_binds_staged_and_displaced_file_evidence() {
         let query_id = "reconcile-query-interrupted-publish";
         let operation_id = "rom-operation-interrupted-publish";
@@ -12473,11 +12679,13 @@ printf '%s' 'literal\slash café'"#;
         let evidence = parse_remote_publish_evidence(&output, operation_id).unwrap();
         let publish = &evidence[&invocation_id];
         let status = publish.status.as_ref().unwrap();
+        assert_eq!(status.protocol_version, 2);
         assert_eq!(status.phase, "prepared");
         assert_eq!(status.relative_path, "library/game.gb");
+        let expected_recovery_path = format!(".emuchef-rom-recovery/{operation_id}");
         assert_eq!(
-            status.recovery_path,
-            format!(".emuchef-rom-recovery/{operation_id}")
+            status.recovery_path.as_deref(),
+            Some(expected_recovery_path.as_str())
         );
         assert!(matches!(
             publish.staged_file,
@@ -16094,18 +16302,23 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     }
 
     #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
-    #[test]
-    fn cli_settles_quiescent_partial_add_and_admits_a_fresh_add() {
+    fn assert_partial_add_settlement_and_fresh_admission(
+        behavior: ServerBehavior,
+        legacy_v1_status: bool,
+    ) {
         let cli = IsolatedCli::new();
         let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
-        let server = FakeAdbServer::start(
-            serial,
-            ServerBehavior::PartialPublishFailureAfterWrite,
-            vec![(
-                "EmuChef/keep.bin".to_owned(),
-                b"preserve destination-only data".to_vec(),
-            )],
-        );
+        let mut initial_files = vec![(
+            "EmuChef/keep.bin".to_owned(),
+            b"preserve destination-only data".to_vec(),
+        )];
+        if legacy_v1_status {
+            initial_files.push((
+                "EmuChef/second.rom".to_owned(),
+                b"previous second ROM bytes".to_vec(),
+            ));
+        }
+        let server = FakeAdbServer::start(serial, behavior, initial_files);
         let request = write_cli_request(&cli, RomOperation::Add, serial, test_adb_path());
         std::fs::write(
             cli.root().join("rom-source/second.rom"),
@@ -16137,7 +16350,14 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             partial.files.get("EmuChef/keep.bin").map(Vec::as_slice),
             Some(b"preserve destination-only data".as_slice())
         );
-        assert!(!partial.files.contains_key("EmuChef/second.rom"));
+        if legacy_v1_status {
+            assert_eq!(
+                partial.files.get("EmuChef/second.rom").map(Vec::as_slice),
+                Some(b"previous second ROM bytes".as_slice())
+            );
+        } else {
+            assert!(!partial.files.contains_key("EmuChef/second.rom"));
+        }
 
         let reconciliation = cli.run(
             &[
@@ -16158,22 +16378,46 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             .as_str()
             .expect("reconciliation returns the observed recovery evidence");
         let first_publish = format!("{failed_operation_id}-f000000");
-        assert!(
-            recovery_status.contains(&format!("PUBLISH_STATUS {first_publish} missing")),
-            "{recovery_status}"
-        );
-        assert!(
-            recovery_status.contains(&format!("RECOVERY_ROOT {first_publish} present")),
-            "{recovery_status}"
-        );
-        assert!(
-            recovery_status.contains(&format!("RECOVERY_FILE {first_publish} stage absent")),
-            "{recovery_status}"
-        );
-        assert!(
-            recovery_status.contains(&format!("RECOVERY_FILE {first_publish} original absent")),
-            "{recovery_status}"
-        );
+        if legacy_v1_status {
+            let second_publish = format!("{failed_operation_id}-f000001");
+            assert!(
+                recovery_status.contains(&format!(
+                    "PUBLISH_STATUS {first_publish} STATUS 1 {first_publish} publish complete EmuChef/game.rom"
+                )),
+                "{recovery_status}"
+            );
+            assert!(
+                recovery_status.contains(&format!(
+                    "PUBLISH_STATUS {second_publish} STATUS 1 {second_publish} publish failed EmuChef/second.rom"
+                )),
+                "{recovery_status}"
+            );
+            assert!(
+                recovery_status.contains(&format!("RECOVERY_ROOT {first_publish} absent")),
+                "{recovery_status}"
+            );
+            assert!(
+                recovery_status.contains(&format!("RECOVERY_ROOT {second_publish} absent")),
+                "{recovery_status}"
+            );
+        } else {
+            assert!(
+                recovery_status.contains(&format!("PUBLISH_STATUS {first_publish} missing")),
+                "{recovery_status}"
+            );
+            assert!(
+                recovery_status.contains(&format!("RECOVERY_ROOT {first_publish} present")),
+                "{recovery_status}"
+            );
+            assert!(
+                recovery_status.contains(&format!("RECOVERY_FILE {first_publish} stage absent")),
+                "{recovery_status}"
+            );
+            assert!(
+                recovery_status.contains(&format!("RECOVERY_FILE {first_publish} original absent")),
+                "{recovery_status}"
+            );
+        }
         assert_eq!(
             report["remoteWriterLockDisposition"], "retained",
             "{report}"
@@ -16225,6 +16469,24 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         assert!(!completed.remote_writer_active);
         assert!(!completed.remote_writer_lock_root_exists);
         assert!(completed.failures.is_empty(), "{completed:?}");
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
+    fn cli_settles_quiescent_partial_add_and_admits_a_fresh_add() {
+        assert_partial_add_settlement_and_fresh_admission(
+            ServerBehavior::PartialPublishFailureAfterWrite,
+            false,
+        );
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
+    fn cli_settles_legacy_v1_partial_add_and_admits_a_fresh_add() {
+        assert_partial_add_settlement_and_fresh_admission(
+            ServerBehavior::LegacyV1PartialPublishFailureOnSecondDispatch,
+            true,
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -18141,9 +18403,12 @@ fn remote_journal_status_captures_exact_interrupted_publish_artifacts() {
     assert!(command.contains(&format!(
         "recovery_directory='/storage/emulated/0/RetroArch/roms/.emuchef-rom-recovery/{operation_id}'"
     )));
-    assert!(command.contains("operation-status \"$invocation_id\" v2"));
-    assert!(command.contains("|| publish_status=invalid"));
-    assert!(command.contains("missing) ;;"));
+    assert!(command.contains("operation-status \"$invocation_id\" v2 2>&1"));
+    assert!(command.contains("operation-status \"$invocation_id\" v1 2>&1"));
+    assert!(command.contains("\"STATUS 1 $invocation_id publish \"*|missing) ;;"));
+    assert!(command
+        .contains("selected-root helper unsupported operation status version: Invalid argument"));
+    assert!(command.contains("STATUS 1 $invocation_id publish "));
     assert!(command.contains("*) publish_status=invalid ;;"));
     assert!(command.contains("if [ \"$phase\" = publish-file ]; then\n          if test ! -e "));
     assert!(command.contains("publish_status=$("));
