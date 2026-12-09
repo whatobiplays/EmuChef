@@ -17543,7 +17543,12 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let server = FakeAdbServer::start(serial, ServerBehavior::Stable, Vec::new());
         let (first_mutation, first_outcome) =
             run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
- assert_eq!(first_mutation["exitCode"], 0, "{first_mutation}");
+ assert_eq!(
+ first_mutation["exitCode"],
+ 0,
+ "{first_mutation}\nserver={:?}",
+ server.snapshot()
+ );
         let first_operation_id = first_outcome["operation"]["operationId"]
             .as_str()
             .unwrap()
