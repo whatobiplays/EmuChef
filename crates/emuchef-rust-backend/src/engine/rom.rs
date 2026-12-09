@@ -15485,6 +15485,63 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
     #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
     #[test]
+    fn cli_preserves_malformed_remote_journal_status_without_settling() {
+        let cli = IsolatedCli::new();
+        let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;
+        let server = FakeAdbServer::start(
+            serial,
+            ServerBehavior::DisconnectBeforeCleanupThenMalformedJournalStatus,
+            Vec::new(),
+        );
+        let (mutation, outcome) =
+            run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
+        assert_eq!(mutation["exitCode"], 1);
+        assert_eq!(outcome["outcome"], "unresolved");
+        let operation_id = outcome["operation"]["operationId"]
+            .as_str()
+            .expect("unresolved operation identity is recorded")
+            .to_owned();
+
+        let inspect_args = || {
+            vec![
+                "rom".to_owned(),
+                "inspect".to_owned(),
+                "--operation-id".to_owned(),
+                operation_id.clone(),
+            ]
+        };
+        let before = cli.run(&inspect_args(), None);
+        assert_eq!(before["exitCode"], 0, "inspect failed: {before}");
+        let before: Value = serde_json::from_str(before["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(before["status"], "unresolved");
+        assert!(before["receipt"].is_null());
+        assert!(!before["phases"].as_array().unwrap().is_empty());
+
+        let reconciliation = cli.run(
+            &[
+                "rom".to_owned(),
+                "reconcile".to_owned(),
+                "--operation-id".to_owned(),
+                operation_id.clone(),
+            ],
+            Some(server.endpoint()),
+        );
+        assert_eq!(reconciliation["exitCode"], 1);
+        let report: Value =
+            serde_json::from_str(reconciliation["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(report["settlementCompleted"], false);
+        assert_eq!(report["remoteJournalStatus"], "MALFORMED JOURNAL STATUS");
+
+        let after = cli.run(&inspect_args(), None);
+        assert_eq!(after["exitCode"], 0, "inspect failed: {after}");
+        let after: Value = serde_json::from_str(after["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(after["status"], "unresolved");
+        assert!(after["receipt"].is_null());
+        assert_eq!(after["phases"], before["phases"]);
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
     fn cli_rejects_cleanup_acknowledgment_from_another_owner() {
         let cli = IsolatedCli::new();
         let serial = crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL;

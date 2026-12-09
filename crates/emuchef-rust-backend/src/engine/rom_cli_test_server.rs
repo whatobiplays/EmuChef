@@ -274,6 +274,8 @@ pub(super) enum ServerBehavior {
     BootstrapExitBeforeAuthority,
     BootstrapExitAfterAuthorityBeforeReady,
     DisconnectBeforeCleanupJournalStart,
+    DisconnectBeforeCleanupThenMalformedJournalStatus,
+    MalformedJournalStatus,
     DisconnectAfterPublishDispatch,
     ConnectionLossDuringLockAcquisition,
     RemoteWriterContinuesAfterHostDisconnect,
@@ -842,11 +844,16 @@ fn handle_authorized_shell(
         Err(error) => return Err(error),
     };
 
-    if matches!(&operation, AuthorizedCommand::Cleanup { .. })
-        && shared_state.lock().expect("lock fake ADB state").behavior
-            == ServerBehavior::DisconnectBeforeCleanupJournalStart
-    {
-        return Ok(());
+    if matches!(&operation, AuthorizedCommand::Cleanup { .. }) {
+        let mut state = shared_state.lock().expect("lock fake ADB state");
+        match state.behavior {
+            ServerBehavior::DisconnectBeforeCleanupJournalStart => return Ok(()),
+            ServerBehavior::DisconnectBeforeCleanupThenMalformedJournalStatus => {
+                state.behavior = ServerBehavior::MalformedJournalStatus;
+                return Ok(());
+            }
+            _ => {}
+        }
     }
 
     let (stdout, disconnect) = {
@@ -1282,6 +1289,10 @@ fn handle_authorized_shell(
                 expected_helper_digest,
                 ..
             } => {
+                if state.behavior == ServerBehavior::MalformedJournalStatus {
+                    write_shell_result(stream, b"MALFORMED JOURNAL STATUS\n", &[], 0)?;
+                    return Ok(());
+                }
                 let journal = state.remote_journals.get(&operation_id);
                 let terminal = journal
                     .and_then(|journal| journal.terminal.as_deref())
