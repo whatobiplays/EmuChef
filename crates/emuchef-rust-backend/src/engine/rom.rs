@@ -3412,14 +3412,7 @@ fn remote_writer_owner_probe_command(writer_lock_path: &str) -> String {
     let active_owner = shell_quote(&format!("{writer_lock_path}/active"));
     let owner_record = shell_quote(&format!("{writer_lock_path}/active/owner.v1"));
     format!(
-        r#"# EMUCHEF_ROM_OWNER_PROBE
-if test ! -e {writer_lock} && test ! -L {writer_lock}; then printf 'NONE\n'; exit 0; fi
-test -d {writer_lock} && test ! -L {writer_lock} || exit 2
-if test ! -e {active_owner} && test ! -L {active_owner}; then printf 'NONE\n'; exit 0; fi
-test -d {active_owner} && test ! -L {active_owner} || exit 3
-if test ! -e {owner_record} && test ! -L {owner_record}; then printf 'NONE\n'; exit 0; fi
-test -f {owner_record} && test ! -L {owner_record} || exit 4
-cat {owner_record}"#
+        r#": EMUCHEF_ROM_OWNER_PROBE; if test ! -e {writer_lock} && test ! -L {writer_lock}; then printf 'NONE\n'; exit 0; fi; test -d {writer_lock} && test ! -L {writer_lock} || exit 2; if test ! -e {active_owner} && test ! -L {active_owner}; then printf 'NONE\n'; exit 0; fi; test -d {active_owner} && test ! -L {active_owner} || exit 3; if test ! -e {owner_record} && test ! -L {owner_record}; then printf 'NONE\n'; exit 0; fi; test -f {owner_record} && test ! -L {owner_record} || exit 4; cat {owner_record}"#
     )
 }
 
@@ -10027,6 +10020,11 @@ mod tests {
         let owner_id = format!("writer-{}", "b".repeat(64));
         let transaction_digest = "c".repeat(64);
         let command = super::remote_writer_owner_probe_command("/data/local/tmp/writer-lock");
+        assert!(
+            super::super::adb_protocol::host_service_frame(&format!("shell,v2,raw:{command}"))
+                .is_ok(),
+            "owner probe must fit in a valid ADB service frame"
+        );
         assert!(command.contains("cat '/data/local/tmp/writer-lock/active/owner.v1'"));
         assert!(!command.contains("mkdir"));
         assert!(!command.contains("rm "));
@@ -17543,12 +17541,12 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let server = FakeAdbServer::start(serial, ServerBehavior::Stable, Vec::new());
         let (first_mutation, first_outcome) =
             run_reviewed_cli_mutation(&cli, &server, RomOperation::Add, serial);
- assert_eq!(
- first_mutation["exitCode"],
- 0,
- "{first_mutation}\nserver={:?}",
- server.snapshot()
- );
+        assert_eq!(
+            first_mutation["exitCode"],
+            0,
+            "{first_mutation}\nserver={:?}",
+            server.snapshot()
+        );
         let first_operation_id = first_outcome["operation"]["operationId"]
             .as_str()
             .unwrap()
