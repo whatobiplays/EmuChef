@@ -3217,75 +3217,106 @@ fn writer_owner_id(snapshot: &ReviewSnapshot) -> &str {
         .unwrap_or(&snapshot.operation_id)
 }
 
+/// Android paths use `/` on every host, so parse them without host-specific path rules.
+fn android_absolute_path_components(path: &str) -> Option<Vec<&str>> {
+    if path == "/" {
+        return Some(Vec::new());
+    }
+
+    let relative = path.strip_prefix('/')?;
+    if relative.starts_with('/') || relative.ends_with('/') {
+        return None;
+    }
+
+    let components = relative.split('/').collect::<Vec<_>>();
+    if components
+        .iter()
+        .any(|component| component.is_empty() || *component == "." || *component == "..")
+    {
+        return None;
+    }
+
+    Some(components)
+}
+
+fn android_path_relative_to_root(selected_root: &str, path: &str) -> Result<String, String> {
+    let (Some(root_components), Some(path_components)) = (
+        android_absolute_path_components(selected_root),
+        android_absolute_path_components(path),
+    ) else {
+        return Err("reviewed ROM recovery path escaped the selected root".to_owned());
+    };
+    if !path_components.starts_with(&root_components) {
+        return Err("reviewed ROM recovery path escaped the selected root".to_owned());
+    }
+
+    Ok(path_components[root_components.len()..].join("/"))
+}
+
 fn recovery_directory_is_operation_scoped(
     selected_root: &str,
     recovery_directory: &str,
     operation_id: &str,
 ) -> bool {
-    let Ok(relative) = Path::new(recovery_directory).strip_prefix(selected_root) else {
-        return false;
-    };
-    let components = relative.components().collect::<Vec<_>>();
-    let Some(recovery_component) = components.len().checked_sub(2) else {
+    let (Some(root_components), Some(recovery_components)) = (
+        android_absolute_path_components(selected_root),
+        android_absolute_path_components(recovery_directory),
+    ) else {
         return false;
     };
 
-    components[..recovery_component]
+    if !recovery_components.starts_with(&root_components) {
+        return false;
+    }
+
+    let relative = &recovery_components[root_components.len()..];
+    let Some(recovery_component) = relative.len().checked_sub(2) else {
+        return false;
+    };
+
+    relative[..recovery_component]
         .iter()
-        .all(|component| matches!(component, Component::Normal(_)))
-        && matches!(
-            components[recovery_component],
-            Component::Normal(name) if name == std::ffi::OsStr::new(".emuchef-rom-recovery")
-        )
-        && matches!(
-            components[recovery_component + 1],
-            Component::Normal(name) if name == std::ffi::OsStr::new(operation_id)
-        )
+        .all(|component| !component.is_empty() && *component != "." && *component != "..")
+        && relative[recovery_component] == ".emuchef-rom-recovery"
+        && relative[recovery_component + 1] == operation_id
 }
 
-/// Places operation-owned recovery storage beside the reviewed ROM tree.
+/// Places operation-owned recovery storage beside the reviewed ROM tree using Android path syntax.
 fn reviewed_recovery_directory(
     selected_root: &str,
     destination: &str,
     operation_id: &str,
 ) -> Result<String, String> {
-    if !Path::new(selected_root).is_absolute()
-        || !Path::new(destination).is_absolute()
-        || !valid_operation_id(operation_id)
-    {
+    let (Some(root_components), Some(destination_components)) = (
+        android_absolute_path_components(selected_root),
+        android_absolute_path_components(destination),
+    ) else {
+        return Err("ROM recovery path identity is malformed".to_owned());
+    };
+    if !valid_operation_id(operation_id) {
         return Err("ROM recovery path identity is malformed".to_owned());
     }
-    let root = Path::new(selected_root);
-    let destination = Path::new(destination);
-    let parent = destination
-        .parent()
-        .ok_or_else(|| "ROM destination has no recovery parent".to_owned())?;
-    let relative_parent = parent
-        .strip_prefix(root)
-        .map_err(|_| "ROM recovery location is outside the selected storage root".to_owned())?;
-    if relative_parent
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_)))
+
+    if destination_components.len() <= root_components.len()
+        || !destination_components.starts_with(&root_components)
     {
-        return Err("ROM recovery path contains an unsafe component".to_owned());
+        return Err("ROM recovery location is outside the selected storage root".to_owned());
     }
-    let relative = relative_parent
-        .join(".emuchef-rom-recovery")
-        .join(operation_id);
-    if relative
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_)))
+
+    let parent_components = &destination_components[..destination_components.len() - 1];
+    let relative_parent = &parent_components[root_components.len()..];
+    let mut recovery_components = root_components.clone();
+    recovery_components.extend_from_slice(relative_parent);
+    recovery_components.push(".emuchef-rom-recovery");
+    recovery_components.push(operation_id);
+
+    if recovery_components.starts_with(&destination_components)
+        || destination_components.starts_with(&recovery_components)
     {
-        return Err("ROM recovery path contains an unsafe component".to_owned());
-    }
-    let recovery = root.join(relative);
-    if recovery.starts_with(destination) || destination.starts_with(&recovery) {
         return Err("ROM recovery storage overlaps the destination tree".to_owned());
     }
-    recovery
-        .to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "ROM recovery path is not valid UTF-8".to_owned())
+
+    Ok(format!("/{}", recovery_components.join("/")))
 }
 
 fn recovery_directory_relative(snapshot: &ReviewSnapshot) -> Result<String, String> {
@@ -3297,13 +3328,7 @@ fn recovery_directory_relative(snapshot: &ReviewSnapshot) -> Result<String, Stri
     if expected != snapshot.recovery_directory {
         return Err("reviewed ROM recovery path changed".to_owned());
     }
-    let relative = Path::new(&snapshot.recovery_directory)
-        .strip_prefix(&snapshot.selected_root)
-        .map_err(|_| "reviewed ROM recovery path escaped the selected root".to_owned())?;
-    relative
-        .to_str()
-        .map(|path| path.replace('\\', "/"))
-        .ok_or_else(|| "reviewed ROM recovery path is not valid UTF-8".to_owned())
+    android_path_relative_to_root(&snapshot.selected_root, &snapshot.recovery_directory)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -11578,12 +11603,68 @@ mod tests {
             recovery,
             "/storage/emulated/0/RetroArch/.emuchef-rom-recovery/rom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
+        assert!(recovery_directory_is_operation_scoped(
+            "/storage/emulated/0",
+            &recovery,
+            "rom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ));
+        assert!(!recovery_directory_is_operation_scoped(
+            "/storage/emulated/0",
+            &recovery,
+            "rom-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ));
         assert!(reviewed_recovery_directory(
             "/storage/emulated/0",
             "/storage/emulated/0/../private/roms",
             "rom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         )
         .is_err());
+    }
+
+    #[test]
+    fn recovery_directory_relative_uses_android_posix_components() {
+        let operation_id = "rom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let selected_root = "/storage/emulated/0";
+        let destination = "/storage/emulated/0/RetroArch/roms";
+        let recovery_directory =
+            reviewed_recovery_directory(selected_root, destination, operation_id).unwrap();
+        let snapshot = super::ReviewSnapshot {
+            operation_id: operation_id.to_owned(),
+            writer_owner_id: None,
+            operation: super::RomOperation::Add,
+            source_root: "/source".to_owned(),
+            source_manifest_digest: "a".repeat(64),
+            source_entries: Vec::new(),
+            source_bytes: 0,
+            profile_id: "profile".to_owned(),
+            profile_name: "Profile".to_owned(),
+            serial: "emulator-5554".to_owned(),
+            transport_id: 12,
+            device_facts: crate::device_probe::DetectedDeviceFacts::default(),
+            emulator_identity: super::EmulatorIdentityObservation::default(),
+            server_identity_digest: "b".repeat(64),
+            adb_executable_path: None,
+            selected_volume_identity_token: String::new(),
+            selected_volume_continuity_token: String::new(),
+            selected_root: selected_root.to_owned(),
+            selected_root_identity: "1:2".to_owned(),
+            recovery_directory,
+            setup_location: super::SetupLocationRequest {
+                id: "internal".to_owned(),
+                name: "Internal shared storage".to_owned(),
+                volume_kind: super::VolumeKind::InternalShared,
+                volume_identity_token: None,
+                relative_path: std::path::PathBuf::from("RetroArch/roms"),
+            },
+            destination: destination.to_owned(),
+            destination_entries: Vec::new(),
+            destination_manifest: Vec::new(),
+        };
+
+        assert_eq!(
+            recovery_directory_relative(&snapshot).unwrap(),
+            format!("RetroArch/.emuchef-rom-recovery/{operation_id}")
+        );
     }
 
     #[test]
@@ -18422,12 +18503,22 @@ fn remote_journal_status_captures_exact_interrupted_publish_artifacts() {
     assert!(command.contains("for recovery_role in stage original"));
     assert!(command.contains("/.$recovery_role-$invocation_id"));
 
-    let syntax = std::process::Command::new("sh")
+    use std::io::Write as _;
+
+    let mut syntax_checker = std::process::Command::new("sh")
         .arg("-n")
-        .arg("-c")
-        .arg(command)
-        .status()
+        .stdin(std::process::Stdio::piped())
+        .spawn()
         .expect("shell syntax checker should start");
+    syntax_checker
+        .stdin
+        .take()
+        .expect("shell syntax checker should accept stdin")
+        .write_all(command.as_bytes())
+        .expect("shell syntax checker should receive the generated command");
+    let syntax = syntax_checker
+        .wait()
+        .expect("shell syntax checker should finish");
     assert!(
         syntax.success(),
         "generated recovery query shell must parse"
