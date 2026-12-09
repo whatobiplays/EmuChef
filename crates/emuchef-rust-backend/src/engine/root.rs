@@ -7,7 +7,6 @@
 //! follows a later `XDG_STATE_HOME` change.
 
 use std::{
-    env,
     error::Error,
     fmt,
     fs::{self, File, OpenOptions, TryLockError},
@@ -927,7 +926,7 @@ mod tests {
         ResolvedRoot, RootError, RootInputs,
     };
     use std::{
-        fs::{self, File, OpenOptions},
+        fs::{self, OpenOptions},
         path::{Path, PathBuf},
         process::{Command, Stdio},
         sync::atomic::{AtomicU64, Ordering},

@@ -1,7 +1,11 @@
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const AUTHORED_CATALOG_DIRECTORIES: &[&str] =
+    &["apps", "recipes", "device_profiles", "device_plans"];
 
 /// Identifies the compiler and linker selected for both embedded Android helpers.
 struct HelperToolchain {
@@ -14,7 +18,107 @@ struct HelperToolchain {
 const RESTRICTED_EXECUTION_BUILD_IDENTITY_ENV: &str =
     "EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY";
 
+/// Hashes the authored files included by runtime catalog integrity checks.
+fn authored_catalog_sha256() -> String {
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").expect("Cargo provides CARGO_MANIFEST_DIR"),
+    );
+    let root = manifest_dir.join("../../authored");
+    let mut files = Vec::new();
+    for directory in AUTHORED_CATALOG_DIRECTORIES {
+        let directory_path = root.join(directory);
+        let metadata = fs::symlink_metadata(&directory_path)
+            .expect("authored catalog is missing a required directory");
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            panic!("authored catalog required directory must be a real directory");
+        }
+        collect_authored_catalog_files(&root, &directory_path, &mut files);
+    }
+    files.sort_by(|left: &(String, PathBuf), right| left.0.cmp(&right.0));
+
+    let mut hasher = Sha256::new();
+    for (relative, path) in files {
+        let content = fs::read(&path).expect("authored catalog file is readable");
+        hasher.update(relative.len().to_string().as_bytes());
+        hasher.update(b":");
+        hasher.update(relative.as_bytes());
+        hasher.update(content.len().to_string().as_bytes());
+        hasher.update(b":");
+        hasher.update(&content);
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Collects and watches the YAML and app templates hashed at runtime.
+/// Watching each visited directory makes later file additions and removals
+/// rerun the build script before it embeds the catalog digest.
+fn collect_authored_catalog_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut Vec<(String, PathBuf)>,
+) {
+    println!("cargo:rerun-if-changed={}", directory.display());
+    let entries = fs::read_dir(directory).expect("authored catalog directory is readable");
+    for entry in entries {
+        let entry = entry.expect("authored catalog entry is readable");
+        let path = entry.path();
+        println!("cargo:rerun-if-changed={}", path.display());
+        let file_type = entry
+            .file_type()
+            .expect("authored catalog entry type is readable");
+        if file_type.is_symlink() {
+            panic!("authored catalog must not contain symlinks");
+        } else if file_type.is_dir() {
+            collect_authored_catalog_files(root, &path, files);
+        } else if file_type.is_file() && entry.file_name() == ".gitkeep" {
+            continue;
+        } else if file_type.is_file()
+            && (is_authored_yaml(&path) || is_app_configuration_template_asset(root, &path))
+        {
+            let relative = path
+                .strip_prefix(root)
+                .expect("catalog file remains below its root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push((relative, path));
+        } else {
+            panic!("authored catalog contains an unsupported entry");
+        }
+    }
+}
+
+fn is_authored_yaml(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("yaml" | "yml")
+    )
+}
+
+fn is_app_configuration_template_asset(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let components = relative.components().collect::<Vec<_>>();
+    let Some(app_id) = components
+        .get(1)
+        .and_then(|component| component.as_os_str().to_str())
+    else {
+        return false;
+    };
+    components.len() >= 3
+        && components[0].as_os_str() == "apps"
+        && app_id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
+        })
+        && app_id
+            .bytes()
+            .any(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && path.extension().and_then(|extension| extension.to_str()) == Some("cfg")
+}
+
 fn main() {
+    let authored_catalog_sha256 = authored_catalog_sha256();
+    println!("cargo:rustc-env=EMUCHEF_AUTHORED_CATALOG_SHA256={authored_catalog_sha256}");
     println!("cargo:rerun-if-env-changed={RESTRICTED_EXECUTION_BUILD_IDENTITY_ENV}");
     let restricted_execution = embed_restricted_execution_identity();
     // A restricted sidecar still uses Android CopyCommit. Its existing build
@@ -226,6 +330,66 @@ fn embed_restricted_execution_identity() -> bool {
     {
         panic!("restricted execution identity requires a debug real-execution build");
     }
+
+    for name in ["HOST", "TARGET", "PROFILE", "CARGO_FEATURE_REAL_EXECUTION"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").expect("Cargo provides CARGO_MANIFEST_DIR"),
+    );
+    let repository_root = manifest_dir.join("../..");
+    let host = env::var("HOST").expect("Cargo provides HOST");
+    let target = env::var("TARGET").expect("Cargo provides TARGET");
+    if host != target {
+        panic!("restricted execution identity requires a native host target");
+    }
+    let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo provides target OS");
+    let target_arch =
+        env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo provides target architecture");
+    if !matches!(target_os.as_str(), "linux" | "macos")
+        || !matches!(target_arch.as_str(), "aarch64" | "x86_64")
+    {
+        panic!("restricted execution identity requires a supported native host and target");
+    }
+
+    let tracked_files = Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(&repository_root)
+        .output()
+        .expect("git must be available to validate a restricted candidate");
+    if !tracked_files.status.success() {
+        panic!("could not enumerate restricted candidate source inputs");
+    }
+    let tracked_files = String::from_utf8(tracked_files.stdout)
+        .expect("tracked restricted candidate paths must be UTF-8");
+    for path in tracked_files.split('\0').filter(|path| !path.is_empty()) {
+        println!(
+            "cargo:rerun-if-changed={}",
+            repository_root.join(path).display()
+        );
+    }
+
+    let computed_identity = Command::new("node")
+        .args([
+            "tools/device-qualification.mjs",
+            "--build-identity",
+            "--require-clean",
+        ])
+        .current_dir(&repository_root)
+        .output()
+        .expect("Node.js must be available to validate a restricted candidate");
+    if !computed_identity.status.success() {
+        panic!(
+            "restricted candidate identity validation failed: {}",
+            String::from_utf8_lossy(&computed_identity.stderr).trim()
+        );
+    }
+    let computed_identity = String::from_utf8(computed_identity.stdout)
+        .expect("restricted candidate identity must be UTF-8");
+    if computed_identity.trim_end_matches(['\r', '\n']) != identity.as_ref() {
+        panic!("restricted execution identity does not match the clean source candidate");
+    }
+
     println!("cargo:rustc-env={RESTRICTED_EXECUTION_BUILD_IDENTITY_ENV}={identity}");
     true
 }

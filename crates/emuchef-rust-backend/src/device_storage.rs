@@ -50,7 +50,7 @@ use crate::owned_process::ProcessOperation;
 /// Largest accepted device report. Real `dumpsys mount` output is a few
 /// kilobytes; the bound exists so malformed or hostile output cannot consume
 /// unbounded memory or parsing time.
-const MAX_REPORT_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_REPORT_BYTES: usize = 512 * 1024;
 
 /// Largest accepted line count. Guards against newline-flooded reports.
 const MAX_REPORT_LINES: usize = 20_000;
@@ -66,7 +66,7 @@ const CONTINUITY_DOMAIN: &str = "emuchef.device.volume.continuity.v1";
 
 const SYSTEM_USER_STORAGE_PARENT: &str = "/storage/emulated";
 const SYSTEM_USER_STORAGE_ROOT: &str = "/storage/emulated/0";
-const SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT: &str = concat!(
+pub(crate) const SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT: &str = concat!(
     "primary=$(readlink -f /storage/self/primary 2>/dev/null) || exit 1; ",
     "[ \"$primary\" = \"/storage/emulated/0\" ] || exit 1; ",
     "selected_root=\"/storage/emulated/0\"; ",
@@ -249,36 +249,99 @@ pub(crate) fn list_device_volumes_with_runner(
     let mount = parse_mount_dump(&mount)?;
     let shell_volumes = parse_shell_volumes(&list_volumes)?;
     let (mut volumes, classified_source_index) = classify_volumes(&mount, &shell_volumes);
-    if let Some((projected_index, mount_index)) = parent_system_user_root_probe_target(
+    let root_probe_output = if parent_system_user_root_probe_target(
         &mount,
         &shell_volumes,
         &volumes,
         classified_source_index,
-    ) {
-        let root = run_report(
+    )
+    .is_some()
+    {
+        run_report(
             runner,
             &serial_shell_script_command(adb_path, &serial, SYSTEM_USER_STORAGE_ROOT_PROBE_SCRIPT),
         )
         .ok()
-        .and_then(|stdout| parse_system_user_root_probe(&stdout));
-        if let Some(root) = root {
-            let projected = &mut volumes[projected_index];
-            let (kind, mount_root) = setup_location_root(
-                &mount.volumes[mount_index],
-                projected.mount_state,
-                &projected.reasons,
-                Some(root),
-            );
-            projected.setup_location_kind = kind;
-            projected.mount_root = mount_root;
-        }
-    }
+    } else {
+        None
+    };
+    apply_system_user_root_probe(
+        &mount,
+        &shell_volumes,
+        &mut volumes,
+        classified_source_index,
+        root_probe_output.as_deref(),
+    );
     let observation_token = observation_token(&volumes);
     Ok(json!({
         "state": "observed",
         "observationToken": observation_token,
         "volumes": volumes,
     }))
+}
+
+/// Parses storage reports collected through the selected ADB transport.
+///
+/// Android usually reports a complete mount root. Some builds need an extra
+/// shell probe to resolve the system user's shared-storage root.
+pub(crate) fn parse_device_volume_reports(
+    mount_report: &str,
+    shell_volume_report: &str,
+    root_probe: impl FnOnce() -> Option<String>,
+) -> Result<Vec<DeviceVolume>, String> {
+    let mount = parse_mount_dump(mount_report).map_err(|error| format!("{error:?}"))?;
+    let shell_volumes =
+        parse_shell_volumes(shell_volume_report).map_err(|error| format!("{error:?}"))?;
+    let (mut volumes, classified_source_index) = classify_volumes(&mount, &shell_volumes);
+    let root_probe_report = if parent_system_user_root_probe_target(
+        &mount,
+        &shell_volumes,
+        &volumes,
+        classified_source_index,
+    )
+    .is_some()
+    {
+        root_probe()
+    } else {
+        None
+    };
+    apply_system_user_root_probe(
+        &mount,
+        &shell_volumes,
+        &mut volumes,
+        classified_source_index,
+        root_probe_report.as_deref(),
+    );
+    Ok(volumes)
+}
+
+fn apply_system_user_root_probe(
+    mount: &MountDump,
+    shell_volumes: &ShellVolumeList,
+    volumes: &mut [DeviceVolume],
+    classified_source_index: Option<usize>,
+    root_probe_report: Option<&str>,
+) {
+    let Some((projected_index, mount_index)) = parent_system_user_root_probe_target(
+        mount,
+        shell_volumes,
+        volumes,
+        classified_source_index,
+    ) else {
+        return;
+    };
+    let Some(root) = root_probe_report.and_then(parse_system_user_root_probe) else {
+        return;
+    };
+    let projected = &mut volumes[projected_index];
+    let (kind, mount_root) = setup_location_root(
+        &mount.volumes[mount_index],
+        projected.mount_state,
+        &projected.reasons,
+        Some(root),
+    );
+    projected.setup_location_kind = kind;
+    projected.mount_root = mount_root;
 }
 
 fn inventory_state_value(state: &str) -> Value {
@@ -2468,6 +2531,22 @@ public:1A2B-3C4D mounted
             .borrow()
             .iter()
             .all(|operation| *operation == ProcessOperation::Probe));
+    }
+
+    #[test]
+    fn direct_volume_reports_resolve_the_corroborated_internal_storage_root() {
+        let parent_path_dump =
+            API34_DUMP.replace("path=/storage/emulated/0", "path=/storage/emulated");
+        let volumes = parse_device_volume_reports(&parent_path_dump, API34_LIST, || {
+            Some("/storage/emulated/0\n".to_owned())
+        })
+        .expect("direct ADB reports should resolve the mounted internal root");
+        let internal = volumes
+            .iter()
+            .find(|volume| volume.setup_location_kind == Some(VolumeKind::InternalShared))
+            .expect("internal shared storage should be eligible");
+
+        assert_eq!(internal.mount_root.as_deref(), Some("/storage/emulated/0"));
     }
 
     #[test]

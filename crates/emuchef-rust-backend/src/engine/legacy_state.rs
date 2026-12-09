@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const LEGACY_MARKER_RELATIVE_PATH: &str = "com.emuchef.desktop/active-device-operation.marker";
 
@@ -38,47 +38,79 @@ impl std::error::Error for LegacyStateError {
     }
 }
 
-pub(crate) fn check_known_legacy_obligations() -> Result<(), LegacyStateError> {
+pub(crate) fn check_known_legacy_obligations(
+    additional_roots: &[PathBuf],
+) -> Result<(), LegacyStateError> {
     let account =
         super::account::AccountDirectories::current().map_err(LegacyStateError::Account)?;
-    let paths = known_legacy_marker_paths(&account);
+    let current_dir = std::env::current_dir().map_err(LegacyStateError::Account)?;
+    let mut roots = default_runtime_roots(&account);
+    roots.extend(additional_roots.iter().cloned());
+    for root in &mut roots {
+        if !root.is_absolute() {
+            *root = current_dir.join(&*root);
+        }
+    }
+    let xdg_data_home = super::account::AccountDirectories::xdg_directory("XDG_DATA_HOME");
+    let paths = legacy_marker_paths(&account, xdg_data_home.as_deref(), &roots);
     check_paths(&paths)
 }
 
+#[cfg(test)]
 fn known_legacy_marker_paths(account: &super::account::AccountDirectories) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    #[cfg(target_os = "macos")]
+    let xdg_data_home = super::account::AccountDirectories::xdg_directory("XDG_DATA_HOME");
+    legacy_marker_paths(
+        account,
+        xdg_data_home.as_deref(),
+        &default_runtime_roots(account),
+    )
+}
+
+fn default_runtime_roots(account: &super::account::AccountDirectories) -> Vec<PathBuf> {
+    #[cfg(test)]
     {
-        paths.push(
-            account
-                .home
-                .join("Library/Application Support")
-                .join(LEGACY_MARKER_RELATIVE_PATH),
-        );
+        return vec![
+            account.home.join(".emuchef_runtime"),
+            account.home.join(".emuchef_cache/artifacts"),
+        ];
     }
 
-    #[cfg(target_os = "windows")]
-    if let Some(app_data) = &account.roaming_app_data {
-        paths.push(app_data.join(LEGACY_MARKER_RELATIVE_PATH));
-    }
-
-    #[cfg(target_os = "linux")]
+    #[cfg(not(test))]
     {
-        paths.push(
-            account
-                .home
-                .join(".local/share")
-                .join(LEGACY_MARKER_RELATIVE_PATH),
-        );
-        if let Some(xdg_data_home) =
-            super::account::AccountDirectories::xdg_directory("XDG_DATA_HOME")
-        {
-            if xdg_data_home.is_absolute() {
-                paths.push(xdg_data_home.join(LEGACY_MARKER_RELATIVE_PATH));
-            }
-        }
+        let config = crate::execution_session::SidecarRuntimeConfig::default();
+        vec![config.runtime_root, config.cache_root]
+    }
+}
+
+/// Finds the app-data and sidecar roots where a durable marker may exist.
+///
+/// App-data candidates include the current and historical platform defaults,
+/// plus the active absolute `XDG_DATA_HOME`. Runtime, cache, and custom roots
+/// are checked for both known marker layouts.
+fn legacy_marker_paths(
+    account: &super::account::AccountDirectories,
+    xdg_data_home: Option<&Path>,
+    configured_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = vec![
+        account.home.join("Library/Application Support"),
+        account.home.join(".local/share"),
+    ];
+    roots.extend(account.local_app_data.iter().cloned());
+    roots.extend(account.roaming_app_data.iter().cloned());
+
+    if let Some(xdg_data_home) = xdg_data_home.filter(|path| path.is_absolute()) {
+        roots.push(xdg_data_home.to_path_buf());
     }
 
+    let mut paths = roots
+        .into_iter()
+        .map(|root| root.join(LEGACY_MARKER_RELATIVE_PATH))
+        .collect::<Vec<_>>();
+    for root in configured_roots {
+        paths.push(root.join("active-device-operation.marker"));
+        paths.push(root.join(LEGACY_MARKER_RELATIVE_PATH));
+    }
     paths.sort();
     paths.dedup();
     paths

@@ -138,7 +138,9 @@ fn run_owned_effect(id: &str) -> ExecutionResult {
             args: helper_args("owned_fixture_leader"),
         },
     );
-    let Effect::Controlled(ref mut fixture) = effect;
+    let Effect::Controlled(ref mut fixture) = effect else {
+        unreachable!("cancellation fixture uses a controlled effect")
+    };
     fixture.output = directory.join("process-observation");
     let review = engine.review_effect(effect).unwrap();
     let mut consent = engine.consent_to(review).unwrap();

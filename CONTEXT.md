@@ -14,15 +14,63 @@ The active all-tag ruleset `28427619` is a tag control, and active ruleset `2842
 
 ## Native Engine and device-mutation authority
 
+File and directory publications create missing parent directories beneath the reviewed root after their matching per-invocation COMMIT. Traversal refuses links and syncs each created directory before success.
+
 One in-process Rust Engine owns invocation state. The operator can review a retained operation and respond without holding the mutation lock. Admission acquires the per-account lock, checks outstanding obligations and legacy markers, and revalidates the retained operation. It then synchronizes an immutable obligation, consumes consent once, and dispatches the retained effect. A restart never restores review or consent authority.
 
 The Engine derives its fixed account locations from the OS rather than invocation environment variables. Linux uses the account anchor to bind the applicable XDG state root. First use refuses existing safety state in either known candidate root when initialization intent is absent. An established binding can only be restored to the witnessed directory. Missing, malformed, and unresolved state blocks admission.
 
 Only an Engine transition that verified the exact operation can create a settlement receipt. The serialized record carries the result of that verification and cannot serve as live settlement authority. Receipts written by the earlier, unverified format are preserved and block admission. The next invocation validates and synchronizes each visible receipt under exclusion. Local process exit alone cannot prove remote quiescence.
 
-The first supported CLI termination event requests Engine cancellation. An additional event exits the owner. The shared process runner owns a private process group on Unix or a Job Object on Windows. It drains bounded output asynchronously and keeps commit-critical protocol settlement separate from the cancelable process path. Unproven cleanup or remote quiescence leaves the obligation unresolved. Optional qualification export occurs after the established outcome and cannot revise it.
+The first supported CLI termination event requests Engine cancellation. ROM revalidation, ADB reads, transfers, and reconciliation use the same invocation token. Cancellable ADB reads and writes also fail after 90 seconds without I/O progress; their 100 millisecond polling interval keeps cancellation responsive. Cancellation before dispatch is recorded as not dispatched; cancellation after dispatch leaves the obligation unresolved unless the remote journal, quiescence records, and destination readback establish the outcome. Socket closure, local process termination, and destination contents alone do not establish remote quiescence. A second termination event may exit the Engine owner. The shared process runner owns a private process group on Unix or a Job Object on Windows and drains bounded output asynchronously. Qualification evidence records established outcomes and cannot revise settlement.
 
-Real mutation is disabled at the CLI and sidecar boundary. Planning, validation, dry runs, authored catalog edits, and recovery evidence remain available. The native foundation tests execute private controlled effects. The operator workflow still needs to connect device discovery and dispatch, and verified device reconciliation, to that boundary.
+The legacy sidecar routes for direct `apply`, real `startExecution`, and `launchExecutionApp` remain disabled. The sidecar rejects real `startExecution` requests before the handler; dry-run remains confined to the sandbox. Other plan-based device effects stay behind the disabled real-execution gate. Engine ROM tree transfer is a separate in-process CLI route. Mutation requires the restricted candidate, matching owner approval, operator consent, and successful host, target, helper, and ADB gates. Ordinary combined-feature builds remain review-only. Windows mutation remains disabled, and production execution is disabled on every host. Local authored-catalog and authored-object operations remain local and do not dispatch device effects.
+
+Before Engine admission, the legacy marker gate checks current and historical platform app-data roots, the default and current XDG data roots, the default sidecar runtime and cache roots, and configured `--runtime-root`, `--cache-root`, and repeatable `--legacy-root` paths. A marker or an inaccessible candidate path blocks admission. The checks leave markers and user data unchanged.
+
+Review binds the source manifest, destination preconditions, Device Profile, resolved Setup Location volume and root, stable device identity, and invocation-specific ADB server and transport authority. A transaction-owned directory and journal bind the owner identity, operation, invocation records, and terminal evidence across bootstrap, helper calls, publication, and cleanup. Each mutation service connection holds the remote writer mutex while checking or changing ownership. It also rechecks ordinary-shell authority, stable device identity, ABI when needed, and its invocation-specific ADB server and transport authority. The transferred helper digest and ABI are checked before execution. Each helper invocation waits for READY and COMMIT frames.
+
+Cleanup verifies completed invocation records and remote quiescence, then atomically renames the owned lock directory to an operation-specific retired path while the writer mutex is held. A later mutation may retire stale ownership only after validating the prior transaction and quiescence evidence under that same mutex. Reconciliation uses read-only device commands; it cannot take over, remove, or repair a remote lock. It may settle the host obligation under Engine exclusion only when retained recovery evidence, remote journal and quiescence observations, and destination readback establish the admitted outcome.
+
+The host protocol connects directly to the existing loopback ADB server without starting or managing an ADB client or server process. Source files replace matching destination files, destination-only entries remain, and the host reads back the destination before transfer settlement. Cleanup status remains separate from transfer success.
+
+`inspect` reports the durable operation record. Source-free `reconcile` gathers current remote evidence without resuming or dispatching a mutation. Stable device identity is distinct from invocation-specific server and transport authority. On macOS, server identity also matches the running ADB process's kernel-reported code-directory hash to the selected executable. Reconciliation settles an unresolved obligation only under Engine exclusion when retained recovery evidence, remote journal and quiescence evidence, and destination readback establish the admitted outcome; an identity match alone is not settlement evidence. Each journal response is bound to the authenticated readiness ID for its query. Reconciliation may record destination verification directly from the last durable phase when the current journal and readback prove an applied outcome; it does not infer missing earlier phases. If an earlier attempt already recorded quiescence or cleanup, reconciliation records quiescence again after readback and before settlement. Windows mutation remains disabled until its complete host and target eligibility gate is established. Native behavior and helper tests do not establish physical-device or Windows qualification.
+
+ROM recovery evidence retains the reviewed source and destination manifests so reconciliation can proceed after the source tree disappears. Encoded recovery evidence is limited to 128 MiB; oversized snapshots remain reviewable but are marked ineligible for mutation before admission.
+Reconciliation recovery evidence also retains the canonical ADB executable path selected for the reviewed server. Reconnection verifies the current server process and transport separately from stable device identity.
+
+Each reviewed ROM destination has an operation-owned recovery directory beside the destination tree on the selected storage volume. The review binds its path and selected-root identity. Before admission, each existing Setup Location component and each existing parent or overlapping file used by a source file must be on the selected root's filesystem. Before the first file publication, the helper checks `RENAME_EXCHANGE` and no-replace rename behavior and records the result by filesystem device. Staged files and parked originals use exact invocation-based names; helper status records their content digests, lengths, and file identities. The helper uses `RENAME_EXCHANGE` when supported. Otherwise it parks the reviewed original with a no-replace rename, then publishes the staged file with another no-replace rename. The destination may be briefly absent during fallback. Publication never replaces an unexpected entry. Compensation restores only the current file after a definite publication failure; earlier completed file publications stay in place.
+
+Reconciliation uses the durable helper status, exact destination readback, recovery-file identities, and remote quiescence evidence to settle an interrupted publication. It may settle a verified partial Copy as `Failed` while preserving its exact recovery files outside the ROM manifest. It does not invent a missing helper terminal record. A later Add or Update receives a fresh review against the current destination. Recovery files remain separate from destination verification. `remoteArtifactCleanup` reports cleanup of the Engine helper and journal artifacts; it does not mean the recovery directory was removed.
+
+Terminal evidence reports `remoteArtifactCleanup` for temporary helper and journal files and `remoteRecoveryArtifactCleanup` for operation-owned sibling recovery files. A `pending` recovery cleanup status includes the reviewed recovery directory and preserves the verified transfer outcome while identifying originals that remain.
+
+Android ROM mutation requires API level 28 or later for Toybox flock. Each mutation service connection holds the shell-owned mutex at /data/local/tmp/.emuchef-rom-writer.mutex while its remote command runs. The shared lock directory at /data/local/tmp/.emuchef-rom-writer contains a child directory for one owner. Each operation receives a fresh 128-bit system-random owner identity, and its OWNER record binds that identity to the operation and transaction digest. Acquisition, stale-owner replacement, and release run under the same mutex. Release verifies the exact owner record and moves only that owner's child to a unique retired path, so a delayed release cannot remove a replacement owner's directory. A later mutation may replace stale ownership only under the mutex and after validating the prior transaction, every recorded invocation, and durable quiescence evidence; incomplete or ambiguous evidence keeps the Engine obligation unresolved. Terminal records bind operation, owner, transaction, invocation, and outcome. Cleanup acknowledgments echo the validated OWNER record, binding the operation, owner, and transaction digest. Reconciliation reads owner, lock, writer, and journal state but never takes over, releases, or cleans remote artifacts. Quiescence can settle the device outcome while a stale lock remains; receipts report lock disposition separately from transfer outcome and helper cleanup. Candidate approval gates mutation only. Reconciliation remains available without candidate approval and can settle an obligation only from read-only device observations and durable host-side evidence. Host tests do not establish Android or Windows qualification.
+
+Stale-owner recovery follows two bounded mutation-side cases. A later admitted mutation may retire an active owner under the device writer mutex when the transaction and owner identities match and durable evidence establishes quiescence. Each started invocation needs a matching terminal record, unless a file publication helper terminal status is missing. A missing file status can be reconstructed only from quiescence, exact reviewed source and baseline, staged and original recovery identities, and destination readback. A nonzero or missing status alone proves neither success nor failure. Missing or malformed evidence that prevents this proof keeps the obligation unresolved. Cleanup needs matching terminal records or must be entirely unstarted with no transaction terminal. Under the same mutex, an abandoned staged owner may be retired only when its owner record and transaction digest match, its journal contains only the transaction and bootstrap dispatch record, and its helper root is absent. Active owners must pass full validation before staged owners move. Retired owner records and operation journals remain available for recovery; transitions do not remove helper artifacts. Reconciliation remains read-only and never performs transitions.
+
+Read-only reconciliation may settle an interrupted bootstrap as no change only after repeated observations bind its exact owner record to the admitted transaction, the record remains in its unique staged or retired path, no competing staged owner exists, any coexisting active owner has a valid and distinct identity, the device-wide mutex is idle, no later dispatch or helper root exists, no terminal or cleanup record exists, and the destination still matches the admitted baseline. It retains the remote owner record, records helper artifacts as not created, and writes only host-side settlement evidence. The settled device outcome and retained remote ownership artifact are reported separately.
+
+### ROM Tree Transfer CLI
+ADB transport selection binds the target by exact serial and transport ID. Unrelated rows may omit a transport ID; the selected device must provide one, and ambiguous identity still fails closed.
+
+Recovery reconciliation hashes the stored snapshot in its persisted JSON field order before rebuilding the remote transaction identity. Existing journal evidence stays valid as the typed recovery model evolves.
+
+The ROM CLI writes live phase and payload-transfer progress as `ROM_PROGRESS {JSON}` records to stderr. Its final machine-readable outcome stays on stdout with the existing response fields and progress array.
+
+Approval digests cover declared review bounds. They omit the fresh operation ID and the reviewed-input digest derived from its operation-bound recovery record. Durable obligations keep the actual ID and digest for admission and recovery.
+
+If an authorized shell body exceeds the 16 KiB ADB service-frame limit, the host wraps the body with Toybox gzip and base64. The shell checks the decoded body’s SHA-256 before evaluation, while the existing authorization wrapper stays in the frame.
+
+During replacement of an existing file, the helper keeps the previous entry under a temporary name while it verifies that entry against the reviewed identity and digest. If verification detects a change, rollback moves the current destination leaf to a unique sibling and restores the previous entry only when the leaf is empty. Rollback does not replace a concurrent entry. If another writer blocks restoration, the operation stays unresolved, no applied receipt is written, and displaced entries remain under unique sibling names.
+
+`emuchef engine rom add` and `emuchef engine rom update` accept a strict version 1 JSON request with an absolute source directory, device serial, Device Profile, typed Setup Location, and optional absolute ADB executable path. The guided form, `--guided --source PATH [--adb PATH]`, discovers devices and profiles, resolves Setup Location against current device volume reports, and presents the selected review before execution. `--runtime-root`, `--cache-root`, and repeatable `--legacy-root` arguments add marker locations to the safety scan; they do not redirect Engine operation storage. Review output presents the source manifest and destination preconditions. Execution requires interactive confirmation or a one-use `--approve-review` value matching the current declarative review digest; each execution receives a fresh invocation-specific operation identity. Copy semantics are `A = B ∪ S`: source files win at matching paths and destination-only entries stay in place. The Engine requires an eligible non-generic Device Profile shared-storage write capability, ordinary Android shell identity, the reviewed transport authority, and the helper ABI reported by the device. Progress and terminal output distinguish admission, transfer verification, cleanup, settlement, exit status, and exported evidence. Ordinary feature builds remain review-only. A restricted candidate can mutate only when the owner-managed approval record matches its running CLI digest, selected target identity digest, and operation. Build provenance, candidate approval, one-use operator consent, and Engine admission remain separate checks. The local record prevents accidental self-authorization within the supported threat model; a malicious process under the same account can change it. Candidate approval does not authorize production execution. The test-only CLI harness uses isolated fixtures; a successful simulated workflow does not authorize a live AVD run, Windows mutation, or physical-device execution. `emuchef engine rom inspect --operation-id ID` reads one durable operation record. `emuchef engine rom reconcile --operation-id ID` uses retained recovery evidence and current remote observations; it does not resume the operation or dispatch a mutation, and it records settlement only when the required quiescence and destination evidence is sufficient.
+
+ROM profile validation uses the authored catalog whose SHA-256 digest is embedded in the Engine at build time. The digest covers authored YAML and app-owned `.cfg` templates. Development sidecars locate the repository catalog; macOS app sidecars use `Contents/Resources/catalog`. Missing or changed catalog content fails closed.
+
+Before ROM payload transfer, the Engine checks rename support for the destination and operation recovery directories. It uses `RENAME_EXCHANGE` when that pair supports it, and uses a rename that refuses to replace an existing entry on other supported filesystems. The capability record identifies both directories. Replaced originals stay in the operation recovery directory outside the ROM tree when the storage layout permits it. The Engine syncs each rename and evidence update before relying on them.
+
+Reconciliation may settle a missing per file helper status after cleanup only when the journal proves quiescence and destination readback plus staged and recovery file identities establish the reviewed outcome. It derives the result from those observations and does not create a missing terminal receipt. A proven partial result can settle as `Failed` while staged files and displaced originals remain attached to the operation evidence. Fresh Engine admission can proceed through stale owner retirement when that evidence proves the prior owner is quiescent; a later mutation requires review against the current destination. Cleanup outcome is tracked separately from content verification. A helper may compensate a definite publication failure in its current file invocation. It does not automatically retry an uncertain operation or roll back earlier completed files.
 
 ## Language
 
@@ -469,47 +517,7 @@ A successful inventory commit invalidates the prior volume projection before
 follow-up readiness qualification begins. The UI removes old volume choices
 until the current session returns fresh storage evidence.
 
-A real execution that writes to a Setup Location carries a private Tauri-issued
-lease bound to the device handle, session epoch, runtime generation, reviewed
-plan identity and digest, and execution attempt. Tauri sends the lease only
-through the trusted Rust sidecar `startExecution` request; authored Recipes,
-renderer state, and user-supplied request fields cannot grant execution
-authority. The backend checks the lease against the reviewed plan and installs
-its per-attempt mutation gate before starting the worker. That gate only mirrors
-the Tauri-issued authority and serializes mutation with revocation; Tauri remains
-the authority for whether the device session is current. The worker rechecks
-volume identity and continuity, write access, path confinement, and reviewed
-destination preconditions immediately before each protected mutation. Each
-mutation permit spans its device operation. Tauri closes matching gates before
-committing a changed session epoch, and revocation waits for an already
-authorized operation to finish before acknowledging. The worker does not call
-back into Tauri for permission. Revocation does not roll back prior writes;
-reports distinguish staging, cleanup, and truthful partial destination effects.
-A rejected start retires its matching attempt and leaves the current session
-epoch available for a later attempt sequence. A final session check that
-rejects before Tauri sends `startExecution` clears only its matching unrequested
-marker and releases the reserved start. A mismatched marker, active worker or
-lease, or durable-marker removal failure keeps the fence in place. Device and
-runtime transitions
-revoke matching leases before publishing invalidated authority. Tauri releases
-local authority after the corresponding retirement or revocation is
-acknowledged. A sidecar restart revokes retained leases through the generation
-that issued them before replacing that runtime. If revocation is not
-acknowledged, Tauri retains the lease and rejects the restart. A lost
-acknowledgement, unknown execution mapping, or uncertain terminal copy-commit
-outcome keeps the lease closed and blocks new starts until proven rejection or
-matching trusted terminal evidence resolves it. T05 provides no automatic or
-in-session recovery for an ambiguously accepted Android start. Reaping the
-local sidecar or ADB client and closing their pipes does not prove that the
-Android shell command and its descendants are quiescent. The current request
-path has no remote operation identity or completion acknowledgement that
-Tauri can use to establish that proof. Keep the old lease and runtime authority
-blocked; a timeout or host-only cleanup cannot authorize a restart or a new
-Setup Location execution. Report the outcome as uncertain. A future
-owner-approved protocol may provide trustworthy remote completion evidence,
-but that protocol is outside T05; without such evidence, the fence remains in
-place. Runtime-process cleanup alone cannot clear the lease or reset device
-authority.
+Real sidecar execution is disabled, and real `startExecution` requests are rejected before the sidecar handler. The retained handler defines a private Tauri-issued lease bound to the device handle, session epoch, runtime generation, reviewed plan identity and digest, and execution attempt. Authored Recipes, renderer state, and user-supplied request fields cannot create that lease. The lease contract does not grant device-mutation authority while the route gate is closed.
 
 ### App-owned configuration contracts
 
@@ -1181,25 +1189,9 @@ aggregate cache counts/sizes. It excludes names, configuration contents,
 bindings, handles, paths, serials, environment values, URLs, credentials, logs,
 process or ADB output, reviewed plans, files, and crash data.
 
-`startExecution` requires a complete plan and its canonical digest, recomputes
-the digest before apply, and rejects `runtimeRoot` and `cacheRoot`. Those roots
-are configured at sidecar startup and each attempt derives its own runtime
-directory. Real execution requires reviewed target facts and performs ADB
-preflight. Dry-run performs fake-device execution only and reports
-`simulated: true` with `simulated_only` verification scope; it is not
-real-device verification.
+The sidecar rejects real `startExecution` requests before the handler. The retained handler requires a complete plan and its canonical digest, recomputes the digest before apply, and rejects `runtimeRoot` and `cacheRoot`. Those roots are configured at sidecar startup, and each attempt derives its own runtime directory. Dry-run performs fake-device execution only and reports `simulated: true` with `simulated_only` verification scope; it does not verify a real device.
 
-After digest validation and real-target preflight, `startExecution` performs
-canonical admission for every retained artifact before committing an execution
-number, report, event, active record, cancellation state, or worker. Admission
-runs under the execution-state lock without creating persistent reservation
-state or reacquiring execution state. It shares the resolver's artifact type,
-cache mode, destination, URL, local-source, and sandbox policy; performs no
-network or filesystem/device mutation; and leaves the execution number and
-single-active slot unused on failure. Safe failures use
-`execution_start_failed`, `artifact_not_ready`, and a stable artifact cause code
-without artifact identifiers, URLs, credentials, paths, roots, or raw sandbox
-details.
+The retained real handler performs canonical admission for every artifact before allocating an execution number, report, event, active record, cancellation state, or worker. The current dispatcher rejects real requests before this handler, so these checks do not enable the sidecar mutation route. The live dry-run path uses the fake device and sandbox policy without device or filesystem mutation.
 
 Execution reports contain the full reviewed plan, digest, target, RFC 3339 UTC
 timestamps, overall status, structured issues, ordered recipe groups with
@@ -3296,23 +3288,7 @@ Recipe destination or RetroArch definition.
 
 ## Prepared execution reviews
 
-The native application plans the selected configuration, then sends that plan,
-the selected target device, and `real` mode to the trusted
-`prepareExecutionReview` sidecar operation. It retains the exact prepared plan,
-canonical digest, CopyCommit source and destination snapshots, and
-backend-authored review under one review handle. The UI presents the prepared
-review projection, including the selected boundary and complete copy additions,
-replacements, and deletions. Real Apply sends the exact retained plan and
-digest to `startExecution`; the backend revalidates CopyCommit identities and
-manifests immediately before mutation. Simulated execution consumes the plan
-and digest from its retained prepared response. The fake copy-commit route
-derives its isolated destination baseline from the reviewed destination
-manifest's paths and entry kinds, then verifies that the simulation deletion
-set matches the reviewed deletion set. Empty placeholder files model reviewed
-file paths; the simulation does not copy real-device file bytes into its fake
-tree. The fake destination is seeded only from the retained review snapshot and
-must match that path and kind baseline before mutation. The backend advertises
-`prepareExecutionReview` as a required protocol capability.
+The native application can prepare the selected configuration through `prepareExecutionReview`. It retains the exact prepared plan, canonical digest, CopyCommit source and destination snapshots, and backend-authored review under one review handle. The UI presents that review projection, including the selected boundary and copy additions, replacements, and deletions. The legacy real Apply route remains disabled: the sidecar rejects a real `startExecution` request before the handler, so the prepared review does not authorize that route to mutate. Simulated execution consumes the plan and digest from its retained response and uses the fake CopyCommit route.
 
 For Setup Location writers, the immutable plan digest binds the active volume
 evidence, root, and relative path. The retained review binds canonical
@@ -3387,8 +3363,15 @@ Host and fake-device evidence covers planning, authorization, backup handling, a
 
 RetroArch configuration Create and Replace remain separate from product-v2 configuration restore and execution-report schema v2. Private backup creation and its one-use waiver provide backup evidence for a reviewed write; they do not provide in-app restore, backup history, deletion controls, or automatic rollback.
 
-The qualification sidecar combines real-execution and android-copy-commit-helper. Ordinary debug and production profiles keep real execution disabled. Build provenance binds the source revision, material inputs, target, features, embedded ARM64 helper, and both sidecar digests. The Tauri qualification runner is development-only; release packaging does not support real execution. A build lock, state marker, and process lease pin sidecar artifacts. Archival and release hold the same lock while validating and removing those pins. The build, recovery, and physical-run procedure is in the qualification runbook at docs/qualification/retroarch-config-create/PREPARATION.md.
-## KONKR ROM Merge qualification evidence
+Restricted ROM mutation requires an approved candidate and the Android CopyCommit helper. The owner-managed approval record has exactly four fields: `schemaVersion`, `cliSha256`, `targetStableIdentitySha256`, and `allowedOperations`. Its fixed account path is `~/Library/Application Support/EmuChef/rom-candidate-approval.json` on macOS, `~/.config/EmuChef/rom-candidate-approval.json` on Linux, and `%LOCALAPPDATA%\EmuChef\rom-candidate-approval.json` on Windows. Read-only review reports the running CLI digest and selected target digest so the owner can prepare the record. Engine admission rereads it under mutation exclusion; a missing, malformed, mismatched, or out-of-scope record blocks mutation. Removing approval leaves read-only inspection and reconciliation available. The local record prevents accidental self-authorization within the supported threat model; a malicious process under the same account can change it. Build provenance identifies source and build materials. Owner approval, operator consent, and Engine admission have separate roles.
+
+The controlled ARM64 AVD is accepted only when the selected ADB transport has host serial `emulator-5554`, Android reports guest serial `EMULATOR37X3X10X0`, `ro.kernel.qemu=1`, and AVD name `EmuChef-ARMSX1-Android16-ARM64`. These observations come from the selected transport. A failed or incomplete identity read blocks review and admission for every selected target. The stable target digest covers Android device facts and the controlled AVD identity. The operation snapshot tracks ADB server identity, selected host serial, and transport ID separately as invocation authority. Reconciliation reports server and transport changes separately from stable device identity. Each mutation-capable service connection rechecks fixture identity and ordinary-shell authority. CLI subprocess fixtures use isolated loopback ADB endpoints and temporary safety state. Test endpoint and identity overrides are available only in dedicated test compilation and are absent from ordinary debug, release, real-execution, and restricted qualification binaries.
+
+Each remote mutation service holds the device-wide writer mutex until it exits. After Engine verifies the selected device identity and ordinary-shell authority, the service may create the permanent mutex file with exclusive no-clobber semantics if it is missing. It checks the file type, owner, mode, and identity before and after acquiring the lock. It never truncates or replaces the file. The service holds the mutex before `READY`; all remote preparation writes wait for the matching `COMMIT`. Bootstrap writes the complete owner record in a staged directory and publishes it with one rename. A new owner may replace a stale owner only when transaction, invocation, cleanup, and terminal records prove the old operation is quiescent. Read-only reconciliation may settle an operation before cleanup starts when the transaction digest matches, bootstrap/file/directory records and exact destination readback establish each invocation's effects, the writer is idle, the status command validates the expected active or safely retired owner with no different active owner, and helper artifacts are present. Reconciliation checks device and storage-root identity before and after one destination readback, then rechecks remote journal status. Remote locks and artifacts remain in place, and cleanup is reported as pending. An interrupted `probe_pending` phase can settle with a lagging intent when writer quiescence, exact status snapshots, and file identities and digests establish its effects. Rename capability probes run once per destination and recovery filesystem pair and are recorded with operation recovery evidence. ROM union verification excludes only exact operation-scoped probe paths verified by those records; retained destination and recovery artifacts remain separately reported for cleanup. Reconciliation never fabricates a terminal helper record, deletes artifacts, compensates a completed rename, or retries mutation. Missing evidence blocks settlement only when effects or quiescence remain unknown. Evidence that cannot establish effects or quiescence, a busy writer, or ambiguous ownership keeps the obligation unresolved; verified transfer effects may settle with cleanup pending. Reconciliation does not take over remote locks, remove artifacts, or resume mutation. The Engine records `BootstrapStarted` immediately before the initial remote service request, after local command preflight. An authenticated service exit after `AUTH` but before `READY` proves that `COMMIT` was not sent and may settle with exactly the retained `BootstrapStarted` phase. Pre-dispatch failures before that phase may still settle with an empty chain. Later phases cannot settle as `NotDispatched`. An authority mismatch prevents `COMMIT` but retains the obligation because the service behavior was not authenticated. Any post-`COMMIT` failure, lost connection, or other ambiguous result remains unresolved. The CLI reports bounded, sanitized ADB diagnostics on stderr.
+
+ROM reconciliation accepts bounded helper publish status versions 1 and 2. Version 1 records bind the invocation, path, source digest, and original content digest, but contain no recovery-entry identities. Settlement requires quiescent journal evidence, no unidentifiable recovery artifacts, and readback matching the reviewed source or exact destination baseline. Version 2 records also bind the recovery path and staged and original filesystem identities.
+
+Build provenance binds the source revision, material inputs, target, features, embedded ARM64 helper, and sidecar digests. The Tauri qualification runner is development only, and release packaging excludes real execution. The build lock, state marker, and process lease pin sidecar artifacts. Archival and release hold the same lock while validating and removing pins. The build, recovery, and physical run procedure is in `docs/qualification/retroarch-config-create/PREPARATION.md`.
 
 The `rom-library-sync` workflow remains version 1, and execution reports remain
 version 2. A passing KONKR candidate requires the retained report and a strict

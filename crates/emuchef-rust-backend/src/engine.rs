@@ -3,6 +3,12 @@
 pub use adb_identity::AdbIdentity;
 pub use cancellation::CancellationToken;
 use root::{resolve_engine_root, ResolvedRoot, RootError};
+
+/// Captures the running executable digest before CLI dispatch begins.
+pub fn initialize_running_executable_identity() -> std::io::Result<()> {
+    rom_approval::initialize_running_executable_identity()
+}
+
 /// Invocation state for review, consent, and cancellation. Inspection and
 /// admission acquire mutation exclusion only while touching durable state.
 ///
@@ -29,6 +35,7 @@ use root::{resolve_engine_root, ResolvedRoot, RootError};
 pub struct Engine {
     cancellation: CancellationToken,
     _signal_registration: Option<cancellation::SignalRegistration>,
+    legacy_roots: Vec<std::path::PathBuf>,
     #[allow(dead_code)]
     reviews: reviewed::ReviewSession,
 }
@@ -36,7 +43,15 @@ pub struct Engine {
 impl Engine {
     /// Starts an Engine invocation and connects CLI signals to its cancellation token.
     pub fn open() -> Result<Self, EngineError> {
+        Self::open_with_legacy_roots(Vec::new())
+    }
+
+    /// Starts an Engine invocation and includes configured roots in its legacy-state gate.
+    pub(crate) fn open_with_legacy_roots(
+        legacy_roots: Vec<std::path::PathBuf>,
+    ) -> Result<Self, EngineError> {
         let mut engine = Self::new();
+        engine.legacy_roots = legacy_roots;
         engine._signal_registration = Some(
             cancellation::register_cli_signals(&engine.cancellation)
                 .map_err(EngineError::signal_handler)?,
@@ -48,13 +63,19 @@ impl Engine {
         Self {
             cancellation: CancellationToken::new(),
             _signal_registration: None,
+            legacy_roots: Vec::new(),
             reviews: reviewed::ReviewSession::default(),
         }
     }
 
     fn lock_state(&self) -> Result<LockedState, EngineError> {
         let root = resolve_engine_root().map_err(EngineError::root)?;
-        LockedState::open(root)
+        LockedState::open(root, self.legacy_roots.clone())
+    }
+
+    fn lock_existing_state(&self) -> Result<LockedState, EngineError> {
+        let root = resolve_engine_root().map_err(EngineError::root)?;
+        LockedState::open_existing(root, self.legacy_roots.clone())
     }
 
     /// Inspects current safety state under mutation exclusion and releases it on return.
@@ -82,6 +103,11 @@ impl Engine {
             .map_err(EngineError::device_identity)
     }
 
+    /// Runs the internal Engine ROM command and keeps mutation authority inside the Engine.
+    pub(crate) fn run_rom_cli(args: &[String]) -> crate::ProcessOutput {
+        rom::run_cli(args)
+    }
+
     /// Returns a token that execution code can poll while Engine-owned work is active.
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancellation.clone()
@@ -97,10 +123,34 @@ struct LockedState {
     // Drop the safety store before releasing exclusion.
     safety: safety_state::SafetyState,
     _root: ResolvedRoot,
+    legacy_roots: Vec<std::path::PathBuf>,
 }
 
 impl LockedState {
-    fn open(mut root: ResolvedRoot) -> Result<Self, EngineError> {
+    fn open_existing(
+        root: ResolvedRoot,
+        legacy_roots: Vec<std::path::PathBuf>,
+    ) -> Result<Self, EngineError> {
+        if root.needs_initialization() {
+            return Err(EngineError::safety_state(
+                safety_state::SafetyStateError::InvalidState(
+                    "read-only ROM inspection requires initialized Engine state".to_owned(),
+                ),
+            ));
+        }
+        let safety = safety_state::SafetyState::open_existing(root.state_root())
+            .map_err(EngineError::safety_state)?;
+        Ok(Self {
+            safety,
+            _root: root,
+            legacy_roots,
+        })
+    }
+
+    fn open(
+        mut root: ResolvedRoot,
+        legacy_roots: Vec<std::path::PathBuf>,
+    ) -> Result<Self, EngineError> {
         let safety = if root.needs_initialization() {
             let safety = safety_state::SafetyState::initialize(root.state_root())
                 .map_err(EngineError::safety_state)?;
@@ -113,11 +163,13 @@ impl LockedState {
         Ok(Self {
             safety,
             _root: root,
+            legacy_roots,
         })
     }
 
     fn ensure_admission_clear(&self) -> Result<(), EngineError> {
-        legacy_state::check_known_legacy_obligations().map_err(EngineError::legacy_state)?;
+        legacy_state::check_known_legacy_obligations(&self.legacy_roots)
+            .map_err(EngineError::legacy_state)?;
         self.safety
             .ensure_admission_clear()
             .map_err(EngineError::safety_state)
@@ -211,13 +263,19 @@ mod tests {
     #[test]
     fn opens_new_and_existing_durable_state() {
         let state_root = temporary_state_root();
-        let locked = LockedState::open(root::ResolvedRoot::for_test(state_root.clone(), true))
-            .expect("initialize Engine state");
+        let locked = LockedState::open(
+            root::ResolvedRoot::for_test(state_root.clone(), true),
+            Vec::new(),
+        )
+        .expect("initialize Engine state");
         assert!(state_root.join("root.witness").is_file());
         locked._root.release_fixture_lock();
 
-        let locked = LockedState::open(root::ResolvedRoot::for_test(state_root.clone(), false))
-            .expect("open existing Engine state");
+        let locked = LockedState::open(
+            root::ResolvedRoot::for_test(state_root.clone(), false),
+            Vec::new(),
+        )
+        .expect("open existing Engine state");
         drop(locked);
         fs::remove_dir_all(state_root).expect("remove temporary Engine root");
     }
@@ -280,11 +338,15 @@ mod tests {
 
 mod account;
 mod adb_identity;
+mod adb_protocol;
+mod adb_server;
 mod cancellation;
 mod legacy_state;
 #[cfg(windows)]
 mod platform_sync;
 mod reviewed;
+mod rom;
+mod rom_approval;
 mod root;
 mod safety_state;
 

@@ -2,12 +2,15 @@
 // No production effect is wired to this boundary until an operator workflow exists.
 #![cfg_attr(not(test), allow(dead_code))]
 
-#[cfg(test)]
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{io, sync::Arc};
+use std::{io, path::Path, sync::Arc};
 
 use super::{
-    safety_state::{OperationObligation, SettlementEvidence},
+    safety_state::{
+        OperationObligation, RemoteArtifactCleanup, RemoteRecoveryArtifactCleanup,
+        RemoteWriterLockDisposition, SafetyState, SettledOutcome, SettlementEvidence,
+    },
     Engine, EngineError,
 };
 
@@ -25,11 +28,32 @@ struct ReviewedOperation {
 pub(super) struct Review {
     key: Arc<()>,
     operation: OperationObligation,
+    document: Value,
+    digest: String,
 }
 
 impl Review {
     pub(super) fn operation(&self) -> &OperationObligation {
         &self.operation
+    }
+
+    pub(super) fn document(&self) -> &Value {
+        &self.document
+    }
+
+    pub(super) fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_digest(digest: impl Into<String>) -> Self {
+        Self {
+            key: Arc::new(()),
+            operation: OperationObligation::new("rom-review-test", "a".repeat(64), "b".repeat(64))
+                .expect("create a valid test operation obligation"),
+            document: serde_json::Value::Null,
+            digest: digest.into(),
+        }
     }
 }
 
@@ -45,10 +69,165 @@ pub(super) struct VerifiedTerminal {
     observation: TerminalObservation,
 }
 
+pub(super) struct VerifiedRomTerminal {
+    obligation: OperationObligation,
+    evidence: SettlementEvidence,
+    remote_artifact_cleanup: RemoteArtifactCleanup,
+    remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup,
+    remote_recovery_directory: Option<String>,
+    remote_writer_lock_disposition: RemoteWriterLockDisposition,
+}
+
+impl VerifiedRomTerminal {
+    pub(super) fn transfer_outcome(&self) -> Option<SettledOutcome> {
+        match &self.evidence {
+            SettlementEvidence::RemoteQuiescent { outcome, .. } => Some(*outcome),
+            SettlementEvidence::NotDispatched { .. }
+            | SettlementEvidence::ControlledTerminal { .. } => None,
+        }
+    }
+
+    pub(super) fn remote_artifact_cleanup(&self) -> RemoteArtifactCleanup {
+        self.remote_artifact_cleanup
+    }
+
+    pub(super) fn remote_recovery_artifact_cleanup(&self) -> RemoteRecoveryArtifactCleanup {
+        self.remote_recovery_artifact_cleanup
+    }
+
+    pub(super) fn remote_recovery_directory(&self) -> Option<&str> {
+        self.remote_recovery_directory.as_deref()
+    }
+
+    pub(super) fn into_record(
+        self,
+    ) -> (
+        OperationObligation,
+        SettlementEvidence,
+        RemoteArtifactCleanup,
+        RemoteRecoveryArtifactCleanup,
+        Option<String>,
+        RemoteWriterLockDisposition,
+    ) {
+        (
+            self.obligation,
+            self.evidence,
+            self.remote_artifact_cleanup,
+            self.remote_recovery_artifact_cleanup,
+            self.remote_recovery_directory,
+            self.remote_writer_lock_disposition,
+        )
+    }
+
+    pub(super) fn not_dispatched(
+        obligation: OperationObligation,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            obligation,
+            evidence: SettlementEvidence::NotDispatched {
+                reason: reason.into(),
+            },
+            remote_artifact_cleanup: RemoteArtifactCleanup::NotCreated,
+            remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup::NotCreated,
+            remote_recovery_directory: None,
+            remote_writer_lock_disposition: RemoteWriterLockDisposition::NotCreated,
+        }
+    }
+
+    pub(super) fn remote_quiescent(
+        obligation: OperationObligation,
+        outcome: SettledOutcome,
+        evidence_digest: String,
+        remote_artifact_cleanup: RemoteArtifactCleanup,
+        remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup,
+        remote_recovery_directory: String,
+        remote_writer_lock_disposition: RemoteWriterLockDisposition,
+    ) -> Self {
+        Self {
+            obligation,
+            evidence: SettlementEvidence::RemoteQuiescent {
+                outcome,
+                source: "helper_terminal_ack".to_owned(),
+                evidence_digest,
+                host_cleanup_complete: true,
+            },
+            remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
+            remote_recovery_directory: Some(remote_recovery_directory),
+            remote_writer_lock_disposition,
+        }
+    }
+
+    /// Creates settlement evidence from a verified remote journal and destination state.
+    pub(super) fn remote_journal_reconciliation(
+        obligation: OperationObligation,
+        outcome: SettledOutcome,
+        evidence_digest: String,
+        remote_artifact_cleanup: RemoteArtifactCleanup,
+        remote_writer_lock_disposition: RemoteWriterLockDisposition,
+    ) -> Self {
+        Self::remote_journal_reconciliation_with_recovery(
+            obligation,
+            outcome,
+            evidence_digest,
+            remote_artifact_cleanup,
+            RemoteRecoveryArtifactCleanup::NotCreated,
+            None,
+            remote_writer_lock_disposition,
+        )
+    }
+
+    pub(super) fn remote_journal_reconciliation_with_recovery(
+        obligation: OperationObligation,
+        outcome: SettledOutcome,
+        evidence_digest: String,
+        remote_artifact_cleanup: RemoteArtifactCleanup,
+        remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup,
+        remote_recovery_directory: Option<String>,
+        remote_writer_lock_disposition: RemoteWriterLockDisposition,
+    ) -> Self {
+        Self {
+            obligation,
+            evidence: SettlementEvidence::RemoteQuiescent {
+                outcome,
+                source: "remote_journal_reconciliation".to_owned(),
+                evidence_digest,
+                host_cleanup_complete: true,
+            },
+            remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
+            remote_recovery_directory,
+            remote_writer_lock_disposition,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        obligation: OperationObligation,
+        evidence: SettlementEvidence,
+        remote_artifact_cleanup: RemoteArtifactCleanup,
+    ) -> Self {
+        Self {
+            obligation,
+            evidence,
+            remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup: RemoteRecoveryArtifactCleanup::NotCreated,
+            remote_recovery_directory: None,
+            remote_writer_lock_disposition: RemoteWriterLockDisposition::Released,
+        }
+    }
+}
+
 enum TerminalObservation {
     CancelledBeforeDispatch,
     #[cfg(test)]
     ControlledWrite([u8; 32]),
+}
+
+pub(super) enum CompletionEvidence {
+    Terminal(TerminalObservation),
+    Rom(VerifiedRomTerminal),
 }
 
 impl VerifiedTerminal {
@@ -70,6 +249,7 @@ impl VerifiedTerminal {
 }
 
 pub(super) enum Effect {
+    Rom(super::rom::RomEffect),
     #[cfg(test)]
     Controlled(ControlledEffect),
 }
@@ -87,17 +267,94 @@ pub(super) enum ExecutionResult {
 pub(super) struct FinishedOperation {
     operation: OperationObligation,
     outcome: ExecutionResult,
+    execution_diagnostic: Option<String>,
+    /// The outcome verified on the device, when ROM settlement reached a terminal state.
+    transfer_outcome: Option<SettledOutcome>,
+    /// The helper cleanup state recorded by ROM settlement.
+    remote_artifact_cleanup: Option<RemoteArtifactCleanup>,
+    /// The separately retained recovery directory state recorded by ROM settlement.
+    remote_recovery_artifact_cleanup: Option<RemoteRecoveryArtifactCleanup>,
+    remote_recovery_directory: Option<String>,
 }
 
 impl FinishedOperation {
     pub(super) fn outcome(&self) -> ExecutionResult {
         self.outcome
     }
+
+    /// Returns the execution diagnostic captured while the operation ran, when available.
+    pub(super) fn execution_diagnostic(&self) -> Option<&str> {
+        self.execution_diagnostic.as_deref()
+    }
+
+    pub(super) fn operation(&self) -> &OperationObligation {
+        &self.operation
+    }
+
+    pub(super) fn transfer_outcome(&self) -> Option<SettledOutcome> {
+        self.transfer_outcome
+    }
+
+    pub(super) fn remote_artifact_cleanup(&self) -> Option<RemoteArtifactCleanup> {
+        self.remote_artifact_cleanup
+    }
+
+    pub(super) fn remote_recovery_artifact_cleanup(&self) -> Option<RemoteRecoveryArtifactCleanup> {
+        self.remote_recovery_artifact_cleanup
+    }
+
+    pub(super) fn remote_recovery_directory(&self) -> Option<&str> {
+        self.remote_recovery_directory.as_deref()
+    }
 }
 
 impl Engine {
+    pub(super) fn inspect_rom_operation(&self, operation_id: &str) -> Result<Value, EngineError> {
+        let locked = self.lock_existing_state()?;
+        locked
+            .safety
+            .inspect_rom_operation(operation_id)
+            .map_err(EngineError::safety_state)
+    }
+
+    /// Runs reconciliation while the Engine state lock remains held.
+    pub(super) fn reconcile_rom_operation(
+        &self,
+        operation_id: &str,
+        reconcile: impl FnOnce(
+            &OperationObligation,
+            &Value,
+            &SafetyState,
+            &super::CancellationToken,
+        ) -> Result<Value, String>,
+    ) -> Result<Value, EngineError> {
+        let locked = self.lock_existing_state()?;
+        let inspection = locked
+            .safety
+            .inspect_rom_operation(operation_id)
+            .map_err(EngineError::safety_state)?;
+        let obligation = locked
+            .safety
+            .rom_obligation(operation_id)
+            .map_err(EngineError::safety_state)?;
+        if obligation.operation_id() != operation_id {
+            return Err(EngineError::review(
+                "stored ROM obligation does not match the requested operation",
+            ));
+        }
+        reconcile(&obligation, &inspection, &locked.safety, &self.cancellation)
+            .map_err(EngineError::review)
+    }
+
     pub(super) fn review_effect(&mut self, effect: Effect) -> Result<Review, EngineError> {
         let obligation = effect.observe_identity()?;
+        let mut document = effect
+            .review_document(&obligation)
+            .map_err(EngineError::review)?;
+        document["operationObligation"] = serde_json::to_value(&obligation)
+            .map_err(|error| EngineError::review(error.to_string()))?;
+        let digest = review_bounds_digest(&document).map_err(EngineError::review)?;
+        document["reviewDigest"] = Value::String(digest.clone());
         let key = Arc::new(());
         self.reviews.current = Some(ReviewedOperation {
             key: key.clone(),
@@ -107,6 +364,8 @@ impl Engine {
         Ok(Review {
             key,
             operation: obligation,
+            document,
+            digest,
         })
     }
 
@@ -145,6 +404,10 @@ impl Engine {
                 "version": 1,
                 "operation": finished.operation,
                 "outcome": finished.outcome,
+                "transferOutcome": finished.transfer_outcome,
+                "remoteArtifactCleanup": finished.remote_artifact_cleanup,
+                "remoteRecoveryArtifactCleanup": finished.remote_recovery_artifact_cleanup,
+                "recoveryDirectory": finished.remote_recovery_directory,
             }),
         )
         .map_err(io::Error::other)
@@ -159,6 +422,9 @@ impl Engine {
         let reviewed = self.reviews.current.as_ref().ok_or_else(stale_review)?;
         if consent.consumed || !Arc::ptr_eq(&reviewed.key, &consent.key) {
             return Err(stale_review());
+        }
+        if let Some(reason) = reviewed.effect.mutation_ineligibility_reason() {
+            return Err(EngineError::review(reason));
         }
         if reviewed.effect.observe_identity()? != reviewed.obligation {
             return Err(EngineError::review(
@@ -175,27 +441,232 @@ impl Engine {
             .current
             .take()
             .expect("the admitted operation is retained");
-        let (result, observation) = if self.cancellation.is_requested() {
-            (
-                ExecutionResult::NotDispatched,
-                Some(TerminalObservation::CancelledBeforeDispatch),
-            )
+        let (result, settlement, execution_diagnostic) = if self.cancellation.is_requested() {
+            reviewed.effect.not_dispatched(&reviewed.obligation)
         } else {
-            reviewed.effect.execute(&self.cancellation)
+            reviewed
+                .effect
+                .execute(&reviewed.obligation, &self.cancellation, &locked.safety)
         };
-        if let Some(observation) = observation {
-            locked
-                .safety
-                .settle_verified(VerifiedTerminal {
-                    obligation: reviewed.obligation.clone(),
-                    observation,
-                })
-                .map_err(EngineError::safety_state)?;
-        }
+        let (
+            transfer_outcome,
+            remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
+            remote_recovery_directory,
+        ) = match settlement {
+            Some(CompletionEvidence::Terminal(observation)) => {
+                locked
+                    .safety
+                    .settle_verified(VerifiedTerminal {
+                        obligation: reviewed.obligation.clone(),
+                        observation,
+                    })
+                    .map_err(EngineError::safety_state)?;
+                (None, None, None, None)
+            }
+            Some(CompletionEvidence::Rom(proof)) => {
+                let transfer_outcome = proof.transfer_outcome();
+                let remote_artifact_cleanup = Some(proof.remote_artifact_cleanup());
+                let remote_recovery_artifact_cleanup =
+                    Some(proof.remote_recovery_artifact_cleanup());
+                let remote_recovery_directory =
+                    proof.remote_recovery_directory().map(str::to_owned);
+                locked
+                    .safety
+                    .settle_rom_verified(proof)
+                    .map_err(EngineError::safety_state)?;
+                (
+                    transfer_outcome,
+                    remote_artifact_cleanup,
+                    remote_recovery_artifact_cleanup,
+                    remote_recovery_directory,
+                )
+            }
+            None => (None, None, None, None),
+        };
         Ok(FinishedOperation {
             operation: reviewed.obligation,
             outcome: result,
+            execution_diagnostic,
+            transfer_outcome,
+            remote_artifact_cleanup,
+            remote_recovery_artifact_cleanup,
+            remote_recovery_directory,
         })
+    }
+}
+
+fn review_bounds_digest(document: &Value) -> Result<String, String> {
+    let mut bounds = document.clone();
+    remove_invocation_specific_review_fields(&mut bounds);
+    let bytes = serde_json::to_vec(&bounds).map_err(|error| error.to_string())?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+/// Drops invocation IDs and derived digests while retaining the underlying review bounds.
+pub(super) fn remove_invocation_specific_review_fields(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            let invocation_id = object
+                .get("operationId")
+                .or_else(|| object.get("operation_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(invocation_id) = invocation_id.as_deref() {
+                for key in ["recoveryDirectory", "recovery_directory"] {
+                    if let Some(Value::String(directory)) = object.get_mut(key) {
+                        let normalized = Path::new(directory)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .filter(|name| *name == invocation_id)
+                            .and_then(|_| Path::new(directory).parent())
+                            .map(|parent| {
+                                parent.join("<operation-id>").to_string_lossy().into_owned()
+                            });
+                        if let Some(normalized) = normalized {
+                            *directory = normalized;
+                        }
+                    }
+                }
+            }
+            object.remove("operationId");
+            object.remove("operation_id");
+            object.remove("writerOwnerId");
+            object.remove("writer_owner_id");
+            object.remove("reviewedInputDigest");
+            object.remove("targetIdentityDigest");
+            object.remove("deviceIdentityDigest");
+            object.remove("device_identity_digest");
+            object.remove("target_authority_digest");
+            for value in object.values_mut() {
+                remove_invocation_specific_review_fields(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                remove_invocation_specific_review_fields(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod review_bounds_tests {
+    use super::review_bounds_digest;
+
+    #[test]
+    fn review_bounds_digest_ignores_invocation_identity_and_binds_declared_bounds() {
+        let first = serde_json::json!({
+            "operationId": "rom-1",
+            "writerOwnerId": "writer-a",
+            "operationObligation": {
+                "operation_id": "rom-1",
+                "writer_owner_id": "writer-a",
+                "reviewedInputDigest": "digest-1",
+                "targetIdentityDigest": "authority-a",
+                "deviceIdentityDigest": "authority-a",
+                "target": "device-a",
+                "recoveryEvidence": {
+                    "operationId": "rom-1",
+                    "target_authority_digest": "authority-a",
+                    "source": "catalog-a",
+                    "snapshot": {
+                        "operation_id": "rom-1",
+                        "recovery_directory": "/storage/EmuChef/.emuchef-rom-recovery/rom-1"
+                    }
+                }
+            },
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-1",
+            "destination": "/storage/EmuChef"
+        });
+        let second = serde_json::json!({
+            "operationId": "rom-2",
+            "writerOwnerId": "writer-b",
+            "operationObligation": {
+                "operation_id": "rom-2",
+                "writer_owner_id": "writer-b",
+                "reviewedInputDigest": "digest-2",
+                "targetIdentityDigest": "authority-b",
+                "deviceIdentityDigest": "authority-b",
+                "target": "device-a",
+                "recoveryEvidence": {
+                    "operationId": "rom-2",
+                    "target_authority_digest": "authority-b",
+                    "source": "catalog-a",
+                    "snapshot": {
+                        "operation_id": "rom-2",
+                        "recovery_directory": "/storage/EmuChef/.emuchef-rom-recovery/rom-2"
+                    }
+                }
+            },
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-2",
+            "destination": "/storage/EmuChef"
+        });
+        let changed_bounds = serde_json::json!({
+            "operationId": "rom-3",
+            "operationObligation": {
+                "operation_id": "rom-3",
+                "reviewedInputDigest": "digest-3",
+                "targetIdentityDigest": "authority-c",
+                "deviceIdentityDigest": "authority-c",
+                "target": "device-b",
+                "recoveryEvidence": { "operationId": "rom-3", "source": "catalog-a" }
+            },
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-3",
+            "destination": "/storage/EmuChef"
+        });
+        let changed_recovery_evidence = serde_json::json!({
+            "operationId": "rom-4",
+            "operationObligation": {
+                "operation_id": "rom-4",
+                "reviewedInputDigest": "digest-4",
+                "targetIdentityDigest": "authority-d",
+                "deviceIdentityDigest": "authority-d",
+                "target": "device-a",
+                "recoveryEvidence": {
+                    "operationId": "rom-4",
+                    "target_authority_digest": "authority-d",
+                    "source": "catalog-b"
+                }
+            },
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-4",
+            "destination": "/storage/EmuChef"
+        });
+        let changed_recovery_location = serde_json::json!({
+            "operationId": "rom-5",
+            "recoveryDirectory": "/storage/Other/.emuchef-rom-recovery/rom-5",
+            "destination": "/storage/EmuChef"
+        });
+        let mismatched_recovery_owner = serde_json::json!({
+            "operationId": "rom-6",
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-other",
+            "destination": "/storage/EmuChef"
+        });
+
+        assert_eq!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&second).expect("second review digest")
+        );
+        assert_ne!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&changed_bounds).expect("changed review digest")
+        );
+        assert_ne!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&changed_recovery_evidence)
+                .expect("changed recovery evidence digest")
+        );
+        assert_ne!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&changed_recovery_location)
+                .expect("changed recovery location digest")
+        );
+        assert_ne!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&mismatched_recovery_owner)
+                .expect("mismatched recovery owner digest")
+        );
     }
 }
 
@@ -206,7 +677,7 @@ fn stale_review() -> EngineError {
 }
 
 impl EngineError {
-    fn review(reason: impl Into<String>) -> Self {
+    pub(super) fn review(reason: impl Into<String>) -> Self {
         Self {
             context: "Engine reviewed admission is blocked",
             source: Box::new(io::Error::other(reason.into())),
@@ -215,20 +686,60 @@ impl EngineError {
 }
 
 impl Effect {
+    fn mutation_ineligibility_reason(&self) -> Option<String> {
+        match self {
+            Self::Rom(effect) => effect.mutation_ineligibility_reason(),
+            #[cfg(test)]
+            Self::Controlled(_) => None,
+        }
+    }
+
     fn observe_identity(&self) -> Result<OperationObligation, EngineError> {
         match *self {
+            Self::Rom(ref effect) => effect.observe_identity(),
             #[cfg(test)]
             Self::Controlled(ref effect) => effect.observe_identity(),
         }
     }
 
+    fn review_document(&self, obligation: &OperationObligation) -> Result<Value, String> {
+        match self {
+            Self::Rom(effect) => effect.review_document(obligation),
+            #[cfg(test)]
+            Self::Controlled(_) => Ok(serde_json::json!({"operation": obligation})),
+        }
+    }
+
     fn execute(
         self,
-        _cancellation: &super::CancellationToken,
-    ) -> (ExecutionResult, Option<TerminalObservation>) {
+        obligation: &OperationObligation,
+        cancellation: &super::CancellationToken,
+        safety: &super::safety_state::SafetyState,
+    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
         match self {
+            Self::Rom(effect) => effect.execute(obligation, cancellation, safety),
             #[cfg(test)]
-            Self::Controlled(effect) => effect.execute(_cancellation),
+            Self::Controlled(effect) => {
+                let (result, observation) = effect.execute(cancellation);
+                (result, observation.map(CompletionEvidence::Terminal), None)
+            }
+        }
+    }
+
+    fn not_dispatched(
+        self,
+        obligation: &OperationObligation,
+    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
+        match self {
+            Self::Rom(effect) => effect.not_dispatched(obligation),
+            #[cfg(test)]
+            Self::Controlled(_) => (
+                ExecutionResult::NotDispatched,
+                Some(CompletionEvidence::Terminal(
+                    TerminalObservation::CancelledBeforeDispatch,
+                )),
+                None,
+            ),
         }
     }
 }
