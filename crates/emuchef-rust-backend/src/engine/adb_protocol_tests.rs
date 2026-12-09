@@ -105,9 +105,9 @@ fn transport_selection_rejects_duplicate_and_malformed_rows() {
     assert!(parse_device_listing(b"bad\x01serial device transport_id:11\n").is_err());
     assert!(select_transport(b"serial-A device transport_id:zero\n", "serial-A", 0).is_err());
     assert!(select_transport(b"serial-A device\n", "serial-A", 1).is_err());
-    let missing_unrelated_transport_id = b"serial-A device transport_id:11\nserial-B device\n";
-    assert!(select_transport(missing_unrelated_transport_id, "serial-A", 11).is_err());
-    assert!(select_transport_for_serial(missing_unrelated_transport_id, "serial-A").is_err());
+    let selected_transport_id_missing = b"serial-A device\nserial-B device transport_id:12\n";
+    assert!(select_transport(selected_transport_id_missing, "serial-A", 11).is_err());
+    assert!(select_transport_for_serial(selected_transport_id_missing, "serial-A").is_err());
     assert!(select_transport(
         b"serial-A device transport_id transport_id:11\n",
         "serial-A",
@@ -127,6 +127,18 @@ fn transport_discovery_resolves_one_online_serial_to_its_current_id() {
         select_transport_for_serial(b"serial-X unauthorized transport_id:13\n", "serial-X"),
         Err(AdbProtocolError::TransportUnavailable)
     ));
+}
+
+#[test]
+fn transport_selection_ignores_missing_transport_id_on_unrelated_row() {
+    let listing = b"serial-A device transport_id:11\nserial-B device\n";
+    let selected = select_transport(listing, "serial-A", 11).unwrap();
+    assert_eq!(selected.serial, "serial-A");
+    assert_eq!(selected.transport_id, 11);
+
+    let discovered = select_transport_for_serial(listing, "serial-A").unwrap();
+    assert_eq!(discovered.serial, "serial-A");
+    assert_eq!(discovered.transport_id, 11);
 }
 
 #[test]

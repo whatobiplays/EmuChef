@@ -50,6 +50,7 @@ Stale-owner recovery follows two bounded mutation-side cases. A later admitted m
 Read-only reconciliation may settle an interrupted bootstrap as no change only after repeated observations bind its exact owner record to the admitted transaction, the record remains in its unique staged or retired path, no competing staged owner exists, any coexisting active owner has a valid and distinct identity, the device-wide mutex is idle, no later dispatch or helper root exists, no terminal or cleanup record exists, and the destination still matches the admitted baseline. It retains the remote owner record, records helper artifacts as not created, and writes only host-side settlement evidence. The settled device outcome and retained remote ownership artifact are reported separately.
 
 ### ROM Tree Transfer CLI
+ADB transport selection binds the target by exact serial and transport ID. Unrelated rows may omit a transport ID; the selected device must provide one, and ambiguous identity still fails closed.
 
 Recovery reconciliation hashes the stored snapshot in its persisted JSON field order before rebuilding the remote transaction identity. Existing journal evidence stays valid as the typed recovery model evolves.
 

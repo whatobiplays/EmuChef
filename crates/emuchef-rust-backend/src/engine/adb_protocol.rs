@@ -222,6 +222,7 @@ pub(super) fn parse_device_listing(
     Ok(entries)
 }
 
+/// Matches the target by serial and transport ID; unrelated rows may omit their ID.
 fn select_transport_from_entries(
     entries: &[DeviceListingEntry],
     expected_serial: &str,
@@ -229,12 +230,11 @@ fn select_transport_from_entries(
 ) -> Result<SelectedTransport, AdbProtocolError> {
     let mut selected = None;
     for entry in entries {
-        let transport_id = entry
-            .transport_id
-            .ok_or(AdbProtocolError::InvalidTransport)?;
-        if entry.serial == expected_serial || transport_id == expected_transport_id {
-            if entry.serial != expected_serial
-                || transport_id != expected_transport_id
+        if entry.serial == expected_serial {
+            let transport_id = entry
+                .transport_id
+                .ok_or(AdbProtocolError::InvalidTransport)?;
+            if transport_id != expected_transport_id
                 || entry.state != "device"
                 || selected.is_some()
             {
@@ -244,6 +244,8 @@ fn select_transport_from_entries(
                 serial: entry.serial.clone(),
                 transport_id,
             });
+        } else if entry.transport_id == Some(expected_transport_id) {
+            return Err(AdbProtocolError::AmbiguousTransport);
         }
     }
 
