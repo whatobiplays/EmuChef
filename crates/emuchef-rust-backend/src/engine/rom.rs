@@ -15528,7 +15528,9 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
         let report: Value =
             serde_json::from_str(reconciliation["stdout"].as_str().unwrap()).unwrap();
         assert_eq!(report["settlementCompleted"], false);
-        assert_eq!(report["remoteJournalStatus"], "MALFORMED JOURNAL STATUS");
+        let status = report["remoteJournalStatus"].as_str().unwrap();
+        assert!(status.starts_with("READY "));
+        assert!(status.ends_with("\nMALFORMED JOURNAL STATUS"));
 
         let after = cli.run(&inspect_args(), None);
         assert_eq!(after["exitCode"], 0, "inspect failed: {after}");
