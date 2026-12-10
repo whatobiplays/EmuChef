@@ -93,7 +93,10 @@ a simultaneously ready deadline: `output_error_precedes_sampled_completion_and_r
 Timer path remains covered by `timed_out_process_reports_timeout_with_cleanup_evidence`,
 `process_executor_times_out_and_reaps_a_sleeping_fake_adb_binary`,
 `process_executor_times_out_and_reaps_a_fake_preflight_child`, and
-`adb_preflight_times_out_and_reaps_a_fake_sleeping_child`. Signal-arm tests
+`adb_preflight_times_out_and_reaps_a_fake_sleeping_child`. The separate native
+duration-based fake `Install` regression remains in
+`executor/adb.rs::tests::mutating_adb_timeout_is_reported_after_child_reaping`.
+Signal-arm tests
 cover one-shot matching, sender abandonment, thread isolation, conflicting
 arms, and unwind cleanup. Delayed polling cannot turn a child that already
 exited into an active operation or timeout. Production still uses the fixed
@@ -112,17 +115,20 @@ Partial records, EOF, oversized or malformed records, startup failure, missing
 events, or a dead or terminal child fail the handshake. The setup wait and the
 supervisor handshake each have a five-second bound. On supervisor failure or
 test-side unwind after the worker starts, `ControlledAdbRunnerThread::drop`
-requests cancellation through the separate token and writes status 39 to the
-control FIFO. Each wait for a runner result is capped at four seconds. The
-worker then gets a one-second completion probe; if it remains live, the guard
-joins it so the child-owning worker stays attached until cleanup finishes. That
-conditional join has no separate timeout. On the successful path, `finish`
-checks terminal and post-terminal liveness events plus OS-level child and
-process-group absence, then allows one second for the worker to exit. The worker
-catches a runner panic and reports it as a `Panicked` result. Owned-process
-cancellation retains its two-second reaping and two-second local process-tree
-settlement bounds; those process-cleanup bounds do not bound the conditional
-thread join. A successful timeout test requires `TimedOut`
+`finish` waits up to four seconds for the runner result and up to one second
+for the worker to exit. If a started runner fails or unwinds, RAII requests
+cancellation through the separate token, writes status 39 to the control FIFO,
+waits up to four seconds for the runner result, and then gives the worker one
+second to exit. If it remains live, the fixture aborts the test process with a
+cleanup-failure diagnostic; it never blocks on an unfinished join handle or
+detaches a live worker. That failure path cannot qualify a timeout. On the
+successful path, the test waits up to one second for the observer to append the
+requested post-terminal `alive: false` sample, then checks serialized event
+order and OS-level child and process-group absence. It gives the worker another
+one second to exit. The worker catches a runner panic and reports it as a
+`Panicked` result. Owned-process cancellation retains its
+two-second reaping and two-second local process-tree settlement bounds. A
+successful timeout test requires `TimedOut`
 with confirmed cleanup, a terminal lifecycle event, a post-terminal
 `alive: false` sample, and OS checks showing that both the child PID and its
 process group are absent.

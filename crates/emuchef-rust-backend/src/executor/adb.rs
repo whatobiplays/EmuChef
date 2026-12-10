@@ -4093,6 +4093,71 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn mutating_adb_timeout_is_reported_after_child_reaping() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        const COMMAND_TIMEOUT: Duration = Duration::from_millis(300);
+
+        let directory = tempfile::tempdir().expect("fake ADB directory should be created");
+        let executable = directory.path().join("sleeping-mutating-adb");
+        let started_pid_file = directory.path().join("mutation-started-pid");
+        let quoted_started_pid_file = shell_quote(started_pid_file.to_string_lossy().as_ref());
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > {quoted_started_pid_file}\nexec /bin/sleep 5\n"
+            ),
+        )
+        .expect("fake ADB script should be written");
+        let mut permissions = std::fs::metadata(&executable)
+            .expect("fake ADB script metadata should be readable")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&executable, permissions)
+            .expect("fake ADB script should be executable");
+
+        let args = vec![
+            executable.to_string_lossy().into_owned(),
+            "-s".to_string(),
+            "reviewed-emulator".to_string(),
+            "install".to_string(),
+            "-r".to_string(),
+            "fixture.apk".to_string(),
+        ];
+        let _deadline = crate::owned_process::arm_test_process_deadline(
+            ProcessOperation::Install,
+            COMMAND_TIMEOUT,
+        );
+        let mut executor = ProcessAdbCommandExecutor::default();
+        let error = executor
+            .run_for(&args, ProcessOperation::Install)
+            .expect_err("mutating fake ADB should stop at its native timer deadline");
+        assert!(
+            matches!(
+                error,
+                AdbCommandError::TimedOut {
+                    cleanup: ProcessCleanup::Confirmed
+                }
+            ),
+            "fake install must time out only after confirmed cleanup"
+        );
+
+        let child_pid = std::fs::read_to_string(&started_pid_file)
+            .expect("fake install must record its PID before blocking")
+            .trim()
+            .to_string();
+        assert!(!child_pid.is_empty(), "fake install PID must be recorded");
+        let child_is_alive = std::process::Command::new("/bin/kill")
+            .args(["-0", child_pid.as_str()])
+            .status()
+            .expect("the Unix process liveness check should run")
+            .success();
+        assert!(!child_is_alive, "timed out fake install must be reaped");
+    }
+
     #[test]
     fn process_executor_times_out_and_reaps_a_fake_preflight_child() {
         use std::time::Duration;

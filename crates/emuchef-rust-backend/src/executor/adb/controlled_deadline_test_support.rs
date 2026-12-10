@@ -99,37 +99,6 @@ struct ControlledAdbEvidence {
 }
 
 #[cfg(unix)]
-/// Keeps the fixture fail-safe active until the owned runner confirms settlement.
-struct ControlledAdbCleanup {
-    watchdog: crate::owned_process::TestProcessDeadlineWatchdog,
-    control: File,
-    armed: bool,
-}
-
-#[cfg(unix)]
-impl ControlledAdbCleanup {
-    fn rescue(&mut self) {
-        use std::io::Write;
-
-        if self.armed {
-            let _ = self.watchdog.signal();
-            let _ = self.control.write_all(b"39\n");
-        }
-    }
-
-    fn finish_after_runner_settlement(&mut self) {
-        self.armed = false;
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ControlledAdbCleanup {
-    fn drop(&mut self) {
-        self.rescue();
-    }
-}
-
-#[cfg(unix)]
 struct ControlledAdbSetup {
     sender: crate::owned_process::TestProcessDeadlineSignalSender,
     watchdog: crate::owned_process::TestProcessDeadlineWatchdog,
@@ -153,7 +122,8 @@ struct ControlledAdbRunnerThread {
     join: Option<std::thread::JoinHandle<()>>,
     observer: OwnedProcessObservationHandle,
     evidence: Option<ControlledAdbEvidence>,
-    cleanup: Option<ControlledAdbCleanup>,
+    cleanup: Option<(crate::owned_process::TestProcessDeadlineWatchdog, File)>,
+    cleanup_armed: bool,
 }
 
 #[cfg(unix)]
@@ -217,6 +187,7 @@ impl ControlledAdbRunnerThread {
             observer,
             evidence: None,
             cleanup: None,
+            cleanup_armed: false,
         }
     }
 
@@ -248,11 +219,8 @@ impl ControlledAdbRunnerThread {
             self.cleanup.is_none(),
             "controlled cleanup is already installed"
         );
-        self.cleanup = Some(ControlledAdbCleanup {
-            watchdog,
-            control,
-            armed: true,
-        });
+        self.cleanup = Some((watchdog, control));
+        self.cleanup_armed = true;
     }
 
     fn finish(
@@ -280,9 +248,7 @@ impl ControlledAdbRunnerThread {
         }
         assert_controlled_adb_child_settled(&self.observer, &evidence);
         self.join_worker(std::time::Duration::from_secs(1))?;
-        if let Some(cleanup) = self.cleanup.as_mut() {
-            cleanup.finish_after_runner_settlement();
-        }
+        self.cleanup_armed = false;
         self.result
             .take()
             .ok_or_else(|| "controlled ADB runner result was already consumed".to_string())
@@ -294,7 +260,7 @@ impl ControlledAdbRunnerThread {
         let started = Instant::now();
         while self.join.as_ref().is_some_and(|join| !join.is_finished()) {
             if started.elapsed() >= timeout {
-                return Err("controlled ADB worker did not exit after runner settlement".into());
+                return Err("controlled ADB worker did not exit within the join bound".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -307,12 +273,24 @@ impl ControlledAdbRunnerThread {
     }
 
     fn join_after_cancellation_request(&mut self) {
-        if self.join_worker(std::time::Duration::from_secs(1)).is_err() {
-            // Cancellation and fixture release were requested first. Waiting
-            // here prevents detaching a worker that still owns a child to reap.
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
+        if self.join_worker(std::time::Duration::from_secs(1)).is_err() && self.join.is_some() {
+            eprintln!(
+                "controlled ADB worker stayed live after cancellation and FIFO release; aborting instead of detaching it"
+            );
+            std::process::abort();
+        }
+    }
+
+    fn rescue(&mut self) {
+        use std::io::Write;
+
+        if !self.cleanup_armed {
+            return;
+        }
+        self.cleanup_armed = false;
+        if let Some((watchdog, control)) = self.cleanup.as_mut() {
+            let _ = watchdog.signal();
+            let _ = control.write_all(b"39\n");
         }
     }
 }
@@ -325,9 +303,7 @@ impl Drop for ControlledAdbRunnerThread {
         }
         let started = self.start.is_none();
         self.start.take();
-        if let Some(cleanup) = self.cleanup.as_mut() {
-            cleanup.rescue();
-        }
+        self.rescue();
         if started {
             if self.result.is_none() {
                 self.result = self
@@ -649,33 +625,39 @@ fn controlled_adb_child_is_settled(
     {
         return false;
     }
-    let events = observer.events();
-    let Some(terminal_index) = events.iter().rposition(|event| {
-        matches!(
-            event,
-            crate::owned_process::OwnedProcessLifecycleEvent::Terminal {
-                operation_id,
-                ..
-            } if *operation_id == evidence.operation_id
-        )
-    }) else {
-        return false;
-    };
-    if !events[terminal_index + 1..].iter().any(|event| {
-        matches!(
-            event,
-            crate::owned_process::OwnedProcessLifecycleEvent::LivenessSampled {
-                operation_id,
-                alive: Some(false),
-                terminal_reported: true,
-                ..
-            } if *operation_id == evidence.operation_id
-        )
-    }) {
-        return false;
+    // The owner may publish this requested sample after the request returns.
+    // Wait for the post-terminal event within a fixed bound before checking the OS.
+    let started = std::time::Instant::now();
+    loop {
+        let events = observer.events();
+        if let Some(terminal_index) = events.iter().rposition(|event| {
+            matches!(
+                event,
+                crate::owned_process::OwnedProcessLifecycleEvent::Terminal {
+                    operation_id,
+                    ..
+                } if *operation_id == evidence.operation_id
+            )
+        }) {
+            if events[terminal_index + 1..].iter().any(|event| {
+                matches!(
+                    event,
+                    crate::owned_process::OwnedProcessLifecycleEvent::LivenessSampled {
+                        operation_id,
+                        alive: Some(false),
+                        terminal_reported: true,
+                        ..
+                    } if *operation_id == evidence.operation_id
+                )
+            }) {
+                return controlled_adb_child_and_group_are_absent(evidence);
+            }
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(1) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-
-    controlled_adb_child_and_group_are_absent(evidence)
 }
 
 #[cfg(unix)]
