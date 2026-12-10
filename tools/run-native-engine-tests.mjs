@@ -101,6 +101,7 @@ if (process.platform !== "win32") {
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifestPath = path.join(repositoryRoot, "crates/emuchef-rust-backend/Cargo.toml");
 const restricted = configuration === "restricted-candidate";
+const runExactCliWorkflows = restricted && process.platform !== "win32";
 if (restricted) {
   cliWorkflowTestNames.push(
     "engine::rom::tests::cli_reports_verified_transfer_when_remote_cleanup_remains_pending",
@@ -108,12 +109,17 @@ if (restricted) {
     "engine::rom::tests::cli_refuses_mutation_when_service_authority_changes_at_each_stage",
     "engine::rom::tests::cli_blocks_mutation_when_configured_runtime_root_has_a_legacy_marker",
     "engine::rom::tests::cli_excludes_competing_reconciliation_and_recovers_a_quiescent_stale_owner",
-  "engine::rom::tests::cli_keeps_obligations_unresolved_when_lock_or_terminal_evidence_is_ambiguous",
-  "engine::rom::tests::cli_preserves_replacement_owner_and_rejects_reused_process_identity",
+    "engine::rom::tests::cli_keeps_obligations_unresolved_when_lock_or_terminal_evidence_is_ambiguous",
+    "engine::rom::tests::cli_preserves_replacement_owner_and_rejects_reused_process_identity",
     "engine::rom::tests::cli_rejects_cleanup_acknowledgment_from_another_owner",
   );
 }
-if (!restricted) {
+if (runExactCliWorkflows) {
+  // The exact pass verifies that each of these cases ran. Keep them out of the broad pass.
+  for (const testName of cliWorkflowTestNames) {
+    testFilters.push("--skip", testName);
+  }
+} else if (!restricted) {
   for (const testName of cliWorkflowTestNames) {
     if (cliReadOnlyTestNames.has(testName) || testName === ordinaryCliRefusalTestName) {
       continue;
@@ -157,7 +163,7 @@ if (result.signal) {
 }
 process.exitCode = result.status ?? 1;
 
-if (restricted && process.exitCode === 0 && process.platform !== "win32") {
+if (runExactCliWorkflows && process.exitCode === 0) {
   for (const testName of cliWorkflowTestNames) {
     const checked = spawnSync(
       "cargo",
