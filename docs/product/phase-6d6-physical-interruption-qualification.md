@@ -109,16 +109,20 @@ The supervisor uses one five-second budget to observe the matching arm
 consumption, the owned child PID, the matching mutation event, a complete
 bounded readiness record naming that PID, and an operation-bound live sample.
 Partial records, EOF, oversized or malformed records, startup failure, missing
-events, or a dead or terminal child fail the handshake. On supervisor failure
-or unwind, its cleanup guard signals an independent watchdog and writes exit
-status 39 to release the fixture. After the ADB call returns, the test waits up
-to six seconds for the supervisor result; if that bound expires, it signals the
-rescue watchdog before joining the helper. If the ADB call unwinds, the test
-catches the panic long enough to signal rescue, release its FIFO handle, and
-join the helper before resuming the panic. The cleanup guard itself only
-signals and releases the fixture; it does not join or detach a worker. The
-owned-process path retains its two-second reaping and two-second local
-process-tree-settlement bounds. A successful timeout test requires `TimedOut`
+events, or a dead or terminal child fail the handshake. The setup wait and the
+supervisor handshake each have a five-second bound. On supervisor failure or
+test-side unwind after the worker starts, `ControlledAdbRunnerThread::drop`
+requests cancellation through the separate token and writes status 39 to the
+control FIFO. Each wait for a runner result is capped at four seconds. The
+worker then gets a one-second completion probe; if it remains live, the guard
+joins it so the child-owning worker stays attached until cleanup finishes. That
+conditional join has no separate timeout. On the successful path, `finish`
+checks terminal and post-terminal liveness events plus OS-level child and
+process-group absence, then allows one second for the worker to exit. The worker
+catches a runner panic and reports it as a `Panicked` result. Owned-process
+cancellation retains its two-second reaping and two-second local process-tree
+settlement bounds; those process-cleanup bounds do not bound the conditional
+thread join. A successful timeout test requires `TimedOut`
 with confirmed cleanup, a terminal lifecycle event, a post-terminal
 `alive: false` sample, and OS checks showing that both the child PID and its
 process group are absent.
