@@ -25,7 +25,8 @@ fn create_controlled_adb_fifo_fixture() -> ControlledAdbFifoFixture {
     std::fs::write(
         &executable,
         format!(
-            "#!/bin/sh\nprintf 'READY/1/%s\\n' \"$$\" > {quoted_readiness}\n\
+            "#!/bin/sh\nif [ \"$#\" -eq 5 ] && [ \"$1\" = '-s' ] && [ \"$2\" = 'reviewed-emulator' ] && [ \"$3\" = 'install' ] && [ \"$4\" = '-r' ] && [ \"$5\" = 'fixture.apk' ]; then :; else exit 39; fi\n\
+             printf 'READY/1/%s\\n' \"$$\" > {quoted_readiness}\n\
              IFS= read -r exit_code < {quoted_control}\n\
              case \"$exit_code\" in 37) exit 37 ;; *) exit 39 ;; esac\n"
         ),
@@ -71,6 +72,7 @@ struct ControlledAdbFifoFixture {
 enum ControlledAdbOutcome {
     Timeout,
     CommandFailed,
+    WatchdogCancellation,
 }
 
 #[cfg(unix)]
@@ -78,19 +80,22 @@ struct ControlledAdbSupervisor {
     readiness: File,
     control: File,
     observer: OwnedProcessObservationHandle,
+    operation: ProcessOperation,
     consumed: std::sync::mpsc::Receiver<()>,
+    pending_poll: std::sync::mpsc::Receiver<()>,
     sender: Option<crate::owned_process::TestProcessDeadlineSignalSender>,
-    watchdog: crate::owned_process::TestProcessDeadlineWatchdog,
-    settled: std::sync::mpsc::Receiver<bool>,
+    watchdog: Option<crate::owned_process::TestProcessDeadlineWatchdog>,
     outcome: ControlledAdbOutcome,
     timeout: std::time::Duration,
 }
 
 #[cfg(unix)]
+#[derive(Clone)]
 struct ControlledAdbEvidence {
     operation_id: crate::owned_process::OwnedProcessOperationId,
     child_pid: u32,
     alive_after_sender_close: Option<bool>,
+    deadline_polled_pending_after_sender_close: bool,
 }
 
 #[cfg(unix)]
@@ -103,11 +108,13 @@ struct ControlledAdbCleanup {
 
 #[cfg(unix)]
 impl ControlledAdbCleanup {
-    /// Release the command without disarming the failure cleanup.
-    fn release(&mut self, frame: &[u8]) -> std::io::Result<()> {
+    fn rescue(&mut self) {
         use std::io::Write;
 
-        self.control.write_all(frame)
+        if self.armed {
+            let _ = self.watchdog.signal();
+            let _ = self.control.write_all(b"39\n");
+        }
     }
 
     fn finish_after_runner_settlement(&mut self) {
@@ -118,11 +125,246 @@ impl ControlledAdbCleanup {
 #[cfg(unix)]
 impl Drop for ControlledAdbCleanup {
     fn drop(&mut self) {
-        use std::io::Write;
+        self.rescue();
+    }
+}
 
-        if self.armed {
-            let _ = self.watchdog.signal();
-            let _ = self.control.write_all(b"39\n");
+#[cfg(unix)]
+struct ControlledAdbSetup {
+    sender: crate::owned_process::TestProcessDeadlineSignalSender,
+    watchdog: crate::owned_process::TestProcessDeadlineWatchdog,
+    consumed: std::sync::mpsc::Receiver<()>,
+    pending_poll: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(unix)]
+enum ControlledAdbRunnerResult {
+    Returned(Result<AdbCommandResult, AdbCommandError>),
+    Panicked(String),
+    NotStarted,
+}
+
+#[cfg(unix)]
+struct ControlledAdbRunnerThread {
+    setup: Option<std::sync::mpsc::Receiver<ControlledAdbSetup>>,
+    start: Option<std::sync::mpsc::SyncSender<()>>,
+    result_receiver: std::sync::mpsc::Receiver<ControlledAdbRunnerResult>,
+    result: Option<ControlledAdbRunnerResult>,
+    join: Option<std::thread::JoinHandle<()>>,
+    observer: OwnedProcessObservationHandle,
+    evidence: Option<ControlledAdbEvidence>,
+    cleanup: Option<ControlledAdbCleanup>,
+}
+
+#[cfg(unix)]
+impl ControlledAdbRunnerThread {
+    fn spawn(
+        mut runner: AdbCommandRunner,
+        args: Vec<String>,
+        operation: ProcessOperation,
+        observer: OwnedProcessObservationHandle,
+    ) -> Self {
+        let (setup_sender, setup) = std::sync::mpsc::sync_channel(1);
+        let (start, start_receiver) = std::sync::mpsc::sync_channel(0);
+        let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(1);
+        let join = std::thread::spawn(move || {
+            let (guard, sender, watchdog, consumed, pending_poll) =
+                crate::owned_process::arm_test_process_deadline_signal(operation);
+            if setup_sender
+                .send(ControlledAdbSetup {
+                    sender,
+                    watchdog,
+                    consumed,
+                    pending_poll,
+                })
+                .is_err()
+            {
+                return;
+            }
+            if start_receiver.recv().is_err() {
+                drop(guard);
+                let _ = result_sender.send(ControlledAdbRunnerResult::NotStarted);
+                return;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runner.run(args, true, operation)
+            }));
+            let result = match result {
+                Ok(result) => ControlledAdbRunnerResult::Returned(result),
+                Err(payload) => {
+                    let message = payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| {
+                            payload
+                                .downcast_ref::<&str>()
+                                .map(|message| (*message).to_string())
+                        })
+                        .unwrap_or_else(|| "controlled ADB runner panicked".to_string());
+                    ControlledAdbRunnerResult::Panicked(message)
+                }
+            };
+            drop(guard);
+            let _ = result_sender.send(result);
+        });
+
+        Self {
+            setup: Some(setup),
+            start: Some(start),
+            result_receiver,
+            result: None,
+            join: Some(join),
+            observer,
+            evidence: None,
+            cleanup: None,
+        }
+    }
+
+    fn wait_for_setup(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<ControlledAdbSetup, String> {
+        self.setup
+            .take()
+            .ok_or_else(|| "controlled ADB worker setup was already consumed".to_string())?
+            .recv_timeout(timeout)
+            .map_err(|error| format!("controlled ADB worker did not arm its deadline: {error}"))
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        self.start
+            .take()
+            .ok_or_else(|| "controlled ADB worker was already started".to_string())?
+            .send(())
+            .map_err(|_| "controlled ADB worker stopped before execution".to_string())
+    }
+
+    fn install_cleanup(
+        &mut self,
+        watchdog: crate::owned_process::TestProcessDeadlineWatchdog,
+        control: File,
+    ) {
+        assert!(
+            self.cleanup.is_none(),
+            "controlled cleanup is already installed"
+        );
+        self.cleanup = Some(ControlledAdbCleanup {
+            watchdog,
+            control,
+            armed: true,
+        });
+    }
+
+    fn finish(
+        &mut self,
+        evidence: ControlledAdbEvidence,
+        timeout: std::time::Duration,
+    ) -> Result<ControlledAdbRunnerResult, String> {
+        self.evidence = Some(evidence.clone());
+        if self.result.is_none() {
+            self.result = Some(
+                self.result_receiver
+                    .recv_timeout(timeout)
+                    .map_err(|error| format!("controlled ADB runner did not settle: {error}"))?,
+            );
+        }
+        match self.result.as_ref() {
+            Some(ControlledAdbRunnerResult::Panicked(message)) => {
+                return Err(format!("controlled ADB runner panicked: {message}"));
+            }
+            Some(ControlledAdbRunnerResult::NotStarted) => {
+                return Err("controlled ADB runner stopped before execution".to_string());
+            }
+            Some(ControlledAdbRunnerResult::Returned(_)) => {}
+            None => return Err("controlled ADB runner returned no result".to_string()),
+        }
+        assert_controlled_adb_child_settled(&self.observer, &evidence);
+        self.join_worker(std::time::Duration::from_secs(1))?;
+        if let Some(cleanup) = self.cleanup.as_mut() {
+            cleanup.finish_after_runner_settlement();
+        }
+        self.result
+            .take()
+            .ok_or_else(|| "controlled ADB runner result was already consumed".to_string())
+    }
+
+    fn join_worker(&mut self, timeout: std::time::Duration) -> Result<(), String> {
+        use std::time::Instant;
+
+        let started = Instant::now();
+        while self.join.as_ref().is_some_and(|join| !join.is_finished()) {
+            if started.elapsed() >= timeout {
+                return Err("controlled ADB worker did not exit after runner settlement".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if let Some(join) = self.join.take() {
+            join.join().map_err(|_| {
+                "controlled ADB worker thread panicked after settlement".to_string()
+            })?;
+        }
+        Ok(())
+    }
+
+    fn join_after_cancellation_request(&mut self) {
+        if self.join_worker(std::time::Duration::from_secs(1)).is_err() {
+            // Cancellation and fixture release were requested first. Waiting
+            // here prevents detaching a worker that still owns a child to reap.
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ControlledAdbRunnerThread {
+    fn drop(&mut self) {
+        if self.join.is_none() {
+            return;
+        }
+        let started = self.start.is_none();
+        self.start.take();
+        if let Some(cleanup) = self.cleanup.as_mut() {
+            cleanup.rescue();
+        }
+        if started {
+            if self.result.is_none() {
+                self.result = self
+                    .result_receiver
+                    .recv_timeout(std::time::Duration::from_secs(4))
+                    .ok();
+            }
+            self.join_after_cancellation_request();
+            if self.result.is_none() {
+                self.result = self.result_receiver.try_recv().ok();
+            }
+            let evidence = self.evidence.clone().or_else(|| {
+                self.observer
+                    .wait_for_spawned_pid(std::time::Duration::from_secs(1))
+                    .ok()
+                    .map(|(operation_id, child_pid)| ControlledAdbEvidence {
+                        operation_id,
+                        child_pid,
+                        alive_after_sender_close: None,
+                        deadline_polled_pending_after_sender_close: false,
+                    })
+            });
+            match evidence {
+                Some(evidence) => {
+                    assert!(
+                        controlled_adb_child_and_group_are_absent(&evidence),
+                        "owned-process cancellation must leave no child or process group"
+                    );
+                }
+                None => {
+                    // This branch is reachable only while unwinding or
+                    // returning an error. Never treat a missing PID as child
+                    // settlement or as successful timeout qualification.
+                }
+            }
+        } else {
+            self.join_after_cancellation_request();
         }
     }
 }
@@ -281,108 +523,108 @@ fn wait_for_controlled_adb_liveness(
 fn supervise_controlled_adb_fixture(
     supervisor: ControlledAdbSupervisor,
 ) -> Result<ControlledAdbEvidence, String> {
-    use std::time::{Duration, Instant};
+    use std::io::Write;
+    use std::time::Instant;
 
     let ControlledAdbSupervisor {
         mut readiness,
-        control,
+        mut control,
         observer,
+        operation,
         consumed,
+        pending_poll,
         mut sender,
         watchdog,
-        settled,
         outcome,
         timeout,
     } = supervisor;
     let started = Instant::now();
-    let mut cleanup = ControlledAdbCleanup {
-        watchdog,
-        control,
-        armed: true,
-    };
-    let result = (|| {
-        let remaining = || timeout.saturating_sub(started.elapsed());
-        consumed
-            .recv_timeout(remaining())
-            .map_err(|error| format!("matching deadline arm was not consumed: {error}"))?;
-        let (operation_id, child_pid) = observer
-            .wait_for_spawned_pid(remaining())
-            .map_err(|error| format!("owned child spawn was not acknowledged: {error}"))?;
-        let mutation_id = observer
-            .wait_for_mutation(ProcessOperation::ShellMutation, remaining())
-            .map_err(|error| format!("mutating ADB operation did not start: {error}"))?;
-        if mutation_id != operation_id {
-            return Err("spawn and mutation events did not share one operation ID".into());
-        }
-
-        let record = wait_for_controlled_adb_readiness(&mut readiness, remaining())?;
-        validate_controlled_adb_readiness_record(&record, child_pid)?;
-        let event_count = observer.events().len();
-        observer
-            .request_liveness_sample(operation_id)
-            .map_err(|error| format!("owned-child liveness request failed: {error}"))?;
-        let (live, terminal) =
-            wait_for_controlled_adb_liveness(&observer, operation_id, event_count, remaining())
-                .map_err(|error| format!("owned-child liveness sample failed: {error}"))?;
-        if live != Some(true) || terminal {
-            return Err("fixture was not confirmed alive under its owned operation".into());
-        }
-
-        let mut evidence = ControlledAdbEvidence {
-            operation_id,
-            child_pid,
-            alive_after_sender_close: None,
-        };
-        match outcome {
-            ControlledAdbOutcome::Timeout => {
-                let sender = sender
-                    .take()
-                    .ok_or_else(|| "controlled timeout sender was already closed".to_string())?;
-                if !sender.signal() {
-                    return Err("controlled deadline signal could not be delivered".into());
-                }
-                drop(sender);
-            }
-            ControlledAdbOutcome::CommandFailed => {
-                drop(sender.take());
-                std::thread::sleep(Duration::from_millis(50));
-                let event_count = observer.events().len();
-                observer
-                    .request_liveness_sample(operation_id)
-                    .map_err(|error| format!("post-closure liveness request failed: {error}"))?;
-                let (after_close, terminal) = wait_for_controlled_adb_liveness(
-                    &observer,
-                    operation_id,
-                    event_count,
-                    remaining(),
-                )
-                .map_err(|error| format!("post-closure liveness sample failed: {error}"))?;
-                evidence.alive_after_sender_close = after_close;
-                if after_close != Some(true) || terminal {
-                    return Err(
-                        "sender closure terminated the fixture before command failure".into(),
-                    );
-                }
-                cleanup
-                    .release(b"37\n")
-                    .map_err(|error| format!("fixture command-failure release failed: {error}"))?;
-            }
-        }
-        Ok(evidence)
-    })();
-    match result {
-        Ok(evidence) => match settled.recv_timeout(timeout.saturating_sub(started.elapsed())) {
-            Ok(true) => {
-                cleanup.finish_after_runner_settlement();
-                Ok(evidence)
-            }
-            Ok(false) => Err("owned ADB runner returned without confirmed settlement".into()),
-            Err(error) => Err(format!(
-                "owned ADB runner did not settle before the watchdog: {error}"
-            )),
-        },
-        Err(error) => Err(error),
+    let remaining = || timeout.saturating_sub(started.elapsed());
+    consumed
+        .recv_timeout(remaining())
+        .map_err(|error| format!("matching deadline arm was not consumed: {error}"))?;
+    let (operation_id, child_pid) = observer
+        .wait_for_spawned_pid(remaining())
+        .map_err(|error| format!("owned child spawn was not acknowledged: {error}"))?;
+    let mutation_id = observer
+        .wait_for_mutation(operation, remaining())
+        .map_err(|error| format!("mutating ADB operation did not start: {error}"))?;
+    if mutation_id != operation_id {
+        return Err("spawn and mutation events did not share one operation ID".into());
     }
+
+    let record = wait_for_controlled_adb_readiness(&mut readiness, remaining())?;
+    validate_controlled_adb_readiness_record(&record, child_pid)?;
+    let event_count = observer.events().len();
+    observer
+        .request_liveness_sample(operation_id)
+        .map_err(|error| format!("owned-child liveness request failed: {error}"))?;
+    let (live, terminal) =
+        wait_for_controlled_adb_liveness(&observer, operation_id, event_count, remaining())
+            .map_err(|error| format!("owned-child liveness sample failed: {error}"))?;
+    if live != Some(true) || terminal {
+        return Err("fixture was not confirmed alive under its owned operation".into());
+    }
+
+    let mut evidence = ControlledAdbEvidence {
+        operation_id,
+        child_pid,
+        alive_after_sender_close: None,
+        deadline_polled_pending_after_sender_close: false,
+    };
+    match outcome {
+        ControlledAdbOutcome::Timeout => {
+            let sender = sender
+                .take()
+                .ok_or_else(|| "controlled timeout sender was already closed".to_string())?;
+            if !sender.signal() {
+                return Err("controlled deadline signal could not be delivered".into());
+            }
+            drop(sender);
+        }
+        ControlledAdbOutcome::CommandFailed | ControlledAdbOutcome::WatchdogCancellation => {
+            drop(sender.take());
+            pending_poll
+                .recv_timeout(remaining())
+                .map_err(|error| format!("deadline future did not acknowledge pending poll after sender closure: {error}"))?;
+            evidence.deadline_polled_pending_after_sender_close = true;
+
+            let event_count = observer.events().len();
+            observer
+                .request_liveness_sample(operation_id)
+                .map_err(|error| format!("post-closure liveness request failed: {error}"))?;
+            let (after_close, terminal) =
+                wait_for_controlled_adb_liveness(&observer, operation_id, event_count, remaining())
+                    .map_err(|error| format!("post-closure liveness sample failed: {error}"))?;
+            evidence.alive_after_sender_close = after_close;
+            if after_close != Some(true) || terminal {
+                return Err(
+                    "sender closure terminated the fixture before the controlled outcome".into(),
+                );
+            }
+
+            match outcome {
+                ControlledAdbOutcome::CommandFailed => control
+                    .write_all(b"37\n")
+                    .map_err(|error| format!("fixture command-failure release failed: {error}"))?,
+                ControlledAdbOutcome::WatchdogCancellation => {
+                    if !watchdog
+                        .as_ref()
+                        .ok_or_else(|| {
+                            "owned-process cleanup watchdog was not configured".to_string()
+                        })?
+                        .signal()
+                    {
+                        return Err(
+                            "owned-process cleanup watchdog did not request cancellation".into(),
+                        );
+                    }
+                }
+                ControlledAdbOutcome::Timeout => unreachable!(),
+            }
+        }
+    }
+    Ok(evidence)
 }
 
 #[cfg(unix)]
@@ -390,23 +632,36 @@ fn assert_controlled_adb_child_settled(
     observer: &OwnedProcessObservationHandle,
     evidence: &ControlledAdbEvidence,
 ) {
-    observer
+    assert!(
+        controlled_adb_child_is_settled(observer, evidence),
+        "owned child must publish terminal and post-terminal liveness evidence, be reaped, and leave no process group"
+    );
+}
+
+#[cfg(unix)]
+fn controlled_adb_child_is_settled(
+    observer: &OwnedProcessObservationHandle,
+    evidence: &ControlledAdbEvidence,
+) -> bool {
+    if observer
         .request_liveness_sample(evidence.operation_id)
-        .expect("terminal operation should accept an exact liveness sample");
+        .is_err()
+    {
+        return false;
+    }
     let events = observer.events();
-    let terminal_index = events
-        .iter()
-        .rposition(|event| {
-            matches!(
-                event,
-                crate::owned_process::OwnedProcessLifecycleEvent::Terminal {
-                    operation_id,
-                    ..
-                } if *operation_id == evidence.operation_id
-            )
-        })
-        .expect("the owned operation should publish its terminal event");
-    assert!(events[terminal_index + 1..].iter().any(|event| {
+    let Some(terminal_index) = events.iter().rposition(|event| {
+        matches!(
+            event,
+            crate::owned_process::OwnedProcessLifecycleEvent::Terminal {
+                operation_id,
+                ..
+            } if *operation_id == evidence.operation_id
+        )
+    }) else {
+        return false;
+    };
+    if !events[terminal_index + 1..].iter().any(|event| {
         matches!(
             event,
             crate::owned_process::OwnedProcessLifecycleEvent::LivenessSampled {
@@ -416,52 +671,108 @@ fn assert_controlled_adb_child_settled(
                 ..
             } if *operation_id == evidence.operation_id
         )
-    }));
+    }) {
+        return false;
+    }
 
+    controlled_adb_child_and_group_are_absent(evidence)
+}
+
+#[cfg(unix)]
+fn controlled_adb_child_and_group_are_absent(evidence: &ControlledAdbEvidence) -> bool {
     let child = evidence.child_pid as libc::pid_t;
     let child_status = unsafe { libc::kill(child, 0) };
-    assert_eq!(
-        child_status, -1,
-        "the owned child PID should be absent after bounded reaping"
-    );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH),
-        "the child PID check should report no such process"
-    );
+    let child_error = std::io::Error::last_os_error();
     let group_status = unsafe { libc::kill(-child, 0) };
-    assert_eq!(group_status, -1, "the owned process group should be empty");
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH),
-        "the process-group check should report no such group"
+    let group_error = std::io::Error::last_os_error();
+    child_status == -1
+        && child_error.raw_os_error() == Some(libc::ESRCH)
+        && group_status == -1
+        && group_error.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+fn run_controlled_adb_case(
+    operation: ProcessOperation,
+    args: Vec<String>,
+    outcome: ControlledAdbOutcome,
+) -> Result<
+    (
+        Result<AdbCommandResult, AdbCommandError>,
+        ControlledAdbEvidence,
+        bool,
+    ),
+    String,
+> {
+    use std::time::Duration;
+
+    const WATCHDOG: Duration = Duration::from_secs(5);
+    const RUNNER_SETTLEMENT: Duration = Duration::from_secs(4);
+
+    let ControlledAdbFifoFixture {
+        _directory,
+        executable,
+        readiness,
+        control,
+    } = create_controlled_adb_fifo_fixture();
+    let control_hold = control
+        .try_clone()
+        .map_err(|error| format!("control FIFO rescue handle could not be cloned: {error}"))?;
+    let observer = OwnedProcessObservationHandle::default();
+    let executor = ProcessAdbCommandExecutor::with_process_observer(observer.clone());
+    let runner = AdbCommandRunner::with_executor(
+        executable.to_string_lossy().into_owned(),
+        Some("reviewed-emulator".to_string()),
+        executor,
     );
+    let mut worker = ControlledAdbRunnerThread::spawn(runner, args, operation, observer.clone());
+    let setup = worker.wait_for_setup(WATCHDOG)?;
+    let watchdog = setup.watchdog.clone();
+    worker.install_cleanup(watchdog.clone(), control_hold);
+    worker.start()?;
+
+    let evidence = supervise_controlled_adb_fixture(ControlledAdbSupervisor {
+        readiness,
+        control,
+        observer,
+        operation,
+        consumed: setup.consumed,
+        pending_poll: setup.pending_poll,
+        sender: Some(setup.sender),
+        watchdog: Some(setup.watchdog),
+        outcome,
+        timeout: WATCHDOG,
+    })?;
+    let watchdog_requested = watchdog.is_requested();
+    let result = worker.finish(evidence.clone(), RUNNER_SETTLEMENT)?;
+
+    let ControlledAdbRunnerResult::Returned(result) = result else {
+        return Err("controlled ADB runner did not return a command result".into());
+    };
+    Ok((result, evidence, watchdog_requested))
 }
 
 #[cfg(unix)]
 #[test]
 fn controlled_adb_supervisor_rejects_missing_child_startup_ack() {
     let fixture = create_controlled_adb_fifo_fixture();
-    let (guard, sender, watchdog, _unused_consumed) =
-        crate::owned_process::arm_test_process_deadline_signal(ProcessOperation::ShellMutation);
     let (consumed_sender, consumed) = std::sync::mpsc::sync_channel(1);
     consumed_sender
         .send(())
         .expect("simulated matching deadline arm should be consumed");
-    let (_settled_sender, settled) = std::sync::mpsc::sync_channel(1);
-
+    let (_pending_poll_sender, pending_poll) = std::sync::mpsc::sync_channel(1);
     let result = supervise_controlled_adb_fixture(ControlledAdbSupervisor {
         readiness: fixture.readiness,
         control: fixture.control,
         observer: OwnedProcessObservationHandle::default(),
+        operation: ProcessOperation::ShellMutation,
         consumed,
-        sender: Some(sender),
-        watchdog,
-        settled,
+        pending_poll,
+        sender: None,
+        watchdog: None,
         outcome: ControlledAdbOutcome::Timeout,
         timeout: std::time::Duration::from_millis(20),
     });
-    drop(guard);
 
     let error = match result {
         Err(error) => error,
@@ -473,216 +784,66 @@ fn controlled_adb_supervisor_rejects_missing_child_startup_ack() {
 #[cfg(unix)]
 #[test]
 fn mutating_adb_timeout_is_reported_after_child_reaping() {
-    use std::time::Duration;
+    let (result, evidence, watchdog_requested) = run_controlled_adb_case(
+        ProcessOperation::Install,
+        vec!["install".into(), "-r".into(), "fixture.apk".into()],
+        ControlledAdbOutcome::Timeout,
+    )
+    .expect("only a valid live-child handshake can qualify timeout");
 
-    const WATCHDOG: Duration = Duration::from_secs(5);
-    let fixture = create_controlled_adb_fifo_fixture();
-    let mut control_hold = fixture
-        .control
-        .try_clone()
-        .expect("control FIFO hold should be clonable");
-    let observer = OwnedProcessObservationHandle::default();
-    let executor = ProcessAdbCommandExecutor::with_process_observer(observer.clone());
-    let mut runner = AdbCommandRunner::with_executor(
-        fixture.executable.to_string_lossy().into_owned(),
-        Some("reviewed-emulator".to_string()),
-        executor,
+    assert!(
+        !watchdog_requested,
+        "deadline delivery must not use watchdog cancellation"
     );
-    let (guard, sender, watchdog, consumed) =
-        crate::owned_process::arm_test_process_deadline_signal(ProcessOperation::ShellMutation);
-    let rescue_watchdog = watchdog.clone();
-    let supervisor_observer = observer.clone();
-    let (settled_sender, settled) = std::sync::mpsc::sync_channel(1);
-    let (supervision_sender, supervision_receiver) = std::sync::mpsc::sync_channel(1);
-    let supervisor = std::thread::spawn(move || {
-        let result = supervise_controlled_adb_fixture(ControlledAdbSupervisor {
-            readiness: fixture.readiness,
-            control: fixture.control,
-            observer: supervisor_observer,
-            consumed,
-            sender: Some(sender),
-            watchdog,
-            settled,
-            outcome: ControlledAdbOutcome::Timeout,
-            timeout: WATCHDOG,
-        });
-        let _ = supervision_sender.send(result);
-    });
-
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runner.run(
-            vec!["shell".to_string(), "mutate".to_string()],
-            true,
-            ProcessOperation::ShellMutation,
-        )
-    }));
-    let runner_settled = matches!(
-        &result,
-        Ok(Err(AdbCommandError::TimedOut {
-            cleanup: ProcessCleanup::Confirmed
-        }))
-    );
-    let _ = settled_sender.send(runner_settled);
-    if !runner_settled {
-        let _ = rescue_watchdog.signal();
-        use std::io::Write;
-        let _ = control_hold.write_all(b"39\n");
-    }
-    let supervision = match supervision_receiver.recv_timeout(WATCHDOG + Duration::from_secs(1)) {
-        Ok(supervision) => {
-            supervisor
-                .join()
-                .expect("fixture supervisor should exit after reporting settlement");
-            supervision
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            supervisor
-                .join()
-                .expect("fixture supervisor should not panic");
-            panic!("fixture supervisor exited without reporting settlement");
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let _ = rescue_watchdog.signal();
-            use std::io::Write;
-            let _ = control_hold.write_all(b"39\n");
-            match supervision_receiver.recv_timeout(Duration::from_secs(1)) {
-                Ok(supervision) => {
-                    supervisor
-                        .join()
-                        .expect("fixture supervisor should exit after rescue");
-                    supervision
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    supervisor
-                        .join()
-                        .expect("fixture supervisor should not panic after rescue");
-                    panic!("fixture supervisor exited without reporting after rescue");
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    std::process::abort();
-                }
-            }
-        }
-    };
-    drop(control_hold);
-    drop(guard);
-    let result = match result {
-        Ok(result) => result,
-        Err(payload) => std::panic::resume_unwind(payload),
-    };
-    let evidence = supervision.expect("only a valid live-child handshake can qualify timeout");
     assert!(matches!(
         result,
         Err(AdbCommandError::TimedOut {
             cleanup: ProcessCleanup::Confirmed
         })
     ));
-    assert_controlled_adb_child_settled(&observer, &evidence);
+    assert!(!evidence.deadline_polled_pending_after_sender_close);
 }
 
 #[cfg(unix)]
 #[test]
 fn dropped_deadline_sender_keeps_adb_command_failure_distinct_from_timeout() {
-    use std::time::Duration;
+    let (result, evidence, watchdog_requested) = run_controlled_adb_case(
+        ProcessOperation::Install,
+        vec!["install".into(), "-r".into(), "fixture.apk".into()],
+        ControlledAdbOutcome::CommandFailed,
+    )
+    .expect("the negative-control handshake should be valid");
 
-    const WATCHDOG: Duration = Duration::from_secs(5);
-    let fixture = create_controlled_adb_fifo_fixture();
-    let mut control_hold = fixture
-        .control
-        .try_clone()
-        .expect("control FIFO hold should be clonable");
-    let observer = OwnedProcessObservationHandle::default();
-    let executor = ProcessAdbCommandExecutor::with_process_observer(observer.clone());
-    let mut runner = AdbCommandRunner::with_executor(
-        fixture.executable.to_string_lossy().into_owned(),
-        Some("reviewed-emulator".to_string()),
-        executor,
-    );
-    let (guard, sender, watchdog, consumed) =
-        crate::owned_process::arm_test_process_deadline_signal(ProcessOperation::ShellMutation);
-    let rescue_watchdog = watchdog.clone();
-    let supervisor_observer = observer.clone();
-    let (settled_sender, settled) = std::sync::mpsc::sync_channel(1);
-    let (supervision_sender, supervision_receiver) = std::sync::mpsc::sync_channel(1);
-    let supervisor = std::thread::spawn(move || {
-        let result = supervise_controlled_adb_fixture(ControlledAdbSupervisor {
-            readiness: fixture.readiness,
-            control: fixture.control,
-            observer: supervisor_observer,
-            consumed,
-            sender: Some(sender),
-            watchdog,
-            settled,
-            outcome: ControlledAdbOutcome::CommandFailed,
-            timeout: WATCHDOG,
-        });
-        let _ = supervision_sender.send(result);
-    });
-
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runner.run(
-            vec!["shell".to_string(), "mutate".to_string()],
-            true,
-            ProcessOperation::ShellMutation,
-        )
-    }));
-    let runner_settled = matches!(
-        &result,
-        Ok(Err(AdbCommandError::CommandFailed { returncode: 37, .. }))
-    );
-    let _ = settled_sender.send(runner_settled);
-    if !runner_settled {
-        let _ = rescue_watchdog.signal();
-        use std::io::Write;
-        let _ = control_hold.write_all(b"39\n");
-    }
-    let supervision = match supervision_receiver.recv_timeout(WATCHDOG + Duration::from_secs(1)) {
-        Ok(supervision) => {
-            supervisor
-                .join()
-                .expect("fixture supervisor should exit after reporting settlement");
-            supervision
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            supervisor
-                .join()
-                .expect("fixture supervisor should not panic");
-            panic!("fixture supervisor exited without reporting settlement");
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let _ = rescue_watchdog.signal();
-            use std::io::Write;
-            let _ = control_hold.write_all(b"39\n");
-            match supervision_receiver.recv_timeout(Duration::from_secs(1)) {
-                Ok(supervision) => {
-                    supervisor
-                        .join()
-                        .expect("fixture supervisor should exit after rescue");
-                    supervision
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    supervisor
-                        .join()
-                        .expect("fixture supervisor should not panic after rescue");
-                    panic!("fixture supervisor exited without reporting after rescue");
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    std::process::abort();
-                }
-            }
-        }
-    };
-    drop(control_hold);
-    drop(guard);
-    let result = match result {
-        Ok(result) => result,
-        Err(payload) => std::panic::resume_unwind(payload),
-    };
-    let evidence = supervision.expect("the negative-control handshake should be valid");
     assert_eq!(evidence.alive_after_sender_close, Some(true));
+    assert!(evidence.deadline_polled_pending_after_sender_close);
+    assert!(
+        !watchdog_requested,
+        "sender closure must not activate cleanup cancellation"
+    );
     assert!(matches!(
         result,
         Err(AdbCommandError::CommandFailed { returncode: 37, .. })
     ));
-    assert_controlled_adb_child_settled(&observer, &evidence);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_child_watchdog_cancels_owned_install_without_qualifying_timeout() {
+    let (result, evidence, watchdog_requested) = run_controlled_adb_case(
+        ProcessOperation::Install,
+        vec!["install".into(), "-r".into(), "fixture.apk".into()],
+        ControlledAdbOutcome::WatchdogCancellation,
+    )
+    .expect("watchdog cleanup must settle the live owned child within its bound");
+
+    assert_eq!(evidence.alive_after_sender_close, Some(true));
+    assert!(evidence.deadline_polled_pending_after_sender_close);
+    assert!(watchdog_requested);
+    assert!(matches!(
+        result,
+        Err(AdbCommandError::ProcessFailed {
+            kind: ProcessFailureKind::Cancelled,
+            cleanup: ProcessCleanup::Confirmed
+        })
+    ));
 }

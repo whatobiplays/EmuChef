@@ -12,7 +12,7 @@ Tracker references identify existing issues or stable proposed successors. In #9
 
 | ID | Source and obligation | Current evidence disposition | Accountable role and downstream gate | Tracker references |
 | --- | --- | --- | --- | --- |
-| QO-01 | Phase 6D.6 interruption matrix, evidence schema, and validator | The evidence contract validates as incomplete with a temporary UI-binding index: two historical passing records for each of the nine listed non-host-sleep scenarios and four host-sleep passes are accepted; `identity_replacement` reps 1–2 and `ui_smoke_composite` reps 1–2 remain missing. The host-sleep records are limited to their recorded Pocket S2 Pro builds. The repository-default command currently fails on the stale checked-in UI-binding index at baseline `140c838a30bb7c79d1695bd42fa87626d36b1a7a` and on this candidate; the tracked index was not changed. The four blocked attempts do not count as passes. The detailed inventory retains every accepted record and blocked attempt. | Engine lifecycle owner; exact-build release owner. | B — native Engine foundations (proposed in #95 A2); F — Engine acceptance matrix (proposed in #95 A2); #66 |
+| QO-01 | Phase 6D.6 interruption matrix, evidence schema, and validator | Base physical-evidence validation reads 36 records and remains incomplete. Two historical passes for each of the nine listed non-host-sleep scenarios and four host-sleep passes remain accepted; `identity_replacement` reps 1–2 and `ui_smoke_composite` reps 1–2 are missing. `device_offline` remains conditional and has no record. Host-sleep evidence remains limited to the recorded Pocket S2 Pro builds. The historical UI-binding index verifies against its immutable recorded sources and is expected to reject the changed current execution source by digest; the tracked index was not regenerated. Four blocked attempts do not count as passes. The inherited inventory retains every accepted record and blocked attempt. | Engine lifecycle owner; exact-build release owner. | B — native Engine foundations (proposed in #95 A2); F — Engine acceptance matrix (proposed in #95 A2); #66 |
 | QO-02 | Phase 6D.6 identity replacement reps 1–2 | Both mandatory repetitions are missing. No waiver or inapplicability decision exists. | Engine admission owner; exact-build release owner. | B; F; #66 |
 | QO-03 | Phase 6D.6 host sleep before deadline reps 1–2 | Both repetitions pass current record validation on a historical Pocket S2 Pro build. Four blocked attempts do not count as passes. | Engine lifecycle owner; release owner for historical build-scope applicability. | B; F; #66 |
 | QO-04 | Phase 6D.6 host sleep after deadline reps 1–2 | Both repetitions pass current record validation on a historical Pocket S2 Pro build; no current-release or different-device claim. | Engine lifecycle owner; release owner for exact-build applicability. | B; F; #66 |
@@ -35,51 +35,60 @@ Tracker references identify existing issues or stable proposed successors. In #9
 
 ## Local process lifecycle test map and evidence limits
 
-These host tests check implementation behavior. They do not create physical
-Phase 6D.6 records or close a physical qualification obligation.
+These host tests establish Engine behavior at L2. They do not create physical Phase 6D.6 records or close an integration or physical qualification gate.
 
-- `owned_process.rs::output_error_precedes_sampled_completion_and_ready_deadline`,
-  `owned_process.rs::process_completion_precedes_a_simultaneously_ready_deadline`,
-  and `owned_process.rs::timeout_is_selected_only_when_output_and_process_are_pending`
-  pin output-error, completion, and timeout precedence.
-- `executor/adb/controlled_deadline_test_support.rs::mutating_adb_timeout_is_reported_after_child_reaping`
-  binds a FIFO readiness PID to the test-only acknowledgment of the spawned
-  child, samples liveness under the same operation ID, and requires a timeout
-  with confirmed cleanup and an absent child and process group.
-  `executor/adb/controlled_deadline_test_support.rs::dropped_deadline_sender_keeps_adb_command_failure_distinct_from_timeout`
-  confirms that sender closure leaves the child alive until an unrelated
-  nonzero exit is classified as `CommandFailed`.
-- `executor/adb/controlled_deadline_test_support.rs::controlled_adb_readiness_rejects_partial_records_and_premature_eof`,
-  `executor/adb/controlled_deadline_test_support.rs::controlled_adb_readiness_rejects_malformed_records_and_pid_mismatch`,
-  and `executor/adb/controlled_deadline_test_support.rs::controlled_adb_supervisor_rejects_missing_child_startup_ack`
-  keep incomplete readiness, invalid child identity, and missing startup
-  acknowledgement out of successful timeout qualification.
-- `owned_process.rs::controlled_deadline_signal_is_consumed_once_for_matching_operation`,
-  `owned_process.rs::dropping_controlled_deadline_sender_leaves_signal_pending`,
-  `owned_process.rs::controlled_deadline_signal_is_thread_local`,
-  `owned_process.rs::conflicting_deadline_arms_preserve_the_original_arm`,
-  and `owned_process.rs::controlled_deadline_guard_clears_after_unwind`
-  cover signal-arm matching, abandonment, isolation, conflict, and cleanup.
-- Native timer regressions remain in
-  `owned_process.rs::timed_out_process_reports_timeout_with_cleanup_evidence`,
-  `executor/adb.rs::process_executor_times_out_and_reaps_a_sleeping_fake_adb_binary`,
-  `executor/adb.rs::process_executor_times_out_and_reaps_a_fake_preflight_child`,
-  and `recipe_qualification_armsx1_emulator_tests.rs::adb_preflight_times_out_and_reaps_a_fake_sleeping_child`.
-- Local behavior tests include
-  `engine/cancellation_tests.rs::os_signal_requests_engine_cancellation_and_stops_a_controlled_effect`,
-  `engine/adb_identity.rs::review_rejects_adb_replacement_and_transport_or_fingerprint_changes`,
-  `executor/root_authority.rs::completed_root_probe_classifies_denied_and_unavailable_as_revoked`,
-  `executor_tests.rs::root_authority_failure_after_completed_mutation_uses_exact_private_marker`,
-  `executor/adb.rs::completed_storage_evidence_is_classified_from_stdout_and_stderr`,
-  and `executor/adb.rs::file_push_uses_writable_dd_fsync_and_classifies_delayed_storage_exhaustion`.
-  These cover cancellation behavior, identity guards, root classification, and
-  storage classification or command behavior. They do not establish physical
-  recovery or remote command settlement.
-- `engine/safety_state_tests.rs::a_local_process_exit_cannot_be_used_as_remote_quiescence_evidence`,
-  `executor.rs::missing_remote_quiescence_keeps_cleanup_unresolved`,
-  and `engine/safety_state_tests.rs::a_reviewed_admission_rechecks_state_after_another_operation_becomes_unresolved`
-  keep local process settlement separate from remote-device quiescence. A
-  reaped host child does not prove that an Android-side command stopped.
+### 1. Cancellation decisions → USB interruption and reconnection
+
+- **Controlled assertion (L2):** `engine/cancellation_tests.rs::os_signal_requests_engine_cancellation_and_stops_a_controlled_effect` verifies that cancellation stops a controlled local effect and leaves its obligation unresolved.
+- **Retained actual observation (L4) and status:** The inventory retains two accepted repetitions each for `cancellation_active`, `cancellation_boundary`, `usb_disconnect_active`, and `usb_disconnect_boundary`.
+- **Existing gate and downstream obligations:** QO-01 routes the interruption matrix to B, F, and #66. QO-18 retains cancellation regressions. QO-05 adds the included-Client gate for the UI cancellation subcase; both UI composite repetitions remain missing.
+- **Applicability limit:** The controlled test does not simulate USB interruption or reconnection. Historical records apply only to their recorded device and build. They do not establish another build's or device's behavior.
+
+### 2. Timeout classification → native suspend chronology
+
+- **Controlled assertion (L2):** `executor/adb/controlled_deadline_test_support.rs::mutating_adb_timeout_is_reported_after_child_reaping` checks the fake `Install` operation's timeout classification, owned-child PID binding, terminal and post-terminal liveness events, confirmed cleanup, and absence of the child and process group. `live_child_watchdog_cancels_owned_install_without_qualifying_timeout` checks that cancellation of a live child remains a confirmed cancellation, not a timeout. The sender-drop control and completion/output-error precedence tests remain separate assertions.
+- **Retained actual observation (L4) and status:** `host_sleep_before_deadline` and `host_sleep_after_deadline` each retain two accepted historical repetitions. `operation_timeout` retains two accepted repetitions. Four blocked host-sleep attempts remain blocked and do not count as passes.
+- **Existing gate and downstream obligations:** QO-01, QO-03, and QO-04 route these claims to B, F, and #66. QO-05 retains the included-Client host-sleep subcases; its two composite repetitions remain missing.
+- **Applicability limit:** The accepted suspend chronology is bound to the recorded Pocket S2 Pro builds. It does not qualify a current release build or another device. Host-process settlement does not establish remote Android command settlement.
+
+### 3. ENOSPC handling → actual Android low-storage behavior
+
+- **Controlled assertion (L2):** `executor/adb.rs::completed_storage_evidence_is_classified_from_stdout_and_stderr` checks classification of completed install and push storage errors. `executor/adb.rs::file_push_uses_writable_dd_fsync_and_classifies_delayed_storage_exhaustion` checks the delayed error reported during `fsync`.
+- **Retained actual observation (L4) and status:** `low_storage` repetitions 1 and 2 remain accepted historical records. The physical procedure uses a fixture-owned destination and retains its one-GiB reserve.
+- **Existing gate and downstream obligations:** QO-01 routes the physical scenario to B, F, and #66. QO-10 retains the storage-owner obligation #50. QO-05 includes the UI storage subcase in the two still-missing composite repetitions.
+- **Applicability limit:** Classification tests do not establish Android low-storage behavior, recovery, or remote settlement. The accepted physical records apply to their recorded device and build.
+
+### 4. Identity-change rejection → real device identity replacement
+
+- **Controlled assertion (L2):** `engine/adb_identity.rs::review_rejects_adb_replacement_and_transport_or_fingerprint_changes` accepts a matching identity and rejects changed transport, fingerprint or firmware, and ADB executable identity.
+- **Retained actual observation (L4) and status:** The accepted `identity_stability` records remain limited to stable identity. Both mandatory `identity_replacement` repetitions are missing; stability observations do not count as replacement evidence.
+- **Existing gate and downstream obligations:** QO-02 routes the missing replacement repetitions to B, F, and #66. QO-01 and QO-18 retain the wider identity obligations.
+- **Applicability limit:** No waiver or inapplicability decision exists. A deterministic identity-change rejection does not establish behavior during an actual device-replacement transition.
+
+### 5. Authority invalidation → actual root revocation
+
+- **Controlled assertion (L2):** `executor/root_authority.rs::completed_root_probe_classifies_denied_and_unavailable_as_revoked` classifies denied or unavailable probes as revoked authority. `executor_tests.rs::root_authority_failure_after_completed_mutation_uses_exact_private_marker` distinguishes revocation after a completed mutation from revocation before mutation.
+- **Retained actual observation (L4) and status:** `root_revocation` repetitions 1 and 2 remain accepted historical records. The procedure revokes root between privileged commands and checks a bounded cleanup-ready checkpoint after restoration.
+- **Existing gate and downstream obligations:** QO-01 retains the physical gate. QO-12 routes root actions, attempts, recovery, and cleanup to #57, #60, #83, #84, E, and #66. QO-13 keeps production real execution default-off and publication protection under #97. QO-05 includes the UI root subcase in the two missing composite repetitions.
+- **Applicability limit:** Probe classification does not perform physical revocation. Historical records apply only to their recorded device and build. No production authorization follows from this mapping.
+
+### 6. Durable unresolved-state handling → device-specific remote effects
+
+- **Controlled assertion (L2):** `engine/safety_state_tests.rs::a_local_process_exit_cannot_be_used_as_remote_quiescence_evidence` rejects local exit as remote-quiescence proof. `executor.rs::missing_remote_quiescence_keeps_cleanup_unresolved` keeps cleanup unresolved when remote evidence is absent. `engine/safety_state_tests.rs::a_reviewed_admission_rechecks_state_after_another_operation_becomes_unresolved` blocks new admission after another operation becomes unresolved. Settlement tests also reject a missing or invalid receipt.
+- **Retained actual observation and status:** Existing physical records remain valid for their individual interruption, storage, identity, root, or timeout scenarios. No standalone observation establishes general remote quiescence across device-specific effects.
+- **Qualification level and existing gate:** The state assertions are L2. Device-specific remote effects remain operation-specific L3/L4 evidence under QO-01 and the runner/workflow obligations in QO-12. QO-13 preserves the production default-off boundary.
+- **Applicability limit and downstream obligations:** Reaping the local process and confirming its process group is empty establishes host-side settlement only. It cannot prove an Android-side operation has stopped. QO-12 and QO-13 remain open under #57, #60, #83, #84, #97, and #66 as applicable.
+
+### Cross-cutting lifecycle evidence and limits
+
+- `owned_process.rs::output_error_precedes_sampled_completion_and_ready_deadline`, `owned_process.rs::process_completion_precedes_a_simultaneously_ready_deadline`, and `owned_process.rs::timeout_is_selected_only_when_output_and_process_are_pending` preserve output-error precedence, completion before a simultaneously ready deadline, and timeout selection only while output and process are pending.
+- `executor/adb/controlled_deadline_test_support.rs::dropped_deadline_sender_keeps_adb_command_failure_distinct_from_timeout` waits for an acknowledgment that the injected future was polled after sender closure and remained pending, confirms the child was still live, then requires the checked runner to return `CommandFailed { returncode: 37 }`.
+- `executor/adb/controlled_deadline_test_support.rs::controlled_adb_readiness_rejects_partial_records_and_premature_eof`, `executor/adb/controlled_deadline_test_support.rs::controlled_adb_readiness_rejects_malformed_records_and_pid_mismatch`, and `executor/adb/controlled_deadline_test_support.rs::controlled_adb_supervisor_rejects_missing_child_startup_ack` keep incomplete records, invalid child identity, and missing startup acknowledgment out of successful timeout qualification.
+- `executor/adb/controlled_deadline_test_support.rs::live_child_watchdog_cancels_owned_install_without_qualifying_timeout` exercises watchdog cancellation against an actual live owned child and requires confirmed cleanup. The watchdog uses the existing cancellation token and does not resolve the injected deadline future.
+- `owned_process.rs::controlled_deadline_signal_is_consumed_once_for_matching_operation`, `owned_process.rs::dropping_controlled_deadline_sender_leaves_signal_pending`, `owned_process.rs::controlled_deadline_watchdog_does_not_resolve_deadline_future`, `owned_process.rs::controlled_deadline_signal_is_thread_local`, `owned_process.rs::conflicting_deadline_arms_preserve_the_original_arm`, `owned_process.rs::dropping_unused_controlled_deadline_guard_removes_its_arm`, and `owned_process.rs::controlled_deadline_guard_clears_after_unwind` cover matching, sender abandonment, watchdog isolation, thread-local scope, conflicting arms, ordinary drop, and unwind cleanup.
+- Native timer regressions remain in `owned_process.rs::timed_out_process_reports_timeout_with_cleanup_evidence`, `executor/adb.rs::process_executor_times_out_and_reaps_a_sleeping_fake_adb_binary`, `executor/adb.rs::process_executor_times_out_and_reaps_a_fake_preflight_child`, and `recipe_qualification_armsx1_emulator_tests.rs::adb_preflight_times_out_and_reaps_a_fake_sleeping_child`. The 17 existing duration-based `arm_test_process_deadline` call sites remain on elapsed timers; their caller inventory is recorded with the PR validation evidence.
+- The validator still requires two `identity_replacement` and two `ui_smoke_composite` repetitions. `device_offline` remains conditional and cannot replace USB-disconnect evidence. The UI composite remains applicable when a Client is included in the candidate; binding and capture tooling do not satisfy its physical/UI evidence.
+- These tests establish local process settlement. Remote device quiescence requires separate evidence. Physical records, blocked attempts, provenance, and downstream gates remain in the [inherited evidence inventory](../qualification/inherited-evidence-disposition.md). D4 authorizes evidence mapping and does not reduce physical sampling.
 
 ## Disposition rules
 
