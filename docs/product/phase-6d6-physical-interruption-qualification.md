@@ -108,30 +108,33 @@ write `READY/1/<pid>` to a readiness FIFO, then blocks in `read` on a control
 FIFO. It has no polling loop or spawned descendants. The test keeps a parent
 handle to the control FIFO open until the checked ADB call returns, so closing
 the supervisor's handle cannot make the child exit before deadline arbitration.
-The supervisor uses one five-second budget to observe the matching arm
-consumption, the owned child PID, the matching mutation event, a complete
-bounded readiness record naming that PID, and an operation-bound live sample.
-Partial records, EOF, oversized or malformed records, startup failure, missing
-events, or a dead or terminal child fail the handshake. The setup wait and the
-supervisor handshake each have a five-second bound. On supervisor failure or
-test-side unwind after the worker starts, `ControlledAdbRunnerThread::drop`
-`finish` waits up to four seconds for the runner result and up to one second
-for the worker to exit. If a started runner fails or unwinds, RAII requests
-cancellation through the separate token, writes status 39 to the control FIFO,
-waits up to four seconds for the runner result, and then gives the worker one
-second to exit. If it remains live, the fixture aborts the test process with a
-cleanup-failure diagnostic; it never blocks on an unfinished join handle or
-detaches a live worker. That failure path cannot qualify a timeout. On the
-successful path, the test waits up to one second for the observer to append the
-requested post-terminal `alive: false` sample, then checks serialized event
-order and OS-level child and process-group absence. It gives the worker another
-one second to exit. The worker catches a runner panic and reports it as a
-`Panicked` result. Owned-process cancellation retains its
-two-second reaping and two-second local process-tree settlement bounds. A
-successful timeout test requires `TimedOut`
-with confirmed cleanup, a terminal lifecycle event, a post-terminal
-`alive: false` sample, and OS checks showing that both the child PID and its
-process group are absent.
+The supervisor has a five-second handshake budget after a separately bounded
+five-second setup wait. The handshake observes matching arm consumption, the
+owned child PID, the matching mutation event, a complete readiness record
+naming that PID, and an operation-bound live sample. Partial records, EOF,
+oversized or malformed records, startup failure, missing events, or a dead or
+terminal child fail the handshake.
+
+On normal completion, `finish` waits up to four seconds for the runner result,
+checks terminal and post-terminal liveness events plus OS-level child and
+process-group absence, then waits up to one second for the worker to exit before
+joining it. If supervision fails or unwinds after the worker starts, `Drop`
+signals the independent cancellation watchdog and writes status 39 to the
+control FIFO. It waits up to four seconds for the runner result, then up to one
+second for the worker to exit. If the spawn event has not supplied a PID, it
+waits up to one additional second for that acknowledgment. After worker exit,
+an acknowledged child PID and its process group must be absent. Missing startup
+or cleanup evidence cannot qualify a timeout. If the worker remains live past
+its bound, the test process aborts; the fixture does not block on an unfinished
+join handle or detach a live worker. An unstarted worker exits when `Drop`
+closes its start channel, with the same one-second worker bound. The worker
+catches a runner panic and reports it as a `Panicked` result.
+
+Owned-process cancellation sends SIGTERM, escalates to SIGKILL when needed, and
+allows up to two seconds for child reaping and two seconds for local
+process-group settlement. A successful timeout requires `TimedOut` with
+confirmed cleanup, a terminal lifecycle event, a later `alive: false` sample,
+and OS checks showing that both the child PID and its process group are absent.
 The failure-path tests
 `controlled_adb_readiness_rejects_partial_records_and_premature_eof`,
 `controlled_adb_readiness_rejects_malformed_records_and_pid_mismatch`, and
