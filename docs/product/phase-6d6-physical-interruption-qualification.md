@@ -128,13 +128,15 @@ The failure-path tests
 `controlled_adb_supervisor_rejects_missing_child_startup_ack` ensure incomplete
 or invalid readiness and missing startup evidence cannot qualify a timeout.
 
-The dropped-sender control uses the same checked ADB runner and the same
-consumed-arm, PID, readiness, and live-child handshake. After closing the
-sender, it waits 50 ms and obtains another operation-bound liveness sample; it
-requires the child to remain alive before releasing exit status 37. The call
-must then return `CommandFailed` with return code 37. This proves sender
-closure neither triggers the deadline nor lets the fixture finish before the
-control result is observed.
+The dropped-sender control uses the same checked ADB runner, `Install`
+operation, and fake invocation (`-s reviewed-emulator install -r
+fixture.apk`). It uses the same consumed-arm, PID, readiness, and live-child
+handshake. After closing the sender, the test waits for the injected deadline
+future to acknowledge a poll while remaining pending, then takes another
+operation-bound liveness sample. It requires the child to remain alive before
+releasing exit status 37. The call must return `CommandFailed` with return code
+37. This shows sender closure leaves the deadline pending and the control
+result cannot precede the readiness handshake.
 
 Local regression tests also cover cancellation
 (`os_signal_requests_engine_cancellation_and_stops_a_controlled_effect`),
