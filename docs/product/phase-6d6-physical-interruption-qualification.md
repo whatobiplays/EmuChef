@@ -4,16 +4,24 @@
 **Status:** In progress. Accepted passing physical evidence exists for
 `cancellation_active`, `cancellation_boundary`, `usb_disconnect_active`,
 `usb_disconnect_boundary`, `device_unauthorized`, `identity_stability`,
-`root_revocation`, `low_storage`, and `operation_timeout`; the development
-UI-smoke binding/capture plumbing is implemented; the backend and Tauri
-denied-warning Clippy gates pass under both default and real-execution feature
-sets; and the host-sleep deadline-clock observability seam is no longer
+`root_revocation`, `low_storage`, `operation_timeout`,
+`host_sleep_before_deadline`, and `host_sleep_after_deadline`; the two
+host-sleep repetitions for each scenario are historical passes limited to the
+recorded Pocket S2 Pro build. Earlier qualification notes record passing
+backend and Tauri denied-warning Clippy runs under default and real-execution
+configurations. Current strict all-target backend Clippy reports the same
+diagnostic counts on the clean baseline and this candidate: 111 library and
+125 test diagnostics by default, and 83 library and 122 test diagnostics with
+all features. The host-sleep deadline-clock observability seam is no longer
 structurally blocked.
-`identity_replacement` repetitions 1–2, `host_sleep_before_deadline`
-repetitions 1–2, `host_sleep_after_deadline` repetitions 1–2, and
-`ui_smoke_composite` repetitions 1–2 remain missing. `device_offline` remains
-conditional diagnostic evidence. The validator is authoritative for accepted
-and missing repetitions.
+`identity_replacement` repetitions 1–2 and `ui_smoke_composite` repetitions
+1–2 remain missing. `device_offline` remains conditional diagnostic evidence.
+The repository-default validator currently stops on a stale checked-in
+UI-binding index that is also stale at the clean baseline. A temporary index
+under `/tmp` verifies the record disposition without changing the tracked
+index. The validator remains authoritative for accepted and missing
+repetitions; the historical host-sleep records do not establish current-release
+or other-device qualification.
 
 ## Contract
 
@@ -68,16 +76,80 @@ Recovery requires freeing device storage, fresh qualification, a newly
 generated and reviewed plan, and a new execution; the old execution cannot
 resume.
 
-The private owned-process seams provide deterministic tests for a controlled
-deadline signal and a one-shot process-delay regression bound to exactly one
-`DeviceCopy` invocation. Delayed polling cannot turn a child that already
-exited into an active operation or timeout. Tests retain timeout precedence,
-child kill/reap, output bounds, panic cleanup, and parallel isolation. Identity
-probes and every other operation class remain unaffected. Production still uses
-the existing fixed `async_io::Timer` deadlines and no test delay; in particular,
-`ProcessOperation::DeviceCopy` remains 300 seconds. Existing cancellation,
-transport, identity, root, partial-result, slot, projection, export, and
-sidecar-loss tests remain the automated evidence for their invariants. Sidecar loss stays terminal
+`mutating_adb_timeout_is_reported_after_child_reaping` drives the checked ADB
+runner with a controlled signal on the same thread that invokes the matching
+operation. Its FIFO readiness record must name the PID acknowledged by the
+owned-process test hook, and the operation-bound liveness sample must confirm
+that child alive before the signal is sent. The test requires confirmed cleanup,
+a terminal lifecycle event, and an absent child and process group.
+`dropped_deadline_sender_keeps_adb_command_failure_distinct_from_timeout`
+closes the sender while the child remains alive, then releases the child to exit
+with status 37 and requires checked `CommandFailed` classification.
+
+The deadline arbiter tests retain output-error precedence and completion before
+a simultaneously ready deadline: `output_error_precedes_sampled_completion_and_ready_deadline`,
+`process_completion_precedes_a_simultaneously_ready_deadline`, and
+`timeout_is_selected_only_when_output_and_process_are_pending`. The native
+Timer path remains covered by `timed_out_process_reports_timeout_with_cleanup_evidence`,
+`process_executor_times_out_and_reaps_a_sleeping_fake_adb_binary`,
+`process_executor_times_out_and_reaps_a_fake_preflight_child`, and
+`adb_preflight_times_out_and_reaps_a_fake_sleeping_child`. Signal-arm tests
+cover one-shot matching, sender abandonment, thread isolation, conflicting
+arms, and unwind cleanup. Delayed polling cannot turn a child that already
+exited into an active operation or timeout. Production still uses the fixed
+`async_io::Timer` deadlines; in particular, `ProcessOperation::DeviceCopy`
+remains 300 seconds.
+
+The controlled fixture is one owned shell process. It uses shell built-ins to
+write `READY/1/<pid>` to a readiness FIFO, then blocks in `read` on a control
+FIFO. It has no polling loop or spawned descendants. The test keeps a parent
+handle to the control FIFO open until the checked ADB call returns, so closing
+the supervisor's handle cannot make the child exit before deadline arbitration.
+The supervisor uses one five-second budget to observe the matching arm
+consumption, the owned child PID, the matching mutation event, a complete
+bounded readiness record naming that PID, and an operation-bound live sample.
+Partial records, EOF, oversized or malformed records, startup failure, missing
+events, or a dead or terminal child fail the handshake. On supervisor failure
+or unwind, its cleanup guard signals an independent watchdog and writes exit
+status 39 to release the fixture. After the ADB call returns, the test waits up
+to six seconds for the supervisor result; if that bound expires, it signals the
+rescue watchdog before joining the helper. If the ADB call unwinds, the test
+catches the panic long enough to signal rescue, release its FIFO handle, and
+join the helper before resuming the panic. The cleanup guard itself only
+signals and releases the fixture; it does not join or detach a worker. The
+owned-process path retains its two-second reaping and two-second local
+process-tree-settlement bounds. A successful timeout test requires `TimedOut`
+with confirmed cleanup, a terminal lifecycle event, a post-terminal
+`alive: false` sample, and OS checks showing that both the child PID and its
+process group are absent.
+The failure-path tests
+`controlled_adb_readiness_rejects_partial_records_and_premature_eof`,
+`controlled_adb_readiness_rejects_malformed_records_and_pid_mismatch`, and
+`controlled_adb_supervisor_rejects_missing_child_startup_ack` ensure incomplete
+or invalid readiness and missing startup evidence cannot qualify a timeout.
+
+The dropped-sender control uses the same checked ADB runner and the same
+consumed-arm, PID, readiness, and live-child handshake. After closing the
+sender, it waits 50 ms and obtains another operation-bound liveness sample; it
+requires the child to remain alive before releasing exit status 37. The call
+must then return `CommandFailed` with return code 37. This proves sender
+closure neither triggers the deadline nor lets the fixture finish before the
+control result is observed.
+
+Local regression tests also cover cancellation
+(`os_signal_requests_engine_cancellation_and_stops_a_controlled_effect`),
+identity replacement (`review_rejects_adb_replacement_and_transport_or_fingerprint_changes`),
+root revocation (`completed_root_probe_classifies_denied_and_unavailable_as_revoked`;
+`root_authority_failure_after_completed_mutation_uses_exact_private_marker`),
+and storage classification
+(`completed_storage_evidence_is_classified_from_stdout_and_stderr`;
+`file_push_uses_writable_dd_fsync_and_classifies_delayed_storage_exhaustion`).
+These tests establish local Engine behavior and classification only. The
+durable-state tests `a_local_process_exit_cannot_be_used_as_remote_quiescence_evidence`,
+`missing_remote_quiescence_keeps_cleanup_unresolved`, and
+`a_reviewed_admission_rechecks_state_after_another_operation_becomes_unresolved`
+keep remote quiescence separate from local process settlement. None of these
+host tests replaces physical evidence. Sidecar loss stays terminal
 `runtime_session_lost`/`execution_unavailable`; it never creates a second owner
 or an automatic resume path.
 
@@ -173,7 +245,9 @@ suspension; wall suspension; tolerance and rationale; phase; terminal outcome;
 and host/toolchain facts. Classification is derived from clock advancement and
 budget consumption, never from completion or timeout. The harness exposes the
 exact owned-process deadline-clock seam and records the clock samples; physical
-host-sleep repetitions remain unqualified. A
+host-sleep repetitions remain unqualified beyond the recorded Pocket S2 Pro
+build. The four accepted historical repetitions do not establish current-release
+or other-device qualification. A
 transport failure, indeterminate/contradictory timing, or missing marker is
 blocked rather than treated as timer evidence. Development-build UI smoke is a
 mandatory pair of composite records; each repetition contains cancellation,
@@ -224,22 +298,24 @@ state; they are never counted as passing repetitions.
 Accepted passing physical evidence exists for `cancellation_active`,
 `cancellation_boundary`, `usb_disconnect_active`, `usb_disconnect_boundary`,
 `device_unauthorized`, `identity_stability`, `root_revocation`, `low_storage`,
-and `operation_timeout`, with two repetitions per mandatory scenario where
-applicable. The mandatory matrix and both UI-smoke repetitions remain
-incomplete: `identity_replacement` repetitions 1–2, `host_sleep_before_deadline`
-repetitions 1–2, `host_sleep_after_deadline` repetitions 1–2, and
-`ui_smoke_composite` repetitions 1–2 are still missing. `device_offline` is
-conditional diagnostic evidence and may remain unqualified without blocking
-closure; any attempted offline record must still satisfy the full evidence
-contract. The exact backend `clippy -D warnings` command passes; the Tauri
-`clippy -D warnings` command now passes under both the default and
-`real-execution` feature sets, resolving the 12 lib-target and 9 test-target
-findings at `adb.rs`, `sidecar.rs`, `device_qualification.rs`, `execution.rs`,
-and `commands.rs` that previously reproduced identically in an isolated clean
-checkout at `HEAD` (`b8bf14a`); manual UI-smoke qualification remains deferred
-until the required compatible host-sleep physical binding exists and the
-operator chooses to perform the deferred manual work. Same-serial replacement
-still requires suitable hardware or explicit owner acceptance.
+`operation_timeout`, and the two host-sleep scenarios, with two historical
+repetitions per host-sleep scenario on the recorded Pocket S2 Pro build.
+The mandatory matrix and both UI-smoke repetitions remain incomplete:
+`identity_replacement` repetitions 1–2 and `ui_smoke_composite` repetitions
+1–2 are missing. `device_offline` is conditional diagnostic evidence and may
+remain unqualified without blocking closure; any attempted offline record must
+still satisfy the full evidence contract. Earlier qualification notes record
+passing backend and Tauri `clippy -D warnings` gates under the default and
+`real-execution` feature sets at isolated clean `HEAD` (`b8bf14a`), including
+resolution of the then-reproduced findings in `adb.rs`, `sidecar.rs`,
+`device_qualification.rs`, `execution.rs`, and `commands.rs`. On the current
+clean baseline (`140c838a`) and this candidate, strict all-target backend
+Clippy reports identical existing diagnostic counts: 111 library and 125 test
+diagnostics by default, and 83 library and 122 test diagnostics with all
+features. Manual UI-smoke qualification remains deferred until the required
+compatible host-sleep physical binding exists and the operator chooses to
+perform that work. Same-serial replacement still requires suitable hardware
+or explicit owner acceptance.
 Phase 6D remains **In progress**. The remaining manual/physical Phase 6D.6
 qualification is deferred by owner decision, not waived; Phase 6E is in
 progress for automated qualification foundation work only. Signing,

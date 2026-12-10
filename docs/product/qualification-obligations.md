@@ -12,7 +12,7 @@ Tracker references identify existing issues or stable proposed successors. In #9
 
 | ID | Source and obligation | Current evidence disposition | Accountable role and downstream gate | Tracker references |
 | --- | --- | --- | --- | --- |
-| QO-01 | Phase 6D.6 interruption matrix, evidence schema, and validator | The read-only validator accepts two historical passing records for each of the nine listed non-host-sleep scenarios. `identity_replacement` reps 1–2 remain missing, as stated in QO-02. It accepts four historical host-sleep passes; the four blocked attempts do not count as passes. The detailed inventory links every accepted record and identifies the four blocked attempts. Results are build-specific. | Engine lifecycle owner; exact-build release owner. | B — native Engine foundations (proposed in #95 A2); F — Engine acceptance matrix (proposed in #95 A2); #66 |
+| QO-01 | Phase 6D.6 interruption matrix, evidence schema, and validator | The evidence contract validates as incomplete with a temporary UI-binding index: two historical passing records for each of the nine listed non-host-sleep scenarios and four host-sleep passes are accepted; `identity_replacement` reps 1–2 and `ui_smoke_composite` reps 1–2 remain missing. The host-sleep records are limited to their recorded Pocket S2 Pro builds. The repository-default command currently fails on the stale checked-in UI-binding index at baseline `140c838a30bb7c79d1695bd42fa87626d36b1a7a` and on this candidate; the tracked index was not changed. The four blocked attempts do not count as passes. The detailed inventory retains every accepted record and blocked attempt. | Engine lifecycle owner; exact-build release owner. | B — native Engine foundations (proposed in #95 A2); F — Engine acceptance matrix (proposed in #95 A2); #66 |
 | QO-02 | Phase 6D.6 identity replacement reps 1–2 | Both mandatory repetitions are missing. No waiver or inapplicability decision exists. | Engine admission owner; exact-build release owner. | B; F; #66 |
 | QO-03 | Phase 6D.6 host sleep before deadline reps 1–2 | Both repetitions pass current record validation on a historical Pocket S2 Pro build. Four blocked attempts do not count as passes. | Engine lifecycle owner; release owner for historical build-scope applicability. | B; F; #66 |
 | QO-04 | Phase 6D.6 host sleep after deadline reps 1–2 | Both repetitions pass current record validation on a historical Pocket S2 Pro build; no current-release or different-device claim. | Engine lifecycle owner; release owner for exact-build applicability. | B; F; #66 |
@@ -32,6 +32,54 @@ Tracker references identify existing issues or stable proposed successors. In #9
 | QO-18 | Continuing Platform-Tools, privacy, accessibility, cancellation, identity, and saved-intent regressions | These remain change-specific obligations; publishing requirements does not close them. | Engine implementation and qualification owners; included-client owner; release owner. | #52; #61; #62; G; #66 |
 | QO-19 | KONKR Pocket Advance full-setup profile/plan, ambiguous `ARBOR/GT78-VN` selection and core workflow evidence | The genuine product Device Profile/Plan and current-session Profile-selection foundations are implemented; full setup and physical qualification remain outstanding. An ADB identity match or profile registration alone is not proof. Full KONKR support remains an Engine qualification obligation under #83 and F. Establish exact-build evidence for the accepted APK, ROM, BIOS, configuration, storage, applicable strategy, emulator-usability, and physical-evidence requirements, including the complete required graph and current choice/strategy identity. A bounded ROM Add/Update result does not satisfy full support. The former GUI-based qualification path is paused; GUI-specific acceptance is deferred to #62/G, while the remaining Engine and physical obligations stay open. Proposed E covers only the bounded ordinary-ADB Add/Update slice and has not been run; E completion does not close #83. | KONKR workflow owner; Engine host-qualification owner; client-acceptance owner for GUI-specific acceptance; product/release owner. | #82 (closed); #83; F; #62; G — deferred GUI reevaluation and applicable Client acceptance (proposed in #95 A2); #63; #64; #65; E; #56 (implementation closed); #84 (implementation closed; physical evidence NOT RUN); #66 |
 | QO-20 | Capability-restricted qualification and OEM-script execution evidence | Issue #84 implementation is complete; applicable physical evidence remains NOT RUN. Owner accepts a rooted device with trusted privileged-capability suppression as evidence for the **same tested unprivileged execution path** on devices with or without OEM-runner eligibility; no second physically unrooted device is required merely for that path. The qualification launcher accepts `--restrict-privileged-execution` as an explicit opt-in and uses standard qualification by default. Physical acceptance is `NOT RUN` and requires separate authorization. Evidence must bind source/build identity, target, profile and plan, truthful root observation, effective capabilities, ordinary ADB strategy, reviewed digest, and required-operation outcomes. An actual OEM-assisted script workflow is materially different and requires separate runner execution/staging/manual invocation/attempt ZIP/admission closure/reconciliation/cleanup evidence; neither direct-root nor suppressed-root success proves it. Qualification restrictions are never an end-user feature. | Capability-restriction qualification owner; OEM integration owner; Engine admission owner; product/security owner. | #57; #60; #83; #84 (implementation closed; physical evidence NOT RUN); E; #66 |
+
+## Local process lifecycle test map and evidence limits
+
+These host tests check implementation behavior. They do not create physical
+Phase 6D.6 records or close a physical qualification obligation.
+
+- `owned_process.rs::output_error_precedes_sampled_completion_and_ready_deadline`,
+  `owned_process.rs::process_completion_precedes_a_simultaneously_ready_deadline`,
+  and `owned_process.rs::timeout_is_selected_only_when_output_and_process_are_pending`
+  pin output-error, completion, and timeout precedence.
+- `executor/adb/controlled_deadline_test_support.rs::mutating_adb_timeout_is_reported_after_child_reaping`
+  binds a FIFO readiness PID to the test-only acknowledgment of the spawned
+  child, samples liveness under the same operation ID, and requires a timeout
+  with confirmed cleanup and an absent child and process group.
+  `executor/adb/controlled_deadline_test_support.rs::dropped_deadline_sender_keeps_adb_command_failure_distinct_from_timeout`
+  confirms that sender closure leaves the child alive until an unrelated
+  nonzero exit is classified as `CommandFailed`.
+- `executor/adb/controlled_deadline_test_support.rs::controlled_adb_readiness_rejects_partial_records_and_premature_eof`,
+  `executor/adb/controlled_deadline_test_support.rs::controlled_adb_readiness_rejects_malformed_records_and_pid_mismatch`,
+  and `executor/adb/controlled_deadline_test_support.rs::controlled_adb_supervisor_rejects_missing_child_startup_ack`
+  keep incomplete readiness, invalid child identity, and missing startup
+  acknowledgement out of successful timeout qualification.
+- `owned_process.rs::controlled_deadline_signal_is_consumed_once_for_matching_operation`,
+  `owned_process.rs::dropping_controlled_deadline_sender_leaves_signal_pending`,
+  `owned_process.rs::controlled_deadline_signal_is_thread_local`,
+  `owned_process.rs::conflicting_deadline_arms_preserve_the_original_arm`,
+  and `owned_process.rs::controlled_deadline_guard_clears_after_unwind`
+  cover signal-arm matching, abandonment, isolation, conflict, and cleanup.
+- Native timer regressions remain in
+  `owned_process.rs::timed_out_process_reports_timeout_with_cleanup_evidence`,
+  `executor/adb.rs::process_executor_times_out_and_reaps_a_sleeping_fake_adb_binary`,
+  `executor/adb.rs::process_executor_times_out_and_reaps_a_fake_preflight_child`,
+  and `recipe_qualification_armsx1_emulator_tests.rs::adb_preflight_times_out_and_reaps_a_fake_sleeping_child`.
+- Local behavior tests include
+  `engine/cancellation_tests.rs::os_signal_requests_engine_cancellation_and_stops_a_controlled_effect`,
+  `engine/adb_identity.rs::review_rejects_adb_replacement_and_transport_or_fingerprint_changes`,
+  `executor/root_authority.rs::completed_root_probe_classifies_denied_and_unavailable_as_revoked`,
+  `executor_tests.rs::root_authority_failure_after_completed_mutation_uses_exact_private_marker`,
+  `executor/adb.rs::completed_storage_evidence_is_classified_from_stdout_and_stderr`,
+  and `executor/adb.rs::file_push_uses_writable_dd_fsync_and_classifies_delayed_storage_exhaustion`.
+  These cover cancellation behavior, identity guards, root classification, and
+  storage classification or command behavior. They do not establish physical
+  recovery or remote command settlement.
+- `engine/safety_state_tests.rs::a_local_process_exit_cannot_be_used_as_remote_quiescence_evidence`,
+  `executor.rs::missing_remote_quiescence_keeps_cleanup_unresolved`,
+  and `engine/safety_state_tests.rs::a_reviewed_admission_rechecks_state_after_another_operation_becomes_unresolved`
+  keep local process settlement separate from remote-device quiescence. A
+  reaped host child does not prove that an Android-side command stopped.
 
 ## Disposition rules
 

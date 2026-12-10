@@ -18,6 +18,8 @@ use std::process::ExitStatus;
 #[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+#[cfg(all(test, unix))]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
@@ -41,6 +43,15 @@ mod windows_process;
 pub(crate) const OUTPUT_CAPTURE_LIMIT: usize = 4 * 1024 * 1024;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAM_BUFFER_BYTES: usize = 16 * 1024;
+
+#[cfg(test)]
+type ProcessDeadlineSignal = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+struct ProcessRunControl<'a> {
+    cancellation: Option<&'a crate::engine::CancellationToken>,
+    #[cfg(test)]
+    controlled_deadline_signal: Option<ProcessDeadlineSignal>,
+}
 
 /// Confirms that a command was configured to lead a private host process group.
 #[derive(Clone, Copy, Debug)]
@@ -171,7 +182,101 @@ thread_local! {
     /// A one-shot deadline arm belongs only to the current test thread.  It is
     /// consumed by exactly one matching owned-process invocation and cannot
     /// change production deadlines in non-test builds.
-    static TEST_PROCESS_DEADLINE: RefCell<Option<(ProcessOperation, Duration)>> = const { RefCell::new(None) };
+    static TEST_PROCESS_DEADLINE: RefCell<Option<(ProcessOperation, TestProcessDeadlineOverride)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+enum TestProcessDeadlineOverride {
+    Elapsed(Duration),
+    Controlled {
+        signal: Pin<Box<TestProcessDeadlineSignalFuture>>,
+        consumed: std::sync::mpsc::SyncSender<()>,
+    },
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestProcessDeadlineSignalState {
+    fired: bool,
+    sender_closed: bool,
+    receiver_waker: Option<Waker>,
+}
+
+#[cfg(test)]
+struct TestProcessDeadlineSignalFuture {
+    state: Arc<Mutex<TestProcessDeadlineSignalState>>,
+}
+
+#[cfg(test)]
+impl Future for TestProcessDeadlineSignalFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let Ok(mut state) = self.state.lock() else {
+            return Poll::Pending;
+        };
+        if state.fired {
+            Poll::Ready(())
+        } else {
+            state.receiver_waker = Some(context.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestProcessDeadlineSignalSender {
+    state: Arc<Mutex<TestProcessDeadlineSignalState>>,
+}
+
+#[cfg(test)]
+impl TestProcessDeadlineSignalSender {
+    pub(crate) fn signal(&self) -> bool {
+        signal_test_process_deadline(&self.state, false)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestProcessDeadlineSignalSender {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.sender_closed = true;
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestProcessDeadlineWatchdog {
+    state: Arc<Mutex<TestProcessDeadlineSignalState>>,
+}
+
+#[cfg(test)]
+impl TestProcessDeadlineWatchdog {
+    pub(crate) fn signal(&self) -> bool {
+        signal_test_process_deadline(&self.state, true)
+    }
+}
+
+#[cfg(test)]
+fn signal_test_process_deadline(
+    state: &Arc<Mutex<TestProcessDeadlineSignalState>>,
+    allow_closed_sender: bool,
+) -> bool {
+    let waker = {
+        let Ok(mut state) = state.lock() else {
+            return false;
+        };
+        if state.fired || (state.sender_closed && !allow_closed_sender) {
+            return false;
+        }
+        state.fired = true;
+        state.receiver_waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+    true
 }
 
 #[cfg(test)]
@@ -203,19 +308,66 @@ pub(crate) fn arm_test_process_deadline(
     TEST_PROCESS_DEADLINE.with(|slot| {
         let mut slot = slot.borrow_mut();
         assert!(
-            slot.replace((operation, deadline)).is_none(),
+            slot.is_none(),
             "a process-deadline arm must be scoped and cannot be replaced"
         );
+        *slot = Some((operation, TestProcessDeadlineOverride::Elapsed(deadline)));
     });
     TestProcessDeadlineGuard
 }
 
 #[cfg(test)]
-fn take_test_process_deadline(operation: ProcessOperation) -> Option<Duration> {
+/// Arm a deadline that fires only when its sender or watchdog signals it.
+/// Dropping the sender closes the control path but leaves the deadline pending.
+pub(crate) fn arm_test_process_deadline_signal(
+    operation: ProcessOperation,
+) -> (
+    TestProcessDeadlineGuard,
+    TestProcessDeadlineSignalSender,
+    TestProcessDeadlineWatchdog,
+    std::sync::mpsc::Receiver<()>,
+) {
+    let state = Arc::new(Mutex::new(TestProcessDeadlineSignalState::default()));
+    let (consumed_sender, consumed_receiver) = std::sync::mpsc::sync_channel(1);
+    TEST_PROCESS_DEADLINE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(
+            slot.is_none(),
+            "a process-deadline arm must be scoped and cannot be replaced"
+        );
+        *slot = Some((
+            operation,
+            TestProcessDeadlineOverride::Controlled {
+                signal: Box::pin(TestProcessDeadlineSignalFuture {
+                    state: Arc::clone(&state),
+                }),
+                consumed: consumed_sender,
+            },
+        ));
+    });
+    (
+        TestProcessDeadlineGuard,
+        TestProcessDeadlineSignalSender {
+            state: Arc::clone(&state),
+        },
+        TestProcessDeadlineWatchdog { state },
+        consumed_receiver,
+    )
+}
+
+#[cfg(test)]
+fn take_test_process_deadline_override(
+    operation: ProcessOperation,
+) -> Option<TestProcessDeadlineOverride> {
     TEST_PROCESS_DEADLINE.with(|slot| {
         let mut slot = slot.borrow_mut();
         match slot.take() {
-            Some((armed_operation, deadline)) if armed_operation == operation => Some(deadline),
+            Some((armed_operation, override_value)) if armed_operation == operation => {
+                if let TestProcessDeadlineOverride::Controlled { consumed, .. } = &override_value {
+                    let _ = consumed.send(());
+                }
+                Some(override_value)
+            }
             other => {
                 *slot = other;
                 None
@@ -224,9 +376,35 @@ fn take_test_process_deadline(operation: ProcessOperation) -> Option<Duration> {
     })
 }
 
-#[cfg(not(test))]
-fn take_test_process_deadline(_operation: ProcessOperation) -> Option<Duration> {
-    None
+#[cfg(test)]
+fn take_test_process_deadline(operation: ProcessOperation) -> Option<Duration> {
+    TEST_PROCESS_DEADLINE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.take() {
+            Some((armed_operation, TestProcessDeadlineOverride::Elapsed(deadline)))
+                if armed_operation == operation =>
+            {
+                Some(deadline)
+            }
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+fn process_deadline_for_test(
+    operation: ProcessOperation,
+) -> (Duration, Option<ProcessDeadlineSignal>) {
+    match take_test_process_deadline_override(operation) {
+        Some(TestProcessDeadlineOverride::Elapsed(duration)) => (duration, None),
+        Some(TestProcessDeadlineOverride::Controlled { signal, .. }) => {
+            (operation.deadline(), Some(signal))
+        }
+        None => (operation.deadline(), None),
+    }
 }
 
 /// Fixed internal classes for every owned backend ADB process.
@@ -460,7 +638,12 @@ struct OwnedProcessObservationState {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OwnedProcessObservationHandle {
     state: Arc<Mutex<OwnedProcessObservationState>>,
+    #[cfg(all(test, unix))]
+    spawned_pids: SpawnedProcessPids,
 }
+
+#[cfg(all(test, unix))]
+type SpawnedProcessPids = Arc<(Mutex<Vec<(OwnedProcessOperationId, u32)>>, Condvar)>;
 
 impl OwnedProcessObservationHandle {
     #[cfg(test)]
@@ -469,6 +652,43 @@ impl OwnedProcessObservationHandle {
             .lock()
             .map(|state| state.events.clone())
             .unwrap_or_default()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn wait_for_spawned_pid(
+        &self,
+        timeout: Duration,
+    ) -> Result<(OwnedProcessOperationId, u32), String> {
+        let deadline = Instant::now() + timeout;
+        let (state, changed) = &*self.spawned_pids;
+        let mut spawned = state
+            .lock()
+            .map_err(|_| "owned-process spawn acknowledgment is unavailable".to_string())?;
+        loop {
+            if let Some(spawned) = spawned.first().copied() {
+                return Ok(spawned);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("owned-process spawn acknowledgment timed out".to_string());
+            }
+            let (next, result) = changed
+                .wait_timeout(spawned, remaining)
+                .map_err(|_| "owned-process spawn acknowledgment is unavailable".to_string())?;
+            spawned = next;
+            if result.timed_out() && spawned.is_empty() {
+                return Err("owned-process spawn acknowledgment timed out".to_string());
+            }
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn acknowledge_spawned_pid(&self, operation_id: OwnedProcessOperationId, pid: u32) {
+        let (state, changed) = &*self.spawned_pids;
+        if let Ok(mut spawned) = state.lock() {
+            spawned.push((operation_id, pid));
+            changed.notify_all();
+        }
     }
 
     #[cfg(test)]
@@ -1653,6 +1873,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn run_owned_process_with_deadline(
     program: &str,
     args: &[String],
@@ -1662,6 +1883,7 @@ fn run_owned_process_with_deadline(
     run_owned_process_with_deadline_and_observer(program, args, deadline, operation, None)
 }
 
+#[cfg(test)]
 fn run_owned_process_with_deadline_and_observer(
     program: &str,
     args: &[String],
@@ -1676,7 +1898,11 @@ fn run_owned_process_with_deadline_and_observer(
         operation,
         observer,
         ProcessStdin::Null,
-        None,
+        ProcessRunControl {
+            cancellation: None,
+            #[cfg(test)]
+            controlled_deadline_signal: None,
+        },
     )
 }
 
@@ -1687,7 +1913,7 @@ fn run_owned_process_with_deadline_and_observer_and_stdin(
     operation: ProcessOperation,
     observer: Option<OwnedProcessObservationHandle>,
     stdin: ProcessStdin,
-    cancellation: Option<&crate::engine::CancellationToken>,
+    control: ProcessRunControl<'_>,
 ) -> Result<CapturedProcessOutput, OwnedProcessError> {
     let SpawnedOwnedProcess {
         mut child,
@@ -1697,6 +1923,12 @@ fn run_owned_process_with_deadline_and_observer_and_stdin(
     } = spawn_owned_process(program, args, stdin).map_err(spawn_failure)?;
     let observation =
         observer.map(|observer| OwnedProcessObservationContext::begin(observer, operation));
+    #[cfg(all(test, unix))]
+    if let Some(observation) = observation.as_ref() {
+        observation
+            .handle
+            .acknowledge_spawned_pid(observation.operation_id, child.child.id());
+    }
     let stdout = match stdout.take() {
         Some(stdout) => stdout,
         None => {
@@ -1720,13 +1952,34 @@ fn run_owned_process_with_deadline_and_observer_and_stdin(
     if let Some(observation) = observation.as_ref() {
         observation.mutation_started();
     }
+    #[cfg(test)]
+    let result = match control.controlled_deadline_signal {
+        Some(deadline_signal) => block_on(run_child_with_deadline_signal(
+            child,
+            stdout,
+            stderr,
+            deadline_signal,
+            None,
+            observation.clone(),
+            control.cancellation,
+        )),
+        None => block_on(run_child(
+            child,
+            stdout,
+            stderr,
+            deadline,
+            observation.clone(),
+            control.cancellation,
+        )),
+    };
+    #[cfg(not(test))]
     let result = block_on(run_child(
         child,
         stdout,
         stderr,
         deadline,
         observation.clone(),
-        cancellation,
+        control.cancellation,
     ));
     if let Some(observation) = observation.as_ref() {
         observation.terminal();
@@ -1777,7 +2030,10 @@ pub(crate) fn run_owned_process_cancelable(
         ProcessOperation::Probe,
         None,
         ProcessStdin::Null,
-        Some(cancellation),
+        ProcessRunControl {
+            cancellation: Some(cancellation),
+            controlled_deadline_signal: None,
+        },
     )
 }
 
@@ -1788,8 +2044,24 @@ pub(crate) fn run_owned_process(
     args: &[String],
     operation: ProcessOperation,
 ) -> Result<CapturedProcessOutput, OwnedProcessError> {
-    let deadline = take_test_process_deadline(operation).unwrap_or_else(|| operation.deadline());
-    run_owned_process_with_deadline(program, args, deadline, operation)
+    #[cfg(not(test))]
+    let deadline = operation.deadline();
+    #[cfg(test)]
+    let (deadline, controlled_deadline_signal) = process_deadline_for_test(operation);
+    let control = ProcessRunControl {
+        cancellation: None,
+        #[cfg(test)]
+        controlled_deadline_signal,
+    };
+    run_owned_process_with_deadline_and_observer_and_stdin(
+        program,
+        args,
+        deadline,
+        operation,
+        None,
+        ProcessStdin::Null,
+        control,
+    )
 }
 
 /// Run one owned child with a preopened file attached directly to its stdin.
@@ -1799,7 +2071,15 @@ pub(crate) fn run_owned_process_with_stdin_file(
     operation: ProcessOperation,
     stdin: File,
 ) -> Result<CapturedProcessOutput, OwnedProcessError> {
-    let deadline = take_test_process_deadline(operation).unwrap_or_else(|| operation.deadline());
+    #[cfg(not(test))]
+    let deadline = operation.deadline();
+    #[cfg(test)]
+    let (deadline, controlled_deadline_signal) = process_deadline_for_test(operation);
+    let control = ProcessRunControl {
+        cancellation: None,
+        #[cfg(test)]
+        controlled_deadline_signal,
+    };
     run_owned_process_with_deadline_and_observer_and_stdin(
         program,
         args,
@@ -1807,7 +2087,7 @@ pub(crate) fn run_owned_process_with_stdin_file(
         operation,
         None,
         ProcessStdin::File(stdin),
-        None,
+        control,
     )
 }
 
@@ -1925,11 +2205,34 @@ where
         observation.mutation_started();
     }
 
-    let deadline = take_test_process_deadline(operation).unwrap_or_else(|| operation.deadline());
-    let start_wall = SystemTime::now();
-    let deadline_clock_start = Instant::now();
-    let deadline_basis = deadline_basis(deadline_clock_start, start_wall, deadline);
-    let timer = deadline_basis.map_or_else(Timer::never, |basis| Timer::at(basis.deadline_at));
+    #[cfg(test)]
+    let (deadline, controlled_deadline_signal) = process_deadline_for_test(operation);
+    #[cfg(not(test))]
+    let deadline = operation.deadline();
+    #[cfg(test)]
+    let (timer, deadline_value, deadline_basis) = if controlled_deadline_signal.is_some() {
+        (Timer::never(), None, None)
+    } else {
+        let start_wall = SystemTime::now();
+        let deadline_clock_start = Instant::now();
+        let deadline_basis = deadline_basis(deadline_clock_start, start_wall, deadline);
+        (
+            deadline_basis.map_or_else(Timer::never, |basis| Timer::at(basis.deadline_at)),
+            Some(deadline),
+            deadline_basis,
+        )
+    };
+    #[cfg(not(test))]
+    let (timer, deadline_value, deadline_basis) = {
+        let start_wall = SystemTime::now();
+        let deadline_clock_start = Instant::now();
+        let deadline_basis = deadline_basis(deadline_clock_start, start_wall, deadline);
+        (
+            deadline_basis.map_or_else(Timer::never, |basis| Timer::at(basis.deadline_at)),
+            Some(deadline),
+            deadline_basis,
+        )
+    };
     if let Some(observation) = observation.as_ref() {
         observation.install_deadline_basis(deadline_basis);
     }
@@ -1941,11 +2244,31 @@ where
         commit_frame.to_vec(),
         before_commit,
     );
+    #[cfg(test)]
+    let result = match controlled_deadline_signal {
+        Some(deadline_signal) => block_on(run_child_with_output_future(
+            child,
+            output_future,
+            deadline_signal,
+            deadline_value,
+            observation.clone(),
+            None,
+        )),
+        None => block_on(run_child_with_output_future(
+            child,
+            output_future,
+            timer,
+            deadline_value,
+            observation.clone(),
+            None,
+        )),
+    };
+    #[cfg(not(test))]
     let result = block_on(run_child_with_output_future(
         child,
         output_future,
         timer,
-        Some(deadline),
+        deadline_value,
         observation.clone(),
         None,
     ));
@@ -1962,8 +2285,19 @@ pub(crate) fn run_owned_process_observed(
     operation: ProcessOperation,
     observer: OwnedProcessObservationHandle,
 ) -> Result<CapturedProcessOutput, OwnedProcessError> {
-    let deadline = take_test_process_deadline(operation).unwrap_or_else(|| operation.deadline());
-    run_owned_process_with_deadline_and_observer(program, args, deadline, operation, Some(observer))
+    let (deadline, controlled_deadline_signal) = process_deadline_for_test(operation);
+    run_owned_process_with_deadline_and_observer_and_stdin(
+        program,
+        args,
+        deadline,
+        operation,
+        Some(observer),
+        ProcessStdin::Null,
+        ProcessRunControl {
+            cancellation: None,
+            controlled_deadline_signal,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1974,7 +2308,7 @@ pub(crate) fn run_owned_process_observed_with_stdin_file(
     observer: OwnedProcessObservationHandle,
     stdin: File,
 ) -> Result<CapturedProcessOutput, OwnedProcessError> {
-    let deadline = take_test_process_deadline(operation).unwrap_or_else(|| operation.deadline());
+    let (deadline, controlled_deadline_signal) = process_deadline_for_test(operation);
     run_owned_process_with_deadline_and_observer_and_stdin(
         program,
         args,
@@ -1982,7 +2316,10 @@ pub(crate) fn run_owned_process_observed_with_stdin_file(
         operation,
         Some(observer),
         ProcessStdin::File(stdin),
-        None,
+        ProcessRunControl {
+            cancellation: None,
+            controlled_deadline_signal,
+        },
     )
 }
 
@@ -2159,6 +2496,125 @@ mod tests {
             None,
             "a matching deadline arm is consumed exactly once"
         );
+    }
+
+    #[test]
+    fn controlled_deadline_signal_is_consumed_once_for_matching_operation() {
+        let (_guard, _sender, _watchdog, consumed) =
+            arm_test_process_deadline_signal(ProcessOperation::DeviceCopy);
+
+        assert!(take_test_process_deadline_override(ProcessOperation::Probe).is_none());
+        assert!(consumed.recv_timeout(Duration::from_millis(1)).is_err());
+
+        let selected = take_test_process_deadline_override(ProcessOperation::DeviceCopy)
+            .expect("the matching operation should consume its signal arm");
+        assert!(matches!(
+            selected,
+            TestProcessDeadlineOverride::Controlled { .. }
+        ));
+        consumed
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the matching operation should acknowledge arm consumption");
+        assert!(take_test_process_deadline_override(ProcessOperation::DeviceCopy).is_none());
+    }
+
+    #[test]
+    fn dropping_controlled_deadline_sender_leaves_signal_pending() {
+        let (_guard, sender, _watchdog, consumed) =
+            arm_test_process_deadline_signal(ProcessOperation::DeviceCopy);
+        let TestProcessDeadlineOverride::Controlled { mut signal, .. } =
+            take_test_process_deadline_override(ProcessOperation::DeviceCopy)
+                .expect("the matching operation should consume its signal arm")
+        else {
+            panic!("the controlled arm should contain a signal future");
+        };
+        consumed
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the matching operation should acknowledge arm consumption");
+
+        drop(sender);
+        let remains_pending = block_on(poll_fn(|context| {
+            Poll::Ready(signal.as_mut().poll(context).is_pending())
+        }));
+        assert!(
+            remains_pending,
+            "sender closure must not resolve the deadline as a timeout"
+        );
+    }
+
+    #[test]
+    fn controlled_deadline_signal_is_thread_local() {
+        let (armed_sender, armed_receiver) = std::sync::mpsc::sync_channel(0);
+        let (continue_sender, continue_receiver) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::spawn(move || {
+            let (_guard, _sender, _watchdog, consumed) =
+                arm_test_process_deadline_signal(ProcessOperation::DeviceCopy);
+            armed_sender
+                .send(())
+                .expect("the parent should receive the arm synchronization");
+            continue_receiver
+                .recv()
+                .expect("the parent should release the worker");
+            let selected = take_test_process_deadline_override(ProcessOperation::DeviceCopy);
+            consumed
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the worker should acknowledge its own arm consumption");
+            matches!(
+                selected,
+                Some(TestProcessDeadlineOverride::Controlled { .. })
+            )
+        });
+
+        armed_receiver
+            .recv()
+            .expect("the worker should arm its own thread-local deadline");
+        assert!(take_test_process_deadline_override(ProcessOperation::DeviceCopy).is_none());
+        continue_sender
+            .send(())
+            .expect("the worker should be released to consume its arm");
+        assert!(worker.join().expect("worker should finish"));
+    }
+
+    #[test]
+    fn conflicting_deadline_arms_preserve_the_original_arm() {
+        let duration_guard =
+            arm_test_process_deadline(ProcessOperation::DeviceCopy, Duration::from_millis(10));
+        let conflict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            arm_test_process_deadline_signal(ProcessOperation::DeviceCopy)
+        }));
+        assert!(conflict.is_err());
+        match take_test_process_deadline_override(ProcessOperation::DeviceCopy) {
+            Some(TestProcessDeadlineOverride::Elapsed(deadline)) => {
+                assert_eq!(deadline, Duration::from_millis(10));
+            }
+            _ => panic!("the original duration arm should remain available"),
+        }
+        drop(duration_guard);
+
+        let (_signal_guard, _sender, _watchdog, consumed) =
+            arm_test_process_deadline_signal(ProcessOperation::DeviceCopy);
+        let conflict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            arm_test_process_deadline(ProcessOperation::DeviceCopy, Duration::from_millis(10))
+        }));
+        assert!(conflict.is_err());
+        assert!(matches!(
+            take_test_process_deadline_override(ProcessOperation::DeviceCopy),
+            Some(TestProcessDeadlineOverride::Controlled { .. })
+        ));
+        consumed
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the original signal arm should remain available");
+    }
+
+    #[test]
+    fn controlled_deadline_guard_clears_after_unwind() {
+        let _ = std::panic::catch_unwind(|| {
+            let (_guard, _sender, _watchdog, _consumed) =
+                arm_test_process_deadline_signal(ProcessOperation::DeviceCopy);
+            panic!("exercise controlled deadline guard unwinding");
+        });
+
+        assert!(take_test_process_deadline_override(ProcessOperation::DeviceCopy).is_none());
     }
 
     #[test]
