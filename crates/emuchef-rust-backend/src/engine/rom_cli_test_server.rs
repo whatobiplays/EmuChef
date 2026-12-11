@@ -296,10 +296,14 @@ pub(super) enum ServerBehavior {
 pub(super) struct ServerSnapshot {
     pub(super) host_requests: Vec<String>,
     pub(super) shell_commands: Vec<String>,
+    #[cfg(all(test, restricted_execution_copy_commit_helper))]
+    pub(super) shell_service_commands: Vec<String>,
     pub(super) transport_listing_requests: usize,
     pub(super) publish_dispatches: usize,
     pub(super) directory_dispatches: usize,
     pub(super) helper_payload_bytes: usize,
+    #[cfg(all(test, restricted_execution_copy_commit_helper))]
+    pub(super) helper_replacements: usize,
     pub(super) published_payloads: Vec<Vec<u8>>,
     pub(super) directories: BTreeMap<String, String>,
     pub(super) files: BTreeMap<String, Vec<u8>>,
@@ -307,8 +311,16 @@ pub(super) struct ServerSnapshot {
     pub(super) remote_writer_lock_owner: Option<String>,
     pub(super) remote_writer_lock_root_exists: bool,
     pub(super) remote_writer_active: bool,
+    #[cfg(all(test, restricted_execution_copy_commit_helper))]
+    pub(super) retired_writer_lock_owners: Vec<String>,
+    #[cfg(all(test, restricted_execution_copy_commit_helper))]
+    pub(super) delayed_release_attempted_owner: Option<String>,
+    #[cfg(all(test, restricted_execution_copy_commit_helper))]
+    pub(super) delayed_release_preserved_owner: Option<String>,
     pub(super) foreign_staged_owners_digest: Option<String>,
     pub(super) remote_journal_owner_ids: BTreeMap<String, String>,
+    #[cfg(all(test, restricted_execution_copy_commit_helper))]
+    pub(super) remote_journal_terminals: BTreeMap<String, String>,
     pub(super) helper_root_exists: bool,
 }
 
@@ -567,10 +579,14 @@ impl FakeAdbServer {
         ServerSnapshot {
             host_requests: state.host_requests.clone(),
             shell_commands: state.shell_commands.clone(),
+            #[cfg(all(test, restricted_execution_copy_commit_helper))]
+            shell_service_commands: state.shell_service_commands.clone(),
             transport_listing_requests: state.transport_listing_requests,
             publish_dispatches: state.publish_dispatches,
             directory_dispatches: state.directory_dispatches,
             helper_payload_bytes: state.helper_payload_bytes,
+            #[cfg(all(test, restricted_execution_copy_commit_helper))]
+            helper_replacements: state.helper_replacements,
             published_payloads: state.published_payloads.clone(),
             directories: state.directories.clone(),
             files: state.files.clone(),
@@ -578,6 +594,12 @@ impl FakeAdbServer {
             remote_writer_lock_owner: state.remote_writer_lock_owner.clone(),
             remote_writer_lock_root_exists: state.remote_writer_lock_root_exists,
             remote_writer_active: state.remote_writer_active,
+            #[cfg(all(test, restricted_execution_copy_commit_helper))]
+            retired_writer_lock_owners: state.retired_writer_lock_owners.clone(),
+            #[cfg(all(test, restricted_execution_copy_commit_helper))]
+            delayed_release_attempted_owner: state.delayed_release_attempted_owner.clone(),
+            #[cfg(all(test, restricted_execution_copy_commit_helper))]
+            delayed_release_preserved_owner: state.delayed_release_preserved_owner.clone(),
             foreign_staged_owners_digest: state.foreign_staged_owners_digest.clone(),
             remote_journal_owner_ids: state
                 .remote_journals
@@ -587,6 +609,17 @@ impl FakeAdbServer {
                         .owner_id
                         .as_ref()
                         .map(|owner_id| (operation_id.clone(), owner_id.clone()))
+                })
+                .collect(),
+            #[cfg(all(test, restricted_execution_copy_commit_helper))]
+            remote_journal_terminals: state
+                .remote_journals
+                .iter()
+                .filter_map(|(operation_id, journal)| {
+                    journal
+                        .terminal
+                        .as_ref()
+                        .map(|terminal| (operation_id.clone(), terminal.clone()))
                 })
                 .collect(),
             helper_root_exists: state.helper_root_exists,
