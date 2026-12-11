@@ -9,11 +9,9 @@
 host-sleep repetitions for each scenario are historical passes limited to the
 recorded Pocket S2 Pro build. Earlier qualification notes record passing
 backend and Tauri denied-warning Clippy runs under default and real-execution
-configurations. Current strict all-target backend Clippy reports the same
-diagnostic counts on the clean baseline and this candidate: 111 library and
-125 test diagnostics by default, and 83 library and 122 test diagnostics with
-all features. The host-sleep deadline-clock observability seam is no longer
-structurally blocked.
+configurations. Current strict all-target backend Clippy fails on both the
+clean baseline and candidate with the same pre-existing diagnostics. The
+host-sleep deadline-clock observability seam is no longer structurally blocked.
 `identity_replacement` repetitions 1–2 and `ui_smoke_composite` repetitions
 1–2 remain missing. `device_offline` remains conditional diagnostic evidence.
 The repository-default validator currently stops on a stale checked-in
@@ -76,12 +74,13 @@ Recovery requires freeing device storage, fresh qualification, a newly
 generated and reviewed plan, and a new execution; the old execution cannot
 resume.
 
-`mutating_adb_timeout_is_reported_after_child_reaping` drives the checked ADB
-runner with a controlled signal on the same thread that invokes the matching
-operation. Its FIFO readiness record must name the PID acknowledged by the
-owned-process test hook, and the operation-bound liveness sample must confirm
-that child alive before the signal is sent. The test requires confirmed cleanup,
-a terminal lifecycle event, and an absent child and process group.
+`executor::adb::controlled_deadline_test_support::mutating_adb_timeout_is_reported_after_child_reaping`
+drives the checked ADB runner with a controlled signal on the same thread that
+invokes the matching operation. Its FIFO readiness record must name the PID
+acknowledged by the owned-process test hook, and the operation-bound liveness
+sample must confirm that child alive before the signal is sent. The test
+requires confirmed cleanup, a terminal lifecycle event, and an absent child
+and process group.
 `dropped_deadline_sender_keeps_adb_command_failure_distinct_from_timeout`
 closes the sender while the child remains alive, then releases the child to exit
 with status 37 and requires checked `CommandFailed` classification.
@@ -90,13 +89,10 @@ The deadline arbiter tests retain output-error precedence and completion before
 a simultaneously ready deadline: `output_error_precedes_sampled_completion_and_ready_deadline`,
 `process_completion_precedes_a_simultaneously_ready_deadline`, and
 `timeout_is_selected_only_when_output_and_process_are_pending`. The native
-Timer path remains covered by `timed_out_process_reports_timeout_with_cleanup_evidence`,
+`async_io::Timer` path remains covered by `timed_out_process_reports_timeout_with_cleanup_evidence`,
 `process_executor_times_out_and_reaps_a_sleeping_fake_adb_binary`,
 `process_executor_times_out_and_reaps_a_fake_preflight_child`, and
-`adb_preflight_times_out_and_reaps_a_fake_sleeping_child`. The separate native
-duration-based fake `Install` regression remains in
-`executor/adb.rs::tests::mutating_adb_timeout_is_reported_after_child_reaping`.
-Signal-arm tests
+`adb_preflight_times_out_and_reaps_a_fake_sleeping_child`. Signal-arm tests
 cover one-shot matching, sender abandonment, thread isolation, conflicting
 arms, and unwind cleanup. Delayed polling cannot turn a child that already
 exited into an active operation or timeout. Production still uses the fixed
@@ -325,9 +321,8 @@ passing backend and Tauri `clippy -D warnings` gates under the default and
 resolution of the then-reproduced findings in `adb.rs`, `sidecar.rs`,
 `device_qualification.rs`, `execution.rs`, and `commands.rs`. On the current
 clean baseline (`140c838a`) and this candidate, strict all-target backend
-Clippy reports identical existing diagnostic counts: 111 library and 125 test
-diagnostics by default, and 83 library and 122 test diagnostics with all
-features. Manual UI-smoke qualification remains deferred until the required
+Clippy still fails with the same pre-existing diagnostics. Manual UI-smoke
+qualification remains deferred until the required
 compatible host-sleep physical binding exists and the operator chooses to
 perform that work. Same-serial replacement still requires suitable hardware
 or explicit owner acceptance.

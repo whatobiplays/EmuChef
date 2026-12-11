@@ -233,7 +233,7 @@ After implementation and automated verification, update current-state documentat
 - Phase 6D remains **In progress**;
 - Phase 6E remains **In progress**;
 - accepted existing physical evidence remains unchanged; and
-- current strict all-target backend Clippy results match the clean baseline: 111 library and 125 test diagnostics by default, and 83 library and 122 test diagnostics with all features; earlier backend/Tauri pass records remain scoped to their recorded checkout.
+- current strict all-target backend Clippy fails on both the clean baseline and candidate with the same pre-existing diagnostics; earlier backend/Tauri pass records remain scoped to their recorded checkout.
 
 Correct current-status summaries that claim all physical evidence is absent, that the host-sleep deadline clock cannot be observed, or that the active physical adapter lacks evidence for the exact child. Preserve historical run results and describe strict Clippy against the current candidate and clean baseline.
 

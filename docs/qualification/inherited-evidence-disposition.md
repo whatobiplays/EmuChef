@@ -35,7 +35,13 @@ Accountable entries name roles, not people. No individual assignee or owner appr
 
 ## Phase 6D.6 validator reconciliation
 
-The repository-default command `node tools/phase-6d6-evidence.mjs` currently exits with `ui-binding-index is stale or tampered` on both the clean baseline (`140c838a30bb7c79d1695bd42fa87626d36b1a7a`) and this candidate. The checked-in index was not regenerated or changed. Generating a temporary index under `/tmp` and rerunning the validator verifies that the evidence contract is valid but incomplete: `identity_replacement` repetitions 1 and 2 and `ui_smoke_composite` repetitions 1 and 2 are missing. The manifest defines twelve mandatory physical scenarios with two repetitions each; `device_offline` remains conditional. The temporary index used for this check was `/tmp/emuchef-issue109-slice-b-ui-binding-index.json`; the accepted and blocked record inventory below is unchanged.
+The checked-in `ui-binding-index.json` is historical evidence tied to its recorded source fingerprint. Historical-index verification passed against those recorded sources. The evidence-contract suite passed the expected current-source digest rejection.
+
+Running `node tools/phase-6d6-evidence.mjs` against current source exits with `ui-binding-index is stale or tampered; regenerate with --regenerate-ui-binding-index`. The tracked index was not regenerated or changed.
+
+Base physical-evidence validation reports 36 records and remains incomplete. `identity_replacement` repetitions 1 and 2 and `ui_smoke_composite` repetitions 1 and 2 are missing. `device_offline` remains conditional. The base contract test verifies this result separately from UI-binding index validation.
+
+The manifest defines twelve mandatory physical scenarios with two repetitions each. Accepted and blocked records below retain their recorded dispositions.
 
 The validator accepts two repetitions for each host-sleep scenario on historical Pocket S2 Pro builds. All eight host-sleep records below carry this fingerprint:
 
