@@ -2532,6 +2532,7 @@ fn write_zip(path: &Path, members: &[(&str, &str)]) {
     zip.finish().expect("zip fixture should finish");
 }
 
+#[cfg(unix)]
 fn write_zip_symlink(path: &Path, name: &str, target: &str) {
     let file = fs::File::create(path).expect("zip fixture should be writable");
     let mut zip = zip::ZipWriter::new(file);

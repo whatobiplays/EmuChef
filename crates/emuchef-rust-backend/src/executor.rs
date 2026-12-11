@@ -4982,6 +4982,7 @@ fn qualification_failure_with_kind(mut failure: StepFailure, report: Value) -> S
     failure
 }
 
+#[cfg(unix)]
 fn qualification_success(report: Value, location: Option<&str>) -> OrderedMap<RuntimeValue> {
     let mut outputs = OrderedMap::new();
     outputs.insert(
@@ -5002,7 +5003,9 @@ fn qualification_success(report: Value, location: Option<&str>) -> OrderedMap<Ru
 struct FakeProtectedWriteRootAnchor {
     selected_path: PathBuf,
     canonical_path: PathBuf,
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
 }
 
@@ -5100,14 +5103,6 @@ fn open_absolute_directory_nofollow(path: &Path) -> io::Result<fs::File> {
     Ok(current)
 }
 
-#[cfg(not(unix))]
-fn open_absolute_directory_nofollow(_path: &Path) -> io::Result<fs::File> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "descriptor-relative no-follow sandbox operations are unavailable",
-    ))
-}
-
 #[cfg(unix)]
 fn open_fake_config_write_parent_directory(
     root: &FakeProtectedWriteRootAnchor,
@@ -5185,7 +5180,7 @@ fn open_fake_config_write_parent_directory(
 
 fn execute_fake_retroarch_config_write(
     sandbox: &SandboxRoots,
-    root_anchor: Option<&FakeProtectedWriteRootAnchor>,
+    _root_anchor: Option<&FakeProtectedWriteRootAnchor>,
     destination: &str,
     expected_parent_binding: Option<&str>,
     bytes: &[u8],
@@ -5195,7 +5190,7 @@ fn execute_fake_retroarch_config_write(
     {
         execute_fake_retroarch_config_write_unix(
             sandbox,
-            root_anchor,
+            _root_anchor,
             destination,
             expected_parent_binding,
             bytes,

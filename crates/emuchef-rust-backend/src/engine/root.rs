@@ -814,8 +814,10 @@ fn decode_path(encoded: &str) -> Result<PathBuf, String> {
             return Err("the durable record contains a truncated Windows path".to_string());
         }
         let wide = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect::<Vec<_>>();
         Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
     }

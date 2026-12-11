@@ -1,11 +1,17 @@
 //! Private storage for original configuration files before an authorized replacement.
 
+#[cfg(unix)]
 use serde::Serialize;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,7 +19,9 @@ use std::{
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 const BACKUP_DIRECTORY_NAME: &str = "configuration-backups";
+#[cfg(unix)]
 const BACKUP_FILE_NAME: &str = "original.cfg";
+#[cfg(unix)]
 const METADATA_FILE_NAME: &str = "metadata.v2.json";
 const MAX_OPERATION_ID_LENGTH: usize = 128;
 
@@ -28,6 +36,7 @@ pub struct ConfigurationBackupContext<'a> {
     pub operation: &'a str,
 }
 
+#[cfg(unix)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigurationBackupMetadata<'a> {
@@ -251,6 +260,7 @@ fn cleanup_staging_directory(backup_root: &Path, staging_directory: &Path) -> io
     sync_directory(backup_root)
 }
 
+#[cfg(unix)]
 fn report_cleanup_failure(
     primary_error: io::Error,
     cleanup: impl FnOnce() -> io::Result<()>,
@@ -264,6 +274,7 @@ fn report_cleanup_failure(
     }
 }
 
+#[cfg(unix)]
 fn verify_staged_bytes(path: &Path, expected: &[u8], expected_sha256: &str) -> io::Result<()> {
     let readback = fs::read(path)?;
     if readback.len() != expected.len() || digest(&readback) != expected_sha256 {
@@ -275,6 +286,7 @@ fn verify_staged_bytes(path: &Path, expected: &[u8], expected_sha256: &str) -> i
     Ok(())
 }
 
+#[cfg(unix)]
 fn validate_backup_context(context: &ConfigurationBackupContext<'_>) -> io::Result<()> {
     let expected_suffix = format!("/{}/files/retroarch.cfg", context.package_id);
     if context.operation != "replace"
@@ -293,6 +305,7 @@ fn validate_backup_context(context: &ConfigurationBackupContext<'_>) -> io::Resu
     Ok(())
 }
 
+#[cfg(unix)]
 fn current_unix_time_millis() -> io::Result<u64> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -318,6 +331,7 @@ fn require_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn ensure_private_directory(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -349,6 +363,7 @@ fn ensure_private_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn create_private_directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -371,11 +386,7 @@ fn set_private_directory_permissions(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
-#[cfg(not(unix))]
-fn set_private_directory_permissions(_path: &Path) -> io::Result<()> {
-    Ok(())
-}
-
+#[cfg(unix)]
 fn create_private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -387,10 +398,12 @@ fn create_private_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(unix)]
 fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
+#[cfg(unix)]
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }

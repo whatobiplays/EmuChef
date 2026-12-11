@@ -242,6 +242,7 @@ pub(crate) struct TestProcessDeadlineSignalSender {
 
 #[cfg(test)]
 impl TestProcessDeadlineSignalSender {
+    #[cfg(unix)]
     pub(crate) fn signal(&self) -> bool {
         signal_test_process_deadline(&self.state)
     }
@@ -274,12 +275,13 @@ impl TestProcessDeadlineWatchdog {
         self.cancellation.request()
     }
 
+    #[cfg(unix)]
     pub(crate) fn is_requested(&self) -> bool {
         self.cancellation.is_requested()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn signal_test_process_deadline(state: &Arc<Mutex<TestProcessDeadlineSignalState>>) -> bool {
     let waker = {
         let Ok(mut state) = state.lock() else {

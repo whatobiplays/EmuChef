@@ -1768,6 +1768,15 @@ fn sync_directory(path: &Path) -> Result<(), SafetyStateError> {
     }
 }
 
+#[cfg(windows)]
+fn sync_windows_directory(path: &Path) -> Result<(), SafetyStateError> {
+    super::platform_sync::sync_windows_directory(
+        path,
+        super::platform_sync::DirectoryFlushMode::WriteThrough,
+    )
+    .map_err(SafetyStateError::Io)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{valid_identifier, valid_profile_identifier, RomOperationDescriptor, RomPhase};
@@ -1928,13 +1937,4 @@ mod tests {
         )
         .is_ok());
     }
-}
-
-#[cfg(windows)]
-fn sync_windows_directory(path: &Path) -> Result<(), SafetyStateError> {
-    super::platform_sync::sync_windows_directory(
-        path,
-        super::platform_sync::DirectoryFlushMode::WriteThrough,
-    )
-    .map_err(SafetyStateError::Io)
 }

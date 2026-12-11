@@ -4,9 +4,11 @@ use super::{
     FrozenRetroArchConfiguration,
 };
 use crate::catalog_source::CatalogSnapshot;
+#[cfg(unix)]
+use crate::executor::FakeDryRunDevice;
 use crate::executor::{
     CopyCommitConfigurationWriteOutcome, DeviceOperationError, ExecutorAdapters, ExecutorDevice,
-    ExecutorRunner, FakeDryRunDevice, PermissionOperation,
+    ExecutorRunner, PermissionOperation,
 };
 use crate::model::OrderedMap;
 use crate::planner::{BindingSource, ExecutionPlan, ResolvedInputBinding};
@@ -967,6 +969,7 @@ fn bind_operation_fence(
     }));
 }
 
+#[cfg(unix)]
 fn fake_runner(directory: &Path) -> (ExecutorRunner, PathBuf) {
     let runtime = directory.join("runtime");
     let cache = directory.join("cache");
@@ -983,6 +986,7 @@ fn fake_runner(directory: &Path) -> (ExecutorRunner, PathBuf) {
     (runner, fake_device)
 }
 
+#[cfg(unix)]
 fn target_in(fake_device: &Path) -> PathBuf {
     fake_device.join("storage/emulated/0/Android/data/com.retroarch.aarch64/files/retroarch.cfg")
 }
@@ -995,6 +999,7 @@ fn configuration_report(run: &crate::executor::ExecutionRunResult) -> &Value {
         .value
 }
 
+#[cfg(unix)]
 fn sandbox_runner(directory: &Path) -> ExecutorRunner<FakeDryRunDevice> {
     let runtime = directory.join("runtime");
     let cache = directory.join("cache");
@@ -1432,6 +1437,7 @@ fn adapter_runner(
     adapter_runner_with_stage_creation_response(directory, create_result, fail_cleanup, false)
 }
 
+#[cfg(unix)]
 fn running_create_adapter_runner(
     directory: &Path,
     create_result: AdapterCreateResult,

@@ -11289,6 +11289,7 @@ mod tests {
             result
         }
 
+        #[cfg(unix)]
         fn install_owner_approval(&self, review: &Value, operation: RomOperation) {
             let path = super::super::rom_approval::test_approval_path(&self.home).unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -11305,6 +11306,7 @@ mod tests {
         IsolatedCli::new().run(args, None)
     }
 
+    #[cfg(unix)]
     fn approved_cli_review(
         cli: &IsolatedCli,
         args: &[String],
@@ -11359,6 +11361,7 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
     fn run_reviewed_cli_mutation(
         cli: &IsolatedCli,
         server: &FakeAdbServer,
@@ -11369,6 +11372,7 @@ mod tests {
         run_reviewed_cli_request(cli, server, operation, &request)
     }
 
+    #[cfg(unix)]
     fn run_reviewed_cli_request(
         cli: &IsolatedCli,
         server: &FakeAdbServer,
@@ -11553,6 +11557,7 @@ mod tests {
         .expect("write isolated test approval");
     }
 
+    #[cfg(unix)]
     fn create_mismatched_adb_path(cli: &IsolatedCli) -> PathBuf {
         #[cfg(windows)]
         let path = cli.root().join("different-adb.exe");

@@ -4665,13 +4665,6 @@ struct SelectedRootMutator {
 
 #[cfg(windows)]
 impl SelectedRootMutator {
-    #[cfg(test)]
-    fn open(selected_root: &Path) -> Result<Self, CopyCommitError> {
-        Ok(Self {
-            root: open_absolute_directory_nofollow_windows(selected_root)?,
-        })
-    }
-
     fn open_or_create(fake_root: &Path, selected_root: &Path) -> Result<Self, CopyCommitError> {
         let relative = selected_root.strip_prefix(fake_root).map_err(|_| {
             CopyCommitError::Rejected("selected root escaped the fake device root".to_string())
@@ -4939,11 +4932,6 @@ impl SelectedRootMutator {
         }
         Ok((current, (*leaf).to_os_string()))
     }
-}
-
-#[cfg(windows)]
-fn no_follow_unavailable() -> CopyCommitError {
-    CopyCommitError::Rejected("Windows no-reparse filesystem access is unavailable".to_string())
 }
 
 #[cfg(not(any(unix, windows)))]

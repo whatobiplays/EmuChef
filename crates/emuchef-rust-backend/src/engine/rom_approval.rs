@@ -423,10 +423,11 @@ mod tests {
         CandidateApproval, APPROVAL_FILE_NAME,
     };
     use sha2::{Digest, Sha256};
+    use std::{fs, path::Path};
+    #[cfg(not(windows))]
     use std::{
-        fs,
         io::{BufRead, BufReader, Read, Write},
-        path::{Path, PathBuf},
+        path::PathBuf,
         process::{Command, Stdio},
     };
 

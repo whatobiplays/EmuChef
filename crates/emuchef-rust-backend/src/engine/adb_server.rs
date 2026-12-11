@@ -690,12 +690,13 @@ mod windows {
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const MIB_TCP_STATE_ESTAB: u32 = 5;
 
+    #[cfg(not(test))]
     pub(super) fn identify(
         local: SocketAddr,
         peer: SocketAddr,
         endpoint: SocketAddr,
     ) -> Result<ServerProcessIdentity, AdbProtocolError> {
-        let (IpAddr::V4(local_address), IpAddr::V4(peer_address)) = (local.ip(), peer.ip()) else {
+        let (IpAddr::V4(_), IpAddr::V4(peer_address)) = (local.ip(), peer.ip()) else {
             return Err(AdbProtocolError::ServerIdentityUnavailable);
         };
         if peer != endpoint || peer_address.octets() != [127, 0, 0, 1] {

@@ -237,7 +237,7 @@ impl<'a> ArtifactResolver<'a> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_local_input_before_open(
         sandbox: &'a SandboxRoots,
         local_input_before_open: LocalInputBeforeOpen,
@@ -1164,6 +1164,7 @@ fn redacted_download_url(metadata: &DownloadMetadata) -> Option<String> {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
     use std::sync::mpsc;
     use std::sync::Arc;
     use std::thread;
