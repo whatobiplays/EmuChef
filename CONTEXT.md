@@ -3103,20 +3103,22 @@ and `operation_timeout`. Only the two accepted `usb_disconnect_active` records
 with `device_transport_lost` satisfy the mandatory transport UI contract;
 passing `usb_disconnect_boundary` records reporting `device_disconnected`
 remain accepted physical evidence but are excluded from the UI binding.
-`identity_replacement` repetitions 1–2, `host_sleep_before_deadline`
-repetitions 1–2, `host_sleep_after_deadline` repetitions 1–2, and
-`ui_smoke_composite` repetitions 1–2 remain missing; no UI-smoke repetition has
-been run or counted. `device_offline` remains conditional diagnostic evidence.
+`host_sleep_before_deadline` and `host_sleep_after_deadline` each retain two
+accepted historical repetitions on the recorded Pocket S2 Pro builds. Those
+observations do not qualify another device or the current release build.
+`identity_replacement` repetitions 1–2 and `ui_smoke_composite` repetitions
+1–2 remain missing; no UI-smoke repetition has been run or counted.
+`device_offline` remains conditional diagnostic evidence.
 
 Phase 6D remains In Progress until all twelve mandatory scenarios have two clean,
 sanitized, contract-valid passing repetitions, both UI-smoke repetitions pass,
 and the complete automated matrix is green. `device_offline` remains supported
 conditional evidence and does not contribute to the missing-repetition count.
-The exact backend `clippy -D warnings` gate passes; the Tauri strict Clippy
-gate now passes under both the default and `real-execution` feature sets,
-resolving the lint findings that previously reproduced identically in an
-isolated clean checkout at `HEAD` (`b8bf14a`), so repository-wide strict Clippy
-is green. The validator is the authority for accepted and missing repetitions,
+The earlier strict Clippy pass under the default and `real-execution` feature
+sets applies to `HEAD` (`b8bf14a`). Strict all-target Clippy is not green on the
+current candidate; the candidate and its baseline report identical existing
+diagnostics. No lint waiver or owner-authorized integration exception is
+active. The validator is the authority for accepted and missing repetitions,
 and blocked mandatory scenarios do not count as closure.
 
 ## Recipe qualification current state

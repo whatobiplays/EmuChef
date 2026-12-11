@@ -35,7 +35,13 @@ Accountable entries name roles, not people. No individual assignee or owner appr
 
 ## Phase 6D.6 validator reconciliation
 
-The read-only command `node tools/phase-6d6-evidence.mjs` reports: “Phase 6D.6 evidence contract valid but incomplete (2 mandatory physical repetitions and 2 UI-smoke repetitions missing).” The manifest defines twelve mandatory physical scenarios with two repetitions each; device_offline is conditional. The two missing physical repetitions are identity_replacement reps 1 and 2. Both ui_smoke_composite repetitions are also missing.
+The checked-in `ui-binding-index.json` is historical evidence tied to its recorded source fingerprint. Historical-index verification passed against those recorded sources. The evidence-contract suite passed the expected current-source digest rejection.
+
+Running `node tools/phase-6d6-evidence.mjs` against current source exits with `ui-binding-index is stale or tampered; regenerate with --regenerate-ui-binding-index`. The tracked index was not regenerated or changed.
+
+Base physical-evidence validation reports 36 records and remains incomplete. `identity_replacement` repetitions 1 and 2 and `ui_smoke_composite` repetitions 1 and 2 are missing. `device_offline` remains conditional. The base contract test verifies this result separately from UI-binding index validation.
+
+The manifest defines twelve mandatory physical scenarios with two repetitions each. Accepted and blocked records below retain their recorded dispositions.
 
 The validator accepts two repetitions for each host-sleep scenario on historical Pocket S2 Pro builds. All eight host-sleep records below carry this fingerprint:
 
@@ -59,7 +65,7 @@ Blocked before-deadline attempts; none counts as a pass:
 | host_sleep_before_deadline-rep2-2c82bc85bb7fab39.json | Host-sleep timing evidence is missing. | Operator timestamp: 1787471442. |
 | host_sleep_before_deadline-rep2-7b78c5ec97ebbd1b.json | Host-sleep timing evidence is missing. | Operator timestamp: 1787471762. |
 
-The Phase 6D.6 narrative and product roadmap still say host-sleep repetitions are missing. They remain unchanged. This inventory uses the current validator and accepted records for historical record status, with the build boundary above; it does not reinterpret those records as current-release qualification.
+The Phase 6D.6 narrative and product roadmap now report the four accepted historical host-sleep records. The record files, historical commits, device fingerprint, and four blocked attempts above are unchanged. This inventory uses the current validator for historical record status; it does not treat those records as current-release or different-device qualification.
 
 ## QO-01 accepted non-host-sleep record pointers
 

@@ -2,8 +2,8 @@
 
 **Date:** 2026-08-15  
 **Owner:** EmuChef proper / Shared Runtime  
-**Status:** Approved design; implementation not started  
-**Phase impact:** Phase 6D remains **In progress**. Phase 6E remains **Planned**.
+**Status:** Approved design; UI-smoke binding and capture are implemented. Manual UI and physical qualification remain deferred.
+**Phase impact:** Phase 6D remains **In progress**. Phase 6E remains **In progress**.
 
 ## 1. Problem
 
@@ -228,13 +228,14 @@ After implementation and automated verification, update current-state documentat
 
 - UI-smoke backend binding/capture plumbing is implemented and ready for manual qualification;
 - no UI-smoke repetition was run or counted;
-- host-sleep and identity-replacement physical repetitions remain deferred/missing;
+- two historical repetitions for each host-sleep scenario are accepted on the recorded Pocket S2 Pro build; `identity_replacement` repetitions 1–2 remain missing;
+- both `ui_smoke_composite` repetitions remain missing;
 - Phase 6D remains **In progress**;
-- Phase 6E remains **Planned**;
+- Phase 6E remains **In progress**;
 - accepted existing physical evidence remains unchanged; and
-- repository-wide strict Clippy is no longer an outstanding Phase 6D.6 blocker if it still passes at implementation completion.
+- current strict all-target backend Clippy fails on both the clean baseline and candidate with the same pre-existing diagnostics; earlier backend/Tauri pass records remain scoped to their recorded checkout.
 
-Correct stale statements that currently claim all physical evidence is absent, that the host-sleep deadline clock cannot be observed, that the active physical adapter lacks exact child evidence, or that strict Clippy is still blocked, but do not rewrite historical run results.
+Correct current-status summaries that claim all physical evidence is absent, that the host-sleep deadline clock cannot be observed, or that the active physical adapter lacks evidence for the exact child. Preserve historical run results and describe strict Clippy against the current candidate and clean baseline.
 
 ## 11. Scope boundaries
 

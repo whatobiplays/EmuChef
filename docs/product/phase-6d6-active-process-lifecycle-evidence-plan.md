@@ -14,7 +14,7 @@
 - Do not add a test delay, sleep seam, host PID scan, child-handle escape, detached task, background worker, or ownership transfer.
 - Do not expose program names, arguments, serials, paths, stdout, stderr, or PIDs in lifecycle observations or evidence.
 - Keep ordinary production execution behavior identical when no observer is installed.
-- Keep `operation_timeout` and both host-sleep scenarios blocked after this slice.
+- This implementation slice adds deterministic local timeout evidence only; it does not change the physical-evidence disposition for `operation_timeout` or either host-sleep scenario. Historical host-sleep passes remain limited to their recorded Pocket S2 Pro build.
 - Do not modify the scenario manifest or evidence schema unless an unavoidable mismatch is proven.
 - Do not edit, regenerate, stage, or commit the six accepted physical evidence records or their traces.
 - Active stimulus constants remain: 256 MiB calibration source, 30-second target, 15-second minimum predicted window, 240-second maximum predicted copy, 512 MiB minimum source, 8 GiB maximum source, 1 GiB cleanup headroom, and 5-second liveness freshness.

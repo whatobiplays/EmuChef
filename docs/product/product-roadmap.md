@@ -37,7 +37,7 @@ Detailed evidence remains in the relevant product and release documents. In part
 
 | Product or track | Current state | Next priority |
 |---|---|---|
-| EmuChef proper | Phase 5A through 5H, Phase 6A through 6C, and the Phase 6D.1 audit are recorded; Phase 6D.2 through 6D.6 automated work is recorded; accepted Phase 6D.6 physical evidence exists for cancellation active/boundary, USB-disconnect active/boundary, device unauthorized, identity stability, root revocation, low storage, and operation timeout; the UI-smoke binding/capture plumbing is implemented; backend and Tauri strict Clippy pass under both default and real-execution feature sets; standalone RetroArch including its explicit first-launch/bootstrap lifecycle, BIOS, Obtainium, ROM/content-copy, XaniteOG, combined RetroArch + BIOS, and deterministic ARMSX1 automated recipe qualification is recorded; the first guarded ARMSX1 live emulator attempt stopped before Android package-manager installation because the host APK signature verifier was unavailable, and the second attempt passed verified installation and same-version replacement on an operator-identified Android 16 ARM64 AVD; physical Android handheld qualification and final product acceptance remain pending; `identity_replacement` repetitions 1–2, `host_sleep_before_deadline` repetitions 1–2, `host_sleep_after_deadline` repetitions 1–2, and `ui_smoke_composite` repetitions 1–2 remain missing; all remaining manual/physical qualification is owner-deferred until explicitly resumed | Continue bounded automated qualification of remaining authored workflows; run the guarded ARMSX1 emulator qualification only with exact AVD identity and operator attestation; manual/physical evidence collection remains owner-deferred |
+| EmuChef proper | Phase 5A through 5H, Phase 6A through 6C, and the Phase 6D.1 audit are recorded; Phase 6D.2 through 6D.6 automated work is recorded; accepted Phase 6D.6 physical evidence exists for cancellation active/boundary, USB-disconnect active/boundary, device unauthorized, identity stability, root revocation, low storage, operation timeout, and two historical repetitions for each host-sleep scenario on the recorded Pocket S2 Pro build; the UI-smoke binding/capture plumbing is implemented; earlier backend and Tauri strict Clippy passes are recorded for `HEAD` (`b8bf14a`); current strict all-target backend Clippy fails on both the clean baseline and candidate with the same pre-existing diagnostics; standalone RetroArch including its explicit first-launch/bootstrap lifecycle, BIOS, Obtainium, ROM/content-copy, XaniteOG, combined RetroArch + BIOS, and deterministic ARMSX1 automated recipe qualification is recorded; the first guarded ARMSX1 live emulator attempt stopped before Android package-manager installation because the host APK signature verifier was unavailable, and the second attempt passed verified installation and same-version replacement on an operator-identified Android 16 ARM64 AVD; physical Android handheld qualification and final product acceptance remain pending; `identity_replacement` repetitions 1–2 and `ui_smoke_composite` repetitions 1–2 remain missing; all remaining manual/physical qualification is owner-deferred until explicitly resumed | Continue bounded automated qualification of remaining authored workflows; run the guarded ARMSX1 emulator qualification only with exact AVD identity and operator attestation; manual/physical evidence collection remains owner-deferred |
 | Config Editor | Authored generation implemented through GitHub release-pattern testing; new feature and refinement development owner-deferred as of 2026-10-23 | Preserve implemented functionality; use existing repository-local authoring skills while prioritizing EmuChef proper; resume Config Editor enhancements only by explicit owner decision |
 | Shared Runtime | Rust is the sole runtime and retains device, filesystem, planning, execution, validation, and protocol authority | Add shared capabilities only when required by a bounded product slice |
 | Release engineering | Deliberately deferred from normal Phase 5 product work | Resume only when the owner declares the relevant application release-comfortable |
@@ -81,7 +81,7 @@ EmuChef proper Phase 5 established end-user feature completeness, usability, wor
 | 6A | Development builds and feature gating | Completed | Intentional real-execution development builds without accidental production enablement |
 | 6B | Device discovery and qualification | Completed | Deterministic device capability and compatibility profiles |
 | 6C | Core executor qualification | Completed | Non-root and root executor qualification completed on representative hardware |
-| 6D | Execution safety and recovery | In progress | Storage, timer, process-ownership, transport, identity, root, harness, validator, UI-smoke binding/capture, and documentation remediation is implemented; backend and Tauri strict Clippy pass under both default and real-execution feature sets; `identity_replacement` repetitions 1–2, `host_sleep_before_deadline` repetitions 1–2, `host_sleep_after_deadline` repetitions 1–2, and `ui_smoke_composite` repetitions 1–2 remain missing |
+| 6D | Execution safety and recovery | In progress | Storage, timer, process-ownership, transport, identity, root, harness, validator, UI-smoke binding/capture, and documentation remediation is implemented; earlier qualification notes record passing backend and Tauri strict Clippy gates under default and real-execution configurations; current strict all-target backend Clippy fails on the clean baseline and candidate with the same pre-existing diagnostics; two historical host-sleep repetitions per scenario pass validation on the recorded Pocket S2 Pro build; `identity_replacement` repetitions 1–2 and `ui_smoke_composite` repetitions 1–2 remain missing; `device_offline` remains conditional diagnostic evidence |
 | 6E | Recipe qualification | In progress | Standalone RetroArch including its explicit first-launch/bootstrap lifecycle, BIOS, Obtainium, and ROM/content-copy, plus the real-default combined RetroArch + BIOS automated qualification, are complete; other authored workflows remain; physical/end-to-end qualification remains deferred |
 | 6F | Physical-device test matrix | In progress | Representative coverage across supported Android device classes |
 | 6G | Production readiness | Planned | Evidence-backed promotion of real execution into production builds |
@@ -711,16 +711,17 @@ production pre-operation identity guard fails first; the latter requires the
 same independent authorization chronology and cannot qualify as generic
 identity evidence. Both prior blocked contract snapshots remain non-passing
 audit evidence. The exact owned-process deadline-clock observability seam is
-implemented; host-sleep physical repetitions remain fail-closed until an
-operator runs them. A
+implemented; the two host-sleep repetitions for each scenario are accepted
+historical passes limited to the recorded Pocket S2 Pro build. A
 dependency-free validator checks the strict sanitized evidence schema and
 runbook in host-only CI.
 
-The exact backend `clippy -D warnings` command passes; the Tauri strict Clippy
-gate now passes under both the default and `real-execution` feature sets,
-resolving the lint findings that previously reproduced identically in an
-isolated clean checkout at `HEAD` (`b8bf14a`), so repository-wide strict Clippy
-is green. The development
+Earlier qualification notes record passing backend and Tauri `clippy -D
+warnings` gates under the default and `real-execution` feature sets at isolated
+clean `HEAD` (`b8bf14a`), resolving the findings then reproduced in those
+targets. On the current clean baseline (`140c838a`) and this candidate, strict
+all-target backend Clippy still fails with the same pre-existing diagnostics.
+The development
 UI-smoke binding/capture plumbing is implemented: the validator
 derives and verifies the checked-in `ui-binding-index.json`, and a gated Tauri
 bridge projects only validator-approved passing physical bindings through the
@@ -731,13 +732,13 @@ creating composite records.
 Accepted passing physical evidence exists for `cancellation_active`,
 `cancellation_boundary`, `usb_disconnect_active`, `usb_disconnect_boundary`,
 `device_unauthorized`, `identity_stability`, `root_revocation`, `low_storage`,
-and `operation_timeout`. Only the two accepted `usb_disconnect_active` records
+`operation_timeout`, and two historical repetitions for each host-sleep
+scenario on the recorded Pocket S2 Pro build. Only the two accepted `usb_disconnect_active` records
 with `device_transport_lost` satisfy the transport UI contract; passing
 `usb_disconnect_boundary` records reporting `device_disconnected` remain
 excluded from the UI binding. The validator still reports an incomplete
-mandatory matrix and UI-smoke pair: `identity_replacement` repetitions 1–2,
-`host_sleep_before_deadline` repetitions 1–2, `host_sleep_after_deadline`
-repetitions 1–2, and `ui_smoke_composite` repetitions 1–2 remain missing.
+mandatory matrix and UI-smoke pair: `identity_replacement` repetitions 1–2
+and `ui_smoke_composite` repetitions 1–2 remain missing.
 `device_offline` remains supported conditional evidence and is not a closure
 blocker when no reliable device-specific transition exists. Same-serial
 replacement additionally requires suitable hardware or explicit owner
