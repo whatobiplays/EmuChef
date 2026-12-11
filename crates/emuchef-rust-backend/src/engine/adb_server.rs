@@ -876,7 +876,7 @@ mod windows {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 mod linux {
     use std::{
         fs,
