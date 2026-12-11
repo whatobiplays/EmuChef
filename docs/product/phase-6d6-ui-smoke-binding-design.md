@@ -233,9 +233,9 @@ After implementation and automated verification, update current-state documentat
 - Phase 6D remains **In progress**;
 - Phase 6E remains **In progress**;
 - accepted existing physical evidence remains unchanged; and
-- current strict all-target backend Clippy fails on both the clean baseline and candidate with the same pre-existing diagnostics; earlier backend/Tauri pass records remain scoped to their recorded checkout.
+- earlier Phase 6D records show that strict all-target backend Clippy failed on both baseline (`140c838a`) and its candidate with the same pre-existing diagnostics; implementation commit `b921eb9e2ec756a055dc864024bea7ee68af5286` passed strict Clippy in all 14 hosted Linux, macOS, and Windows feature lanes; earlier backend/Tauri pass records remain scoped to their recorded checkout.
 
-Correct current-status summaries that claim all physical evidence is absent, that the host-sleep deadline clock cannot be observed, or that the active physical adapter lacks evidence for the exact child. Preserve historical run results and describe strict Clippy against the current candidate and clean baseline.
+Correct current-status summaries that claim all physical evidence is absent, that the host-sleep deadline clock cannot be observed, or that the active physical adapter lacks evidence for the exact child. Preserve historical run results and tie strict Clippy status to the tested source revision and configuration. Keep the reviewed backend Clippy baseline (`2a1595a`) distinct from the Phase 6D physical qualification baseline (`140c838a`).
 
 ## 11. Scope boundaries
 
