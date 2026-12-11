@@ -135,6 +135,7 @@ pub(super) fn host_service_frame(service: &str) -> Result<Vec<u8>, AdbProtocolEr
 }
 
 /// Select one exact online transport from an ADB `devices -l` response.
+#[cfg(test)]
 pub(super) fn select_transport(
     response: &[u8],
     expected_serial: &str,
@@ -145,6 +146,7 @@ pub(super) fn select_transport(
     select_transport_from_entries(&entries, expected_serial, expected_transport_id)
 }
 
+#[cfg(test)]
 fn validate_expected_transport(
     expected_serial: &str,
     expected_transport_id: u64,
@@ -401,6 +403,7 @@ pub(super) fn authorize_shell_v2_after_ready_with_payload(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn authorize_shell_v2_after_ready_with_payload_and_progress(
     stream: &mut (impl Read + Write),
     operation_id: &str,

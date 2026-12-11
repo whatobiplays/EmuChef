@@ -1318,7 +1318,7 @@ pub fn managed_property_value_is_valid(property: &AppManagedPropertyV1, value: &
     if let Some(min_length) = validators.min_length {
         if value
             .as_str()
-            .map_or(true, |value| value.chars().count() < min_length)
+            .is_none_or(|value| value.chars().count() < min_length)
         {
             return false;
         }
@@ -1326,7 +1326,7 @@ pub fn managed_property_value_is_valid(property: &AppManagedPropertyV1, value: &
     if let Some(max_length) = validators.max_length {
         if value
             .as_str()
-            .map_or(true, |value| value.chars().count() > max_length)
+            .is_none_or(|value| value.chars().count() > max_length)
         {
             return false;
         }

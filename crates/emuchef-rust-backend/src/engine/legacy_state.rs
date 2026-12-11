@@ -66,13 +66,13 @@ fn known_legacy_marker_paths(account: &super::account::AccountDirectories) -> Ve
     )
 }
 
-fn default_runtime_roots(account: &super::account::AccountDirectories) -> Vec<PathBuf> {
+fn default_runtime_roots(_account: &super::account::AccountDirectories) -> Vec<PathBuf> {
     #[cfg(test)]
     {
-        return vec![
-            account.home.join(".emuchef_runtime"),
-            account.home.join(".emuchef_cache/artifacts"),
-        ];
+        vec![
+            _account.home.join(".emuchef_runtime"),
+            _account.home.join(".emuchef_cache/artifacts"),
+        ]
     }
 
     #[cfg(not(test))]

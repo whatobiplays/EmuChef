@@ -1928,6 +1928,7 @@ fn topologically_sort_steps(
     (result, Vec::new())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn selected_step_ids(
     recipes: &HashMap<String, Recipe>,
     expanded_recipe_refs: &[String],

@@ -56,6 +56,7 @@ git(
 );
 
 const invocationLog = path.join(temporary, "cargo-invocations.jsonl");
+const identityLog = path.join(temporary, "cargo-identities.txt");
 const cli = path.join(temporary, "emuchef");
 const armHelper = path.join(temporary, "copy-commit-helper-aarch64");
 const x64Helper = path.join(temporary, "copy-commit-helper-x86_64");
@@ -83,8 +84,12 @@ import path from "node:path";
 const args = process.argv.slice(2);
 const scenario = process.env.NATIVE_ENGINE_CARGO_SCENARIO;
 appendFileSync(process.env.NATIVE_ENGINE_CARGO_LOG, JSON.stringify(args) + "\\n");
+appendFileSync(process.env.NATIVE_ENGINE_CARGO_IDENTITY_LOG,
+  (process.env.EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY ?? "<unset>") + "\\n");
 
-if (args[0] === "build") {
+if (args[0] === "clippy") {
+  if (scenario === "failed clippy") process.exitCode = 101;
+} else if (args[0] === "build") {
   const executable = process.env.NATIVE_ENGINE_FIXTURE_CLI;
   const messages = [
     { reason: "compiler-artifact", package_id: "fixture", target: { name: "emuchef" },
@@ -106,17 +111,24 @@ if (args[0] === "build") {
 }
 `, { mode: 0o755 });
 
-function runRunner(configuration, { scenario = "", simulateWindows = false } = {}) {
+function runRunner(configuration, {
+  scenario = "",
+  simulateWindows = false,
+  stage = "test",
+} = {}) {
   writeFileSync(invocationLog, "");
+  writeFileSync(identityLog, "");
   const nodeArgs = simulateWindows ? ["--import", windowsPlatform] : [];
-  const result = spawnSync(process.execPath, [...nodeArgs, runner, configuration], {
+  const result = spawnSync(process.execPath, [...nodeArgs, runner, configuration, stage], {
     cwd: fixtureRoot,
     env: {
       ...process.env,
       NATIVE_ENGINE_CARGO_LOG: invocationLog,
+      NATIVE_ENGINE_CARGO_IDENTITY_LOG: identityLog,
       NATIVE_ENGINE_CARGO_SCENARIO: scenario,
       NATIVE_ENGINE_FIXTURE_CLI: cli,
       NATIVE_ENGINE_ARTIFACT_PROVENANCE: JSON.stringify(provenance),
+      EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY: "inherited identity sentinel",
       PATH: temporary + path.delimiter + (process.env.PATH ?? ""),
     },
     encoding: "utf8",
@@ -126,13 +138,53 @@ function runRunner(configuration, { scenario = "", simulateWindows = false } = {
   const output = result.stdout + result.stderr;
   const calls = readFileSync(invocationLog, "utf8").split("\n").filter(Boolean)
     .map((line) => JSON.parse(line));
-  return { status: result.status, output, calls };
+  const identities = readFileSync(identityLog, "utf8").split("\n").filter(Boolean);
+  return { status: result.status, output, calls, identities };
 }
 
 const excludedTests = (args) => args.flatMap((argument, index) =>
   argument === "--skip" ? [args[index + 1]] : []);
 const exactTests = (args) => args.flatMap((argument, index) =>
   argument === "--exact" ? [args[index + 1]] : []);
+
+for (const [configuration, expectedFeatureArgs] of [
+  ["default", []],
+  ["real-execution", ["--no-default-features", "--features", "real-execution"]],
+  ["android-copy-commit-helper", ["--no-default-features", "--features", "android-copy-commit-helper"]],
+  ["combined", ["--all-features"]],
+]) {
+  test(`${configuration} runs strict Clippy as a separate all-target stage`, () => {
+    const { status, output, calls, identities } = runRunner(configuration, { stage: "clippy" });
+    assert.equal(status, 0, output);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], "clippy");
+    assert.ok(calls[0].includes("--all-targets"));
+    assert.ok(calls[0].includes("-D") && calls[0].includes("warnings"));
+    assert.deepEqual(calls[0].slice(calls[0].indexOf("--all-targets") + 1,
+      calls[0].indexOf("--")), expectedFeatureArgs);
+    assert.deepEqual(identities, ["<unset>"]);
+  });
+}
+
+test("restricted Clippy receives a clean candidate identity without running tests", () => {
+  const { status, output, calls, identities } = runRunner("restricted-candidate", {
+    stage: "clippy",
+  });
+  assert.equal(status, 0, output);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "clippy");
+  assert.deepEqual(identities, [JSON.stringify(provenance.source)]);
+});
+
+test("a Clippy failure stops before behavioral tests and artifact verification", () => {
+  const { status, output, calls } = runRunner("default", {
+    scenario: "failed clippy",
+    stage: "clippy",
+  });
+  assert.equal(status, 101, output);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "clippy");
+});
 
 for (const configuration of ["default", "real-execution", "android-copy-commit-helper", "combined"]) {
   test(`${configuration} runs ordinary refusal and read-only cases in the broad pass`, () => {

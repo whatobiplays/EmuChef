@@ -12,9 +12,7 @@ pub(super) struct AccountDirectories {
 impl AccountDirectories {
     pub(super) fn xdg_directory(variable: &str) -> Option<PathBuf> {
         #[cfg(test)]
-        if std::env::var_os("EMUCHEF_ENGINE_TEST_ACCOUNT_HOME").is_none() {
-            return None;
-        }
+        std::env::var_os("EMUCHEF_ENGINE_TEST_ACCOUNT_HOME")?;
         std::env::var_os(variable)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
@@ -34,11 +32,11 @@ impl AccountDirectories {
                         .path()
                         .to_owned()
                 });
-            return Ok(Self {
+            Ok(Self {
                 local_app_data: Some(home.join("local-app-data")),
                 roaming_app_data: Some(home.join("roaming-app-data")),
                 home,
-            });
+            })
         }
         #[cfg(not(test))]
         Self::from_os()

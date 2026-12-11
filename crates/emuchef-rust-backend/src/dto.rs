@@ -152,14 +152,13 @@ fn recipe_configuration_to_dto(config: &RecipeConfigurationV1) -> Value {
             }
             (id, dto)
         })
-        .map(|(id, value)| (id, value))
         .collect::<Vec<_>>();
     let mut dto = json!({
         "appRef": config.app_ref,
         "configuration": config.configuration,
         "target": config.target,
         "base": base,
-        "properties": map_values(properties.into_iter().map(|(id, value)| (id, value))),
+        "properties": map_values(properties.into_iter()),
         "unmanagedLiterals": config.unmanaged_literals.iter().map(|literal| json!({
             "path": literal.path,
     "type": literal.type_name.as_str(),

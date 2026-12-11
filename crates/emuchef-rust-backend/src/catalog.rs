@@ -617,7 +617,7 @@ fn app_configuration_template_diagnostics(
     app: &AppDefinitionV1,
 ) -> Vec<Value> {
     let relative_file = authored_relative_path(authored_root, app_file);
-    let diagnostics = app_configuration_template_issues(authored_root, app)
+    app_configuration_template_issues(authored_root, app)
         .into_iter()
         .map(|issue| {
             diagnostic(
@@ -630,8 +630,7 @@ fn app_configuration_template_diagnostics(
                 Some(&issue.field),
             )
         })
-        .collect();
-    diagnostics
+        .collect()
 }
 
 /// Validate every top-level schema-v1 app definition, device profile, and Device Plan.

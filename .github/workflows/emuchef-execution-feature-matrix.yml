@@ -150,6 +150,8 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/emuchef-rust-backend
@@ -182,11 +184,16 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_ENV -Value "ANDROID_NDK_HOME=$ndkHome" -Encoding utf8
           Add-Content -Path $env:GITHUB_ENV -Value "ANDROID_NDK_ROOT=$ndkHome" -Encoding utf8
+      - name: Run strict native Engine Clippy
+        env:
+          CONFIGURATION: ${{ matrix.configuration }}
+        shell: bash
+        run: node tools/run-native-engine-tests.mjs "$CONFIGURATION" clippy
       - name: Run native Engine behavioral suite
         env:
           CONFIGURATION: ${{ matrix.configuration }}
         shell: bash
-        run: node tools/run-native-engine-tests.mjs "$CONFIGURATION"
+        run: node tools/run-native-engine-tests.mjs "$CONFIGURATION" test
       - name: Report Unix-only helper harness coverage on Windows
         if: runner.os == 'Windows' && contains(fromJSON('["android-copy-commit-helper", "combined", "restricted-candidate"]'), matrix.configuration)
         shell: pwsh

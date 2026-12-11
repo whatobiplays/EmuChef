@@ -117,7 +117,7 @@ impl HelperHarness {
         stdout_reader.read_line(&mut ready_frame).unwrap();
         if ready_frame == format!("READY {operation_id}\n") {
             let mut stdin = child.stdin.take().unwrap();
-            write!(stdin, "COMMIT {operation_id}\n").unwrap();
+            writeln!(stdin, "COMMIT {operation_id}").unwrap();
             stdin.flush().unwrap();
             drop(stdin);
         }
@@ -139,6 +139,7 @@ impl HelperHarness {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn invoke_stream(
         &self,
         operation_id: &str,
@@ -164,6 +165,7 @@ impl HelperHarness {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn invoke_stream_with_controls(
         &self,
         operation_id: &str,
@@ -383,6 +385,7 @@ impl HelperHarness {
         .0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn invoke_create(
         &self,
         operation_id: &str,
@@ -427,7 +430,7 @@ impl HelperHarness {
         let target_exists_at_ready = self.target().exists();
         if ready_frame == format!("READY {operation_id}\n") {
             let mut stdin = child.stdin.take().unwrap();
-            write!(stdin, "COMMIT {commit_id}\n").unwrap();
+            writeln!(stdin, "COMMIT {commit_id}").unwrap();
             stdin.flush().unwrap();
         } else {
             drop(child.stdin.take());

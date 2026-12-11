@@ -75,17 +75,15 @@ fn main() {
     std::process::exit(output.exit_code);
 }
 
-fn sidecar_startup_policy(
-    args: &[String],
-) -> Result<
-    (
-        emuchef_rust_backend::execution_session::SidecarRuntimeConfig,
-        Option<String>,
-        Option<u64>,
-        Option<([u8; 32], u64)>,
-    ),
-    String,
-> {
+/// Resolved runtime and trusted control inputs for sidecar startup.
+type SidecarStartupPolicy = (
+    emuchef_rust_backend::execution_session::SidecarRuntimeConfig,
+    Option<String>,
+    Option<u64>,
+    Option<([u8; 32], u64)>,
+);
+
+fn sidecar_startup_policy(args: &[String]) -> Result<SidecarStartupPolicy, String> {
     let restricted_build_identity =
         emuchef_rust_backend::qualification_build::restricted_execution_policy(
             args,

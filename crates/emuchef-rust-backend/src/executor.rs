@@ -490,6 +490,8 @@ pub(crate) struct DeviceOperationError {
     pub(crate) cleanup: Option<ProcessCleanup>,
 }
 
+// Helper outcomes are constructed only when the optional copy-commit helper is enabled.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CopyCommitConfigurationWriteOutcome {
     CreatedVerified { sha256: String, byte_length: u64 },
@@ -502,6 +504,8 @@ pub(crate) enum CopyCommitConfigurationWriteOutcome {
     PartialWriteUnverified,
 }
 
+// Remote write states are constructed only by the optional copy-commit helper.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CopyCommitRemoteOutcome {
     VerifiedWrite,
@@ -720,6 +724,7 @@ pub trait ExecutorDevice: std::fmt::Debug {
         ))
     }
 
+    #[cfg(test)]
     fn app_process_running(&mut self, _package_name: &str) -> Result<bool, DeviceOperationError> {
         Err(DeviceOperationError::other(
             "adapter does not support Android process inspection",
@@ -816,6 +821,7 @@ pub trait ExecutorDevice: std::fmt::Debug {
     }
     /// Create one reviewed file with final-component O_EXCL semantics and
     /// return only after the device helper verifies exact readback.
+    #[allow(clippy::too_many_arguments)]
     fn copy_commit_create_file_exclusive(
         &mut self,
         _selected_root: &str,
@@ -849,6 +855,7 @@ pub trait ExecutorDevice: std::fmt::Debug {
     }
 
     /// Replaces the reviewed RetroArch configuration in place after the native commit callback.
+    #[allow(clippy::too_many_arguments)]
     fn copy_commit_replace_retroarch_config(
         &mut self,
         _selected_root: &str,
@@ -1390,7 +1397,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                 let before = self
                     .adapters
                     .device
-                    .copy_commit_path_binding(&parent)
+                    .copy_commit_path_binding(parent)
                     .map_err(|error| error.message)?;
                 let is_symlink = self
                     .adapters
@@ -1405,7 +1412,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                 let after = self
                     .adapters
                     .device
-                    .copy_commit_path_binding(&parent)
+                    .copy_commit_path_binding(parent)
                     .map_err(|error| error.message)?;
                 if before != after {
                     return Err(
@@ -1458,7 +1465,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                 } else {
                     self.adapters
                         .device
-                        .copy_commit_read_retroarch_config(&parent, &parent_binding)
+                        .copy_commit_read_retroarch_config(parent, &parent_binding)
                         .map_err(|error| error.message)?
                 };
                 json!({
@@ -2806,6 +2813,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         Ok(outputs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reviewed_copy_commit_request(
         &mut self,
         plan: &ExecutionPlan,
@@ -5185,14 +5193,14 @@ fn execute_fake_retroarch_config_write(
 ) -> Result<OrderedMap<RuntimeValue>, StepFailure> {
     #[cfg(unix)]
     {
-        return execute_fake_retroarch_config_write_unix(
+        execute_fake_retroarch_config_write_unix(
             sandbox,
             root_anchor,
             destination,
             expected_parent_binding,
             bytes,
             artifact,
-        );
+        )
     }
     #[cfg(not(unix))]
     {
@@ -6465,6 +6473,11 @@ fn active_removable_volume_roots(
         .collect()
 }
 
+/// Tracks the reviewed effects and paths for one active copy writer.
+type ActiveCopyWriter = (String, Vec<WriterEffect>, Vec<PathBuf>, Vec<PathBuf>);
+/// Tracks the destination scope and created paths for one active extraction.
+type ActiveExtractWriter = (String, PathBuf, Vec<PathBuf>);
+
 /// Checks unreviewed copy and extraction effects against reviewed destination writers.
 /// Plans without a selected-tree destination keep the existing legacy execution path.
 fn validate_unreviewed_legacy_shared_copy_writers<D: ExecutorDevice>(
@@ -6478,7 +6491,7 @@ fn validate_unreviewed_legacy_shared_copy_writers<D: ExecutorDevice>(
     }
 
     let removable_volume_roots = active_removable_volume_roots(snapshots)?;
-    let mut active: Vec<(String, Vec<WriterEffect>, Vec<PathBuf>, Vec<PathBuf>)> = Vec::new();
+    let mut active: Vec<ActiveCopyWriter> = Vec::new();
     let mut reviewed_copy_scopes: Vec<(usize, String, PathBuf)> = Vec::new();
     let mut reviewed_app_target_scopes = Vec::new();
     for snapshot in snapshots
@@ -6837,8 +6850,8 @@ fn check_unreviewed_writer_effects(
     step_id: &str,
     effects: &[WriterEffect],
     creations: &[PathBuf],
-    active: &[(String, Vec<WriterEffect>, Vec<PathBuf>, Vec<PathBuf>)],
-    active_extract_writers: &[(String, PathBuf, Vec<PathBuf>)],
+    active: &[ActiveCopyWriter],
+    active_extract_writers: &[ActiveExtractWriter],
     step_index: usize,
     reviewed_copy_scopes: &[(usize, String, PathBuf)],
 ) -> Result<(), String> {
@@ -6881,8 +6894,8 @@ fn check_unreviewed_extract_writer_scope(
     step_id: &str,
     scope: &Path,
     creations: &[PathBuf],
-    active: &[(String, Vec<WriterEffect>, Vec<PathBuf>, Vec<PathBuf>)],
-    active_extract_writers: &[(String, PathBuf, Vec<PathBuf>)],
+    active: &[ActiveCopyWriter],
+    active_extract_writers: &[ActiveExtractWriter],
 ) -> Result<(), String> {
     for (active_id, effects, active_creations, _) in active {
         if extract_writer_scope_conflicts(scope, creations, effects, active_creations) {
@@ -9061,6 +9074,7 @@ impl<E: adb::AdbCommandExecutor> ExecutorDevice for adb::RealAdbDevice<E> {
             .map_err(|message| real_adb_error(self, message))
     }
 
+    #[cfg(test)]
     fn app_process_running(&mut self, package_name: &str) -> Result<bool, DeviceOperationError> {
         adb::RealAdbDevice::app_process_running(self, package_name)
             .map_err(|message| real_adb_error(self, message))
@@ -12878,6 +12892,7 @@ mod setup_location_writer_tests {
             .all(|command| command.first().is_none_or(|name| name != "push")));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_legacy_copy_collision(
         source_type: &str,
         source_value: serde_json::Value,
@@ -12906,6 +12921,7 @@ mod setup_location_writer_tests {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_legacy_copy_collision_with_setup_path(
         setup_location_path: &str,
         source_type: &str,

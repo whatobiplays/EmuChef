@@ -73,6 +73,7 @@ pub(super) struct RomOperationDescriptor {
 }
 
 impl RomOperationDescriptor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         operation: impl Into<String>,
         profile_id: impl Into<String>,
@@ -119,6 +120,8 @@ impl RomOperationDescriptor {
         self.recovery_evidence.as_ref()
     }
 
+    /// Compares every stored identity field with the recovered operation evidence.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn matches_recovery_snapshot(
         &self,
         operation_id: &str,
@@ -140,6 +143,16 @@ impl RomOperationDescriptor {
             && self.stable_device_identity_digest == stable_device_identity_digest
             && self.transport_id == transport_id
             && valid_operation_id(operation_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn matches_reconciliation_identity(&self, observed: &Self) -> bool {
+        self.operation == observed.operation
+            && self.profile_id == observed.profile_id
+            && self.source_root == observed.source_root
+            && self.source_manifest_digest == observed.source_manifest_digest
+            && self.destination == observed.destination
+            && self.stable_device_identity_digest == observed.stable_device_identity_digest
     }
 
     fn validate(&self) -> Result<(), SafetyStateError> {
@@ -196,15 +209,6 @@ impl RomOperationDescriptor {
         }
         Ok(())
     }
-
-    pub(super) fn matches_reconciliation_identity(&self, observed: &Self) -> bool {
-        self.operation == observed.operation
-            && self.profile_id == observed.profile_id
-            && self.source_root == observed.source_root
-            && self.source_manifest_digest == observed.source_manifest_digest
-            && self.destination == observed.destination
-            && self.stable_device_identity_digest == observed.stable_device_identity_digest
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -247,10 +251,7 @@ pub(super) enum RemoteWriterLockDisposition {
 }
 
 impl OperationObligation {
-    pub(super) fn operation_id(&self) -> &str {
-        &self.operation_id
-    }
-
+    #[cfg(test)]
     /// Validates and creates an obligation record before any mutation is dispatched.
     pub fn new(
         operation_id: impl Into<String>,
@@ -265,6 +266,10 @@ impl OperationObligation {
         };
         obligation.validate()?;
         Ok(obligation)
+    }
+
+    pub(super) fn operation_id(&self) -> &str {
+        &self.operation_id
     }
 
     pub(super) fn new_rom(
@@ -1663,8 +1668,7 @@ fn write_immutable(
     file.write_all(bytes)?;
     file.sync_all()?;
     if fail_parent_sync {
-        return Err(SafetyStateError::Io(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(SafetyStateError::Io(io::Error::other(
             "injected directory synchronization failure",
         )));
     }

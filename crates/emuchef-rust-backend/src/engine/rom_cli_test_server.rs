@@ -236,14 +236,14 @@ fn decode_encoded_printf(format: &str, arguments: &[String]) -> io::Result<Vec<u
 
 fn decode_octal_argument(argument: &str) -> io::Result<Vec<u8>> {
     let bytes = argument.as_bytes();
-    if bytes.len() % 5 != 0 {
+    if !bytes.len().is_multiple_of(5) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "encoded printf octal argument has invalid length",
         ));
     }
     let mut decoded = Vec::with_capacity(bytes.len() / 5);
-    for chunk in bytes.chunks_exact(5) {
+    for chunk in bytes.as_chunks::<5>().0 {
         if chunk[0] != b'\\' || chunk[1] != b'0' || !chunk[2..].iter().all(u8::is_ascii_digit) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -273,10 +273,11 @@ pub(super) enum ServerBehavior {
     HelperChangesAfterReview,
     BootstrapExitBeforeAuthority,
     BootstrapExitAfterAuthorityBeforeReady,
+    #[allow(dead_code)]
     DisconnectBeforeCleanupJournalStart,
+    #[allow(dead_code)]
     DisconnectBeforeCleanupThenMalformedJournalStatus,
     MalformedJournalStatus,
-    DisconnectAfterPublishDispatch,
     ConnectionLossDuringLockAcquisition,
     RemoteWriterContinuesAfterHostDisconnect,
     DelayedReleaseAfterOwnershipChanges,
@@ -293,15 +294,12 @@ pub(super) enum ServerBehavior {
 
 #[derive(Clone, Debug)]
 pub(super) struct ServerSnapshot {
-    pub(super) accepted_connections: usize,
     pub(super) host_requests: Vec<String>,
     pub(super) shell_commands: Vec<String>,
-    pub(super) shell_service_commands: Vec<String>,
     pub(super) transport_listing_requests: usize,
     pub(super) publish_dispatches: usize,
     pub(super) directory_dispatches: usize,
     pub(super) helper_payload_bytes: usize,
-    pub(super) helper_replacements: usize,
     pub(super) published_payloads: Vec<Vec<u8>>,
     pub(super) directories: BTreeMap<String, String>,
     pub(super) files: BTreeMap<String, Vec<u8>>,
@@ -310,10 +308,6 @@ pub(super) struct ServerSnapshot {
     pub(super) remote_writer_lock_root_exists: bool,
     pub(super) remote_writer_active: bool,
     pub(super) foreign_staged_owners_digest: Option<String>,
-    pub(super) retired_writer_lock_owners: Vec<String>,
-    pub(super) delayed_release_attempted_owner: Option<String>,
-    pub(super) delayed_release_preserved_owner: Option<String>,
-    pub(super) remote_journal_terminals: BTreeMap<String, String>,
     pub(super) remote_journal_owner_ids: BTreeMap<String, String>,
     pub(super) helper_root_exists: bool,
 }
@@ -571,15 +565,12 @@ impl FakeAdbServer {
     pub(super) fn snapshot(&self) -> ServerSnapshot {
         let state = self.state.lock().expect("lock fake ADB state");
         ServerSnapshot {
-            accepted_connections: state.accepted_connections,
             host_requests: state.host_requests.clone(),
             shell_commands: state.shell_commands.clone(),
-            shell_service_commands: state.shell_service_commands.clone(),
             transport_listing_requests: state.transport_listing_requests,
             publish_dispatches: state.publish_dispatches,
             directory_dispatches: state.directory_dispatches,
             helper_payload_bytes: state.helper_payload_bytes,
-            helper_replacements: state.helper_replacements,
             published_payloads: state.published_payloads.clone(),
             directories: state.directories.clone(),
             files: state.files.clone(),
@@ -588,19 +579,6 @@ impl FakeAdbServer {
             remote_writer_lock_root_exists: state.remote_writer_lock_root_exists,
             remote_writer_active: state.remote_writer_active,
             foreign_staged_owners_digest: state.foreign_staged_owners_digest.clone(),
-            retired_writer_lock_owners: state.retired_writer_lock_owners.clone(),
-            delayed_release_attempted_owner: state.delayed_release_attempted_owner.clone(),
-            delayed_release_preserved_owner: state.delayed_release_preserved_owner.clone(),
-            remote_journal_terminals: state
-                .remote_journals
-                .iter()
-                .filter_map(|(operation_id, journal)| {
-                    journal
-                        .terminal
-                        .as_ref()
-                        .map(|terminal| (operation_id.clone(), terminal.clone()))
-                })
-                .collect(),
             remote_journal_owner_ids: state
                 .remote_journals
                 .iter()
@@ -652,7 +630,7 @@ impl FakeAdbServer {
         let unfinished = journal
             .invocations
             .iter()
-            .filter_map(|(invocation, status)| (*status == None).then_some(invocation.clone()))
+            .filter_map(|(invocation, status)| status.is_none().then_some(invocation.clone()))
             .collect::<Vec<_>>();
         if unfinished
             .iter()
@@ -940,14 +918,17 @@ fn handle_authorized_shell(
                     return Ok(());
                 }
                 state.remote_writer_lock_owner = Some(owner_id.clone());
-                let mut journal = FakeRemoteJournal::default();
-                journal.owner_id = Some(owner_id);
-                journal.transaction_digest = command
+                let transaction_digest = command
                     .split_once(": EMUCHEF_TRANSACTION_DIGEST ")
                     .and_then(|(_, record)| record.lines().next())
                     .map(str::trim)
                     .filter(|digest| digest.len() == 64)
                     .map(str::to_owned);
+                let mut journal = FakeRemoteJournal {
+                    owner_id: Some(owner_id),
+                    transaction_digest,
+                    ..FakeRemoteJournal::default()
+                };
                 journal.invocations.insert(operation_id.clone(), Some(0));
                 journal.started_invocations.insert(operation_id.clone());
                 state.remote_journals.insert(top_operation_id, journal);
@@ -1080,8 +1061,7 @@ fn handle_authorized_shell(
                 state.files.insert(path, payload);
                 let writer_continues = matches!(
                     state.behavior,
-                    ServerBehavior::DisconnectAfterPublishDispatch
-                        | ServerBehavior::RemoteWriterContinuesAfterHostDisconnect
+                    ServerBehavior::RemoteWriterContinuesAfterHostDisconnect
                 );
                 if let Some(journal) = state.remote_journals.get_mut(&top_operation_id) {
                     journal.started_invocations.insert(operation_id.clone());
@@ -1736,7 +1716,7 @@ fn parse_authorized_command(command: &str) -> Option<AuthorizedCommand> {
         let output_tail = command.split_once("printf 'QUIESCENT ")?.1;
         let format_end = output_tail.find("' ")?;
         let operation_token = output_tail[format_end + 2..]
-            .split(|character| matches!(character, ';' | '\n'))
+            .split([';', '\n'])
             .next()?
             .split_ascii_whitespace()
             .next()?;

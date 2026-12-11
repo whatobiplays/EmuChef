@@ -219,7 +219,7 @@ impl VerifiedRomTerminal {
     }
 }
 
-enum TerminalObservation {
+pub(super) enum TerminalObservation {
     CancelledBeforeDispatch,
     #[cfg(test)]
     ControlledWrite([u8; 32]),
@@ -227,7 +227,7 @@ enum TerminalObservation {
 
 pub(super) enum CompletionEvidence {
     Terminal(TerminalObservation),
-    Rom(VerifiedRomTerminal),
+    Rom(Box<VerifiedRomTerminal>),
 }
 
 impl VerifiedTerminal {
@@ -249,7 +249,7 @@ impl VerifiedTerminal {
 }
 
 pub(super) enum Effect {
-    Rom(super::rom::RomEffect),
+    Rom(Box<super::rom::RomEffect>),
     #[cfg(test)]
     Controlled(ControlledEffect),
 }
@@ -473,7 +473,7 @@ impl Engine {
                     proof.remote_recovery_directory().map(str::to_owned);
                 locked
                     .safety
-                    .settle_rom_verified(proof)
+                    .settle_rom_verified(*proof)
                     .map_err(EngineError::safety_state)?;
                 (
                     transfer_outcome,
@@ -548,125 +548,6 @@ pub(super) fn remove_invocation_specific_review_fields(value: &mut Value) {
             }
         }
         _ => {}
-    }
-}
-
-#[cfg(test)]
-mod review_bounds_tests {
-    use super::review_bounds_digest;
-
-    #[test]
-    fn review_bounds_digest_ignores_invocation_identity_and_binds_declared_bounds() {
-        let first = serde_json::json!({
-            "operationId": "rom-1",
-            "writerOwnerId": "writer-a",
-            "operationObligation": {
-                "operation_id": "rom-1",
-                "writer_owner_id": "writer-a",
-                "reviewedInputDigest": "digest-1",
-                "targetIdentityDigest": "authority-a",
-                "deviceIdentityDigest": "authority-a",
-                "target": "device-a",
-                "recoveryEvidence": {
-                    "operationId": "rom-1",
-                    "target_authority_digest": "authority-a",
-                    "source": "catalog-a",
-                    "snapshot": {
-                        "operation_id": "rom-1",
-                        "recovery_directory": "/storage/EmuChef/.emuchef-rom-recovery/rom-1"
-                    }
-                }
-            },
-            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-1",
-            "destination": "/storage/EmuChef"
-        });
-        let second = serde_json::json!({
-            "operationId": "rom-2",
-            "writerOwnerId": "writer-b",
-            "operationObligation": {
-                "operation_id": "rom-2",
-                "writer_owner_id": "writer-b",
-                "reviewedInputDigest": "digest-2",
-                "targetIdentityDigest": "authority-b",
-                "deviceIdentityDigest": "authority-b",
-                "target": "device-a",
-                "recoveryEvidence": {
-                    "operationId": "rom-2",
-                    "target_authority_digest": "authority-b",
-                    "source": "catalog-a",
-                    "snapshot": {
-                        "operation_id": "rom-2",
-                        "recovery_directory": "/storage/EmuChef/.emuchef-rom-recovery/rom-2"
-                    }
-                }
-            },
-            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-2",
-            "destination": "/storage/EmuChef"
-        });
-        let changed_bounds = serde_json::json!({
-            "operationId": "rom-3",
-            "operationObligation": {
-                "operation_id": "rom-3",
-                "reviewedInputDigest": "digest-3",
-                "targetIdentityDigest": "authority-c",
-                "deviceIdentityDigest": "authority-c",
-                "target": "device-b",
-                "recoveryEvidence": { "operationId": "rom-3", "source": "catalog-a" }
-            },
-            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-3",
-            "destination": "/storage/EmuChef"
-        });
-        let changed_recovery_evidence = serde_json::json!({
-            "operationId": "rom-4",
-            "operationObligation": {
-                "operation_id": "rom-4",
-                "reviewedInputDigest": "digest-4",
-                "targetIdentityDigest": "authority-d",
-                "deviceIdentityDigest": "authority-d",
-                "target": "device-a",
-                "recoveryEvidence": {
-                    "operationId": "rom-4",
-                    "target_authority_digest": "authority-d",
-                    "source": "catalog-b"
-                }
-            },
-            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-4",
-            "destination": "/storage/EmuChef"
-        });
-        let changed_recovery_location = serde_json::json!({
-            "operationId": "rom-5",
-            "recoveryDirectory": "/storage/Other/.emuchef-rom-recovery/rom-5",
-            "destination": "/storage/EmuChef"
-        });
-        let mismatched_recovery_owner = serde_json::json!({
-            "operationId": "rom-6",
-            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-other",
-            "destination": "/storage/EmuChef"
-        });
-
-        assert_eq!(
-            review_bounds_digest(&first).expect("first review digest"),
-            review_bounds_digest(&second).expect("second review digest")
-        );
-        assert_ne!(
-            review_bounds_digest(&first).expect("first review digest"),
-            review_bounds_digest(&changed_bounds).expect("changed review digest")
-        );
-        assert_ne!(
-            review_bounds_digest(&first).expect("first review digest"),
-            review_bounds_digest(&changed_recovery_evidence)
-                .expect("changed recovery evidence digest")
-        );
-        assert_ne!(
-            review_bounds_digest(&first).expect("first review digest"),
-            review_bounds_digest(&changed_recovery_location)
-                .expect("changed recovery location digest")
-        );
-        assert_ne!(
-            review_bounds_digest(&first).expect("first review digest"),
-            review_bounds_digest(&mismatched_recovery_owner)
-                .expect("mismatched recovery owner digest")
-        );
     }
 }
 
@@ -812,5 +693,124 @@ impl ControlledEffect {
                 (ExecutionResult::Unresolved, None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod review_bounds_tests {
+    use super::review_bounds_digest;
+
+    #[test]
+    fn review_bounds_digest_ignores_invocation_identity_and_binds_declared_bounds() {
+        let first = serde_json::json!({
+            "operationId": "rom-1",
+            "writerOwnerId": "writer-a",
+            "operationObligation": {
+                "operation_id": "rom-1",
+                "writer_owner_id": "writer-a",
+                "reviewedInputDigest": "digest-1",
+                "targetIdentityDigest": "authority-a",
+                "deviceIdentityDigest": "authority-a",
+                "target": "device-a",
+                "recoveryEvidence": {
+                    "operationId": "rom-1",
+                    "target_authority_digest": "authority-a",
+                    "source": "catalog-a",
+                    "snapshot": {
+                        "operation_id": "rom-1",
+                        "recovery_directory": "/storage/EmuChef/.emuchef-rom-recovery/rom-1"
+                    }
+                }
+            },
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-1",
+            "destination": "/storage/EmuChef"
+        });
+        let second = serde_json::json!({
+            "operationId": "rom-2",
+            "writerOwnerId": "writer-b",
+            "operationObligation": {
+                "operation_id": "rom-2",
+                "writer_owner_id": "writer-b",
+                "reviewedInputDigest": "digest-2",
+                "targetIdentityDigest": "authority-b",
+                "deviceIdentityDigest": "authority-b",
+                "target": "device-a",
+                "recoveryEvidence": {
+                    "operationId": "rom-2",
+                    "target_authority_digest": "authority-b",
+                    "source": "catalog-a",
+                    "snapshot": {
+                        "operation_id": "rom-2",
+                        "recovery_directory": "/storage/EmuChef/.emuchef-rom-recovery/rom-2"
+                    }
+                }
+            },
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-2",
+            "destination": "/storage/EmuChef"
+        });
+        let changed_bounds = serde_json::json!({
+            "operationId": "rom-3",
+            "operationObligation": {
+                "operation_id": "rom-3",
+                "reviewedInputDigest": "digest-3",
+                "targetIdentityDigest": "authority-c",
+                "deviceIdentityDigest": "authority-c",
+                "target": "device-b",
+                "recoveryEvidence": { "operationId": "rom-3", "source": "catalog-a" }
+            },
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-3",
+            "destination": "/storage/EmuChef"
+        });
+        let changed_recovery_evidence = serde_json::json!({
+            "operationId": "rom-4",
+            "operationObligation": {
+                "operation_id": "rom-4",
+                "reviewedInputDigest": "digest-4",
+                "targetIdentityDigest": "authority-d",
+                "deviceIdentityDigest": "authority-d",
+                "target": "device-a",
+                "recoveryEvidence": {
+                    "operationId": "rom-4",
+                    "target_authority_digest": "authority-d",
+                    "source": "catalog-b"
+                }
+            },
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-4",
+            "destination": "/storage/EmuChef"
+        });
+        let changed_recovery_location = serde_json::json!({
+            "operationId": "rom-5",
+            "recoveryDirectory": "/storage/Other/.emuchef-rom-recovery/rom-5",
+            "destination": "/storage/EmuChef"
+        });
+        let mismatched_recovery_owner = serde_json::json!({
+            "operationId": "rom-6",
+            "recoveryDirectory": "/storage/EmuChef/.emuchef-rom-recovery/rom-other",
+            "destination": "/storage/EmuChef"
+        });
+
+        assert_eq!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&second).expect("second review digest")
+        );
+        assert_ne!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&changed_bounds).expect("changed review digest")
+        );
+        assert_ne!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&changed_recovery_evidence)
+                .expect("changed recovery evidence digest")
+        );
+        assert_ne!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&changed_recovery_location)
+                .expect("changed recovery location digest")
+        );
+        assert_ne!(
+            review_bounds_digest(&first).expect("first review digest"),
+            review_bounds_digest(&mismatched_recovery_owner)
+                .expect("mismatched recovery owner digest")
+        );
     }
 }

@@ -2039,13 +2039,14 @@ fn setup_location_root(
     let adopted_primary = reasons
         .iter()
         .any(|reason| reason == "primary_storage_adopted");
-    if associated_system_user && !adopted_primary {
-        if volume.path.as_deref() == Some(SYSTEM_USER_STORAGE_ROOT) {
-            return (
-                Some(VolumeKind::InternalShared),
-                Some(SYSTEM_USER_STORAGE_ROOT.to_string()),
-            );
-        }
+    if associated_system_user
+        && !adopted_primary
+        && volume.path.as_deref() == Some(SYSTEM_USER_STORAGE_ROOT)
+    {
+        return (
+            Some(VolumeKind::InternalShared),
+            Some(SYSTEM_USER_STORAGE_ROOT.to_string()),
+        );
     }
     if is_eligible_system_user_parent_path(volume, mount_state, reasons)
         && corroborated_system_user_root == Some(SYSTEM_USER_STORAGE_ROOT)

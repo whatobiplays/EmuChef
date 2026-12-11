@@ -79,6 +79,7 @@ impl Error for RootError {
 /// A resolved Engine root with its cross-process lock held for its lifetime.
 pub(crate) struct ResolvedRoot {
     pub(crate) state_root: PathBuf,
+    #[cfg(test)]
     pub(crate) mutation_lock_path: PathBuf,
     needs_initialization: bool,
     witness_path: PathBuf,
@@ -131,6 +132,7 @@ impl ResolvedRoot {
         let mutation_lock_path = state_root.join("mutation.lock");
         let lock_file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&mutation_lock_path)
@@ -184,6 +186,10 @@ impl RootInputs {
     }
 }
 
+/// Identifies an Engine root layout independently of the host running its tests.
+/// The production constructor selects one variant per target; the shared resolver
+/// keeps every supported platform layout available to the same code path.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 enum HostPlatform {
     Linux,
@@ -411,6 +417,7 @@ fn resolve_linux(inputs: &RootInputs, home: &Path) -> Result<ResolvedRoot, RootE
     ensure_existing_directory_durable(&state_root)?;
     Ok(ResolvedRoot {
         state_root,
+        #[cfg(test)]
         mutation_lock_path: lock_path,
         needs_initialization,
         witness_path,
@@ -484,6 +491,7 @@ fn resolve_fixed_root(state_root: PathBuf) -> Result<ResolvedRoot, RootError> {
 
     Ok(ResolvedRoot {
         state_root,
+        #[cfg(test)]
         mutation_lock_path: lock_path,
         needs_initialization,
         witness_path,
@@ -784,11 +792,11 @@ fn encode_path(path: &Path) -> Result<String, RootError> {
 }
 
 fn decode_path(encoded: &str) -> Result<PathBuf, String> {
-    if encoded.len() % 2 != 0 {
+    if !encoded.len().is_multiple_of(2) {
         return Err("the durable record path encoding is truncated".to_string());
     }
     let mut bytes = Vec::with_capacity(encoded.len() / 2);
-    for pair in encoded.as_bytes().chunks_exact(2) {
+    for pair in encoded.as_bytes().as_chunks::<2>().0 {
         let high = decode_hex_digit(pair[0])?;
         let low = decode_hex_digit(pair[1])?;
         bytes.push((high << 4) | low);

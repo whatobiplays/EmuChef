@@ -5,7 +5,7 @@
 //! exit. Cancellation is cooperative between atomic steps and never rolls back
 //! completed work. Retrying or repairing always creates a new execution id.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 use crate::artifact_resolver::{ArtifactResolveRequest, ArtifactResolver};
 use crate::device_probe::{AdbDeviceProbe, AdbProbeConfig, DeviceProbe, ProcessCommandRunner};
@@ -807,6 +810,7 @@ impl ExecutionSessionManager {
         Ok((result, observation))
     }
 
+    #[cfg(test)]
     pub(crate) fn start(
         &self,
         plan: ExecutionPlan,
@@ -817,24 +821,7 @@ impl ExecutionSessionManager {
         self.start_with_review_authority(plan, required_digest, mode, supplied_target, None, None)
     }
 
-    pub(crate) fn start_with_setup_location_lease(
-        &self,
-        plan: ExecutionPlan,
-        required_digest: String,
-        mode: ExecutionMode,
-        supplied_target: Option<TargetDeviceBinding>,
-        setup_location_lease_context: Option<SetupLocationExecutionLease>,
-    ) -> Result<Value, ApiError> {
-        self.start_with_review_authority(
-            plan,
-            required_digest,
-            mode,
-            supplied_target,
-            setup_location_lease_context,
-            None,
-        )
-    }
-
+    #[cfg(test)]
     pub(crate) fn start_with_review_authority(
         &self,
         plan: ExecutionPlan,
@@ -855,6 +842,7 @@ impl ExecutionSessionManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with_operation_fence(
         &self,
         plan: ExecutionPlan,
@@ -1147,18 +1135,7 @@ impl ExecutionSessionManager {
         }))
     }
 
-    /// Inspect and bind copy sources and selected destinations before producing
-    /// the digest and review shown to a user. Execution later revalidates these
-    /// same immutable snapshots before mutating the selected directory.
-    pub(crate) fn prepare_review_plan(
-        &self,
-        plan: ExecutionPlan,
-        mode: ExecutionMode,
-        supplied_target: Option<TargetDeviceBinding>,
-    ) -> Result<ExecutionPlan, ApiError> {
-        self.prepare_review_plan_with_storage_targets(plan, mode, supplied_target, Vec::new())
-    }
-
+    #[cfg(test)]
     /// Prepare a reviewed plan with trusted Setup Location bindings active in
     /// its typed Recipe destination inputs.
     pub(crate) fn prepare_review_plan_with_storage_targets(
@@ -1423,60 +1400,9 @@ impl ExecutionSessionManager {
         };
         Ok((plan, review_authority_id, setup_review_source))
     }
-
-    /// Launch the single app proven eligible by a retained successful real execution.
-    ///
-    /// The execution remains reusable because one-shot authority belongs to the
-    /// Tauri opaque-action store. This operation rederives eligibility on every
-    /// invocation and never accepts package, activity, serial, path, or command
-    /// input from its caller.
-    pub(crate) fn launch_app(&self, execution_id: &str) -> Result<Value, ApiError> {
-        let (plan, retained_target, package_name, activity) = {
-            let state = lock(&self.state);
-            let record = state
-                .records
-                .get(execution_id)
-                .ok_or_else(|| unknown_execution(execution_id))?;
-            let (package_name, activity) = eligible_launch_candidate(&record.report)?;
-            (
-                record.report.reviewed_plan.clone(),
-                record.report.target_device.clone(),
-                package_name,
-                activity,
-            )
-        };
-
-        let target = preflight_target(
-            &plan,
-            ExecutionMode::Real,
-            retained_target,
-            &self.config.adb_path,
-        )?
-        .ok_or_else(|| {
-            ApiError::new(
-                ApiErrorCode::LaunchUnavailable,
-                "The retained execution no longer has an eligible launch target.",
-                json!({}),
-            )
-        })?;
-        let mut device = RealAdbDevice::new(&self.config.adb_path, Some(target.serial));
-        launch_app_with_policy(
-            &mut device,
-            self.restrict_privileged_execution(),
-            &package_name,
-            activity.as_deref(),
-        )
-        .map_err(|_| {
-            ApiError::new(
-                ApiErrorCode::LaunchFailed,
-                "The configured app could not be launched.",
-                json!({}),
-            )
-        })?;
-        Ok(json!({ "launched": true }))
-    }
 }
 
+#[cfg(test)]
 fn launch_app_with_policy<E: crate::executor::adb::AdbCommandExecutor>(
     device: &mut RealAdbDevice<E>,
     restricted_execution: bool,
@@ -1487,6 +1413,7 @@ fn launch_app_with_policy<E: crate::executor::adb::AdbCommandExecutor>(
     device.launch_app(package_name, activity)
 }
 
+#[cfg(test)]
 fn eligible_launch_candidate(
     report: &ExecutionReport,
 ) -> Result<(String, Option<String>), ApiError> {
@@ -1957,6 +1884,7 @@ fn redact_host_path_value(value: &mut Value) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_attempt(
     state: &Arc<Mutex<ExecutionState>>,
     execution_id: &str,
