@@ -7,9 +7,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "macos")]
+use super::identity_from_process;
 use super::{
-    host_query_on, identity_from_process, parse_server_version, read_length_prefixed,
-    send_service_request, validate_test_server_endpoint, AdbProtocolError,
+    host_query_on, parse_server_version, read_length_prefixed, send_service_request,
+    validate_test_server_endpoint, AdbProtocolError,
 };
 
 #[cfg(target_os = "macos")]

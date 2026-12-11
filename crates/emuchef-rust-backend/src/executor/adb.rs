@@ -10,9 +10,15 @@ use std::path::Path;
 use std::collections::VecDeque;
 
 use crate::device_probe::{CommandOutput, CommandRunner, DeviceProbeError};
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
+use crate::owned_process::run_owned_process_with_ready_commit;
 use crate::owned_process::{
-    run_owned_process, run_owned_process_with_ready_commit, run_owned_process_with_stdin_file,
-    OwnedProcessError, ProcessCleanup, ProcessFailureKind, ProcessOperation,
+    run_owned_process, run_owned_process_with_stdin_file, OwnedProcessError, ProcessCleanup,
+    ProcessFailureKind, ProcessOperation,
 };
 #[cfg(test)]
 use crate::owned_process::{
@@ -78,6 +84,11 @@ pub enum AdbCommandError {
     RestrictedExecutionPrivilegedEffectDenied,
 }
 
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum VerifiedOperationStatus {
     Complete,
@@ -85,6 +96,11 @@ enum VerifiedOperationStatus {
     PartialWriteTerminal,
 }
 
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
 fn verify_copy_commit_operation_status(
     output: &str,
     operation_id: &str,
@@ -355,6 +371,11 @@ pub trait AdbCommandExecutor: fmt::Debug {
         ))
     }
 
+    #[cfg(any(
+        test,
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
     fn run_for_with_ready_commit(
         &mut self,
         _args: &[String],
@@ -428,6 +449,11 @@ impl ProcessAdbCommandExecutor {
         })
     }
 
+    #[cfg(any(
+        test,
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
     fn run_with_ready_commit(
         &mut self,
         args: &[String],
@@ -508,6 +534,11 @@ impl AdbCommandExecutor for ProcessAdbCommandExecutor {
         self.run_with_optional_stdin(args, operation, Some(stdin))
     }
 
+    #[cfg(any(
+        test,
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
     fn run_for_with_ready_commit(
         &mut self,
         args: &[String],
@@ -867,6 +898,11 @@ impl<E: AdbCommandExecutor> AdbCommandRunner<E> {
     pub(super) fn serial(&self) -> Option<&str> {
         self.serial.as_deref()
     }
+    #[cfg(any(
+        test,
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
     fn full_args(&self, args: &[String]) -> Vec<String> {
         let mut full_args = vec![self.executable.clone()];
         if let Some(serial) = self.serial.as_deref() {
@@ -915,6 +951,11 @@ impl<E: AdbCommandExecutor> AdbCommandRunner<E> {
         self.run_raw_with_stdin_file(full_args, check, operation, stdin)
     }
 
+    #[cfg(any(
+        test,
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
     fn run_with_ready_commit(
         &mut self,
         args: Vec<String>,
@@ -987,6 +1028,11 @@ impl<E: AdbCommandExecutor> AdbCommandRunner<E> {
         }
     }
 
+    #[cfg(any(
+        test,
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
     fn run_raw_with_ready_commit(
         &mut self,
         full_args: Vec<String>,
@@ -1557,6 +1603,7 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
     }
 
     /// Inspect one package process through the selected device identity guard.
+    #[cfg(test)]
     pub fn app_process_running(&mut self, package_name: &str) -> Result<bool, String> {
         let package_name = package_name.to_string();
         self.guarded(DeviceCommandEffect::ReadOnly, |device| {
@@ -1641,6 +1688,11 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         })
     }
 
+    #[cfg(any(
+        test,
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
     fn user_scoped_process_query_args(
         &self,
         package_name: &str,
@@ -2256,9 +2308,7 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         })();
 
         let cleanup_result = self.copy_commit_cleanup_mutation_helper(&helper_path);
-        if let Err(error) = cleanup_result {
-            return Err(error);
-        }
+        cleanup_result?;
         let bytes = read_result?;
         if self.copy_commit_path_binding(parent)? != parent_binding {
             return Err(AdbCommandError::Resolution(
@@ -2374,6 +2424,7 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn copy_commit_create_file_exclusive(
         &mut self,
         selected_root: &str,
@@ -2567,6 +2618,7 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn copy_commit_replace_retroarch_config(
         &mut self,
         selected_root: &str,
@@ -2771,6 +2823,11 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         }
     }
 
+    #[cfg(any(
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn copy_commit_read_operation_status(
         &mut self,
         selected_root: &str,
@@ -3069,6 +3126,11 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         Ok(result)
     }
 
+    #[cfg(any(
+        test,
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
     fn run_shell_with_privilege_ready_commit_unchecked(
         &mut self,
         args: Vec<String>,
@@ -3115,6 +3177,10 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
         Ok(result)
     }
 
+    #[cfg(any(
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
     fn run_shell_with_privilege_no_pty_unchecked(
         &mut self,
         args: Vec<String>,
@@ -3228,12 +3294,22 @@ fn parse_user_package_uid(
     Ok(uid)
 }
 
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AppCommitBlockReason {
     Running,
     Unverified,
 }
 
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
 impl AppCommitBlockReason {
     fn message(self) -> &'static str {
         match self {
@@ -3250,6 +3326,11 @@ impl AppCommitBlockReason {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
 fn confirmed_commit_block_outcome(
     result: &Result<AdbCommandResult, AdbCommandError>,
     reason: Option<AppCommitBlockReason>,
@@ -3267,6 +3348,11 @@ fn confirmed_commit_block_outcome(
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
 fn require_app_stopped_for_user_before_commit(
     executor: &mut dyn AdbCommandExecutor,
     package_query_args: &[String],

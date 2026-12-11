@@ -32,9 +32,13 @@ use async_process::ChildStderr;
 use async_process::Command;
 use async_process::{Child, ChildStdin, ChildStdout};
 use futures_lite::future::{self, poll_fn};
-use futures_lite::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
+use futures_lite::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use futures_lite::io::{AsyncRead, AsyncReadExt};
 
 #[cfg(windows)]
 #[path = "owned_process_windows.rs"]
@@ -142,7 +146,7 @@ impl OwnedProcessGroup {
             let _ = unsafe { libc::kill(-process_group, libc::SIGKILL) };
             let child_reaped = cleanup_child(&mut self.child, ProcessFailureKind::Wait).cleanup
                 == ProcessCleanup::Confirmed;
-            return child_reaped && wait_for_process_group_exit(process_group, timeout);
+            child_reaped && wait_for_process_group_exit(process_group, timeout)
         }
 
         #[cfg(not(unix))]
@@ -238,6 +242,7 @@ pub(crate) struct TestProcessDeadlineSignalSender {
 
 #[cfg(test)]
 impl TestProcessDeadlineSignalSender {
+    #[cfg(unix)]
     pub(crate) fn signal(&self) -> bool {
         signal_test_process_deadline(&self.state)
     }
@@ -270,12 +275,13 @@ impl TestProcessDeadlineWatchdog {
         self.cancellation.request()
     }
 
+    #[cfg(unix)]
     pub(crate) fn is_requested(&self) -> bool {
         self.cancellation.is_requested()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn signal_test_process_deadline(state: &Arc<Mutex<TestProcessDeadlineSignalState>>) -> bool {
     let waker = {
         let Ok(mut state) = state.lock() else {
@@ -1090,8 +1096,11 @@ pub(crate) enum ProcessFailureKind {
     Cancelled,
     DescendantsRemain,
     ReaderJoin,
+    #[allow(dead_code)]
     ProtocolReady,
+    #[allow(dead_code)]
     ProtocolWrite,
+    #[allow(dead_code)]
     ProtocolCommitPreparation,
 }
 
@@ -1249,6 +1258,11 @@ where
     .await
 }
 
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
 async fn read_ready_commit_streams<F, Stdin, Stdout, Stderr>(
     stdout: Stdout,
     stderr: Stderr,
@@ -1311,7 +1325,7 @@ enum ProcessEvent {
 /// precedence order. Keeping the arbitration here lets unit tests supply
 /// deterministic futures while the production loop uses the same decision
 /// path.
-fn poll_process_event<O, S: ?Sized, T>(
+fn poll_process_event<O, S, T>(
     context: &mut Context<'_>,
     mut output_future: Pin<&mut O>,
     sampled_status: &mut Option<Result<i32, ()>>,
@@ -1321,7 +1335,7 @@ fn poll_process_event<O, S: ?Sized, T>(
 ) -> Poll<ProcessEvent>
 where
     O: Future<Output = Result<(StreamCapture, StreamCapture), ProcessFailureKind>>,
-    S: Future,
+    S: Future + ?Sized,
     T: Future,
 {
     if let Poll::Ready(result) = output_future.as_mut().poll(context) {
@@ -1390,6 +1404,7 @@ where
 
 pub(super) enum ProcessStdin {
     Null,
+    #[allow(dead_code)]
     Piped,
     File(File),
 }
@@ -1409,6 +1424,8 @@ type OwnedProcessStderr = windows_process::WindowsPipeReader;
 
 struct SpawnedOwnedProcess {
     child: OwnedProcessChild,
+    // The test and optional helper protocol drivers consume this pipe.
+    #[allow(dead_code)]
     stdin: Option<OwnedProcessStdin>,
     stdout: Option<OwnedProcessStdout>,
     stderr: Option<OwnedProcessStderr>,
@@ -2132,6 +2149,11 @@ pub(crate) fn run_owned_process_with_stdin_file(
 }
 
 /// Own one child while it waits for READY, persists commit intent, and sends COMMIT.
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
 pub(crate) fn run_owned_process_with_ready_commit<F>(
     program: &str,
     args: &[String],
@@ -2178,6 +2200,11 @@ where
     )
 }
 
+#[cfg(any(
+    test,
+    feature = "android-copy-commit-helper",
+    restricted_execution_copy_commit_helper
+))]
 fn run_owned_process_with_ready_commit_and_observer<F>(
     program: &str,
     args: &[String],

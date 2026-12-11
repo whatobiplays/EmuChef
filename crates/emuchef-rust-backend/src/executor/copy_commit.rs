@@ -722,6 +722,7 @@ impl ExecutionCopyCommitSnapshot {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn request_for_execution_with_destination(
         &self,
         step_id: &str,
@@ -775,6 +776,7 @@ impl ExecutionCopyCommitSnapshot {
     /// The simulation tree contains empty files with the reviewed paths and kinds. Its
     /// deletion set must still match the real review, so the fake adapter never treats
     /// an unrelated empty destination as the reviewed baseline.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn simulation_request_for_execution(
         &self,
         step_id: &str,
@@ -3101,7 +3103,7 @@ fn android_stage_actions(
                     entry.relative_path
                 ))
             })?,
-            destination: destination,
+            destination,
         });
     }
     Ok(actions)
@@ -3140,6 +3142,7 @@ fn stage_reviewed_source_file(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FakeFilesystemCopyCommitAdapter;
 
+#[allow(clippy::too_many_arguments)]
 fn fake_post_mutation_report(
     request: &CopyCommitRequest,
     selected: &SelectedRootMutator,
@@ -3737,17 +3740,15 @@ struct SourceTreeReader {
 }
 
 fn metadata_is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
-    false
+    metadata.file_type().is_symlink()
 }
 
 #[cfg(windows)]
@@ -4098,7 +4099,7 @@ fn source_directory_identity(file: &File) -> Result<String, CopyCommitError> {
         let metadata = file
             .metadata()
             .map_err(|error| CopyCommitError::Io(format!("inspect ROM source handle: {error}")))?;
-        return Ok(format!("{}:{}", metadata.dev(), metadata.ino()));
+        Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
     }
     #[cfg(windows)]
     {
@@ -4118,7 +4119,7 @@ fn source_file_identity(file: &File) -> Result<String, CopyCommitError> {
         let metadata = file
             .metadata()
             .map_err(|error| CopyCommitError::Io(format!("inspect ROM source file: {error}")))?;
-        return Ok(format!("{}:{}", metadata.dev(), metadata.ino()));
+        Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
     }
     #[cfg(windows)]
     {
@@ -4664,13 +4665,6 @@ struct SelectedRootMutator {
 
 #[cfg(windows)]
 impl SelectedRootMutator {
-    #[cfg(test)]
-    fn open(selected_root: &Path) -> Result<Self, CopyCommitError> {
-        Ok(Self {
-            root: open_absolute_directory_nofollow_windows(selected_root)?,
-        })
-    }
-
     fn open_or_create(fake_root: &Path, selected_root: &Path) -> Result<Self, CopyCommitError> {
         let relative = selected_root.strip_prefix(fake_root).map_err(|_| {
             CopyCommitError::Rejected("selected root escaped the fake device root".to_string())
@@ -4938,11 +4932,6 @@ impl SelectedRootMutator {
         }
         Ok((current, (*leaf).to_os_string()))
     }
-}
-
-#[cfg(windows)]
-fn no_follow_unavailable() -> CopyCommitError {
-    CopyCommitError::Rejected("Windows no-reparse filesystem access is unavailable".to_string())
 }
 
 #[cfg(not(any(unix, windows)))]

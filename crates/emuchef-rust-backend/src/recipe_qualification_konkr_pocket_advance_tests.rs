@@ -349,9 +349,8 @@ fn read_matrix_value() -> Value {
 }
 
 fn read_matrix_text() -> String {
-    let text = fs::read_to_string(repository_root().join(MATRIX_PATH))
-        .expect("KONKR operation-evidence matrix should be readable");
-    text
+    fs::read_to_string(repository_root().join(MATRIX_PATH))
+        .expect("KONKR operation-evidence matrix should be readable")
 }
 
 fn operation(matrix: &OperationEvidenceMatrix, id: OperationId) -> &OperationContract {

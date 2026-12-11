@@ -1,21 +1,47 @@
 //! Reads the owner-managed approval for one restricted ROM CLI artifact.
 
 use std::{
-    collections::BTreeSet,
     fs::File,
     io::{self, Read},
-    path::PathBuf,
     sync::OnceLock,
 };
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
+use std::collections::BTreeSet;
 #[cfg(test)]
 use std::path::Path;
+#[cfg(any(
+    target_os = "linux",
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
+use std::path::PathBuf;
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 use super::account::AccountDirectories;
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 const APPROVAL_FILE_NAME: &str = "rom-candidate-approval.json";
 static RUNNING_EXECUTABLE_SHA256: OnceLock<Result<String, (io::ErrorKind, String)>> =
     OnceLock::new();
@@ -59,6 +85,11 @@ unsafe extern "C" {
     fn _dyld_get_image_header(image_index: u32) -> *const std::ffi::c_void;
 }
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
 enum ApprovedOperation {
@@ -66,6 +97,11 @@ enum ApprovedOperation {
     Update,
 }
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ApprovalDocument {
@@ -75,6 +111,11 @@ struct ApprovalDocument {
     allowed_operations: Vec<ApprovedOperation>,
 }
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 #[derive(Debug)]
 pub(super) struct CandidateApproval {
     cli_sha256: String,
@@ -82,6 +123,11 @@ pub(super) struct CandidateApproval {
     allowed_operations: BTreeSet<ApprovedOperation>,
 }
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 impl CandidateApproval {
     pub(super) fn parse(contents: &str) -> Result<Self, String> {
         let document: ApprovalDocument = serde_json::from_str(contents)
@@ -142,6 +188,11 @@ impl CandidateApproval {
     }
 }
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 impl ApprovedOperation {
     fn parse(value: &str) -> Option<Self> {
         match value {
@@ -152,6 +203,11 @@ impl ApprovedOperation {
     }
 }
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 fn validate_sha256(value: &str) -> Result<String, String> {
     if value.len() != 64
         || !value
@@ -258,6 +314,10 @@ fn verify_macos_running_image(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 pub(super) fn current_approval_ineligibility_reason(
     cli_sha256: &str,
     target_sha256: &str,
@@ -270,6 +330,11 @@ pub(super) fn current_approval_ineligibility_reason(
     approval_ineligibility_reason_at(&path, cli_sha256, target_sha256, operation)
 }
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 fn approval_ineligibility_reason_at(
     path: &std::path::Path,
     cli_sha256: &str,
@@ -289,11 +354,20 @@ fn approval_ineligibility_reason_at(
         .map(str::to_owned)
 }
 
+#[cfg(any(
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 fn current_approval_path() -> io::Result<PathBuf> {
     let directories = AccountDirectories::current()?;
     approval_path_for_account(&directories)
 }
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 fn approval_path_for_account(directories: &AccountDirectories) -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -349,10 +423,11 @@ mod tests {
         CandidateApproval, APPROVAL_FILE_NAME,
     };
     use sha2::{Digest, Sha256};
+    use std::{fs, path::Path};
+    #[cfg(not(windows))]
     use std::{
-        fs,
         io::{BufRead, BufReader, Read, Write},
-        path::{Path, PathBuf},
+        path::PathBuf,
         process::{Command, Stdio},
     };
 

@@ -59,6 +59,11 @@ fn bounded_review_recovery_evidence(
         .map_err(|error| format!("cannot preserve ROM recovery evidence: {error}"))
 }
 
+#[cfg(any(
+    test,
+    all(feature = "real-execution", feature = "android-copy-commit-helper"),
+    restricted_execution_copy_commit_helper
+))]
 fn recovery_evidence_ineligibility_reason(encoded_bytes: usize) -> Option<String> {
     (encoded_bytes > MAX_ROM_RECOVERY_EVIDENCE_BYTES).then(|| {
         format!(
@@ -867,6 +872,7 @@ fn transaction_record_encoding_shell() -> &'static str {
 /// Validates transaction-bound owner records before publishing or retiring lock directories.
 /// Owner and transaction records must share an exact supported encoding.
 /// Legacy phase records are accepted only when their transaction digest verifies.
+#[cfg(test)]
 fn writer_lock_takeover_script(
     writer_lock_path: &str,
     remote_root_prefix_path: &str,
@@ -1274,6 +1280,7 @@ fi"#
 /// It holds the existing mutex open with read-only access while collecting recovery evidence.
 /// Foreign staged owners count only when their transaction and bootstrap records prove no helper was dispatched.
 /// Owner and transaction records must share a supported encoding that verifies against the admitted digest.
+#[allow(clippy::too_many_arguments)]
 fn remote_journal_status_command(
     operation_id: &str,
     owner_id: &str,
@@ -2542,11 +2549,11 @@ fn is_status_identity(identity: &str) -> bool {
 }
 
 fn decode_status_path(encoded: &str) -> Result<String, String> {
-    if encoded.is_empty() || encoded.len() % 2 != 0 {
+    if encoded.is_empty() || !encoded.len().is_multiple_of(2) {
         return Err("remote ROM operation status path is malformed".to_owned());
     }
     let mut bytes = Vec::with_capacity(encoded.len() / 2);
-    for pair in encoded.as_bytes().chunks_exact(2) {
+    for pair in encoded.as_bytes().as_chunks::<2>().0 {
         let high = (pair[0] as char)
             .to_digit(16)
             .ok_or_else(|| "remote ROM operation status path is not hexadecimal".to_owned())?;
@@ -2573,6 +2580,7 @@ fn validate_status_path(path: &str) -> Result<String, String> {
     Ok(path.to_owned())
 }
 
+#[cfg(test)]
 fn parse_remote_publish_evidence(
     output: &str,
     operation_id: &str,
@@ -2618,6 +2626,7 @@ fn verified_recovery_original_paths(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verified_recovery_original_paths_for_review(
     operation_id: &str,
     expected_recovery_path: &str,
@@ -3783,7 +3792,7 @@ fn run_cli_with_operation_id(
         return error("ROM CLI operation was cancelled".to_owned(), 130);
     }
     reporter.emit("engineReview", "started", serde_json::json!({}));
-    let review = match engine.review_effect(super::reviewed::Effect::Rom(effect)) {
+    let review = match engine.review_effect(super::reviewed::Effect::Rom(Box::new(effect))) {
         Ok(review) => review,
         Err(review_error) => return error(format!("ROM review failed: {review_error:?}"), 2),
     };
@@ -4234,10 +4243,6 @@ fn confirm_review(
 }
 
 impl RomEffect {
-    fn prepare(request: RomRequest, source: ReviewedSourceTree) -> Result<Self, String> {
-        Self::prepare_for_operation(request, source, next_operation_id()?)
-    }
-
     fn prepare_for_operation(
         mut request: RomRequest,
         source: ReviewedSourceTree,
@@ -4366,7 +4371,7 @@ impl RomEffect {
             || !serial_matches
             || !descriptor.matches_recovery_snapshot(
                 obligation.operation_id(),
-                operation_name(snapshot.operation.clone()),
+                operation_name(snapshot.operation),
                 &snapshot.profile_id,
                 &snapshot.source_root,
                 &snapshot.source_manifest_digest,
@@ -4521,6 +4526,10 @@ impl RomEffect {
     }
 
     /// Measures the JSON snapshot that an admitted operation must retain.
+    #[cfg(any(
+        all(feature = "real-execution", feature = "android-copy-commit-helper"),
+        restricted_execution_copy_commit_helper
+    ))]
     fn recovery_evidence_size(&self) -> Result<usize, String> {
         serde_json::to_vec(&self.recovery_evidence()?)
             .map(|encoded| encoded.len())
@@ -4659,11 +4668,11 @@ impl RomEffect {
                     return Some(format!("ROM target identity unavailable: {reason}"));
                 }
             };
-            return current_approval_ineligibility_reason(
+            current_approval_ineligibility_reason(
                 &cli_sha256,
                 &target_sha256,
                 operation_name(self.snapshot.operation),
-            );
+            )
         }
         #[cfg(not(any(
             all(feature = "real-execution", feature = "android-copy-commit-helper"),
@@ -4693,7 +4702,7 @@ impl RomEffect {
         match self.execute_rom(obligation, safety, cancellation) {
             Ok(proof) => (
                 ExecutionResult::Settled,
-                Some(CompletionEvidence::Rom(proof)),
+                Some(CompletionEvidence::Rom(Box::new(proof))),
                 None,
             ),
             Err(failure)
@@ -5193,7 +5202,7 @@ impl RomEffect {
                 .into());
         }
         let cleanup_owner_record =
-            writer_owner_record(operation_id, &cleanup_owner_id, &transaction_digest);
+            writer_owner_record(operation_id, cleanup_owner_id, &transaction_digest);
         let cleanup_command = cleanup_command(
             &remote_root,
             &remote_root_identity,
@@ -5201,7 +5210,7 @@ impl RomEffect {
             &cleanup_id,
             &journal_root,
             ROM_WRITER_LOCK_PATH,
-            &cleanup_owner_id,
+            cleanup_owner_id,
             &completed_invocations,
             &transaction_digest,
         );
@@ -5978,46 +5987,6 @@ impl RomEffect {
         Ok(report)
     }
 
-    /// Reads the operation-specific helper directory without changing it.
-    fn inspect_remote_artifact_state(&self) -> Result<String, String> {
-        let operation_id = &self.snapshot.operation_id;
-        let remote_root = format!("{ROM_REMOTE_ROOT_PREFIX}{operation_id}");
-        let helper_path = format!("{remote_root}/copy-commit");
-        let stage_root = format!("{remote_root}/journal");
-        let root = shell_quote(&remote_root);
-        let helper = shell_quote(&helper_path);
-        let stage = shell_quote(&stage_root);
-        let command = format!(
-            "if [ -L {root} ]; then printf 'SYMLINK\\n'; \
-             elif [ -d {root} ]; then \
-               identity=$(toybox stat -c '%d:%i' {root}) || exit 51; \
-               if [ -f {helper} ] && [ -x {helper} ] && [ ! -L {helper} ] && [ -d {stage} ] && [ ! -L {stage} ]; then \
-                 printf 'PRESENT %s\\n' \"$identity\"; \
-               else printf 'INCOMPLETE %s\\n' \"$identity\"; fi; \
-             elif [ -e {root} ]; then printf 'OTHER\\n'; else printf 'ABSENT\\n'; fi"
-        );
-        let output = run_read_only_shell(
-            &self.server,
-            &SelectedTransport {
-                serial: self.snapshot.serial.clone(),
-                transport_id: self.snapshot.transport_id,
-            },
-            &command,
-            1024,
-        )?;
-        let value = output.trim_end_matches(['\r', '\n']);
-        if matches!(value, "ABSENT" | "OTHER" | "SYMLINK")
-            || value
-                .strip_prefix("PRESENT ")
-                .or_else(|| value.strip_prefix("INCOMPLETE "))
-                .is_some_and(valid_filesystem_identity)
-        {
-            Ok(value.to_owned())
-        } else {
-            Err("remote ROM artifact inspection returned malformed data".to_owned())
-        }
-    }
-
     pub(super) fn not_dispatched(
         self,
         obligation: &OperationObligation,
@@ -6034,9 +6003,9 @@ impl RomEffect {
         let reason = reason.into();
         (
             ExecutionResult::NotDispatched,
-            Some(CompletionEvidence::Rom(
+            Some(CompletionEvidence::Rom(Box::new(
                 VerifiedRomTerminal::not_dispatched(obligation.clone(), reason.clone()),
-            )),
+            ))),
             Some(reason),
         )
     }
@@ -6193,6 +6162,8 @@ fn embedded_android_helper(_abi: &str) -> Result<&'static [u8], String> {
     Err("the build does not embed a verified Android mutation helper".to_owned())
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn bootstrap_command(
     remote_root: &str,
     helper_path: &str,
@@ -6222,6 +6193,8 @@ fn bootstrap_command(
     )
 }
 
+/// Builds the helper bootstrap command from its operation, journal, owner, and proof values.
+#[allow(clippy::too_many_arguments)]
 fn bootstrap_command_with_proof(
     remote_root: &str,
     helper_path: &str,
@@ -6333,6 +6306,7 @@ fn parse_bootstrap_ack(stdout: &[u8], operation_id: &str) -> Result<String, Stri
     Ok(identity.to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn helper_publish_stream_command(
     helper_path: &str,
     selected_root: &str,
@@ -6452,6 +6426,7 @@ fn preflight_cleanup_service_command(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cleanup_command(
     remote_root: &str,
     expected_identity: &str,
@@ -6680,6 +6655,7 @@ fn destination_precondition(state: &DestinationEntryState) -> Result<String, Str
     }
 }
 
+#[cfg(test)]
 fn verify_destination_readback(
     source_entries: &[ReviewedSourceEntry],
     destination_entries: &[ReviewedDestinationEntry],
@@ -7554,15 +7530,6 @@ fn inspect_destination_entry_cancellable(
     parse_destination_state(&output)
 }
 
-fn run_read_only_shell(
-    server: &DirectAdbServer,
-    transport: &SelectedTransport,
-    command: &str,
-    output_limit: usize,
-) -> Result<String, String> {
-    run_read_only_shell_cancellable(server, transport, command, output_limit, None)
-}
-
 fn run_read_only_shell_cancellable(
     server: &DirectAdbServer,
     transport: &SelectedTransport,
@@ -7579,15 +7546,6 @@ fn run_read_only_shell_cancellable(
     )?;
     String::from_utf8(output)
         .map_err(|_| "Android read-only inspection returned non-UTF-8 data".to_owned())
-}
-
-fn run_read_only_shell_bytes(
-    server: &DirectAdbServer,
-    transport: &SelectedTransport,
-    command: &str,
-    output_limit: usize,
-) -> Result<Vec<u8>, String> {
-    run_read_only_shell_bytes_cancellable(server, transport, command, output_limit, None)
 }
 
 fn run_read_only_shell_bytes_cancellable(
@@ -8449,13 +8407,6 @@ fn build_guided_request(
         setup_location,
         adb_path,
     })
-}
-
-fn online_device_serials(server: &DirectAdbServer) -> Result<Vec<String>, String> {
-    let listing = server
-        .devices()
-        .map_err(|error| format!("cannot discover ADB transports: {error}"))?;
-    parse_online_device_serials(&listing)
 }
 
 fn online_device_serials_cancellable(
@@ -10106,24 +10057,24 @@ mod tests {
         std::fs::write(journal.join("transaction.v1"), format!("{transaction}\n"))
             .expect("write retained transaction");
         let bootstrap_id = format!("{operation_id}-bootstrap");
-        for (id, phase) in [(&bootstrap_id, "bootstrap")] {
-            std::fs::write(
-                journal.join(format!("invocation-{id}.started")),
-                format!(
-                    "{}\n",
-                    super::invocation_started_record(&operation_id, &owner_id, &digest, id, phase)
-                ),
-            )
-            .expect("write bootstrap dispatch record");
-            std::fs::write(
-                journal.join(format!("invocation-{id}.terminal")),
-                format!(
-                    "{}\n",
-                    super::invocation_terminal_record(&operation_id, &owner_id, &digest, id)
-                ),
-            )
-            .expect("write bootstrap terminal record");
-        }
+        let id = &bootstrap_id;
+        let phase = "bootstrap";
+        std::fs::write(
+            journal.join(format!("invocation-{id}.started")),
+            format!(
+                "{}\n",
+                super::invocation_started_record(&operation_id, &owner_id, &digest, id, phase)
+            ),
+        )
+        .expect("write bootstrap dispatch record");
+        std::fs::write(
+            journal.join(format!("invocation-{id}.terminal")),
+            format!(
+                "{}\n",
+                super::invocation_terminal_record(&operation_id, &owner_id, &digest, id)
+            ),
+        )
+        .expect("write bootstrap terminal record");
         let interrupted_id = format!("{operation_id}-f000000");
         std::fs::write(
             journal.join(format!("invocation-{interrupted_id}.started")),
@@ -10643,7 +10594,7 @@ mod tests {
             let retired_owner_dir = temporary
                 .path()
                 .join(format!("writer-lock.retired-owner-{stale_owner_id}"));
-            let publish_status_is_valid = publish_terminal_tail.map_or(true, |tail| {
+            let publish_status_is_valid = publish_terminal_tail.is_none_or(|tail| {
                 matches!(tail.parse::<u16>(), Ok(code) if code <= 255 && tail == code.to_string())
             });
             if complete_evidence
@@ -11239,6 +11190,7 @@ mod tests {
             }
         }
 
+        #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
         fn runner_sharing_safety_state(&self) -> Self {
             let temporary = tempfile::tempdir().unwrap();
             let result_path = temporary.path().join("rom-cli-result.json");
@@ -11337,6 +11289,7 @@ mod tests {
             result
         }
 
+        #[cfg(unix)]
         fn install_owner_approval(&self, review: &Value, operation: RomOperation) {
             let path = super::super::rom_approval::test_approval_path(&self.home).unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -11353,6 +11306,7 @@ mod tests {
         IsolatedCli::new().run(args, None)
     }
 
+    #[cfg(unix)]
     fn approved_cli_review(
         cli: &IsolatedCli,
         args: &[String],
@@ -11407,6 +11361,7 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
     fn run_reviewed_cli_mutation(
         cli: &IsolatedCli,
         server: &FakeAdbServer,
@@ -11417,6 +11372,7 @@ mod tests {
         run_reviewed_cli_request(cli, server, operation, &request)
     }
 
+    #[cfg(unix)]
     fn run_reviewed_cli_request(
         cli: &IsolatedCli,
         server: &FakeAdbServer,
@@ -11483,7 +11439,7 @@ mod tests {
         let cancellation = engine.cancellation_token();
         server.set_cancellation_token(cancellation.clone());
         let review = engine
-            .review_effect(super::super::reviewed::Effect::Rom(effect))
+            .review_effect(super::super::reviewed::Effect::Rom(Box::new(effect)))
             .unwrap();
         let operation_id = review.operation().operation_id().to_owned();
         let mut consent = engine.consent_to(review).unwrap();
@@ -11551,7 +11507,7 @@ mod tests {
         let cancellation = engine.cancellation_token();
         server.set_cancellation_token(cancellation.clone());
         let review = engine
-            .review_effect(super::super::reviewed::Effect::Rom(effect))
+            .review_effect(super::super::reviewed::Effect::Rom(Box::new(effect)))
             .unwrap();
         let operation_id = review.operation().operation_id().to_owned();
         let mut consent = engine.consent_to(review).unwrap();
@@ -11601,6 +11557,7 @@ mod tests {
         .expect("write isolated test approval");
     }
 
+    #[cfg(unix)]
     fn create_mismatched_adb_path(cli: &IsolatedCli) -> PathBuf {
         #[cfg(windows)]
         let path = cli.root().join("different-adb.exe");
@@ -12156,11 +12113,11 @@ mod tests {
         let digest = "c".repeat(64);
         let source = reviewed_source_file(42, &digest);
         let matching = reviewed_destination_file(42, &digest);
-        assert!(verify_destination_readback(&[source.clone()], &[]).is_err());
+        assert!(verify_destination_readback(std::slice::from_ref(&source), &[]).is_err());
 
         let mut wrong_kind = matching.clone();
         wrong_kind.kind = CopyEntryKind::Directory;
-        assert!(verify_destination_readback(&[source.clone()], &[wrong_kind]).is_err());
+        assert!(verify_destination_readback(std::slice::from_ref(&source), &[wrong_kind]).is_err());
 
         for destination in [
             reviewed_destination_file(43, &digest),
@@ -12173,7 +12130,9 @@ mod tests {
                 },
             },
         ] {
-            assert!(verify_destination_readback(&[source.clone()], &[destination]).is_err());
+            assert!(
+                verify_destination_readback(std::slice::from_ref(&source), &[destination]).is_err()
+            );
         }
     }
 
@@ -13213,8 +13172,8 @@ printf '%s' 'literal\slash café'"#;
             operation_id,
             &format!(".emuchef-rom-recovery/{operation_id}"),
             "",
-            &[source.clone()],
-            &[baseline.clone()],
+            std::slice::from_ref(&source),
+            std::slice::from_ref(&baseline),
             &evidence,
             &readback,
             false,
@@ -13225,8 +13184,8 @@ printf '%s' 'literal\slash café'"#;
             BTreeSet::from(["library/game.gb".to_owned()])
         );
         assert!(verify_destination_matches_partial_union_with_recovery(
-            &[baseline.clone()],
-            &[source.clone()],
+            std::slice::from_ref(&baseline),
+            std::slice::from_ref(&source),
             &readback,
             &recovered_originals,
         )
@@ -13476,7 +13435,7 @@ printf '%s' 'literal\slash café'"#;
         let invocation_id = format!("{operation_id}-f000000");
         let source_sha256 = "b".repeat(64);
         let original_sha256 = "c".repeat(64);
-        let records = vec![
+        let records = [
             format!("PUBLISH_STATUS {invocation_id} missing"),
             format!("RECOVERY_ROOT {invocation_id} present"),
             format!("RECOVERY_FILE {invocation_id} stage 100:200 9 {source_sha256}"),
@@ -13521,8 +13480,8 @@ printf '%s' 'literal\slash café'"#;
             operation_id,
             &recovery_path,
             "EmuChef",
-            &[source.clone()],
-            &[destination.clone()],
+            std::slice::from_ref(&source),
+            std::slice::from_ref(&destination),
             &evidence,
             &readback,
             true,
@@ -13530,8 +13489,8 @@ printf '%s' 'literal\slash café'"#;
         .unwrap();
         assert!(recovered_originals.contains("library/game.gb"));
         assert!(verify_destination_matches_partial_union_with_recovery(
-            &[baseline.clone()],
-            &[source.clone()],
+            std::slice::from_ref(&baseline),
+            std::slice::from_ref(&source),
             &readback,
             &recovered_originals,
         )
@@ -13889,22 +13848,16 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             &transaction_digest,
         );
 
-        match parsed {
-            Ok(Some(observation)) => {
-                assert_eq!(observation.artifact_cleanup, RemoteArtifactCleanup::Pending);
-                assert_eq!(
-                    observation.writer_lock_disposition,
-                    RemoteWriterLockDisposition::Retained
-                );
-                assert!(super::reconciled_outcome(
-                    observation.artifact_cleanup,
-                    false,
-                    true,
-                    false
-                )
-                .is_none());
-            }
-            Ok(None) | Err(_) => {}
+        if let Ok(Some(observation)) = parsed {
+            assert_eq!(observation.artifact_cleanup, RemoteArtifactCleanup::Pending);
+            assert_eq!(
+                observation.writer_lock_disposition,
+                RemoteWriterLockDisposition::Retained
+            );
+            assert!(
+                super::reconciled_outcome(observation.artifact_cleanup, false, true, false)
+                    .is_none()
+            );
         }
 
         let possible_settlement = super::parse_remote_journal_status(
@@ -15584,13 +15537,13 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
     fn cli_reports_usage_for_missing_or_unknown_rom_commands() {
         let output = run_cli(&[]);
         assert_eq!(output.exit_code, 2);
-        assert!(output.stderr.contains(&engine_usage()));
+        assert!(output.stderr.contains(engine_usage()));
 
         for args in [vec!["rom"], vec!["rom", "unknown"]] {
             let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
             let output = run_cli(&args);
             assert_eq!(output.exit_code, 2);
-            assert!(output.stderr.contains(&rom_usage()));
+            assert!(output.stderr.contains(rom_usage()));
         }
     }
 
@@ -18346,7 +18299,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
             query_id,
             operation_id,
             &owner_id,
-            &transaction_digest,
+            transaction_digest,
             &invocation_ids,
             RemoteJournalStatusFixtureOptions {
                 pre_cleanup: true,
@@ -18362,7 +18315,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 query_id,
                 operation_id,
                 &owner_id,
-                &transaction_digest,
+                transaction_digest,
             )
             .expect("parse completed legacy bootstrap status"),
             Some(super::RemoteJournalObservation {
@@ -19309,7 +19262,7 @@ fn remote_journal_status_accepts_exact_escaped_later_records_for_legacy_transact
 
     let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
         query_id,
-        &operation_id,
+        operation_id,
         &owner_id,
         transaction_digest,
         &invocation_ids,
@@ -19324,7 +19277,7 @@ fn remote_journal_status_accepts_exact_escaped_later_records_for_legacy_transact
     let observation = parse_remote_journal_status(
         &output,
         query_id,
-        &operation_id,
+        operation_id,
         &owner_id,
         transaction_digest,
     )
@@ -19356,7 +19309,7 @@ fn remote_journal_status_rejects_escaped_later_records_for_canonical_transaction
 
     let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
         query_id,
-        &operation_id,
+        operation_id,
         &owner_id,
         transaction_digest,
         &invocation_ids,
@@ -19370,7 +19323,7 @@ fn remote_journal_status_rejects_escaped_later_records_for_canonical_transaction
         parse_remote_journal_status(
             &output,
             query_id,
-            &operation_id,
+            operation_id,
             &owner_id,
             transaction_digest,
         )
@@ -19395,7 +19348,7 @@ fn remote_journal_status_rejects_extra_newline_after_escaped_later_cleanup_recor
 
     let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
         query_id,
-        &operation_id,
+        operation_id,
         &owner_id,
         transaction_digest,
         &invocation_ids,
@@ -19412,7 +19365,7 @@ fn remote_journal_status_rejects_extra_newline_after_escaped_later_cleanup_recor
         parse_remote_journal_status(
             &output,
             query_id,
-            &operation_id,
+            operation_id,
             &owner_id,
             transaction_digest,
         )
@@ -19436,7 +19389,7 @@ fn remote_journal_status_accepts_legacy_transaction_with_canonical_later_records
 
     let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
         query_id,
-        &operation_id,
+        operation_id,
         &owner_id,
         transaction_digest,
         &invocation_ids,
@@ -19449,7 +19402,7 @@ fn remote_journal_status_accepts_legacy_transaction_with_canonical_later_records
     let observation = parse_remote_journal_status(
         &output,
         query_id,
-        &operation_id,
+        operation_id,
         &owner_id,
         transaction_digest,
     )
@@ -19477,7 +19430,7 @@ fn remote_journal_status_rejects_canonical_owner_with_legacy_transaction() {
 
     let output = crate::engine::rom::tests::run_remote_journal_status_fixture(
         query_id,
-        &operation_id,
+        operation_id,
         &owner_id,
         transaction_digest,
         &invocation_ids,
@@ -19494,7 +19447,7 @@ fn remote_journal_status_rejects_canonical_owner_with_legacy_transaction() {
         parse_remote_journal_status(
             &output,
             query_id,
-            &operation_id,
+            operation_id,
             &owner_id,
             transaction_digest,
         )

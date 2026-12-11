@@ -17,6 +17,14 @@ const configuration = process.argv[2];
 if (!Object.hasOwn(featureArgs, configuration)) {
   throw new Error(`unknown native Engine test configuration: ${configuration}`);
 }
+const stage = process.argv[3] ?? "test";
+if (!new Set(["clippy", "test"]).has(stage)) {
+  throw new Error(`unknown native Engine runner stage: ${stage}`);
+}
+const clippyFeatureArgs = {
+  ...featureArgs,
+  combined: ["--all-features"],
+};
 
 // Keep high-risk Engine admission and Setup Location handoff tests in each
 // native matrix run. The product workflow runs the broader suite.
@@ -134,6 +142,35 @@ delete env.EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY;
 const identityJson = restricted ? candidateIdentity() : undefined;
 if (restricted) {
   env.EMU_CHEF_RESTRICTED_EXECUTION_BUILD_IDENTITY = identityJson;
+}
+
+if (stage === "clippy") {
+  const checked = spawnSync(
+    "cargo",
+    [
+      "clippy",
+      "--locked",
+      "--manifest-path",
+      manifestPath,
+      "--all-targets",
+      ...clippyFeatureArgs[configuration],
+      "--",
+      "-D",
+      "warnings",
+    ],
+    {
+      cwd: repositoryRoot,
+      env,
+      stdio: "inherit",
+    },
+  );
+  if (checked.error) {
+    throw new Error(`could not start native Engine Clippy: ${checked.error.message}`);
+  }
+  if (checked.signal) {
+    throw new Error(`native Engine Clippy ended after signal ${checked.signal}`);
+  }
+  process.exit(checked.status ?? 1);
 }
 
 const result = spawnSync(

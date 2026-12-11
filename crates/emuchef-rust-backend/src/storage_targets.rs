@@ -156,6 +156,7 @@ struct SetupLocationMutationState {
 }
 
 impl SetupLocationMutationLease {
+    #[cfg(test)]
     pub(crate) fn new(context: SetupLocationExecutionLease) -> Self {
         Self::new_with_registry_poison(context, Arc::new(AtomicBool::new(false)))
     }

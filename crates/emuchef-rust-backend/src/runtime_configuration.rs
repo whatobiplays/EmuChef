@@ -595,6 +595,8 @@ fn retroarch_target_identity(
     }))
 }
 
+// This helper returns the structured diagnostic unchanged to its planning caller.
+#[allow(clippy::result_large_err)]
 fn freeze_generated_retroarch_configuration(
     prepared: &PreparedConfiguration,
     recipe_id: &str,
@@ -1002,6 +1004,7 @@ impl PreparedConfiguration {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn plan_configuration(
     request: ConfigurationContextRequest,
 ) -> Result<PlanConfigurationResult, ConfigurationContextError> {
@@ -1348,21 +1351,11 @@ pub(crate) fn plan_configuration_with_restriction(
         resolved_inputs,
         diagnostics,
         restricted_qualification_required_step_ids,
-
-        ..Default::default()
     })
 }
 
 const RETROARCH_CONFIG_WRITE_RECIPES: [&str; 2] =
     ["app.retroarch.configure", "app.retroarch.provision"];
-
-#[cfg(test)]
-fn retroarch_config_write_selected(resolved_inputs: &[ResolvedInputBinding]) -> bool {
-    matches!(
-        select_retroarch_configuration_source(resolved_inputs),
-        Ok(Some(selected)) if RETROARCH_CONFIG_WRITE_RECIPES.contains(&selected.recipe_id())
-    )
-}
 
 fn config_write_route_available(availability: Option<&RuntimeCapabilityAvailability>) -> bool {
     availability.is_some_and(|availability| {
@@ -1902,6 +1895,7 @@ pub(crate) fn input_reuse_diagnostics(
     diagnostics
 }
 
+#[cfg(test)]
 pub(crate) fn describe_configuration(
     request: ConfigurationContextRequest,
 ) -> Result<ConfigurationDescription, ConfigurationContextError> {

@@ -3114,12 +3114,24 @@ Phase 6D remains In Progress until all twelve mandatory scenarios have two clean
 sanitized, contract-valid passing repetitions, both UI-smoke repetitions pass,
 and the complete automated matrix is green. `device_offline` remains supported
 conditional evidence and does not contribute to the missing-repetition count.
-The earlier strict Clippy pass under the default and `real-execution` feature
-sets applies to `HEAD` (`b8bf14a`). Strict all-target Clippy is not green on the
-current candidate; the candidate and its baseline report identical existing
-diagnostics. No lint waiver or owner-authorized integration exception is
-active. The validator is the authority for accepted and missing repetitions,
-and blocked mandatory scenarios do not count as closure.
+Earlier backend and Tauri strict Clippy passes under default and
+`real-execution` configurations are recorded for `HEAD` (`b8bf14a`). The
+reviewed backend Clippy baseline (`2a1595a`) failed strict locked all-target
+Clippy in the five tested feature configurations, with 109 to 110 diagnostics.
+It is distinct from the Phase 6D physical qualification baseline (`140c838a`).
+Implementation commit `b921eb9e2ec756a055dc864024bea7ee68af5286` passed strict
+Clippy in all 14 hosted Linux, macOS, and Windows feature lanes. CI runs
+`cargo clippy --locked --manifest-path crates/emuchef-rust-backend/Cargo.toml --all-targets -- -D warnings`
+before each lane's behavioral suite, with `--all-features` in `combined`.
+Restricted-candidate Clippy requires clean committed source and preserves
+provenance checks. The reviewed candidate uses 28 item-scoped
+`clippy::too_many_arguments` allowances for domain-specific signatures and
+tests, plus 10 item-scoped `dead_code` allowances for items used only on
+selected platform, feature, or test paths. These figures describe the
+candidate's added annotations, not repository-wide totals.
+
+The validator is the authority for accepted and missing repetitions, and
+blocked mandatory scenarios do not count as closure.
 
 ## Recipe qualification current state
 

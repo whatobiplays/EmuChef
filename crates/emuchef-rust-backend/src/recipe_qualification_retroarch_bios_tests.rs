@@ -732,18 +732,17 @@ fn bios_only_plan_executes_with_exact_nested_bios_bytes() {
             StepRunStatus::Failed | StepRunStatus::Blocked | StepRunStatus::Cancelled
         )
     }));
-    for suffix in ["/copy_bios_dir"] {
-        let record = result
-            .steps
-            .iter()
-            .find(|record| record.step_id.ends_with(suffix))
-            .unwrap_or_else(|| panic!("missing execution record for {suffix}"));
-        assert_eq!(
-            record.status,
-            StepRunStatus::Executed,
-            "{suffix} must execute"
-        );
-    }
+    let suffix = "/copy_bios_dir";
+    let record = result
+        .steps
+        .iter()
+        .find(|record| record.step_id.ends_with(suffix))
+        .unwrap_or_else(|| panic!("missing execution record for {suffix}"));
+    assert_eq!(
+        record.status,
+        StepRunStatus::Executed,
+        "{suffix} must execute"
+    );
 
     assert_eq!(
         fs::read(

@@ -69,6 +69,7 @@ fn catalog_context(root: &Path, path: &Path, opened: &AppDefinitionV1) -> AppDef
     }
 }
 
+#[cfg(unix)]
 fn save_as_context(root: &Path, opened_path: &Path) -> AppDefinitionSaveContext {
     AppDefinitionSaveContext {
         opened_file: capture_opened_app_definition_file(opened_path).unwrap(),

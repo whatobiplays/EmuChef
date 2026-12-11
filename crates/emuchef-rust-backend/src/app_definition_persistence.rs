@@ -14,11 +14,11 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::time::UNIX_EPOCH;
 
 use crate::app_definition_admission::{
@@ -32,7 +32,7 @@ use crate::catalog_change::{
 use sha2::{Digest, Sha256};
 
 static APP_DEFINITION_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static NEXT_GENERATED_PAIR_OPERATION: AtomicU64 = AtomicU64::new(1);
 
 /// A file revision contains its canonical path, original bytes, and identity.
@@ -748,27 +748,26 @@ fn matches_opened_file_snapshot(
     snapshot: &crate::catalog_change::FileSnapshot,
     opened: &OpenedAppDefinitionFile,
 ) -> bool {
-    if snapshot.bytes != opened.bytes || snapshot.identity.length != opened.identity.length {
-        return false;
-    }
+    let matches_bytes =
+        snapshot.bytes == opened.bytes && snapshot.identity.length == opened.identity.length;
     let modified = opened
         .identity
         .modified
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-    if snapshot.identity.modified_unix_seconds != modified.map(|time| time.as_secs() as i64)
-        || snapshot.identity.modified_nanoseconds != modified.map(|time| time.subsec_nanos())
-    {
-        return false;
-    }
+    let matches_timestamp = snapshot.identity.modified_unix_seconds
+        == modified.map(|time| time.as_secs() as i64)
+        && snapshot.identity.modified_nanoseconds == modified.map(|time| time.subsec_nanos());
     #[cfg(unix)]
     {
-        snapshot.identity.device == opened.identity.device
+        matches_bytes
+            && matches_timestamp
+            && snapshot.identity.device == opened.identity.device
             && snapshot.identity.inode == opened.identity.inode
             && snapshot.identity.permission_mode == opened.identity.permission_mode
     }
     #[cfg(not(unix))]
     {
-        true
+        matches_bytes && matches_timestamp
     }
 }
 
@@ -820,7 +819,7 @@ pub(crate) enum GeneratedPairPersistFailure {
 /// open App Definition session has reconciled to the committed revision. A
 /// restart can discover the parent and safely finish or retry the group using
 /// each destination's captured identity and staged-content digest.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn persist_generated_app_pair(
     pair: &GeneratedAppPairSnapshot,
 ) -> Result<GeneratedPairOutcome, GeneratedPairPersistFailure> {
@@ -851,7 +850,7 @@ where
 /// The hook runs after the Recipe commit is durable and before the App commit,
 /// so tests can deterministically simulate an external writer claiming a
 /// destination in that window without timing-dependent threads.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn persist_generated_app_pair_with<BeforeCheck>(
     pair: &GeneratedAppPairSnapshot,
     before_final_check: BeforeCheck,
@@ -910,7 +909,7 @@ where
 }
 
 /// Publish one generated pair through a durable parent/child journal.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn persist_generated_app_pair_with_guard<BeforeCheck>(
     operation_id: &str,
     pair: &GeneratedAppPairSnapshot,
@@ -955,7 +954,7 @@ where
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn persist_generated_app_pair_interrupt_after_recipe_for_test(
     operation_id: &str,
     pair: &GeneratedAppPairSnapshot,
@@ -1270,7 +1269,7 @@ where
     Ok(outcome)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn next_generated_pair_operation_id() -> String {
     let sequence = NEXT_GENERATED_PAIR_OPERATION.fetch_add(1, Ordering::Relaxed);
     let timestamp = SystemTime::now()

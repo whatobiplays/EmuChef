@@ -132,7 +132,7 @@ unsafe extern "system" {
         file_name: *const u16,
         desired_access: Dword,
         share_mode: Dword,
-        security_attributes: *mut SecurityAttributes,
+        security_attributes: *const c_void,
         creation_disposition: Dword,
         flags_and_attributes: Dword,
         template_file: Handle,
@@ -168,7 +168,6 @@ unsafe extern "system" {
     ) -> Bool;
     fn GetCurrentProcess() -> Handle;
     fn GetExitCodeProcess(process: Handle, exit_code: *mut Dword) -> Bool;
-    fn GetLastError() -> Dword;
     fn InitializeProcThreadAttributeList(
         attribute_list: *mut c_void,
         attribute_count: Dword,
@@ -545,7 +544,9 @@ fn create_stdin(stdin: ProcessStdin) -> io::Result<(OwnedHandle, Option<WindowsP
                     name.as_ptr(),
                     GENERIC_READ,
                     0x0000_0001 | 0x0000_0002,
-                    &mut security,
+                    (&mut security as *mut SecurityAttributes)
+                        .cast_const()
+                        .cast(),
                     OPEN_EXISTING,
                     FILE_ATTRIBUTE_NORMAL,
                     null_mut(),
@@ -725,16 +726,16 @@ fn append_quoted_argument(command_line: &mut Vec<u16>, argument: &std::ffi::OsSt
         if unit == b'\\' as u16 {
             backslashes += 1;
         } else if unit == b'"' as u16 {
-            command_line.extend(std::iter::repeat(b'\\' as u16).take(backslashes * 2 + 1));
+            command_line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2 + 1));
             command_line.push(unit);
             backslashes = 0;
         } else {
-            command_line.extend(std::iter::repeat(b'\\' as u16).take(backslashes));
+            command_line.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
             command_line.push(unit);
             backslashes = 0;
         }
     }
-    command_line.extend(std::iter::repeat(b'\\' as u16).take(backslashes * 2));
+    command_line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
     command_line.push(b'"' as u16);
 }
 
@@ -939,6 +940,8 @@ mod tests {
         std::io::stdout()
             .flush()
             .expect("the descendant identifier should be visible immediately");
+        // The test kills this process; Windows then closes its job and ends the descendant.
+        std::mem::forget(descendant);
         loop {
             std::thread::sleep(Duration::from_secs(60));
         }

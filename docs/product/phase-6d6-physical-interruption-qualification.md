@@ -9,9 +9,8 @@
 host-sleep repetitions for each scenario are historical passes limited to the
 recorded Pocket S2 Pro build. Earlier qualification notes record passing
 backend and Tauri denied-warning Clippy runs under default and real-execution
-configurations. Current strict all-target backend Clippy fails on both the
-clean baseline and candidate with the same pre-existing diagnostics. The
-host-sleep deadline-clock observability seam is no longer structurally blocked.
+configurations. Implementation commit `b921eb9e2ec756a055dc864024bea7ee68af5286` passed strict all-target backend Clippy in all 14 hosted Linux, macOS, and Windows feature lanes. Earlier Phase 6D strict all-target Clippy runs failed on baseline (`140c838a`) and its candidate with the same pre-existing diagnostics.
+The host-sleep deadline-clock observability seam is no longer structurally blocked.
 `identity_replacement` repetitions 1–2 and `ui_smoke_composite` repetitions
 1–2 remain missing. `device_offline` remains conditional diagnostic evidence.
 The repository-default validator currently stops on a stale checked-in
@@ -319,9 +318,9 @@ still satisfy the full evidence contract. Earlier qualification notes record
 passing backend and Tauri `clippy -D warnings` gates under the default and
 `real-execution` feature sets at isolated clean `HEAD` (`b8bf14a`), including
 resolution of the then-reproduced findings in `adb.rs`, `sidecar.rs`,
-`device_qualification.rs`, `execution.rs`, and `commands.rs`. On the current
-clean baseline (`140c838a`) and this candidate, strict all-target backend
-Clippy still fails with the same pre-existing diagnostics. Manual UI-smoke
+`device_qualification.rs`, `execution.rs`, and `commands.rs`. The earlier Phase 6D run found the same pre-existing strict all-target backend Clippy failures on its
+clean baseline (`140c838a`) and candidate.
+Manual UI-smoke
 qualification remains deferred until the required
 compatible host-sleep physical binding exists and the operator chooses to
 perform that work. Same-serial replacement still requires suitable hardware

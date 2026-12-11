@@ -12,10 +12,9 @@ use super::CancellationToken;
 use super::{
     adb_identity::ExecutableIdentity,
     adb_protocol::{
-        authorize_shell_v2_after_ready, authorize_shell_v2_after_ready_with_payload,
-        authorize_shell_v2_after_ready_with_payload_and_progress, close_stdin_frame,
-        decode_shell_v2_output, host_service_frame, require_shell_v2, select_transport_for_serial,
-        AdbProtocolError, SelectedTransport, ShellV2Output,
+        authorize_shell_v2_after_ready, authorize_shell_v2_after_ready_with_payload_and_progress,
+        close_stdin_frame, decode_shell_v2_output, host_service_frame, require_shell_v2,
+        select_transport_for_serial, AdbProtocolError, SelectedTransport, ShellV2Output,
     },
 };
 
@@ -114,10 +113,6 @@ impl DirectAdbServer {
         })
     }
 
-    pub(super) fn protocol_version(&self) -> u32 {
-        self.protocol_version
-    }
-
     /// Returns the canonical executable path whose identity was verified.
     pub(super) fn executable_path(&self) -> &Path {
         &self.executable.path
@@ -147,26 +142,6 @@ impl DirectAdbServer {
         cancellation: &CancellationToken,
     ) -> Result<Vec<u8>, AdbProtocolError> {
         self.host_query_cancellable("host:devices-l", MAX_HOST_RESPONSE_BYTES, cancellation)
-    }
-
-    /// Rechecks one selected serial and transport ID against the server listing.
-    pub(super) fn select_transport(
-        &self,
-        serial: &str,
-        transport_id: u64,
-    ) -> Result<SelectedTransport, AdbProtocolError> {
-        let listing = self.devices()?;
-        super::adb_protocol::select_transport(&listing, serial, transport_id)
-    }
-    pub(super) fn select_transport_cancellable(
-        &self,
-        serial: &str,
-        transport_id: u64,
-        cancellation: &CancellationToken,
-    ) -> Result<SelectedTransport, AdbProtocolError> {
-        let listing =
-            self.host_query_cancellable("host:devices-l", MAX_HOST_RESPONSE_BYTES, cancellation)?;
-        super::adb_protocol::select_transport(&listing, serial, transport_id)
     }
 
     /// Resolves one exact online serial and retains its current transport ID.
@@ -280,70 +255,6 @@ impl DirectAdbServer {
         decode_shell_v2_output(&mut stream, stdout_limit, stderr_limit)
     }
 
-    /// Runs a retained helper operation and commits only after its exact READY frame.
-    pub(super) fn shell_v2_authorized(
-        &self,
-        transport_id: u64,
-        command: &str,
-        operation_id: &str,
-        expected_authority_frame: &[u8],
-        stdout_limit: usize,
-        stderr_limit: usize,
-    ) -> Result<ShellV2Output, AdbProtocolError> {
-        if command.is_empty()
-            || command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
-            || command.as_bytes().contains(&0)
-            || transport_id == 0
-        {
-            return Err(AdbProtocolError::InvalidService);
-        }
-        self.require_device_shell_v2(transport_id)?;
-        let mut stream = self.open_verified_connection()?;
-        send_service_request(&mut stream, &format!("host:transport-id:{transport_id}"))?;
-        send_service_request(&mut stream, &format!("shell,v2,raw:{command}"))?;
-        authorize_shell_v2_after_ready(
-            &mut stream,
-            operation_id,
-            expected_authority_frame,
-            stdout_limit,
-            stderr_limit,
-        )
-    }
-
-    /// Sends bounded binary payload only after the helper authorizes this operation.
-    pub(super) fn shell_v2_authorized_with_payload(
-        &self,
-        transport_id: u64,
-        command: &str,
-        operation_id: &str,
-        expected_authority_frame: &[u8],
-        stdout_limit: usize,
-        stderr_limit: usize,
-        payload: &mut impl Read,
-        payload_limit: u64,
-    ) -> Result<ShellV2Output, AdbProtocolError> {
-        if command.is_empty()
-            || command.len() > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
-            || command.as_bytes().contains(&0)
-            || transport_id == 0
-        {
-            return Err(AdbProtocolError::InvalidService);
-        }
-        self.require_device_shell_v2(transport_id)?;
-        let mut stream = self.open_verified_connection()?;
-        send_service_request(&mut stream, &format!("host:transport-id:{transport_id}"))?;
-        send_service_request(&mut stream, &format!("shell,v2,raw:{command}"))?;
-        authorize_shell_v2_after_ready_with_payload(
-            &mut stream,
-            operation_id,
-            expected_authority_frame,
-            stdout_limit,
-            stderr_limit,
-            payload,
-            payload_limit,
-        )
-    }
-
     fn host_query(&self, service: &str, maximum: usize) -> Result<Vec<u8>, AdbProtocolError> {
         let mut stream = self.open_verified_connection()?;
         host_query_on(&mut stream, service, maximum)
@@ -359,6 +270,8 @@ impl DirectAdbServer {
         host_query_cancellable_on(&mut stream, service, maximum, cancellation)
     }
 
+    /// Runs an authorized helper operation and commits only after its exact READY frame.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn shell_v2_authorized_cancellable(
         &self,
         transport_id: u64,
@@ -399,34 +312,8 @@ impl DirectAdbServer {
         )
     }
 
-    pub(super) fn shell_v2_authorized_with_payload_cancellable(
-        &self,
-        transport_id: u64,
-        command: &str,
-        operation_id: &str,
-        expected_authority_frame: &[u8],
-        stdout_limit: usize,
-        stderr_limit: usize,
-        payload: &mut impl Read,
-        payload_limit: u64,
-        cancellation: &CancellationToken,
-    ) -> Result<ShellV2Output, AdbProtocolError> {
-        let mut ignore_progress = |_| {};
-        self.shell_v2_authorized_with_payload_cancellable_and_progress(
-            transport_id,
-            command,
-            operation_id,
-            expected_authority_frame,
-            stdout_limit,
-            stderr_limit,
-            payload,
-            payload_limit,
-            cancellation,
-            &mut ignore_progress,
-        )
-    }
-
     /// Sends an authorized payload and reports bytes after each completed socket write.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn shell_v2_authorized_with_payload_cancellable_and_progress(
         &self,
         transport_id: u64,
@@ -695,7 +582,7 @@ fn identify_connected_server(
         if peer != endpoint || !local.ip().is_loopback() {
             return Err(AdbProtocolError::ServerIdentityUnavailable);
         }
-        return Ok(process.clone());
+        Ok(process.clone())
     }
     #[cfg(not(test))]
     {
@@ -707,15 +594,15 @@ fn identify_connected_server(
 
         #[cfg(target_os = "linux")]
         {
-            return linux::identify(local, peer, endpoint);
+            linux::identify(local, peer, endpoint)
         }
         #[cfg(target_os = "macos")]
         {
-            return macos::identify(local, peer, endpoint);
+            macos::identify(local, peer, endpoint)
         }
         #[cfg(target_os = "windows")]
         {
-            return windows::identify(local, peer, endpoint);
+            windows::identify(local, peer, endpoint)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
@@ -803,12 +690,13 @@ mod windows {
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const MIB_TCP_STATE_ESTAB: u32 = 5;
 
+    #[cfg(not(test))]
     pub(super) fn identify(
         local: SocketAddr,
         peer: SocketAddr,
         endpoint: SocketAddr,
     ) -> Result<ServerProcessIdentity, AdbProtocolError> {
-        let (IpAddr::V4(local_address), IpAddr::V4(peer_address)) = (local.ip(), peer.ip()) else {
+        let (IpAddr::V4(_), IpAddr::V4(peer_address)) = (local.ip(), peer.ip()) else {
             return Err(AdbProtocolError::ServerIdentityUnavailable);
         };
         if peer != endpoint || peer_address.octets() != [127, 0, 0, 1] {
@@ -989,7 +877,7 @@ mod windows {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 mod linux {
     use std::{
         fs,
@@ -1107,7 +995,7 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 mod macos {
     use std::{net::SocketAddr, process::Command};
 
