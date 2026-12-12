@@ -2125,10 +2125,10 @@ impl ServerState {
                 return Ok(b"QEMU=1\n".to_vec());
             }
             if self.physical_target {
-                return Ok(format!(
-                    "QEMU_STATUS=0\nQEMU=\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\n"
-                )
-                .into_bytes());
+                return Ok(
+                b"QEMU_STATUS=0\nQEMU=\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\n"
+                    .to_vec(),
+            );
             }
             if !self.serial.starts_with("emulator-") {
                 return Ok(

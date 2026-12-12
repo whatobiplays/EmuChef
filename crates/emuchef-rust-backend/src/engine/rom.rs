@@ -3149,6 +3149,7 @@ fn reconciled_outcome(
     }
 }
 
+#[cfg(test)]
 fn mutation_service_command(
     command: &str,
     operation_id: &str,
@@ -6734,6 +6735,7 @@ fn planned_cleanup_invocations(
     Ok(invocation_ids)
 }
 
+#[cfg(test)]
 fn preflight_cleanup_service_command(
     command: &str,
     cleanup_id: &str,
