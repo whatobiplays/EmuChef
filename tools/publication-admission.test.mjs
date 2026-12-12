@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { evaluatePublicationAdmission } from "./publication-admission-policy.mjs";
@@ -10,13 +11,23 @@ const REVISION = "e2b74a91cc566920b4c8b484812bc28c41588030";
 const DIGEST = `sha256:${"a".repeat(64)}`;
 const SOURCE_CREATED_AT = "2026-11-30T11:00:00.000Z";
 const ARTIFACT_CREATED_AT = "2026-11-30T11:30:00.000Z";
-const EXPECTED_ENGINE_CHECKS = [
-  "Backend and frontend behavior",
-  "Phase 6C.1 Android fixture contract",
-  "Execution feature policy",
-  "Tauri Rust (simulation-only)",
-  "Tauri Rust (real-execution)",
+// Keep the synthetic inventory independent of the evaluator and the workflow under test.
+const SINGLE_JOBS = {
+  "product-behavior": "Backend behavior",
+  "android-qualification-fixture": "Phase 6C.1 Android fixture contract",
+  "security-policy": "Execution feature policy",
+};
+const NATIVE_CHECKS = [
+  ...["macos-15", "windows-2025", "ubuntu-24.04"].flatMap((os) => [
+    `Native Engine (${os}, default)`,
+    `Native Engine (${os}, real-execution)`,
+    `Native Engine (${os}, android-copy-commit-helper)`,
+    `Native Engine (${os}, combined)`,
+  ]),
+  "Native Engine (macos-15, restricted-candidate)",
+  "Native Engine (ubuntu-24.04, restricted-candidate)",
 ];
+const EXPECTED_ENGINE_CHECKS = [...Object.values(SINGLE_JOBS), ...NATIVE_CHECKS];
 const ENGINE_IDENTITY = {
   source: REVISION,
   dependencies: `sha256:${"c".repeat(64)}`,
@@ -128,10 +139,60 @@ function denialCodes(input) {
   return new Set(evaluatePublicationAdmission(input).denials.map(({ code }) => code));
 }
 
+test("the execution workflow declares exactly the jobs used by the Engine evidence fixture", () => {
+  const path = new URL("../.github/workflows/emuchef-execution-feature-matrix.yml", import.meta.url);
+  // Pin the workflow's block layout so new jobs or matrix dimensions require an inventory review.
+  const workflow = readFileSync(path, "utf8").replaceAll("\r\n", "\n").replace(/^ *(?:#.*)?\n/gm, "");
+  const [, jobSection] = workflow.split("\njobs:\n");
+  assert.ok(jobSection, "expected a top-level jobs block in the execution workflow");
+  const jobs = jobSection.split(/\n(?=  \S)/);
+  const expected = {
+    ...SINGLE_JOBS,
+    "native-engine-matrix": "Native Engine (${{ matrix.os }}, ${{ matrix.configuration }})",
+  };
+  const headers = jobs.map((job) => job.split("\n", 1)[0]);
+  assert.deepEqual(headers.sort(), Object.keys(expected).map((id) => `  ${id}:`).sort());
+  for (const [id, name] of Object.entries(expected)) {
+    const job = jobs.find((block) => block.startsWith(`  ${id}:\n`));
+    assert.ok(job, `expected a job block for ${id}`);
+    assert.deepEqual(job.match(/^    name:.*$/gm), [`    name: ${name}`], id);
+    if (id !== "native-engine-matrix") {
+      assert.doesNotMatch(job, /^    strategy:/m, id);
+      continue;
+    }
+
+    assert.match(job, /^    strategy:$/m, id);
+    const matrix = job.match(/^      matrix:\n((?:        .+\n)+)/m);
+    assert.ok(matrix, "expected a native OS and configuration matrix");
+    const [osLine, configKey, ...entries] = matrix[1].trimEnd().split("\n");
+    const hosts = osLine.match(/^        os: \[(.+)\]$/)?.[1].split(", ");
+    assert.ok(hosts, osLine);
+    assert.equal(configKey, "        configuration:");
+    assert.deepEqual(entries.slice(-3), [
+      "        exclude:",
+      "          - os: windows-2025",
+      "            configuration: restricted-candidate",
+    ]);
+    const configurations = entries.slice(0, -3).map((line) => {
+      assert.match(line, /^          - [a-z-]+$/);
+      return line.trim().slice(2);
+    });
+    const expanded = hosts.flatMap((os) => configurations
+      .filter((config) => os !== "windows-2025" || config !== "restricted-candidate")
+      .map((config) => `Native Engine (${os}, ${config})`));
+    assert.deepEqual(expanded.sort(), NATIVE_CHECKS.toSorted());
+  }
+});
+
 test("a complete synthetic policy fixture passes evidence predicates but remains denied", () => {
-  const result = evaluatePublicationAdmission(syntheticPolicyEvidence());
+  const input = syntheticPolicyEvidence();
+  assert.equal(input.checks.length, 17);
+  input.checks.reverse();
+  const result = evaluatePublicationAdmission(input);
 
   assert.equal(result.admitted, false);
+  assert.equal(result.predicates.requiredChecksPresent, true);
+  assert.equal(result.predicates.requiredChecksPassed, true);
   assert.equal(result.predicates.evidenceValid, true);
   assert.equal(result.predicates.sourceWorkflowTrusted, true);
   assert.equal(result.predicates.ownerAuthorized, true);
@@ -300,38 +361,72 @@ test("an unqualified Engine candidate is denied", () => {
   assert.ok(result.denials.some(({ code }) => code === "source_run_unsuccessful"));
 });
 
+function assertInvalidInventory(input, label) {
+  const result = evaluatePublicationAdmission(input);
+  assert.equal(result.predicates.requiredChecksPresent, false, label);
+  assert.equal(result.predicates.requiredChecksPassed, false, label);
+  assert.equal(result.predicates.evidenceValid, false, label);
+  assert.ok(result.denials.some(({ code }) => code === "required_check_missing"), label);
+}
+
 test("every expected Engine check is required", () => {
   for (const missingName of EXPECTED_ENGINE_CHECKS) {
     const input = syntheticPolicyEvidence();
     input.checks = input.checks.filter(({ name }) => name !== missingName);
-
-    const result = evaluatePublicationAdmission(input);
-    assert.equal(result.predicates.requiredChecksPresent, false, missingName);
-    assert.equal(result.predicates.evidenceValid, false, missingName);
-    assert.ok(denialCodes(input).has("required_check_missing"), missingName);
+    assertInvalidInventory(input, missingName);
   }
 });
 
-test("duplicate checks cannot replace an absent expected check", () => {
-  const input = syntheticPolicyEvidence();
-  input.checks.at(-1).name = input.checks[0].name;
-
-  const result = evaluatePublicationAdmission(input);
-  assert.equal(result.predicates.requiredChecksPresent, false);
-  assert.equal(result.predicates.evidenceValid, false);
-  assert.ok(denialCodes(input).has("required_check_missing"));
+test("the 5-job and 19-job inventories with Tauri checks are rejected", () => {
+  const clientJobs = [
+    "Backend and frontend behavior",
+    "Phase 6C.1 Android fixture contract",
+    "Execution feature policy",
+    "Tauri Rust (simulation-only)",
+    "Tauri Rust (real-execution)",
+  ];
+  for (const names of [clientJobs, [...clientJobs, ...NATIVE_CHECKS]]) {
+    const input = syntheticPolicyEvidence();
+    input.checks = names.map((name) => ({ ...input.checks[0], name }));
+    assertInvalidInventory(input, `${names.length} jobs`);
+  }
 });
 
-test("skipped and unsuccessful required checks fail the inventory", () => {
-  const skipped = syntheticPolicyEvidence();
-  skipped.checks[1].conclusion = "skipped";
-  assert.ok(denialCodes(skipped).has("required_check_unsuccessful"));
-  assert.equal(evaluatePublicationAdmission(skipped).predicates.evidenceValid, false);
+test("extra, duplicate and malformed jobs invalidate the exact inventory", () => {
+  for (const name of [
+    "Unexpected job", "Native Engine (windows-2025, restricted-candidate)",
+    "Execution feature policy", "Backend and frontend behavior", "Backend behavior ", "", "  ", null, 17,
+  ]) {
+    const input = syntheticPolicyEvidence();
+    const job = { ...input.checks[0], name };
+    assertInvalidInventory({ ...input, checks: [...input.checks, job] }, `extra ${JSON.stringify(name)}`);
+    assertInvalidInventory({ ...input, checks: input.checks.with(0, job) }, `replacement ${JSON.stringify(name)}`);
+  }
+});
 
-  const unsuccessful = syntheticPolicyEvidence();
-  unsuccessful.checks[1].conclusion = "failure";
-  assert.ok(denialCodes(unsuccessful).has("required_check_unsuccessful"));
-  assert.equal(evaluatePublicationAdmission(unsuccessful).predicates.evidenceValid, false);
+test("every job must finish successfully for the selected run, attempt and revision", () => {
+  const cases = [
+    [{ conclusion: "skipped" }, "required_check_unsuccessful"],
+    [{ conclusion: "failure" }, "required_check_unsuccessful"],
+    [{ conclusion: "cancelled" }, "required_check_unsuccessful"],
+    [{ conclusion: "neutral" }, "required_check_unsuccessful"],
+    [{ status: "in_progress" }, "required_check_unsuccessful"],
+    [{ runId: 201 }, "required_check_identity_mismatch"],
+    [{ runAttempt: 2 }, "required_check_identity_mismatch"],
+    [{ headSha: "b".repeat(40) }, "required_check_identity_mismatch"],
+  ];
+  for (const [index, name] of EXPECTED_ENGINE_CHECKS.entries()) {
+    for (const [change, expectedCode] of cases) {
+      const input = syntheticPolicyEvidence();
+      Object.assign(input.checks[index], change);
+      const result = evaluatePublicationAdmission(input);
+      const label = `${name} ${JSON.stringify(change)}`;
+      assert.equal(result.predicates.requiredChecksPresent, true, label);
+      assert.equal(result.predicates.requiredChecksPassed, false, label);
+      assert.equal(result.predicates.evidenceValid, false, label);
+      assert.ok(result.denials.some(({ code }) => code === expectedCode), label);
+    }
+  }
 });
 
 test("candidate metadata cannot choose the workflow or shrink the authenticated checks", () => {
@@ -344,6 +439,11 @@ test("candidate metadata cannot choose the workflow or shrink the authenticated 
   candidateSelectedChecks.artifact.manifest.qualification.requiredChecks = ["engine-build"];
   candidateSelectedChecks.checks[1].conclusion = "failure";
   assert.ok(denialCodes(candidateSelectedChecks).has("required_check_unsuccessful"));
+
+  const missingJobs = syntheticPolicyEvidence();
+  missingJobs.artifact.manifest.qualification.requiredChecks = EXPECTED_ENGINE_CHECKS;
+  missingJobs.checks = [];
+  assertInvalidInventory(missingJobs, "manifest without authenticated jobs");
 });
 
 test("candidate and artifact identity mismatches are rejected", () => {
@@ -525,7 +625,10 @@ test("malformed run, actor, artifact, and manifest bindings each fail their own 
     ["different source attempt", (input) => { input.candidate.sourceRunAttempt += 1; }, "source_run_identity_mismatch"],
     ["different source repository", (input) => { input.sourceRun.repositoryId += 1; }, "source_run_identity_mismatch"],
     ["source run still running", (input) => { input.sourceRun.status = "in_progress"; }, "source_run_unsuccessful"],
+    ["absent artifact", (input) => { delete input.artifact; }, "artifact_digest_mismatch"],
     ["artifact belongs to another repository", (input) => { input.artifact.repositoryId += 1; }, "source_run_identity_mismatch"],
+    ["artifact belongs to another run", (input) => { input.artifact.workflowRunId += 1; }, "source_run_identity_mismatch"],
+    ["artifact revision differs", (input) => { input.artifact.headSha = "b".repeat(40); }, "candidate_revision_mismatch"],
     ["different artifact ID", (input) => { input.artifact.id += 1; }, "artifact_digest_mismatch"],
     ["invalid artifact digest", (input) => { input.artifact.digest = "invalid"; }, "artifact_digest_mismatch"],
     ["expired artifact", (input) => { input.artifact.expired = true; }, "artifact_digest_mismatch"],
@@ -539,10 +642,6 @@ test("malformed run, actor, artifact, and manifest bindings each fail their own 
     ["empty release scope", (input) => { input.candidate.releaseScope = ""; }, "release_scope_mismatch"],
     ["invalid run evidence time", (input) => { input.sourceRun.updatedAt = "invalid"; }, "evidence_timestamp_invalid"],
     ["future run evidence", (input) => { input.sourceRun.updatedAt = "2026-12-01T00:00:00.000Z"; }, "evidence_timestamp_invalid"],
-    ["check belongs to another run", (input) => { input.checks[0].runId += 1; }, "required_check_identity_mismatch"],
-    ["check belongs to another attempt", (input) => { input.checks[0].runAttempt += 1; }, "required_check_identity_mismatch"],
-    ["check belongs to another revision", (input) => { input.checks[0].headSha = "b476000000000000000000000000000000000000"; }, "required_check_identity_mismatch"],
-    ["check has not completed", (input) => { input.checks[0].status = "in_progress"; }, "required_check_unsuccessful"],
   ];
 
   for (const [label, mutate, expectedCode] of cases) {

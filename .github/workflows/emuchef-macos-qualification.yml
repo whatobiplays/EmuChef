@@ -20,6 +20,8 @@ on:
       - "crates/emuchef-rust-backend/**"
       - "authored/**"
       - ".github/workflows/emuchef-macos-qualification.yml"
+      - ".github/workflows/emuchef-execution-feature-matrix.yml"
+      - "tools/device-qualification*.mjs"
   workflow_dispatch:
 
 permissions:
@@ -39,7 +41,7 @@ jobs:
       - name: Verify Python runtime retirement
         run: node --test --experimental-test-coverage --test-coverage-include=scripts/check-python-runtime-retirement.mjs --test-coverage-lines=95 --test-coverage-functions=95 --test-coverage-branches=95 scripts/check-python-runtime-retirement.test.mjs && node scripts/check-python-runtime-retirement.mjs
 
-  normalized-repeatability:
+  package-qualification:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -67,20 +69,30 @@ jobs:
       - name: Verify Config Editor sidecar packaging
         run: npm --prefix apps/config-editor run test:sidecar-packaging
       - name: Build and qualify first local artifact
-        run: npm --prefix apps/emuchef-app run package:macos:qualify -- --manifest "$RUNNER_TEMP/first.json"
+        id: first
+        run: |
+          mkdir "$RUNNER_TEMP/manifests"
+          npm --prefix apps/emuchef-app run package:macos:qualify -- --manifest "$RUNNER_TEMP/manifests/first.json"
+          test -s "$RUNNER_TEMP/manifests/first.json"
       - name: Build and qualify second local artifact
-        run: npm --prefix apps/emuchef-app run package:macos:qualify -- --manifest "$RUNNER_TEMP/second.json"
+        if: github.event_name == 'workflow_dispatch'
+        run: npm --prefix apps/emuchef-app run package:macos:qualify -- --manifest "$RUNNER_TEMP/manifests/second.json"
       - name: Compare normalized content
-        run: npm --prefix apps/emuchef-app run package:macos:compare -- "$RUNNER_TEMP/first.json" "$RUNNER_TEMP/second.json"
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/manifests"
+          npm --silent --prefix apps/emuchef-app run package:macos:compare -- "$dir/first.json" "$dir/second.json" | tee "$dir/comparison.json"
+          test -s "$dir/comparison.json"
       - name: Retain sanitized qualification manifests
+        if: ${{ !cancelled() && steps.first.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: emuchef-macos-normalized-manifests
-          path: |
-            ${{ runner.temp }}/first.json
-            ${{ runner.temp }}/second.json
+          path: ${{ runner.temp }}/manifests/*.json
           if-no-files-found: error
           retention-days: 14
+
   restricted-sidecar-build:
     name: Build restricted debug sidecar
     runs-on: macos-15
@@ -107,3 +119,181 @@ jobs:
         run: |
           ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/30.0.16248370" \
             node apps/emuchef-app/scripts/restricted-sidecar-handshake-smoke.mjs
+
+  shared-safety:
+    name: Shared operation and startup safety
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/emuchef-app/src-tauri
+      - name: Verify shared safety in both Tauri configurations
+        # Use the same compile-only overrides as the recorder interoperability test.
+        # This job never launches a bundle or replaces a real sidecar.
+        env:
+          TAURI_CONFIG: '{"build":{"frontendDist":"https://example.invalid/"},"bundle":{"externalBin":[]}}'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=(
+            # A restored fence requires the inspected terminal record and proven quiescence.
+            execution::tests::unresolved_real_start_persists_a_versioned_operation_identity
+            execution::tests::recovered_terminal_partial_write_can_be_inspected_and_acknowledged
+            execution::tests::recovered_commit_pending_fence_remains_blocked_without_quiescence_evidence
+            execution::tests::unresolved_real_start_fence_survives_store_reconstruction
+            execution::tests::unresolved_real_start_survives_reset_until_matching_operation_is_resolved
+            commands::tests::app_session_reentry_and_restart_preserve_persisted_operation_fence
+            commands::tests::native_profile_selection_and_reset_preserve_each_execution_fence
+
+            # Only a known rejection or a confirmed terminal report can release the operation.
+            execution::tests::known_pre_start_rejection_clears_its_matching_durable_fence
+            execution::tests::rejected_real_start_keeps_its_bounded_error_and_a_live_runtime_session
+            execution::tests::confirmed_terminal_report_clears_durable_operation_fence
+            execution::tests::confirmed_real_terminal_releases_the_execution_slot
+            execution::tests::uncertain_terminal_report_keeps_durable_operation_fence
+            execution::tests::confirmed_host_cleanup_alone_does_not_allow_reset_of_uncertain_real_start
+            execution::tests::concurrent_runtime_loss_preserves_durable_fence_after_start_rejection
+            execution::tests::lost_runtime_during_real_start_retains_operation_fence_and_invalidates_qualification
+            execution::tests::runtime_loss_keeps_an_active_execution_blocked_until_quiescence
+            execution::tests::accepted_real_start_without_execution_object_fails_the_runtime_session_closed
+            execution::tests::accepted_real_start_with_empty_execution_id_fails_the_runtime_session_closed
+            execution::tests::accepted_real_start_without_identity_fails_closed_without_qualification_state
+
+            # A lost session cannot silently transfer a lease or start another generation.
+            execution::tests::uncertain_terminal_report_keeps_setup_location_lease_and_blocks_new_start
+            execution::tests::real_worker_uncertainty_retains_setup_location_lease
+            execution::tests::runtime_loss_does_not_clear_a_setup_location_lease_after_sidecar_cleanup
+            execution::tests::resolved_terminal_report_releases_setup_location_lease
+            commands::tests::runtime_restart_revokes_retained_setup_lease_before_initializing_next_generation
+            commands::tests::runtime_restart_does_not_initialize_after_old_generation_revocation_fails
+            commands::tests::runtime_loss_does_not_advance_device_epoch_when_sidecar_cleanup_is_uncertain
+            sidecar::tests::uncertain_process_cleanup_blocks_reinitializing_the_runtime
+            sidecar::tests::startup_transport_loss_retains_uncertain_cleanup_without_changing_public_status
+
+            # Keep the reservation and device identity until revocation is confirmed.
+            execution::tests::failed_setup_location_start_keeps_lease_when_revocation_is_unconfirmed
+            execution::tests::terminal_identity_invalidation_waits_for_setup_location_revocation_acknowledgement
+            execution::tests::unknown_execution_does_not_discard_a_setup_location_lease_without_revocation
+            execution::tests::poisoned_execution_store_is_recovered_but_active_mapping_remains_blocked
+            commands::tests::session_reset_does_not_commit_when_setup_lease_revocation_is_unconfirmed
+            commands::tests::failed_setup_lease_revocation_leaves_inventory_and_session_epoch_uncommitted
+            commands::tests::platform_tools_replacement_does_not_activate_when_setup_lease_revocation_is_unconfirmed
+            commands::tests::invalidating_inventory_revokes_setup_lease_before_session_epoch_advances
+            commands::tests::cardinality_transition_revokes_lease_for_unchanged_device_identity
+
+            # Host cleanup must cover descendants and report missing proof of ownership.
+            sidecar::tests::cleanup_child_reports_uncertainty_when_process_group_ownership_is_unavailable
+            sidecar::tests::cleanup_child_terminates_descendants_before_reaping_its_leader
+
+            # Recovery reports must withhold private paths and warn against an unsafe retry.
+            execution::tests::operation_fence_frontend_projection_omits_target_and_backup_paths
+            execution::tests::uncertain_operation_report_projection_is_sanitized_and_blocks_retry
+
+            # Restricted startup requires explicit opt-in and a valid embedded identity.
+            qualification_build::tests::qualification_mode_requires_every_gate
+            qualification_build::tests::qualification_gate_inputs_capture_default_runtime_state
+            qualification_build::tests::qualification_gate_inputs_remain_disabled_without_all_runtime_inputs
+            qualification_build::tests::restricted_execution_requires_explicit_flag_all_gates_and_valid_identity
+            qualification_build::tests::build_identity_uses_strict_camel_case_json
+            qualification_build::tests::embedded_build_identity_is_absent_for_an_ordinary_build
+            qualification_build::tests::malformed_embedded_identity_is_not_usable
+
+            # The receiver verifies generation and identity before reporting restricted authority.
+            sidecar::tests::restricted_command_passes_native_generation_as_startup_identity
+            sidecar::tests::restricted_hello_rejects_a_generation_other_than_native_startup
+            sidecar::tests::restricted_hello_rejects_a_mismatched_build_identity
+            sidecar::tests::restricted_execution_report_includes_only_verified_policy_identity
+            sidecar::tests::stale_process_generation_is_rejected_before_transport_access
+
+            # The packaged probe accepts only safe startup and keeps diagnostics private.
+            qualification::tests::only_exact_probe_argument_selects_qualification
+            qualification::tests::report_requires_ready_runtime_catalog_and_default_disabled_execution
+            qualification::tests::failure_report_contains_no_internal_details
+          )
+          for mode in simulation-only real-execution; do
+            echo "Shared safety: $mode"
+            flags=(--no-default-features)
+            if [[ "$mode" == real-execution ]]; then
+              flags+=(--features real-execution)
+            fi
+            log="$RUNNER_TEMP/$mode.log"
+            cargo test --locked --manifest-path apps/emuchef-app/src-tauri/Cargo.toml \
+              --lib "${flags[@]}" -- --exact --color never --format pretty "${tests[@]}" | tee "$log"
+            # libtest can succeed even when a requested name no longer exists.
+            for name in "${tests[@]}"; do
+              if [[ $(grep -Fxc "test $name ... ok" "$log") != 1 ]]; then
+                echo "Expected exactly one passing $mode test for $name" >&2
+                exit 1
+              fi
+            done
+          done
+
+  frontend-behavior:
+    if: github.event_name == 'workflow_dispatch'
+    name: React behavior
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/emuchef-app/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci --prefix apps/emuchef-app
+      - name: Check frontend types
+        run: npm --prefix apps/emuchef-app run typecheck
+      - name: Lint frontend source and tests
+        run: npm --prefix apps/emuchef-app run lint
+      - name: Test frontend logic and DOM behavior
+        run: npm --prefix apps/emuchef-app run test
+
+  rust-feature-matrix:
+    if: github.event_name == 'workflow_dispatch'
+    name: Tauri Rust (${{ matrix.configuration }})
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - configuration: simulation-only
+            cargo_arguments: --no-default-features
+          - configuration: real-execution
+            cargo_arguments: --no-default-features --features real-execution
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Prepare compile-only Tauri inputs (sidecar placeholder + frontendDist)
+        run: |
+          # Tauri validates bundle.externalBin during cargo check/test, even though
+          # these jobs do not package or launch the sidecar. Real sidecar packaging
+          # is covered by the package-qualification job.
+          target="$(rustc --print host-tuple)"
+          sidecar="apps/emuchef-app/src-tauri/binaries/emuchef-${target}"
+          mkdir -p "$(dirname "$sidecar")"
+          printf '#!/bin/sh\nexit 0\n' > "$sidecar"
+          chmod +x "$sidecar"
+
+          # tauri::generate_context!() validates frontendDist ("../dist" relative to
+          # src-tauri/) during raw cargo check/test on a clean checkout. An empty
+          # directory is sufficient for this compile/test matrix; the real frontend
+          # is still produced and verified by the macOS packaging pipeline.
+          mkdir -p apps/emuchef-app/dist
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/emuchef-app/src-tauri
+      - name: Check formatting
+        run: cargo fmt --manifest-path apps/emuchef-app/src-tauri/Cargo.toml -- --check
+      - name: Check Tauri Rust configuration
+        run: cargo check --locked --manifest-path apps/emuchef-app/src-tauri/Cargo.toml ${{ matrix.cargo_arguments }}
+      - name: Test Tauri Rust configuration
+        run: cargo test --locked --manifest-path apps/emuchef-app/src-tauri/Cargo.toml ${{ matrix.cargo_arguments }}

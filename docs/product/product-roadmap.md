@@ -441,12 +441,12 @@ revision and runtime generation, runs without holding the live ADB mutex, and
 discards stale results. It performs no device enumeration, ADB server startup,
 or device commands. Lifecycle refresh retains the previous valid diagnostic
 while refreshing or after a failed refresh, and readiness does not affect
-guarded-action visibility, eligibility, or start authority. Slice 4 adds the
-`EmuChef execution feature matrix` workflow, which runs the Tauri Rust check and
-test suites with no default features and again with `real-execution`, while a
-separate policy job continuously proves that ordinary development, packaging,
-and release paths remain feature-disabled. These four slices satisfy the Phase
-6A exit criteria. Device qualification and production enablement remain later
+guarded-action visibility, eligibility, or start authority. The execution feature matrix checks that ordinary
+development, packaging and release paths remain feature-disabled. The macOS
+workflow automatically tests shared safety boundaries in both Tauri modes and
+builds one package on applicable pull requests. Explicit Client qualification
+runs the full React and Tauri suites and compares two qualified packages.
+These checks preserve the Phase 6A exit criteria. Device qualification and production enablement remain later
 work.
 
 ### 6B — Device Discovery and Qualification

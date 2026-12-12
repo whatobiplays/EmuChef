@@ -88,8 +88,11 @@ GUI distribution or support on other architectures.
   repository, workflow, revision, exact run attempt, Engine and CLI identities,
   artifact digest, and release scope; reject an attempt superseded by a later
   attempt of the same run.
-  Require the exact five named checks from authenticated `push` runs of the
-  existing Engine feature-matrix workflow. Bind the run's head-repository ID
+  Require exactly 17 successful jobs from one authenticated `push` attempt
+  of the Engine feature matrix. These are `Backend behavior`, `Phase 6C.1 Android
+  fixture contract`, `Execution feature policy` and all 14 native Engine lanes.
+  Each name must occur once. Reject extra, missing, skipped or failed jobs.
+  Bind the source run's head-repository ID
   to the repository and its head branch to the current default branch; a fork
   branch named `main` is not trusted. Candidate metadata cannot choose the
   workflow or reduce the check set. The

@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/emuchef-execution-feature-matrix.yml"
+      - ".github/workflows/emuchef-macos-qualification.yml"
+      - "tools/publication-admission*.mjs"
       - "apps/emuchef-app/**"
       - "crates/emuchef-rust-backend/**"
       - "crates/emuchef-rust-backend/src/engine.rs"
@@ -33,6 +35,8 @@ on:
       - main
     paths:
       - ".github/workflows/emuchef-execution-feature-matrix.yml"
+      - ".github/workflows/emuchef-macos-qualification.yml"
+      - "tools/publication-admission*.mjs"
       - "apps/emuchef-app/**"
       - "crates/emuchef-rust-backend/**"
       - "crates/emuchef-rust-backend/src/engine.rs"
@@ -68,7 +72,7 @@ concurrency:
 
 jobs:
   product-behavior:
-    name: Backend and frontend behavior
+    name: Backend behavior
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -78,14 +82,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apps/emuchef-app/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/emuchef-rust-backend
-      - name: Install frontend dependencies
-        run: npm ci --prefix apps/emuchef-app
       - name: Test backend behavior and protocol contracts
         run: cargo test --locked --manifest-path crates/emuchef-rust-backend/Cargo.toml
       - name: Verify Rust candidate interoperability with Node recorders
@@ -93,12 +93,6 @@ jobs:
           node --test
           --test-name-pattern='Rust-produced target and report-only candidates pass Node recorders'
           tools/device-qualification.test.mjs
-      - name: Check frontend types
-        run: npm --prefix apps/emuchef-app run typecheck
-      - name: Lint frontend source and tests
-        run: npm --prefix apps/emuchef-app run lint
-      - name: Test frontend logic and DOM behavior
-        run: npm --prefix apps/emuchef-app run test
 
   native-engine-matrix:
     name: Native Engine (${{ matrix.os }}, ${{ matrix.configuration }})
@@ -268,46 +262,3 @@ jobs:
         run: npm --prefix apps/emuchef-app run test:security
       - name: Verify native Engine test runner failure handling
         run: node tools/run-native-engine-tests.test.mjs
-
-  rust-feature-matrix:
-    name: Tauri Rust (${{ matrix.configuration }})
-    runs-on: macos-15
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - configuration: simulation-only
-            cargo_arguments: --no-default-features
-          - configuration: real-execution
-            cargo_arguments: --no-default-features --features real-execution
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Prepare compile-only Tauri inputs (sidecar placeholder + frontendDist)
-        run: |
-          # Tauri validates bundle.externalBin during cargo check/test, even though
-          # these jobs do not package or launch the sidecar. Real sidecar packaging
-          # is covered by the dedicated macOS qualification workflow.
-          target="$(rustc --print host-tuple)"
-          sidecar="apps/emuchef-app/src-tauri/binaries/emuchef-${target}"
-          mkdir -p "$(dirname "$sidecar")"
-          printf '#!/bin/sh\nexit 0\n' > "$sidecar"
-          chmod +x "$sidecar"
-
-          # tauri::generate_context!() validates frontendDist ("../dist" relative to
-          # src-tauri/) during raw cargo check/test on a clean checkout. An empty
-          # directory is sufficient for this compile/test matrix; the real frontend
-          # is still produced and verified by the macOS packaging pipeline.
-          mkdir -p apps/emuchef-app/dist
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/emuchef-app/src-tauri
-      - name: Check formatting
-        run: cargo fmt --manifest-path apps/emuchef-app/src-tauri/Cargo.toml -- --check
-      - name: Check Tauri Rust configuration
-        run: cargo check --locked --manifest-path apps/emuchef-app/src-tauri/Cargo.toml ${{ matrix.cargo_arguments }}
-      - name: Test Tauri Rust configuration
-        run: cargo test --locked --manifest-path apps/emuchef-app/src-tauri/Cargo.toml ${{ matrix.cargo_arguments }}

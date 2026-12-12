@@ -160,12 +160,29 @@ not mean connected, qualified, authorized, available, or enabled for execution;
 `start_real_execution` independently revalidates every prerequisite immediately
 before device access.
 
-The `EmuChef execution feature matrix` GitHub Actions workflow continuously
-checks and tests the Tauri Rust crate in both supported compile configurations:
-`--no-default-features` and `--no-default-features --features real-execution`.
-Its policy job also verifies that Cargo defaults, ordinary development,
-production packaging, and release scripts remain simulation-only and that only
-`tauri:dev:real` opts into the feature.
+The `EmuChef execution feature matrix` checks that ordinary development,
+packaging and release scripts keep real execution disabled. The explicit
+`tauri:dev:real` and `tauri:dev:phase6d6-ui-smoke` commands opt in. The latter
+requires a separate preflight. The recorder contract still builds a Tauri fixture.
+Applicable pull requests also run the shared safety tests in both Tauri modes,
+the restricted sidecar handshake, packaging policy and one complete ad-hoc
+package qualification. These checks still depend on Client code compiling.
+
+To run full Client qualification, select **EmuChef macOS qualification** in
+GitHub Actions and dispatch it on the reviewed branch. To use the current
+branch, push the reviewed commit and run this command from the repository root.
+
+```sh
+rtk gh workflow run emuchef-macos-qualification.yml --ref "$(rtk git branch --show-current)"
+```
+
+Verify the run's commit against the intended candidate. Dispatch adds React
+typechecking, lint, logic and DOM tests, plus Tauri formatting, locked checks
+and tests in both modes (`--no-default-features` with and without
+`--features real-execution`). It also qualifies a second package and compares
+normalized content. The `emuchef-macos-normalized-manifests` artifact retains
+`first.json` on pull requests and adds `second.json` and `comparison.json` on
+dispatch. Retention is 14 days. See the [manifest requirements](../../docs/product/phase-3e-macos-packaging-and-release-readiness.md).
 
 Production builds use the local-only CSP and package the release Rust sidecar,
 catalog snapshot, and qualification policy.

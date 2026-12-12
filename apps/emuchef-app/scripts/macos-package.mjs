@@ -198,13 +198,25 @@ function manifest(options, paths, artifacts = artifactOptions(options, paths), v
   return { output, releaseManifest };
 }
 
-function compare(options) {
+/** Both manifests must identify the commit checked out alongside this script. */
+function readCandidateManifests(files, paths) {
+  try {
+    const head = runChecked("git", ["rev-parse", "--verify", "HEAD"], { cwd: paths.repoRoot }).stdout.trim();
+    return files.map((file) => {
+      const manifest = JSON.parse(fs.readFileSync(path.resolve(file), "utf8"));
+      return manifest?.provenance?.sourceCommit === head ? manifest : null;
+    });
+  } catch {
+    // Keep paths and input text out of the retained JSON result.
+    return [];
+  }
+}
+
+function compare(options, paths) {
   if (options.positional.length !== 2) {
     throw new Error("compare requires two release-manifest paths");
   }
-  const [left, right] = options.positional.map((value) =>
-    JSON.parse(fs.readFileSync(path.resolve(value), "utf8")),
-  );
+  const [left, right] = readCandidateManifests(options.positional, paths);
   const result = compareReleaseManifests(left, right);
   console.log(JSON.stringify({ kind: "macos_normalized_repeatability", status: result.normalizedContentMatches ? "passed" : "failed", ...result }, null, 2));
   if (!result.normalizedContentMatches) process.exitCode = 1;
@@ -251,7 +263,7 @@ async function main() {
       break;
     }
     case "compare":
-      compare(options);
+      compare(options, paths);
       break;
     default:
       throw new Error(

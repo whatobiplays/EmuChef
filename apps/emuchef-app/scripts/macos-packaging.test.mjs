@@ -24,6 +24,7 @@ import {
   qualificationPolicy,
   requireThinArm64,
   resetBundleOutputForBuild,
+  runChecked,
   semanticDigest,
   validateDeveloperIdEnvironment,
   validatePackagingConfiguration,
@@ -237,37 +238,176 @@ test("canonical semantic digests ignore object key order and detect content chan
   assert.notEqual(semanticDigest({ a: 1 }), semanticDigest({ a: 2 }));
 });
 
-test("normalized comparison ignores raw artifact volatility but detects real content changes", () => {
-  const content = {
-    product: { appVersion: "1" },
-    target: { architecture: "arm64" },
-    executables: { main: { unsignedContentSha256: "a" }, sidecar: { unsignedContentSha256: "b" } },
-    infoPlist: { CFBundleIdentifier: "com.example" },
-    catalog: { sha256: "c", fileCount: 1 },
-    qualificationPolicy: { realExecutionEnabled: false },
-    capabilities: { semanticSha256: "d" },
-    tauriSecurity: { csp: "self" },
-  };
-  const normalized = normalizedContentManifest(content);
-  const left = createReleaseManifest({
-    normalized,
-    rawArtifacts: { app: { treeSha256: "volatile-one" } },
-    provenance: { toolchain: {} },
+function qualificationManifest(sourceCommit = "a".repeat(40)) {
+  const identityScope = "this-produced-build-only";
+  return createReleaseManifest({
+    normalized: qualifiedContent(),
+    rawArtifacts: {
+      app: {
+        name: "EmuChef.app",
+        treeSha256: semanticDigest("app"),
+        mainExecutableSha256: semanticDigest("signed main"),
+        sidecarSha256: semanticDigest("signed sidecar"),
+        identityScope,
+      },
+      dmg: { name: "EmuChef.dmg", sha256: semanticDigest("dmg"), identityScope },
+    },
+    provenance: {
+      sourceCommit,
+      trackedWorktreeDirty: false,
+      targetTriple: goodConfig.targetTriple,
+      buildMode: "release",
+      toolchain: { node: "v22", npm: "10", rustc: "rustc 1", cargo: "cargo 1", tauri: "tauri 2" },
+    },
     signingState: "ad-hoc",
   });
+}
+
+test("normalized comparison ignores raw artifact volatility but detects real content changes", () => {
+  const left = qualificationManifest();
   const right = structuredClone(left);
-  right.rawArtifactIdentities.app.treeSha256 = "volatile-two";
+  right.rawArtifactIdentities.app.treeSha256 = semanticDigest("another app");
+  right.rawArtifactIdentities.dmg.sha256 = semanticDigest("another dmg");
   assert.deepEqual(compareReleaseManifests(left, right), {
     normalizedContentMatches: true,
     rawArtifactHashesMayDiffer: true,
     result: "equivalent-normalized-content",
   });
-  right.normalizedContent = normalizedContentManifest({ ...content, catalog: { sha256: "changed", fileCount: 1 } });
-  assert.equal(compareReleaseManifests(left, right).normalizedContentMatches, false);
+  right.normalizedContent = normalizedContentManifest({
+    ...left.normalizedContent.content,
+    catalog: { sha256: semanticDigest("changed"), fileCount: 1 },
+  });
+  const changed = compareReleaseManifests(left, right);
+  assert.equal(changed.normalizedContentMatches, false);
+  assert.equal(changed.result, "meaningful-content-difference");
   assert.equal(left.reproducibility.byteIdenticalSignedArtifactsClaimed, false);
   assert.equal(left.reproducibility.rawHashesArePerBuildIdentities, true);
-  assert.equal(compareReleaseManifests(null, null).normalizedContentMatches, true);
-  assert.equal(compareReleaseManifests(left, null).normalizedContentMatches, false);
+});
+
+test("matching invalid manifests and either invalid input fail repeatability qualification", () => {
+  const valid = qualificationManifest();
+  function reject(manifest, field) {
+    for (const [left, right] of [[manifest, manifest], [valid, manifest], [manifest, valid]]) {
+      const result = compareReleaseManifests(left, right);
+      assert.equal(result.normalizedContentMatches, false, field);
+      assert.equal(result.result, "invalid-qualification-manifest", field);
+    }
+  }
+  for (const value of [null, undefined, {}, [], 1]) reject(value, "manifest");
+  for (const [field, value] of [
+    ["schemaVersion", "1"],
+    ["qualificationPolicyVersion", 2],
+    ["reproducibility", null],
+    ["provenance", null],
+    ["provenance.sourceCommit", "short"],
+    ["provenance.sourceCommit", null],
+    ["provenance.trackedWorktreeDirty", true],
+    ["provenance.trackedWorktreeDirty", undefined],
+    ["provenance.targetTriple", "x86_64-apple-darwin"],
+    ["provenance.buildMode", "debug"],
+    ["provenance.toolchain", null],
+    ["provenance.toolchain.node", ""],
+    ["provenance.toolchain.tauri", "/Users/builder/tauri"],
+    ["verification", null],
+    ["verification.signing", "developer-id"],
+    ["verification.bundleContents", "failed"],
+    ["verification.cleanEnvironmentSmoke", undefined],
+    ["rawArtifactIdentities", null],
+    ["rawArtifactIdentities.app.treeSha256", "invalid"],
+    ["rawArtifactIdentities.dmg", null],
+    ["normalizedContent", null],
+    ["normalizedContent.normalizedContentSha256", undefined],
+    ["normalizedContent.normalizedContentSha256", semanticDigest("unrelated")],
+    ["normalizedContent.content", null],
+    ["normalizedContent.content", {}],
+    ["normalizedContent.content.qualificationPolicyVersion", 2],
+    ["normalizedContent.content.product", {}],
+    ["normalizedContent.content.target.targetTriple", "x86_64-apple-darwin"],
+    ["normalizedContent.content.target.architecture", "x86_64"],
+    ["normalizedContent.content.target.buildMode", "debug"],
+    ["normalizedContent.content.qualificationPolicy.schemaVersion", 2],
+    ["normalizedContent.content.qualificationPolicy.realExecutionEnabled", true],
+    ["normalizedContent.content.qualificationPolicy.targetTriple", "x86_64-apple-darwin"],
+    ["normalizedContent.content.catalog.fileCount", 0],
+    ["normalizedContent.content.catalog.sha256", "not a digest"],
+    ["normalizedContent.content.executables.main.unsignedContentSha256", "invalid"],
+    ["normalizedContent.content.executables.main", {}],
+    ["normalizedContent.content.executables.sidecar.relativePath", ""],
+    ["normalizedContent.content.infoPlist", null],
+    ["normalizedContent.content.infoPlist.CFBundleVersion", "9.9.9"],
+    ["normalizedContent.content.capabilities.value", {}],
+    ["normalizedContent.content.capabilities.value", null],
+    ["normalizedContent.content.capabilities.value.description", null],
+    ["normalizedContent.content.capabilities.value.windows", [null]],
+    ["normalizedContent.content.capabilities.value.windows", ["*"]],
+    ["normalizedContent.content.capabilities.value.permissions", ["core:default", "core:default"]],
+    ["normalizedContent.content.capabilities.value.permissions", [null]],
+    ["normalizedContent.content.capabilities.value.permissions", [" "]],
+    ["normalizedContent.content.capabilities.semanticSha256", semanticDigest("other")],
+    ["normalizedContent.content.tauriSecurity", null],
+    ["normalizedContent.content.tauriSecurity.resources", null],
+    ["normalizedContent.content.tauriSecurity.resources", Object.values(goodConfig.tauriConfig.bundle.resources)],
+    ["normalizedContent.content.tauriSecurity.resources", { ...goodConfig.tauriConfig.bundle.resources, extra: null }],
+    ["normalizedContent.content.tauriSecurity.macOS.hardenedRuntime", false],
+  ]) {
+    const invalid = structuredClone(valid);
+    const keys = field.split(".");
+    const key = keys.pop();
+    const parent = keys.reduce((object, part) => object[part], invalid);
+    if (value === undefined) delete parent[key];
+    else parent[key] = value;
+    if (field.startsWith("normalizedContent.content.capabilities.value.")) {
+      const { capabilities } = invalid.normalizedContent.content;
+      capabilities.semanticSha256 = semanticDigest(capabilities.value);
+    }
+    // A recomputed digest must not make incomplete content eligible.
+    if (field.startsWith("normalizedContent.content")) {
+      invalid.normalizedContent.normalizedContentSha256 = semanticDigest(invalid.normalizedContent.content);
+    }
+    reject(invalid, field);
+  }
+  const other = qualificationManifest("b".repeat(40));
+  assert.equal(compareReleaseManifests(valid, other).normalizedContentMatches, false);
+});
+
+test("compare emits one JSON result bound to the script checkout, even from another directory", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "emuchef-manifest-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const head = runChecked("git", ["rev-parse", "HEAD"], { cwd: import.meta.dirname }).stdout.trim();
+  const first = path.join(root, "first.json");
+  const second = path.join(root, "second.json");
+  function compare(expectedStatus, expectedResult) {
+    const result = spawnSync(
+      process.execPath,
+      [path.join(import.meta.dirname, "macos-package.mjs"), "compare", first, second],
+      { cwd: root, encoding: "utf8" },
+    );
+    assert.equal(result.status, expectedStatus, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.deepEqual(JSON.parse(result.stdout), {
+      kind: "macos_normalized_repeatability",
+      status: expectedStatus === 0 ? "passed" : "failed",
+      normalizedContentMatches: expectedStatus === 0,
+      rawArtifactHashesMayDiffer: true,
+      result: expectedResult,
+    });
+  }
+  const current = qualificationManifest(head);
+  fs.writeFileSync(first, JSON.stringify(current));
+  compare(1, "invalid-qualification-manifest");
+  fs.writeFileSync(second, JSON.stringify(current));
+  compare(0, "equivalent-normalized-content");
+  current.normalizedContent.content.catalog.fileCount++;
+  fs.writeFileSync(second, JSON.stringify(current));
+  compare(1, "invalid-qualification-manifest");
+  current.normalizedContent = normalizedContentManifest(current.normalizedContent.content);
+  fs.writeFileSync(second, JSON.stringify(current));
+  compare(1, "meaningful-content-difference");
+  const stale = qualificationManifest(head === "a".repeat(40) ? "b".repeat(40) : "a".repeat(40));
+  for (const file of [first, second]) fs.writeFileSync(file, JSON.stringify(stale));
+  compare(1, "invalid-qualification-manifest");
+  fs.writeFileSync(first, "invalid JSON");
+  compare(1, "invalid-qualification-manifest");
 });
 
 test("manifest sanitizer rejects credentials and caller paths", () => {
@@ -386,7 +526,7 @@ test("pure signing and artifact policies fail closed", () => {
   }
 });
 
-test("normalized content assembly covers executable, resource, and security semantics", () => {
+function qualifiedContent() {
   const verification = {
     info: {
       CFBundleDisplayName: "EmuChef",
@@ -402,16 +542,20 @@ test("normalized content assembly covers executable, resource, and security sema
       architecture: "arm64",
       targetTriple: "aarch64-apple-darwin",
     }),
-    catalog: { fileCount: 18, sha256: "catalog" },
+    catalog: { fileCount: 18, sha256: semanticDigest("catalog") },
   };
-  const normalized = buildNormalizedContent(
+  return buildNormalizedContent(
     verification,
-    { identifier: "default", permissions: ["core:default"] },
+    JSON.parse(fs.readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8")),
     goodConfig.tauriConfig,
-    { main: "main-hash", sidecar: "sidecar-hash" },
+    { main: semanticDigest("main"), sidecar: semanticDigest("sidecar") },
   );
-  assert.equal(normalized.content.executables.main.unsignedContentSha256, "main-hash");
-  assert.equal(normalized.content.executables.sidecar.unsignedContentSha256, "sidecar-hash");
+}
+
+test("normalized content assembly covers executable, resource, and security semantics", () => {
+  const normalized = qualifiedContent();
+  assert.equal(normalized.content.executables.main.unsignedContentSha256, semanticDigest("main"));
+  assert.equal(normalized.content.executables.sidecar.unsignedContentSha256, semanticDigest("sidecar"));
   assert.equal(normalized.content.qualificationPolicy.realExecutionEnabled, false);
   assert.equal(normalized.content.capabilities.value.permissions[0], "core:default");
   assert.match(normalized.normalizedContentSha256, /^[a-f0-9]{64}$/);

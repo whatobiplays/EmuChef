@@ -8,7 +8,7 @@
 
 **Release authority:** Initial native Engine behavior qualification covers macOS ARM64, Windows x86-64, and Linux x86-64. This host matrix is not a release-support promise. Exact release scope, packaging evidence, production trust, and any enablement of real execution require the separate evidence and authorization recorded by [release readiness](docs/release/release-readiness.md). Existing Apple Silicon GUI signing and packaging records apply only to their recorded artifacts.
 
-**Publication admission:** The candidate evaluator always denies publication. Owner approval permits read-only evaluation only and remains separate from release authorization; the production security authority is unconfigured. The evaluator validates authenticated run and artifact timestamp chronology, binds evidence to the exact repository, source workflow, candidate revision, run attempt, Engine and Operator CLI identities, artifact digest, and release scope, and rejects superseded attempts without an arbitrary expiration. Admission requires the complete five-check inventory from the current Engine feature-matrix workflow. Successful checks must come from authenticated `push` runs in the same repository on its current default branch; the authenticated event and head-repository ID exclude fork branches named `main`. The feature-matrix workflow does not produce `publication-candidate.json`, so authenticated run/job metadata are available but Engine/CLI qualification artifacts and identities are not. Synthetic policy fixtures test denial predicates; they do not qualify candidates.
+**Publication admission:** The candidate evaluator always denies publication. Owner approval permits read-only evaluation only and remains separate from release authorization; the production security authority is unconfigured. The evaluator validates authenticated run and artifact timestamp chronology, binds evidence to the exact repository, source workflow, candidate revision, run attempt, Engine and Operator CLI identities, artifact digest, and release scope, and rejects superseded attempts without an arbitrary expiration. The evaluator requires all 17 jobs in the Engine feature matrix to complete successfully, each exactly once, with no extra jobs. Successful checks must come from authenticated `push` runs in the same repository on its current default branch; the authenticated event and head-repository ID exclude fork branches named `main`. The feature-matrix workflow does not produce `publication-candidate.json`, so authenticated run/job metadata are available but Engine/CLI qualification artifacts and identities are not. Synthetic policy fixtures test denial predicates; they do not qualify candidates.
 
 The active all-tag ruleset `28427619` is a tag control, and active ruleset `28427950` is a branch control for `main`. The verified 2026-11-30 snapshot had zero tags and zero Releases. Hosted read-only evaluations on integrated `main` denied the frozen EmuChef GUI, frozen Config Editor, and unqualified Engine without qualification artifacts or release authorization. They establish evaluator denial only; no Release was attempted against EmuChef, so actual publication enforcement there remains unverified. The disposable fixture blocked a Release requiring a new tag but allowed one using an existing tag, which remains a route outside these tag and branch controls. See the canonical [publication protection status and route inventory](docs/release/publication-freeze-proposal.md), [hosted admission evidence](docs/release/evidence/publication-admission-hosted-2026-11-30.md), [fixture evidence](docs/release/evidence/publication-freeze-fixture-2026-11-30.md), and [release readiness](docs/release/release-readiness.md) for the full configuration and remaining gates.
 
@@ -2078,15 +2078,25 @@ packaging must not be running when any cleanup action starts. The tools use
 ordinary path and symlink checks and do not add process discovery, locks, or
 coordination for active work.
 
-The checked-in `EmuChef execution feature matrix` GitHub Actions workflow is the
-continuous compile-policy authority for Phase 6A. It runs `cargo check` and
-`cargo test` for the Tauri crate with `--no-default-features` and with
-`--no-default-features --features real-execution`, using the committed lockfile.
-A separate workflow job runs the source-level security policy suite, which
-proves that Cargo defaults and ordinary development, packaging, and release
-scripts remain feature-disabled and that only `tauri:dev:real` enables the
-feature. The workflow does not build or publish a production artifact with real
-execution enabled.
+The `EmuChef execution feature matrix` runs the full backend suite and the
+Rust-to-Node recorder contract, the Android fixture contract, execution policy
+and 14 native Engine configurations. Each native lane runs strict Clippy and
+behavioral tests. Execution policy keeps ordinary development, packaging and
+release scripts simulation-only. Two development commands opt in to the feature,
+`tauri:dev:real` and the gated `tauri:dev:phase6d6-ui-smoke`.
+
+On applicable pull requests, `EmuChef macOS qualification` verifies the shared
+operation fences and restricted startup in both Tauri feature configurations.
+It checks packaging policy, qualifies one local package and retains its
+sanitized manifest. A separate job exercises the real restricted sidecar
+handshake. These checks and the recorder fixture still compile Client code.
+
+Explicit dispatch of that macOS workflow also runs the full React and Tauri
+suites and qualifies a second package. Repeatability requires two valid
+manifests from the same clean commit and target, successful bundle and smoke
+checks and matching recomputed normalized digests. The workflow retains both
+manifests and the comparison result for 14 days. Both graphical Clients remain
+frozen.
 
 Feature-enabled capability refresh clones the resolved managed or development
 ADB state and its revision while holding the trusted mutex, releases the mutex,

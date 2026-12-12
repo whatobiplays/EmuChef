@@ -529,35 +529,49 @@ test("accessible fallbacks and technical details cannot expose protected data", 
   assert.doesNotMatch(supportPanel, /<code>\{(?:entry\.cacheEntryHandle|outcome\.entryHandle)\}<\/code>|>\{(?:entry\.cacheEntryHandle|outcome\.entryHandle)\}</);
 });
 
-test("CI continuously verifies both execution feature configurations", () => {
+test("execution policy stays automatic while full Client checks require explicit dispatch", () => {
   const workflow = read("../../.github/workflows/emuchef-execution-feature-matrix.yml");
-
+  const macos = read("../../.github/workflows/emuchef-macos-qualification.yml");
+  for (const source of [workflow, macos]) {
+    assert.match(source, /^permissions:\s*\n\s*contents: read$/m);
+    assert.doesNotMatch(
+      source,
+      /tauri build[^\n]*real-execution|package:macos[^\n]*real-execution|release[^\n]*--features real-execution/,
+    );
+  }
   assert.match(workflow, /^name: EmuChef execution feature matrix$/m);
-  assert.match(workflow, /^permissions:\s*\n\s*contents: read$/m);
-  assert.match(workflow, /^\s*security-policy:\s*$/m);
+  assert.match(workflow, /^  security-policy:\s*$/m);
   assert.match(workflow, /npm --prefix apps\/emuchef-app run test:security/);
-  assert.match(workflow, /^\s*rust-feature-matrix:\s*$/m);
-  assert.match(workflow, /^\s*fail-fast: false$/m);
-  assert.match(workflow, /configuration: simulation-only\s*\n\s*cargo_arguments: --no-default-features/);
+  assert.doesNotMatch(workflow, /rust-feature-matrix:|run (?:typecheck|lint|test)$/m);
+  const backend = sourceSlice(workflow, "product-behavior:", "native-engine-matrix:");
+  assert.match(backend, /cargo test --locked --manifest-path crates\/emuchef-rust-backend\/Cargo\.toml/);
+  assert.match(backend, /Rust-produced target and report-only candidates pass Node recorders/);
+
+  const react = sourceSlice(macos, "frontend-behavior:", "rust-feature-matrix:");
+  const tauri = macos.slice(macos.indexOf("rust-feature-matrix:"));
+  for (const job of [react, tauri]) {
+    assert.match(job, /^[\w-]+:\n    if: github\.event_name == 'workflow_dispatch'$/m);
+  }
+  for (const command of ["typecheck", "lint", "test"]) {
+    assert.ok(react.includes(`npm --prefix apps/emuchef-app run ${command}\n`));
+  }
+  assert.match(tauri, /^\s*fail-fast: false$/m);
+  assert.match(tauri, /configuration: simulation-only\s*\n\s*cargo_arguments: --no-default-features/);
   assert.match(
-    workflow,
+    tauri,
     /configuration: real-execution\s*\n\s*cargo_arguments: --no-default-features --features real-execution/,
   );
   assert.match(
-    workflow,
+    tauri,
     /cargo check --locked --manifest-path apps\/emuchef-app\/src-tauri\/Cargo\.toml \$\{\{ matrix\.cargo_arguments \}\}/,
   );
   assert.match(
-    workflow,
+    tauri,
     /cargo test --locked --manifest-path apps\/emuchef-app\/src-tauri\/Cargo\.toml \$\{\{ matrix\.cargo_arguments \}\}/,
   );
   assert.match(
-    workflow,
+    tauri,
     /cargo fmt --manifest-path apps\/emuchef-app\/src-tauri\/Cargo\.toml -- --check/,
-  );
-  assert.doesNotMatch(
-    workflow,
-    /tauri build[^\n]*real-execution|package:macos[^\n]*real-execution|release[^\n]*--features real-execution/,
   );
   for (const path of [
     "crates/emuchef-rust-backend/**",
@@ -571,6 +585,34 @@ test("CI continuously verifies both execution feature configurations", () => {
   ]) {
     assert.match(workflow, new RegExp(path.replaceAll(".", "\\.").replaceAll("**", "\\*\\*")));
   }
+});
+
+test("automatic qualification guards shared state, restricted startup and the first package", () => {
+  const macos = read("../../.github/workflows/emuchef-macos-qualification.yml");
+  const packaging = sourceSlice(macos, "package-qualification:", "restricted-sidecar-build:");
+  const sidecar = sourceSlice(macos, "restricted-sidecar-build:", "shared-safety:");
+  const safety = sourceSlice(macos, "shared-safety:", "frontend-behavior:");
+  for (const job of [sidecar, safety, packaging.split("Build and qualify second")[0]]) {
+    assert.doesNotMatch(job, /^\s*if:|continue-on-error:/m);
+  }
+  assert.match(sidecar, /EMUCHEF_RESTRICTED_EXECUTION_BUILD: "1"/);
+  assert.match(sidecar, /restricted-sidecar-handshake-smoke\.mjs/);
+  assert.match(safety, /for mode in simulation-only real-execution/);
+  assert.match(safety, /--lib .* -- --exact /);
+  assert.match(safety, /grep -Fxc "test \$name \.\.\. ok"/);
+  const tests = [...safety.matchAll(/^ +([\w:]+::tests::\w+)$/gm)].map((match) => match[1]);
+  assert.equal(tests.length, 56);
+  assert.equal(new Set(tests).size, tests.length);
+  assert.match(packaging, /run test:packaging/);
+  assert.match(packaging, /run test:sidecar-packaging/);
+  assert.match(packaging, /package:macos:qualify -- --manifest "[^"]+first\.json"/);
+  for (const step of ["Build and qualify second local artifact", "Compare normalized content"]) {
+    assert.ok(packaging.includes(`- name: ${step}\n        if: github.event_name == 'workflow_dispatch'\n`));
+  }
+  assert.match(packaging, /package:macos:compare .*first\.json.*second\.json.*comparison\.json/);
+  assert.match(packaging, /Build and qualify first local artifact\n +id: first\n/);
+  assert.match(packaging, /Retain sanitized qualification manifests\n +if: \$\{\{ !cancelled\(\) && steps\.first\.outcome == 'success' \}\}\n +uses: actions\/upload-artifact@v7/);
+  assert.match(packaging, /manifests\/\*\.json\n +if-no-files-found: error\n +retention-days: 14/);
 });
 
 test("CI workflows stay on Node 24 action runtimes and preserve Tauri compile preconditions", () => {
@@ -601,9 +643,9 @@ test("CI workflows stay on Node 24 action runtimes and preserve Tauri compile pr
   const androidJob = sourceSlice(featureMatrix, "android-qualification-fixture:", "security-policy:");
   assert.match(androidJob, /actions\/checkout@v7[\s\S]*?lfs: true/);
 
-  assert.equal(featureMatrix.includes('target="$(rustc --print host-tuple)"'), true);
-  assert.equal(featureMatrix.includes('sidecar="apps/emuchef-app/src-tauri/binaries/emuchef-${target}"'), true);
-  assert.equal(featureMatrix.includes("mkdir -p apps/emuchef-app/dist"), true);
+  assert.equal(macosQualification.includes('target="$(rustc --print host-tuple)"'), true);
+  assert.equal(macosQualification.includes('sidecar="apps/emuchef-app/src-tauri/binaries/emuchef-${target}"'), true);
+  assert.equal(macosQualification.includes("mkdir -p apps/emuchef-app/dist"), true);
 
   const gitignore = read("../../.gitignore");
   assert.equal(gitignore.split("\n").map((line) => line.trim()).includes("dist/"), true);
