@@ -262,6 +262,12 @@ fn decode_octal_argument(argument: &str) -> io::Result<Vec<u8>> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ServerBehavior {
     Stable,
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    PhysicalQemuChangesBeforeMutation,
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    PhysicalQemuChangesBeforeDirectory,
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    PhysicalQemuChangesBeforeCleanup,
     IdentityObservationIncomplete,
     ChangeTransportAfterFirstListing,
     DeviceIdentityChangesBeforeMutation,
@@ -346,6 +352,7 @@ pub(super) struct FakeAdbServer {
 
 struct ServerState {
     serial: String,
+    physical_target: bool,
     device_listing: Option<Vec<u8>>,
     behavior: ServerBehavior,
     accepted_connections: usize,
@@ -468,6 +475,7 @@ impl FakeAdbServer {
 
         let mut state = ServerState {
             serial: serial.to_owned(),
+            physical_target: false,
             device_listing: None,
             behavior,
             accepted_connections: 0,
@@ -579,6 +587,15 @@ impl FakeAdbServer {
             .lock()
             .expect("lock fake ADB state")
             .device_listing = Some(listing);
+    }
+
+    #[cfg(unix)]
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    pub(super) fn set_physical_target(&self) {
+        self.state
+            .lock()
+            .expect("lock fake ADB state")
+            .physical_target = true;
     }
 
     #[cfg(unix)]
@@ -775,8 +792,13 @@ fn handle_connection(
                         } else {
                             1
                         };
+                        let connection = if state.physical_target {
+                            " usb:1-2"
+                        } else {
+                            ""
+                        };
                         format!(
-                            "List of devices attached\n{}\tdevice transport_id:{transport_id}\n",
+                            "List of devices attached\n{}\tdevice{connection} transport_id:{transport_id}\n",
                             state.serial
                         )
                         .into_bytes()
@@ -1980,8 +2002,36 @@ impl ServerState {
         } else {
             self.serial.as_str()
         };
-        let mut properties = test_device_identity_properties(serial);
-        if !matches!(operation, AuthorizedCommand::JournalStatus { .. })
+        let mut properties = if self.physical_target {
+            format!(
+                "SERIAL={serial}\nFINGERPRINT=ARBOR/GT78-VN/test\nMANUFACTURER=ARBOR\nBRAND=KONKR\nMODEL=GT78-VN\nPRODUCT=konkr_pocket_advance\nDEVICE=konkr_pocket_advance\nBOARD=handheld\nHARDWARE=handheld\n"
+            )
+        } else {
+            test_device_identity_properties(serial)
+        };
+        if !matches!(operation, AuthorizedCommand::JournalStatus { .. }) && self.physical_target {
+            let qemu_changed = match self.behavior {
+                #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+                ServerBehavior::PhysicalQemuChangesBeforeMutation => true,
+                #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+                ServerBehavior::PhysicalQemuChangesBeforeDirectory
+                    if matches!(operation, AuthorizedCommand::PublishDirectory { .. }) =>
+                {
+                    true
+                }
+                #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+                ServerBehavior::PhysicalQemuChangesBeforeCleanup
+                    if matches!(operation, AuthorizedCommand::Cleanup { .. }) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            let kernel_qemu = if qemu_changed { "1" } else { "" };
+            properties.push_str(&format!(
+                "QEMU_STATUS=0\nQEMU={kernel_qemu}\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\n"
+            ));
+        } else if !matches!(operation, AuthorizedCommand::JournalStatus { .. })
             && self.serial.starts_with("emulator-")
         {
             let avd_name = if self.behavior == ServerBehavior::AvdIdentityChangesBeforeMutation {
@@ -2054,11 +2104,20 @@ impl ServerState {
             if self.behavior == ServerBehavior::IdentityObservationIncomplete {
                 return Ok(b"QEMU=1\n".to_vec());
             }
+            if self.physical_target {
+                return Ok(format!(
+                    "QEMU_STATUS=0\nQEMU=\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\n"
+                )
+                .into_bytes());
+            }
             if !self.serial.starts_with("emulator-") {
-                return Ok(b"QEMU=0\nAVD_NAME=\n".to_vec());
+                return Ok(
+                    b"QEMU_STATUS=0\nQEMU=0\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=0\nAVD_NAME_STATUS=0\nAVD_NAME=\n"
+                        .to_vec(),
+                );
             }
             return Ok(format!(
-                "QEMU=1\nAVD_NAME={}\n",
+                "QEMU_STATUS=0\nQEMU=1\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=1\nAVD_NAME_STATUS=0\nAVD_NAME={}\n",
                 crate::qualification_build::CONTROLLED_ROM_AVD_NAME
             )
             .into_bytes());
@@ -2073,6 +2132,13 @@ impl ServerState {
             return Ok(b"2000\n".to_vec());
         }
         if command.starts_with("printf 'SERIAL=%s") {
+            if self.physical_target {
+                return Ok(format!(
+                    "SERIAL={}\nFINGERPRINT=ARBOR/GT78-VN/test\nMANUFACTURER=ARBOR\nBRAND=KONKR\nMODEL=GT78-VN\nPRODUCT=konkr_pocket_advance\nDEVICE=konkr_pocket_advance\nBOARD=handheld\nHARDWARE=handheld\nABIS=arm64-v8a\nRELEASE=12\nSDK=31\n",
+                    self.serial
+                )
+                .into_bytes());
+            }
             let android_serial =
                 if self.serial == crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL {
                     crate::qualification_build::CONTROLLED_ROM_ANDROID_SERIAL

@@ -112,6 +112,8 @@ const restricted = configuration === "restricted-candidate";
 const runExactCliWorkflows = restricted && process.platform !== "win32";
 if (restricted) {
   cliWorkflowTestNames.push(
+    "engine::rom::tests::cli_physical_konkr_update_publishes_union_settles_and_reconciles_without_approval",
+    "engine::rom::tests::cli_physical_konkr_update_rejects_qemu_authority_drift_at_mutation_stages",
     "engine::rom::tests::cli_reports_verified_transfer_when_remote_cleanup_remains_pending",
     "engine::rom::tests::engine_cancellation_during_file_transfer_stops_later_mutation_dispatch",
     "engine::rom::tests::cli_refuses_mutation_when_service_authority_changes_at_each_stage",
