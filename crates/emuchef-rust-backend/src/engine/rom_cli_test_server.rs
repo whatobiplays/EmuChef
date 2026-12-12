@@ -921,14 +921,8 @@ fn handle_authorized_shell(
                 io::ErrorKind::BrokenPipe
                     | io::ErrorKind::ConnectionReset
                     | io::ErrorKind::UnexpectedEof
-            ) && matches!(
+            ) && expected_authority_drift_cancellation(
                 shared_state.lock().expect("lock fake ADB state").behavior,
-                ServerBehavior::DeviceIdentityChangesBeforeMutation
-                    | ServerBehavior::DeviceIdentityChangesBeforeDirectory
-                    | ServerBehavior::ShellAuthorityChangesBeforeMutation
-                    | ServerBehavior::ShellAuthorityChangesBeforeCleanup
-                    | ServerBehavior::AbiChangesBeforeHelperExecution
-                    | ServerBehavior::HelperChangesAfterReview
             ) =>
         {
             return Ok(())
@@ -1570,6 +1564,32 @@ fn handle_authorized_shell(
     }
     let _ = command;
     write_shell_result(stream, &stdout, &[], 0)
+}
+
+fn expected_authority_drift_cancellation(behavior: ServerBehavior) -> bool {
+    matches!(
+        behavior,
+        ServerBehavior::DeviceIdentityChangesBeforeMutation
+            | ServerBehavior::DeviceIdentityChangesBeforeDirectory
+            | ServerBehavior::ShellAuthorityChangesBeforeMutation
+            | ServerBehavior::ShellAuthorityChangesBeforeCleanup
+            | ServerBehavior::AbiChangesBeforeHelperExecution
+            | ServerBehavior::HelperChangesAfterReview
+    ) || {
+        #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+        {
+            matches!(
+                behavior,
+                ServerBehavior::PhysicalQemuChangesBeforeMutation
+                    | ServerBehavior::PhysicalQemuChangesBeforeDirectory
+                    | ServerBehavior::PhysicalQemuChangesBeforeCleanup
+            )
+        }
+        #[cfg(not(all(restricted_execution_copy_commit_helper, not(target_os = "windows"))))]
+        {
+            false
+        }
+    }
 }
 
 fn read_committed_payload(stream: &mut TcpStream, operation_id: &str) -> io::Result<Vec<u8>> {

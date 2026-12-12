@@ -16873,7 +16873,11 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                     "the writer lock remains available to recovery for {behavior:?}"
                 );
             }
-            assert!(observed.failures.is_empty(), "{:?}", observed.failures);
+            assert!(
+                observed.failures.is_empty(),
+                "{behavior:?}: {:?}",
+                observed.failures
+            );
             if behavior == ServerBehavior::PhysicalQemuChangesBeforeCleanup {
                 let outcome: Value =
                     serde_json::from_str(result["stdout"].as_str().unwrap()).unwrap();
