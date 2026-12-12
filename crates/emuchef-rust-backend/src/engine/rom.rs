@@ -73,25 +73,103 @@ fn recovery_evidence_ineligibility_reason(encoded_bytes: usize) -> Option<String
     })
 }
 const DEVICE_PROPERTY_COMMAND: &str = "printf 'SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\nABIS=%s\\nRELEASE=%s\\nSDK=%s\\n' \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\" \"$(getprop ro.product.cpu.abilist)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.build.version.sdk)\"";
-const DEVICE_AVD_IDENTITY_COMMAND: &str = "printf \"QEMU=%s\\nAVD_NAME=%s\\n\" \"$(getprop ro.kernel.qemu)\" \"$(getprop ro.boot.qemu.avd_name)\"";
+const DEVICE_AVD_IDENTITY_COMMAND: &str = "kernel_qemu=\"$(getprop ro.kernel.qemu 2>/dev/null)\"; kernel_qemu_status=$?; boot_qemu=\"$(getprop ro.boot.qemu 2>/dev/null)\"; boot_qemu_status=$?; avd_name=\"$(getprop ro.boot.qemu.avd_name 2>/dev/null)\"; avd_name_status=$?; printf 'QEMU_STATUS=%s\\nQEMU=%s\\nBOOT_QEMU_STATUS=%s\\nBOOT_QEMU=%s\\nAVD_NAME_STATUS=%s\\nAVD_NAME=%s\\n' \"$kernel_qemu_status\" \"$kernel_qemu\" \"$boot_qemu_status\" \"$boot_qemu\" \"$avd_name_status\" \"$avd_name\"";
 const DEVICE_READ_ONLY_AUTHORITY_COMMAND: &str = "printf 'SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\n' \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\"";
 const DEVICE_MUTATION_AUTHORITY_COMMAND: &str = "printf \"SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\nQEMU=%s\\nAVD_NAME=%s\\n\" \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\" \"$(getprop ro.kernel.qemu)\" \"$(getprop ro.boot.qemu.avd_name)\"";
+const DEVICE_PHYSICAL_MUTATION_AUTHORITY_COMMAND: &str = "kernel_qemu=\"$(getprop ro.kernel.qemu 2>/dev/null)\"; kernel_qemu_status=$?; boot_qemu=\"$(getprop ro.boot.qemu 2>/dev/null)\"; boot_qemu_status=$?; avd_name=\"$(getprop ro.boot.qemu.avd_name 2>/dev/null)\"; avd_name_status=$?; printf 'SERIAL=%s\\nFINGERPRINT=%s\\nMANUFACTURER=%s\\nBRAND=%s\\nMODEL=%s\\nPRODUCT=%s\\nDEVICE=%s\\nBOARD=%s\\nHARDWARE=%s\\nQEMU_STATUS=%s\\nQEMU=%s\\nBOOT_QEMU_STATUS=%s\\nBOOT_QEMU=%s\\nAVD_NAME_STATUS=%s\\nAVD_NAME=%s\\n' \"$(getprop ro.serialno)\" \"$(getprop ro.build.fingerprint)\" \"$(getprop ro.product.manufacturer)\" \"$(getprop ro.product.brand)\" \"$(getprop ro.product.model)\" \"$(getprop ro.product.name)\" \"$(getprop ro.product.device)\" \"$(getprop ro.product.board)\" \"$(getprop ro.hardware)\" \"$kernel_qemu_status\" \"$kernel_qemu\" \"$boot_qemu_status\" \"$boot_qemu\" \"$avd_name_status\" \"$avd_name\"";
+
+/// Records one QEMU-related system-property read, including its command status.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QemuPropertyObservation {
+    exit_code: u8,
+    value: String,
+}
+
+/// Keeps the raw QEMU-property reads bound to a physical-target review.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QemuIdentityPropertyObservations {
+    kernel_qemu: QemuPropertyObservation,
+    boot_qemu: QemuPropertyObservation,
+    avd_name: QemuPropertyObservation,
+}
+
+impl QemuIdentityPropertyObservations {
+    fn authority_properties(&self) -> String {
+        format!(
+            "QEMU_STATUS={}\nQEMU={}\nBOOT_QEMU_STATUS={}\nBOOT_QEMU={}\nAVD_NAME_STATUS={}\nAVD_NAME={}\n",
+            self.kernel_qemu.exit_code,
+            self.kernel_qemu.value,
+            self.boot_qemu.exit_code,
+            self.boot_qemu.value,
+            self.avd_name.exit_code,
+            self.avd_name.value,
+        )
+    }
+
+    fn identifies_non_emulator(&self) -> bool {
+        self.kernel_qemu.exit_code == 0
+            && self.boot_qemu.exit_code == 0
+            && self.avd_name.exit_code == 0
+            && self.kernel_qemu.value.is_empty()
+            && self.boot_qemu.value.is_empty()
+            && self.avd_name.value.is_empty()
+    }
+
+    fn preserves_legacy_qemu_zero_identity(&self) -> bool {
+        self.kernel_qemu.exit_code == 0
+            && self.boot_qemu.exit_code == 0
+            && self.avd_name.exit_code == 0
+            && self.kernel_qemu.value == "0"
+            && matches!(self.boot_qemu.value.as_str(), "" | "0")
+            && self.avd_name.value.is_empty()
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EmulatorIdentityObservation {
     qemu_marker: String,
     avd_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qemu_properties: Option<QemuIdentityPropertyObservations>,
 }
 
 impl EmulatorIdentityObservation {
     fn is_empty(&self) -> bool {
-        self.qemu_marker.is_empty() && self.avd_name.is_empty()
+        self.qemu_marker.is_empty() && self.avd_name.is_empty() && self.qemu_properties.is_none()
     }
 
     fn is_controlled_fixture(&self) -> bool {
         self.qemu_marker == "1"
             && self.avd_name == crate::qualification_build::CONTROLLED_ROM_AVD_NAME
+            && self.qemu_properties.is_none()
+    }
+
+    fn is_physical_target_observation(&self) -> bool {
+        self.qemu_properties
+            .as_ref()
+            .is_some_and(QemuIdentityPropertyObservations::identifies_non_emulator)
+            && self.is_non_emulator_observation()
+            && self.qemu_properties.as_ref().is_some_and(|properties| {
+                properties.kernel_qemu.value.is_empty()
+                    && properties.boot_qemu.value.is_empty()
+                    && properties.avd_name.value.is_empty()
+            })
+    }
+
+    fn is_non_emulator_observation(&self) -> bool {
+        self.qemu_properties.as_ref().is_some_and(|properties| {
+            properties.kernel_qemu.exit_code == 0
+                && properties.boot_qemu.exit_code == 0
+                && properties.avd_name.exit_code == 0
+                && matches!(properties.kernel_qemu.value.as_str(), "" | "0")
+                && matches!(properties.boot_qemu.value.as_str(), "" | "0")
+                && properties.avd_name.value.is_empty()
+                && properties.kernel_qemu.value == self.qemu_marker
+                && properties.avd_name.value == self.avd_name
+        })
     }
 }
 
@@ -114,9 +192,9 @@ fn stable_device_identity_digest(facts: &DetectedDeviceFacts) -> String {
     hex::encode(Sha256::digest(device_identity_properties(facts).as_bytes()))
 }
 
-/// Builds a digest from Android device facts and the observed controlled AVD identity.
-/// ADB server and transport identifiers stay in operation authority records because they can
-/// change without changing the device.
+/// Builds a stable target digest from Android facts and the applicable emulator observations.
+/// Host transport IDs and USB connection tokens remain operation authority because they change
+/// when the same device reconnects.
 fn controlled_avd_identity_matches(
     android_serial: Option<&str>,
     emulator_identity: &EmulatorIdentityObservation,
@@ -138,9 +216,89 @@ fn stable_target_identity_digest(
             ));
             Ok(hex::encode(Sha256::digest(properties.as_bytes())))
         }
-        "0" if emulator_identity.avd_name.is_empty() => Ok(stable_device_identity_digest(facts)),
-        _ => Err("target identity is outside the controlled ROM scope".to_owned()),
+        "0" if emulator_identity.avd_name.is_empty()
+            && emulator_identity.qemu_properties.as_ref().is_none_or(
+                QemuIdentityPropertyObservations::preserves_legacy_qemu_zero_identity,
+            ) =>
+        {
+            Ok(stable_device_identity_digest(facts))
+        }
+        _ => {
+            let Some(qemu_properties) = &emulator_identity.qemu_properties else {
+                return Err("target identity lacks complete QEMU property observations".to_owned());
+            };
+            let mut properties = device_identity_properties(facts);
+            properties.push_str(&qemu_properties.authority_properties());
+            Ok(hex::encode(Sha256::digest(properties.as_bytes())))
+        }
     }
+}
+
+fn parse_qemu_identity_observation(bytes: &[u8]) -> Result<EmulatorIdentityObservation, String> {
+    let output = std::str::from_utf8(bytes)
+        .map_err(|_| "Android emulator identity was not valid UTF-8".to_owned())?;
+    let mut properties = QemuIdentityPropertyObservations {
+        kernel_qemu: QemuPropertyObservation {
+            exit_code: u8::MAX,
+            value: String::new(),
+        },
+        boot_qemu: QemuPropertyObservation {
+            exit_code: u8::MAX,
+            value: String::new(),
+        },
+        avd_name: QemuPropertyObservation {
+            exit_code: u8::MAX,
+            value: String::new(),
+        },
+    };
+    let mut seen = [false; 6];
+    for line in output.lines() {
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| "Android emulator identity was malformed".to_owned())?;
+        if value.len() > 256 || value.chars().any(char::is_control) {
+            return Err("Android emulator identity exceeded its bound".to_owned());
+        }
+        let (index, observation, status) = match key {
+            "QEMU_STATUS" => (0, &mut properties.kernel_qemu, true),
+            "QEMU" => (1, &mut properties.kernel_qemu, false),
+            "BOOT_QEMU_STATUS" => (2, &mut properties.boot_qemu, true),
+            "BOOT_QEMU" => (3, &mut properties.boot_qemu, false),
+            "AVD_NAME_STATUS" => (4, &mut properties.avd_name, true),
+            "AVD_NAME" => (5, &mut properties.avd_name, false),
+            _ => return Err("Android emulator identity had unknown fields".to_owned()),
+        };
+        if seen[index] {
+            return Err("Android emulator identity had duplicate fields".to_owned());
+        }
+        seen[index] = true;
+        if status {
+            observation.exit_code = value
+                .parse::<u8>()
+                .map_err(|_| "Android emulator property status was malformed".to_owned())?;
+        } else {
+            observation.value = value.to_owned();
+        }
+    }
+    if seen.iter().any(|observed| !observed) {
+        return Err("Android emulator identity was incomplete".to_owned());
+    }
+    let emulator_identity = EmulatorIdentityObservation {
+        qemu_marker: properties.kernel_qemu.value.clone(),
+        avd_name: properties.avd_name.value.clone(),
+        qemu_properties: None,
+    };
+    if properties.kernel_qemu.exit_code == 0
+        && properties.boot_qemu.exit_code == 0
+        && properties.avd_name.exit_code == 0
+        && emulator_identity.is_controlled_fixture()
+    {
+        return Ok(emulator_identity);
+    }
+    Ok(EmulatorIdentityObservation {
+        qemu_properties: Some(properties),
+        ..emulator_identity
+    })
 }
 
 pub(super) fn service_authority_frame(
@@ -304,6 +462,9 @@ fn target_authority_digest(snapshot: &ReviewSnapshot) -> Result<String, String> 
     }
     if let Some(adb_executable_path) = &snapshot.adb_executable_path {
         authority["adbExecutablePath"] = serde_json::json!(adb_executable_path);
+    }
+    if let Some(usb_connection) = &snapshot.usb_connection {
+        authority["usbConnection"] = serde_json::json!(usb_connection);
     }
     if !snapshot.selected_volume_identity_token.is_empty()
         || !snapshot.selected_volume_continuity_token.is_empty()
@@ -2988,6 +3149,7 @@ fn reconciled_outcome(
     }
 }
 
+#[cfg(test)]
 fn mutation_service_command(
     command: &str,
     operation_id: &str,
@@ -2996,6 +3158,25 @@ fn mutation_service_command(
     helper: Option<(&str, &str)>,
 ) -> Result<(String, Vec<u8>), String> {
     authorized_service_command(command, operation_id, facts, abi, helper, true)
+}
+
+fn mutation_service_command_for_identity(
+    command: &str,
+    operation_id: &str,
+    facts: &DetectedDeviceFacts,
+    abi: &str,
+    helper: Option<(&str, &str)>,
+    emulator_identity: &EmulatorIdentityObservation,
+) -> Result<(String, Vec<u8>), String> {
+    authorized_service_command_with_identity(
+        command,
+        operation_id,
+        facts,
+        abi,
+        helper,
+        true,
+        Some(emulator_identity),
+    )
 }
 
 fn read_only_service_command(
@@ -3015,16 +3196,60 @@ fn authorized_service_command(
     helper: Option<(&str, &str)>,
     acquire_writer_mutex: bool,
 ) -> Result<(String, Vec<u8>), String> {
+    authorized_service_command_with_identity(
+        command,
+        operation_id,
+        facts,
+        abi,
+        helper,
+        acquire_writer_mutex,
+        None,
+    )
+}
+
+fn authorized_service_command_with_identity(
+    command: &str,
+    operation_id: &str,
+    facts: &DetectedDeviceFacts,
+    abi: &str,
+    helper: Option<(&str, &str)>,
+    acquire_writer_mutex: bool,
+    emulator_identity: Option<&EmulatorIdentityObservation>,
+) -> Result<(String, Vec<u8>), String> {
     if !valid_operation_id(operation_id) {
         return Err("mutation service operation identity is malformed".to_owned());
     }
     let mut properties = device_identity_properties(facts);
     let identity_command = if acquire_writer_mutex {
-        properties.push_str(&format!(
-            "QEMU=1\nAVD_NAME={}\n",
-            crate::qualification_build::CONTROLLED_ROM_AVD_NAME
-        ));
-        DEVICE_MUTATION_AUTHORITY_COMMAND
+        match emulator_identity {
+            Some(identity) if identity.is_controlled_fixture() => {
+                properties.push_str(&format!(
+                    "QEMU=1\nAVD_NAME={}\n",
+                    crate::qualification_build::CONTROLLED_ROM_AVD_NAME
+                ));
+                DEVICE_MUTATION_AUTHORITY_COMMAND
+            }
+            Some(identity) if identity.is_physical_target_observation() => {
+                let qemu_properties = identity
+                    .qemu_properties
+                    .as_ref()
+                    .expect("physical identity includes QEMU property observations");
+                properties.push_str(&qemu_properties.authority_properties());
+                DEVICE_PHYSICAL_MUTATION_AUTHORITY_COMMAND
+            }
+            Some(_) => {
+                return Err(
+                    "mutation service requires a complete reviewed target identity".to_owned(),
+                );
+            }
+            None => {
+                properties.push_str(&format!(
+                    "QEMU=1\nAVD_NAME={}\n",
+                    crate::qualification_build::CONTROLLED_ROM_AVD_NAME
+                ));
+                DEVICE_MUTATION_AUTHORITY_COMMAND
+            }
+        }
     } else {
         DEVICE_READ_ONLY_AUTHORITY_COMMAND
     };
@@ -3268,6 +3493,8 @@ struct ReviewSnapshot {
     profile_name: String,
     serial: String,
     transport_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usb_connection: Option<String>,
     device_facts: DetectedDeviceFacts,
     #[serde(default, skip_serializing_if = "EmulatorIdentityObservation::is_empty")]
     emulator_identity: EmulatorIdentityObservation,
@@ -4262,7 +4489,14 @@ impl RomEffect {
             &emulator_identity,
             None,
         )?;
-        let profile_name = require_profile_match(&request.profile_id, &device_facts)?;
+        let profile_name = require_rom_profile_match(
+            &request.profile_id,
+            &device_facts,
+            request.operation,
+            &request.setup_location,
+            &transport,
+            &emulator_identity,
+        )?;
         let volumes = inspect_device_volumes(&server, &transport)?;
         let selected_volume =
             resolve_setup_location_volume(&request.setup_location, &volumes, None, None)?;
@@ -4308,6 +4542,7 @@ impl RomEffect {
             profile_name,
             serial: transport.serial,
             transport_id: transport.transport_id,
+            usb_connection: transport.usb_connection,
             device_facts,
             emulator_identity,
             server_identity_digest: server.identity_digest(),
@@ -4425,6 +4660,20 @@ impl RomEffect {
         super::reviewed::remove_invocation_specific_review_fields(&mut declarative_snapshot);
         let digest = digest_json(&declarative_snapshot)?;
         let mutation_ineligibility_reason = self.mutation_ineligibility_reason();
+        let mut device = serde_json::json!({
+            "serial": self.snapshot.serial,
+            "transportId": self.snapshot.transport_id,
+            "facts": self.snapshot.device_facts,
+            "emulatorIdentity": self.snapshot.emulator_identity,
+            "adbServerIdentitySha256": self.snapshot.server_identity_digest,
+            "selectedVolumeIdentityToken": self.snapshot.selected_volume_identity_token,
+            "selectedVolumeContinuityToken": self.snapshot.selected_volume_continuity_token,
+            "selectedRoot": self.snapshot.selected_root,
+            "selectedRootIdentity": self.snapshot.selected_root_identity,
+        });
+        if let Some(usb_connection) = &self.snapshot.usb_connection {
+            device["usbConnection"] = serde_json::json!(usb_connection);
+        }
         Ok(serde_json::json!({
             "schemaVersion": 1,
             "reviewSnapshotSha256": digest,
@@ -4451,17 +4700,7 @@ impl RomEffect {
             "baselineManifest": self.snapshot.destination_manifest,
                 "destinationOnlyEntries": "retained",
             },
-            "device": {
-                "serial": self.snapshot.serial,
-                "transportId": self.snapshot.transport_id,
-                "facts": self.snapshot.device_facts,
-                "emulatorIdentity": self.snapshot.emulator_identity,
-                "adbServerIdentitySha256": self.snapshot.server_identity_digest,
-                "selectedVolumeIdentityToken": self.snapshot.selected_volume_identity_token,
-                "selectedVolumeContinuityToken": self.snapshot.selected_volume_continuity_token,
-                "selectedRoot": self.snapshot.selected_root,
-                "selectedRootIdentity": self.snapshot.selected_root_identity,
-            },
+            "device": device,
             "mutationEligible": mutation_ineligibility_reason.is_none(),
             "mutationIneligibilityReason": mutation_ineligibility_reason,
             "candidateApproval": {
@@ -4612,9 +4851,19 @@ impl RomEffect {
         if let Some(reason) = Self::mutation_build_ineligibility_reason() {
             return Some(reason);
         }
-        if !self.snapshot.emulator_identity.is_controlled_fixture() {
+        if !self.snapshot.emulator_identity.is_controlled_fixture()
+            && !physical_konkr_update_identity_is_valid(
+                &self.snapshot.profile_id,
+                self.snapshot.operation,
+                &self.snapshot.setup_location,
+                &self.snapshot.serial,
+                &self.snapshot.usb_connection,
+                &self.snapshot.device_facts,
+                &self.snapshot.emulator_identity,
+            )
+        {
             return Some(
-                "ROM mutation requires the approved emulator identity on the selected ADB transport"
+                "ROM mutation requires the approved controlled AVD or corroborated KONKR Update identity"
                     .to_owned(),
             );
         }
@@ -4773,6 +5022,7 @@ impl RomEffect {
         let mutation_transport = SelectedTransport {
             serial: self.snapshot.serial.clone(),
             transport_id: self.snapshot.transport_id,
+            usb_connection: self.snapshot.usb_connection.clone(),
         };
         let remote_owner =
             read_remote_writer_owner(&self.server, &mutation_transport, cancellation)?;
@@ -4793,12 +5043,13 @@ impl RomEffect {
             abi,
             settled_owner_proof.as_ref(),
         );
-        let (bootstrap_command, bootstrap_authority) = mutation_service_command(
+        let (bootstrap_command, bootstrap_authority) = mutation_service_command_for_identity(
             &bootstrap_command,
             &bootstrap_id,
             &self.snapshot.device_facts,
             abi,
             None,
+            &self.snapshot.emulator_identity,
         )?;
         let cleanup_id = format!("{operation_id}-cleanup");
         let cleanup_owner_id = writer_owner_id(&self.snapshot);
@@ -4825,11 +5076,12 @@ impl RomEffect {
             &planned_cleanup_invocations,
             &transaction_digest,
         );
-        preflight_cleanup_service_command(
+        preflight_cleanup_service_command_for_identity(
             &cleanup_preflight,
             &cleanup_id,
             &self.snapshot.device_facts,
             abi,
+            &self.snapshot.emulator_identity,
         )
         .map_err(|error| {
             format!("ROM cleanup command preflight failed before bootstrap: {error}")
@@ -4841,6 +5093,7 @@ impl RomEffect {
                 .to_owned()
                 .into());
         }
+        self.revalidate_mutation_authority(Some(cancellation))?;
         if let Some(reporter) = &self.progress {
             reporter.emit(
                 "payloadTransfer",
@@ -4975,18 +5228,20 @@ impl RomEffect {
                 "publish-file",
                 &transaction_digest,
             )?;
-            let (command, authority) = mutation_service_command(
+            let (command, authority) = mutation_service_command_for_identity(
                 &journaled_command,
                 &helper_operation_id,
                 &self.snapshot.device_facts,
                 abi,
                 Some((&helper_path, &helper_digest)),
+                &self.snapshot.emulator_identity,
             )?;
             let source_tree = self
                 .source
                 .as_ref()
                 .ok_or_else(|| "ROM recovery effect cannot dispatch source files".to_owned())?;
             let mut source_file = source_tree.open_file(&source.relative_path)?;
+            self.revalidate_mutation_authority(Some(cancellation))?;
             if let Some(reporter) = &self.progress {
                 reporter.emit(
                     "payloadTransfer",
@@ -5065,6 +5320,7 @@ impl RomEffect {
         let transport = SelectedTransport {
             serial: self.snapshot.serial.clone(),
             transport_id: self.snapshot.transport_id,
+            usb_connection: self.snapshot.usb_connection.clone(),
         };
         for (index, (source, destination)) in directories.into_iter().enumerate() {
             if cancellation.is_requested() {
@@ -5122,18 +5378,20 @@ impl RomEffect {
                 "publish-directory",
                 &transaction_digest,
             )?;
-            let (command, authority) = mutation_service_command(
+            let (command, authority) = mutation_service_command_for_identity(
                 &journaled_command,
                 &helper_operation_id,
                 &self.snapshot.device_facts,
                 abi,
                 Some((&helper_path, &helper_digest)),
+                &self.snapshot.emulator_identity,
             )?;
             if cancellation.is_requested() {
                 return Err("ROM mutation was cancelled before directory dispatch"
                     .to_owned()
                     .into());
             }
+            self.revalidate_mutation_authority(Some(cancellation))?;
             let output = self
                 .server
                 .shell_v2_authorized_cancellable(
@@ -5214,18 +5472,20 @@ impl RomEffect {
             &completed_invocations,
             &transaction_digest,
         );
-        let (cleanup_command, cleanup_authority) = mutation_service_command(
+        let (cleanup_command, cleanup_authority) = mutation_service_command_for_identity(
             &cleanup_command,
             &cleanup_id,
             &self.snapshot.device_facts,
             abi,
             None,
+            &self.snapshot.emulator_identity,
         )?;
         if cancellation.is_requested() {
             return Err("ROM mutation was cancelled before cleanup dispatch"
                 .to_owned()
                 .into());
         }
+        self.revalidate_mutation_authority(Some(cancellation))?;
         let cleanup = self
             .server
             .shell_v2_authorized_cancellable(
@@ -5368,6 +5628,7 @@ impl RomEffect {
             "authorityChanged": false,
             "serverAuthorityChanged": null,
             "transportAuthorityChanged": null,
+            "usbConnectionAuthorityChanged": null,
             "sourceManifestSha256": self.snapshot.source_manifest_digest,
             "localSafetyStateBefore": local_inspection,
             "settlementCompleted": false,
@@ -5432,14 +5693,22 @@ impl RomEffect {
         let server_authority_changed =
             current_server_identity != self.snapshot.server_identity_digest;
         let transport_authority_changed = transport.transport_id != self.snapshot.transport_id;
+        let usb_connection_authority_changed =
+            transport.usb_connection != self.snapshot.usb_connection;
         report["reconciliationIdentityMatches"] = serde_json::json!(identity_matches);
         report["stableDeviceIdentityMatches"] = serde_json::json!(identity_matches);
         report["serverAuthorityChanged"] = serde_json::json!(server_authority_changed);
         report["transportAuthorityChanged"] = serde_json::json!(transport_authority_changed);
-        report["authorityChanged"] =
-            serde_json::json!(server_authority_changed || transport_authority_changed);
+        report["usbConnectionAuthorityChanged"] =
+            serde_json::json!(usb_connection_authority_changed);
+        report["authorityChanged"] = serde_json::json!(
+            server_authority_changed
+                || transport_authority_changed
+                || usb_connection_authority_changed
+        );
         report["currentServerIdentitySha256"] = serde_json::json!(current_server_identity);
         report["currentTransportId"] = serde_json::json!(transport.transport_id);
+        report["currentUsbConnection"] = serde_json::json!(transport.usb_connection);
         report["currentEmulatorIdentity"] =
             serde_json::to_value(&current_emulator_identity).unwrap_or(Value::Null);
         if !identity_matches {
@@ -6014,6 +6283,54 @@ impl RomEffect {
         self.revalidate_cancellable(None)
     }
 
+    fn revalidate_mutation_authority(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), String> {
+        let transport = match cancellation {
+            Some(cancellation) => self
+                .server
+                .select_transport_for_serial_cancellable(&self.request.serial, cancellation),
+            None => self
+                .server
+                .select_transport_for_serial(&self.request.serial),
+        }
+        .map_err(|error| format!("selected transport could not be revalidated: {error}"))?;
+        if transport.transport_id != self.snapshot.transport_id
+            || transport.usb_connection != self.snapshot.usb_connection
+        {
+            return Err("selected ADB transport or USB connection changed after review".to_owned());
+        }
+        if self.server.identity_digest() != self.snapshot.server_identity_digest {
+            return Err("ADB server identity changed after review".to_owned());
+        }
+        let emulator_identity = inspect_emulator_identity(&self.server, &transport, cancellation)?;
+        if emulator_identity != self.snapshot.emulator_identity {
+            return Err("reviewed emulator or physical-target identity changed".to_owned());
+        }
+        let device_facts = inspect_device_with_emulator_identity_cancellable(
+            &self.server,
+            &transport,
+            &emulator_identity,
+            cancellation,
+        )?;
+        if device_facts != self.snapshot.device_facts {
+            return Err("reviewed Android device identity changed".to_owned());
+        }
+        let profile_name = require_rom_profile_match(
+            &self.request.profile_id,
+            &device_facts,
+            self.request.operation,
+            &self.request.setup_location,
+            &transport,
+            &emulator_identity,
+        )?;
+        if profile_name != self.snapshot.profile_name {
+            return Err("reviewed Profile identity changed".to_owned());
+        }
+        Ok(())
+    }
+
     fn revalidate_cancellable(
         &self,
         cancellation: Option<&CancellationToken>,
@@ -6033,6 +6350,9 @@ impl RomEffect {
         .map_err(|error| format!("selected transport could not be revalidated: {error}"))?;
         if transport.transport_id != self.snapshot.transport_id {
             return Err("selected ADB transport changed after review".to_owned());
+        }
+        if transport.usb_connection != self.snapshot.usb_connection {
+            return Err("selected USB connection changed after review".to_owned());
         }
         let volumes = inspect_device_volumes_cancellable(&self.server, &transport, cancellation)?;
         let expected_volume_identity = (!self.snapshot.selected_volume_identity_token.is_empty())
@@ -6059,7 +6379,14 @@ impl RomEffect {
             &emulator_identity,
             cancellation,
         )?;
-        let profile_name = require_profile_match(&self.request.profile_id, &device_facts)?;
+        let profile_name = require_rom_profile_match(
+            &self.request.profile_id,
+            &device_facts,
+            self.request.operation,
+            &self.request.setup_location,
+            &transport,
+            &emulator_identity,
+        )?;
         let destination =
             resolve_destination(&self.snapshot.selected_root, &self.request.setup_location)?;
         let recovery_directory = reviewed_recovery_directory(
@@ -6110,6 +6437,7 @@ impl RomEffect {
             profile_name,
             serial: transport.serial,
             transport_id: transport.transport_id,
+            usb_connection: transport.usb_connection,
             device_facts,
             emulator_identity,
             server_identity_digest: self.server.identity_digest(),
@@ -6407,6 +6735,7 @@ fn planned_cleanup_invocations(
     Ok(invocation_ids)
 }
 
+#[cfg(test)]
 fn preflight_cleanup_service_command(
     command: &str,
     cleanup_id: &str,
@@ -6422,6 +6751,31 @@ fn preflight_cleanup_service_command(
         return Err(
             "ROM cleanup service command leaves insufficient ADB frame headroom".to_owned(),
         );
+    }
+    Ok(())
+}
+
+fn preflight_cleanup_service_command_for_identity(
+    command: &str,
+    cleanup_id: &str,
+    device_facts: &DetectedDeviceFacts,
+    abi: &str,
+    emulator_identity: &EmulatorIdentityObservation,
+) -> Result<(), String> {
+    let (encoded, _) = mutation_service_command_for_identity(
+        command,
+        cleanup_id,
+        device_facts,
+        abi,
+        None,
+        emulator_identity,
+    )?;
+    if encoded
+        .len()
+        .saturating_add(CLEANUP_SERVICE_FRAME_HEADROOM_BYTES)
+        > super::adb_protocol::MAX_ADB_SHELL_COMMAND_BYTES
+    {
+        return Err("ROM cleanup service command exceeds its ADB shell preflight bound".to_owned());
     }
     Ok(())
 }
@@ -7853,34 +8207,7 @@ fn inspect_emulator_identity(
         2048,
         cancellation,
     )?;
-    let output = std::str::from_utf8(&output)
-        .map_err(|_| "Android emulator identity was not valid UTF-8".to_owned())?;
-    let mut observation = EmulatorIdentityObservation::default();
-    let mut saw_qemu = false;
-    let mut saw_avd_name = false;
-    for line in output.lines() {
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| "Android emulator identity was malformed".to_owned())?;
-        if value.len() > 256 || value.chars().any(char::is_control) {
-            return Err("Android emulator identity exceeded its bound".to_owned());
-        }
-        match key {
-            "QEMU" if !saw_qemu => {
-                observation.qemu_marker = value.to_owned();
-                saw_qemu = true;
-            }
-            "AVD_NAME" if !saw_avd_name => {
-                observation.avd_name = value.to_owned();
-                saw_avd_name = true;
-            }
-            _ => return Err("Android emulator identity had duplicate or unknown fields".to_owned()),
-        }
-    }
-    if !saw_qemu || !saw_avd_name {
-        return Err("Android emulator identity was incomplete".to_owned());
-    }
-    Ok(observation)
+    parse_qemu_identity_observation(&output)
 }
 
 fn trim_line(bytes: &[u8]) -> Result<&str, String> {
@@ -8024,9 +8351,92 @@ fn android_serial_matches_transport(
         "1" if controlled_avd_identity_matches(Some(android_serial), emulator_identity) => {
             transport_serial == crate::qualification_build::CONTROLLED_ROM_ADB_SERIAL
         }
-        "0" if emulator_identity.avd_name.is_empty() => android_serial == transport_serial,
+        _ if emulator_identity.is_non_emulator_observation() => android_serial == transport_serial,
         _ => false,
     }
+}
+
+fn valid_usb_connection(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+fn physical_konkr_update_identity_is_valid(
+    profile_id: &str,
+    operation: RomOperation,
+    setup_location: &SetupLocationRequest,
+    transport_serial: &str,
+    usb_connection: &Option<String>,
+    facts: &DetectedDeviceFacts,
+    emulator_identity: &EmulatorIdentityObservation,
+) -> bool {
+    profile_id == "konkr.pocket_advance"
+        && operation == RomOperation::Update
+        && setup_location.volume_kind == VolumeKind::InternalShared
+        && usb_connection.as_deref().is_some_and(valid_usb_connection)
+        && emulator_identity.is_physical_target_observation()
+        && has_complete_stable_device_identity(facts)
+        && facts.serial.as_deref() == Some(transport_serial)
+        && android_serial_matches_transport(transport_serial, transport_serial, emulator_identity)
+}
+
+/// Requires every Android property encoded in the stable target identity digest.
+fn has_complete_stable_device_identity(facts: &DetectedDeviceFacts) -> bool {
+    [
+        facts.serial.as_deref(),
+        facts.firmware_build.as_deref(),
+        facts.manufacturer.as_deref(),
+        facts.brand.as_deref(),
+        facts.model.as_deref(),
+        facts.product.as_deref(),
+        facts.device.as_deref(),
+        facts.board.as_deref(),
+        facts.hardware.as_deref(),
+    ]
+    .into_iter()
+    .all(|value| value.is_some_and(|value| !value.trim().is_empty()))
+}
+
+fn expected_konkr_capability_defaults() -> crate::authored_models::DeviceCapabilityDefaults {
+    crate::authored_models::DeviceCapabilityDefaults {
+        adb_available: true,
+        apk_install: false,
+        shared_storage_write: false,
+        app_launch: false,
+        shell_command: true,
+        package_remove_for_user: false,
+        root_shell: false,
+        app_data_write: false,
+    }
+}
+
+fn is_expected_konkr_capability_defaults(
+    defaults: &crate::authored_models::DeviceCapabilityDefaults,
+) -> bool {
+    defaults == &expected_konkr_capability_defaults()
+}
+
+fn require_rom_profile_match(
+    profile_id: &str,
+    facts: &DetectedDeviceFacts,
+    operation: RomOperation,
+    setup_location: &SetupLocationRequest,
+    transport: &SelectedTransport,
+    emulator_identity: &EmulatorIdentityObservation,
+) -> Result<String, String> {
+    let allow_konkr_qualification = physical_konkr_update_identity_is_valid(
+        profile_id,
+        operation,
+        setup_location,
+        &transport.serial,
+        &transport.usb_connection,
+        facts,
+        emulator_identity,
+    );
+    require_profile_match_with_konkr_qualification(profile_id, facts, allow_konkr_qualification)
 }
 
 /// Resolve the catalog used to validate a ROM request's device profile.
@@ -8091,6 +8501,14 @@ fn resolve_authored_profile_catalog_root(
 }
 
 fn require_profile_match(profile_id: &str, facts: &DetectedDeviceFacts) -> Result<String, String> {
+    require_profile_match_with_konkr_qualification(profile_id, facts, false)
+}
+
+fn require_profile_match_with_konkr_qualification(
+    profile_id: &str,
+    facts: &DetectedDeviceFacts,
+    allow_konkr_qualification: bool,
+) -> Result<String, String> {
     let executable_path =
         std::env::current_exe().map_err(|_| "Engine executable path is unavailable".to_owned())?;
     let working_directory = std::env::current_dir()
@@ -8145,7 +8563,16 @@ fn require_profile_match(profile_id: &str, facts: &DetectedDeviceFacts) -> Resul
             "Profile {profile_id} does not enable the required ADB shell capability"
         ));
     }
-    if !definition.capability_defaults.shared_storage_write {
+    if allow_konkr_qualification
+        && (profile_id != "konkr.pocket_advance"
+            || !is_expected_konkr_capability_defaults(&definition.capability_defaults))
+    {
+        return Err(
+            "KONKR qualification requires the exact restricted authored capability defaults"
+                .to_owned(),
+        );
+    }
+    if !allow_konkr_qualification && !definition.capability_defaults.shared_storage_write {
         return Err(format!(
             "Profile {profile_id} disables shared storage write capability"
         ));
@@ -8734,6 +9161,7 @@ mod tests {
             profile_name: "Profile".to_owned(),
             serial: crate::qualification_build::CONTROLLED_ROM_ANDROID_SERIAL.to_owned(),
             transport_id: 1,
+            usb_connection: None,
             device_facts: crate::device_probe::DetectedDeviceFacts {
                 serial: Some(crate::qualification_build::CONTROLLED_ROM_ANDROID_SERIAL.to_owned()),
                 ..crate::device_probe::DetectedDeviceFacts::default()
@@ -8741,6 +9169,7 @@ mod tests {
             emulator_identity: super::EmulatorIdentityObservation {
                 qemu_marker: "1".to_owned(),
                 avd_name: crate::qualification_build::CONTROLLED_ROM_AVD_NAME.to_owned(),
+                qemu_properties: None,
             },
             server_identity_digest: "d".repeat(64),
             adb_executable_path: None,
@@ -8844,25 +9273,86 @@ mod tests {
     }
 
     #[test]
+    fn physical_mutation_and_cleanup_preflight_bind_all_qemu_property_reads() {
+        let facts = crate::device_probe::DetectedDeviceFacts::default();
+        let identity = physical_identity_observation();
+        let operation_id = format!("rom-{}", "a".repeat(32));
+        let (command, authority) = mutation_service_command_for_identity(
+            "true",
+            &operation_id,
+            &facts,
+            "arm64-v8a",
+            None,
+            &identity,
+        )
+        .unwrap();
+        assert!(command.contains("getprop ro.kernel.qemu"));
+        assert!(command.contains("getprop ro.boot.qemu"));
+        assert!(command.contains("QEMU_STATUS=%s"));
+        assert!(String::from_utf8(authority)
+            .unwrap()
+            .contains("QEMU_STATUS=0\nQEMU=\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\n"));
+        assert!(preflight_cleanup_service_command_for_identity(
+            "true",
+            &format!("{operation_id}-cleanup"),
+            &facts,
+            "arm64-v8a",
+            &identity,
+        )
+        .is_ok());
+
+        let failed = parse_qemu_identity_observation(
+            b"QEMU_STATUS=1\nQEMU=\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\n",
+        )
+        .unwrap();
+        assert!(mutation_service_command_for_identity(
+            "true",
+            &operation_id,
+            &facts,
+            "arm64-v8a",
+            None,
+            &failed,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn stable_target_identity_rejects_uncontrolled_qemu_observations() {
         let facts = crate::device_probe::DetectedDeviceFacts {
             serial: Some(crate::qualification_build::CONTROLLED_ROM_ANDROID_SERIAL.to_owned()),
             ..crate::device_probe::DetectedDeviceFacts::default()
         };
-        let physical = super::EmulatorIdentityObservation {
+        let physical = physical_identity_observation();
+        let historical_qemu_zero = super::EmulatorIdentityObservation {
             qemu_marker: "0".to_owned(),
             ..super::EmulatorIdentityObservation::default()
         };
+        let observed_qemu_zero = parse_qemu_identity_observation(
+            b"QEMU_STATUS=0\nQEMU=0\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\n",
+        )
+        .unwrap();
         let controlled = super::EmulatorIdentityObservation {
             qemu_marker: "1".to_owned(),
             avd_name: crate::qualification_build::CONTROLLED_ROM_AVD_NAME.to_owned(),
+            qemu_properties: None,
         };
         let substituted = super::EmulatorIdentityObservation {
             avd_name: "another-avd".to_owned(),
             ..controlled.clone()
         };
 
+        assert!(physical.is_physical_target_observation());
+        assert!(!observed_qemu_zero.is_physical_target_observation());
         assert_eq!(
+            stable_target_identity_digest(&facts, &historical_qemu_zero).unwrap(),
+            stable_device_identity_digest(&facts)
+        );
+        assert_eq!(
+            stable_target_identity_digest(&facts, &observed_qemu_zero).unwrap(),
+            stable_device_identity_digest(&facts),
+            "successful QEMU=0 reads retain historical recovery identity"
+        );
+        assert_ne!(
             super::stable_target_identity_digest(&facts, &physical).unwrap(),
             super::stable_device_identity_digest(&facts)
         );
@@ -8950,6 +9440,7 @@ mod tests {
             profile_name: String::new(),
             serial: String::new(),
             transport_id: 0,
+            usb_connection: None,
             device_facts: crate::device_probe::DetectedDeviceFacts::default(),
             emulator_identity: super::EmulatorIdentityObservation::default(),
             server_identity_digest: String::new(),
@@ -10970,10 +11461,7 @@ mod tests {
         )
         .unwrap();
 
-        let physical_identity = EmulatorIdentityObservation {
-            qemu_marker: "0".to_owned(),
-            ..EmulatorIdentityObservation::default()
-        };
+        let physical_identity = physical_identity_observation();
         let facts = device_facts_from_properties(values, "device-1", &physical_identity).unwrap();
 
         assert_eq!(facts.android_version, Some(13));
@@ -10987,10 +11475,7 @@ mod tests {
         )
         .unwrap();
 
-        let physical_identity = EmulatorIdentityObservation {
-            qemu_marker: "0".to_owned(),
-            ..EmulatorIdentityObservation::default()
-        };
+        let physical_identity = physical_identity_observation();
         let error =
             device_facts_from_properties(values, "device-1", &physical_identity).unwrap_err();
 
@@ -10998,7 +11483,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_device_requires_explicit_qemu_zero_identity() {
+    fn physical_device_requires_successfully_observed_non_emulator_properties() {
         let response = device_property_response("16", "36", "arm64-v8a");
         let values = parse_device_properties(response.as_bytes()).unwrap();
         assert!(device_facts_from_properties(
@@ -11009,11 +11494,200 @@ mod tests {
         .is_err());
 
         let values = parse_device_properties(response.as_bytes()).unwrap();
-        let physical_identity = EmulatorIdentityObservation {
-            qemu_marker: "0".to_owned(),
-            ..EmulatorIdentityObservation::default()
-        };
+        let physical_identity = physical_identity_observation();
         assert!(device_facts_from_properties(values, "device-1", &physical_identity).is_ok());
+    }
+
+    #[test]
+    fn physical_qemu_observation_distinguishes_empty_failed_and_contradictory_values() {
+        let empty = physical_identity_observation();
+        assert!(empty.is_physical_target_observation());
+        assert!(parse_qemu_identity_observation(
+            b"QEMU_STATUS=0\nQEMU=\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\nQEMU_STATUS=0\n"
+        )
+        .is_err());
+        assert!(parse_qemu_identity_observation(b"QEMU_STATUS=0\nQEMU=\n").is_err());
+
+        let failed = parse_qemu_identity_observation(
+            b"QEMU_STATUS=1\nQEMU=\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\n",
+        )
+        .unwrap();
+        assert!(!failed.is_physical_target_observation());
+
+        let contradictory = parse_qemu_identity_observation(
+            b"QEMU_STATUS=0\nQEMU=1\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\n",
+        )
+        .unwrap();
+        assert!(!contradictory.is_physical_target_observation());
+        let facts = DetectedDeviceFacts::default();
+        assert_ne!(
+            stable_target_identity_digest(&facts, &failed).unwrap(),
+            stable_target_identity_digest(&facts, &empty).unwrap()
+        );
+    }
+
+    #[test]
+    fn physical_konkr_admission_requires_profile_update_internal_usb_and_identity() {
+        let response = device_property_response("12", "31", "arm64-v8a");
+        let facts = device_facts_from_properties(
+            parse_device_properties(response.as_bytes()).unwrap(),
+            "device-1",
+            &physical_identity_observation(),
+        )
+        .unwrap();
+        let identity = physical_identity_observation();
+        let setup = valid_request().setup_location;
+        let usb = Some("1-2".to_owned());
+
+        assert!(physical_konkr_update_identity_is_valid(
+            "konkr.pocket_advance",
+            RomOperation::Update,
+            &setup,
+            "device-1",
+            &usb,
+            &facts,
+            &identity,
+        ));
+        assert!(!physical_konkr_update_identity_is_valid(
+            "ayaneo.pocket_s_mini",
+            RomOperation::Update,
+            &setup,
+            "device-1",
+            &usb,
+            &facts,
+            &identity,
+        ));
+        assert!(!physical_konkr_update_identity_is_valid(
+            "konkr.pocket_advance",
+            RomOperation::Add,
+            &setup,
+            "device-1",
+            &usb,
+            &facts,
+            &identity,
+        ));
+        assert!(!physical_konkr_update_identity_is_valid(
+            "konkr.pocket_advance",
+            RomOperation::Update,
+            &setup,
+            "device-1",
+            &None,
+            &facts,
+            &identity,
+        ));
+        let mut removable = setup.clone();
+        removable.volume_kind = VolumeKind::Removable;
+        assert!(!physical_konkr_update_identity_is_valid(
+            "konkr.pocket_advance",
+            RomOperation::Update,
+            &removable,
+            "device-1",
+            &usb,
+            &facts,
+            &identity,
+        ));
+        let mut contradictory = identity.clone();
+        contradictory
+            .qemu_properties
+            .as_mut()
+            .unwrap()
+            .boot_qemu
+            .value = "1".to_owned();
+        assert!(!physical_konkr_update_identity_is_valid(
+            "konkr.pocket_advance",
+            RomOperation::Update,
+            &setup,
+            "device-1",
+            &usb,
+            &facts,
+            &contradictory,
+        ));
+    }
+
+    #[test]
+    fn physical_konkr_admission_rejects_missing_or_empty_stable_identity_properties() {
+        let response = device_property_response("12", "31", "arm64-v8a");
+        let facts = device_facts_from_properties(
+            parse_device_properties(response.as_bytes()).unwrap(),
+            "device-1",
+            &physical_identity_observation(),
+        )
+        .unwrap();
+        let identity = physical_identity_observation();
+        let setup = valid_request().setup_location;
+        let usb = Some("1-2".to_owned());
+
+        for property in [
+            "serial",
+            "firmware_build",
+            "manufacturer",
+            "brand",
+            "model",
+            "product",
+            "device",
+            "board",
+            "hardware",
+        ] {
+            for value in [None, Some("")] {
+                let mut incomplete = facts.clone();
+                let property_value = value.map(str::to_owned);
+                match property {
+                    "serial" => incomplete.serial = property_value,
+                    "firmware_build" => incomplete.firmware_build = property_value,
+                    "manufacturer" => incomplete.manufacturer = property_value,
+                    "brand" => incomplete.brand = property_value,
+                    "model" => incomplete.model = property_value,
+                    "product" => incomplete.product = property_value,
+                    "device" => incomplete.device = property_value,
+                    "board" => incomplete.board = property_value,
+                    "hardware" => incomplete.hardware = property_value,
+                    _ => unreachable!("property list contains only stable identity fields"),
+                }
+
+                assert!(
+                    !physical_konkr_update_identity_is_valid(
+                        "konkr.pocket_advance",
+                        RomOperation::Update,
+                        &setup,
+                        "device-1",
+                        &usb,
+                        &incomplete,
+                        &identity,
+                    ),
+                    "physical KONKR admission accepted missing or empty {property}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qualification_does_not_grant_profile_capabilities() {
+        let expected = expected_konkr_capability_defaults();
+        assert!(!expected.shared_storage_write);
+        assert!(is_expected_konkr_capability_defaults(&expected));
+        for grant in [
+            "apk_install",
+            "shared_storage_write",
+            "app_launch",
+            "package_remove_for_user",
+            "root_shell",
+            "app_data_write",
+        ] {
+            let mut altered = expected.clone();
+            match grant {
+                "apk_install" => altered.apk_install = true,
+                "shared_storage_write" => altered.shared_storage_write = true,
+                "app_launch" => altered.app_launch = true,
+                "package_remove_for_user" => altered.package_remove_for_user = true,
+                "root_shell" => altered.root_shell = true,
+                "app_data_write" => altered.app_data_write = true,
+                _ => unreachable!(),
+            }
+            assert!(
+                !is_expected_konkr_capability_defaults(&altered),
+                "unauthorized capability grant was accepted: {grant}"
+            );
+        }
     }
 
     #[test]
@@ -11025,6 +11699,7 @@ mod tests {
         let emulator_identity = EmulatorIdentityObservation {
             qemu_marker: "1".to_owned(),
             avd_name: crate::qualification_build::CONTROLLED_ROM_AVD_NAME.to_owned(),
+            qemu_properties: None,
         };
 
         let facts =
@@ -11046,6 +11721,7 @@ mod tests {
         let controlled = EmulatorIdentityObservation {
             qemu_marker: "1".to_owned(),
             avd_name: crate::qualification_build::CONTROLLED_ROM_AVD_NAME.to_owned(),
+            qemu_properties: None,
         };
         let other_avd = EmulatorIdentityObservation {
             avd_name: "another-avd".to_owned(),
@@ -11088,6 +11764,7 @@ mod tests {
                 EmulatorIdentityObservation {
                     qemu_marker: "1".to_owned(),
                     avd_name: "unrecognized-avd".to_owned(),
+                    qemu_properties: None,
                 },
             ),
             (
@@ -11300,6 +11977,15 @@ mod tests {
                 "allowedOperations": [operation_name(operation)],
             });
             std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+        fn remove_owner_approval(&self) {
+            let path = super::super::rom_approval::test_approval_path(&self.home).unwrap();
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
         }
     }
     fn run_isolated_cli(args: &[String]) -> Value {
@@ -11604,6 +12290,13 @@ mod tests {
         format!(
             "SERIAL=device-1\nFINGERPRINT=vendor/device/build\nMANUFACTURER=AYANEO\nBRAND=AYANEO\nMODEL=Pocket S2\nPRODUCT=pocket_s2\nDEVICE=pocket_s2\nBOARD=board\nHARDWARE=hardware\nABIS={abis}\nRELEASE={release}\nSDK={sdk}\n"
         )
+    }
+
+    fn physical_identity_observation() -> EmulatorIdentityObservation {
+        parse_qemu_identity_observation(
+            b"QEMU_STATUS=0\nQEMU=\nBOOT_QEMU_STATUS=0\nBOOT_QEMU=\nAVD_NAME_STATUS=0\nAVD_NAME=\n",
+        )
+        .expect("successful empty QEMU property observations")
     }
 
     #[test]
@@ -11966,6 +12659,7 @@ mod tests {
             profile_name: "Profile".to_owned(),
             serial: "emulator-5554".to_owned(),
             transport_id: 12,
+            usb_connection: None,
             device_facts: crate::device_probe::DetectedDeviceFacts::default(),
             emulator_identity: super::EmulatorIdentityObservation::default(),
             server_identity_digest: "b".repeat(64),
@@ -15453,10 +16147,7 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
 
     #[test]
     fn device_facts_validate_release_and_api_level_and_deduplicate_abis() {
-        let physical_identity = EmulatorIdentityObservation {
-            qemu_marker: "0".to_owned(),
-            ..EmulatorIdentityObservation::default()
-        };
+        let physical_identity = physical_identity_observation();
         let values = parse_device_properties(
             device_property_response("14.0", "34", "arm64-v8a,arm64-v8a,x86_64").as_bytes(),
         )
@@ -15982,6 +16673,324 @@ format!("JOURNAL {operation_id} owner=invalid lock=ambiguous writer=idle termina
                 .shell_commands
                 .iter()
                 .any(|command| command.contains("publish-directory")));
+        }
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
+    fn cli_physical_konkr_update_publishes_union_settles_and_reconciles_without_approval() {
+        let cli = IsolatedCli::new();
+        let serial = "konkr-physical-test-serial";
+        let overlap_path = "EmuChef/roms/sheep-it-up.gb";
+        let sentinel_path = "EmuChef/keep.bin";
+        let sheep_bytes = b"bounded fake Sheep It Up source bytes";
+        let sentinel_bytes = b"destination-only sentinel";
+        let server = FakeAdbServer::start(
+            serial,
+            ServerBehavior::Stable,
+            vec![
+                (
+                    overlap_path.to_owned(),
+                    b"overlapping baseline bytes".to_vec(),
+                ),
+                (sentinel_path.to_owned(), sentinel_bytes.to_vec()),
+            ],
+        );
+        server.set_physical_target();
+
+        let request_path = write_cli_request(&cli, RomOperation::Update, serial, test_adb_path());
+        let mut request: RomRequest = serde_json::from_slice(
+            &std::fs::read(&request_path).expect("read generated ROM request"),
+        )
+        .expect("decode generated ROM request");
+        request.profile_id = "konkr.pocket_advance".to_owned();
+        let source = request.source.clone();
+        std::fs::remove_file(source.join("game.rom")).unwrap();
+        std::fs::create_dir_all(source.join("roms/extra/empty")).unwrap();
+        std::fs::write(source.join("roms/sheep-it-up.gb"), sheep_bytes).unwrap();
+        std::fs::write(source.join("roms/sheep-it-up-copy.gb"), sheep_bytes).unwrap();
+        std::fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+
+        let approval_path = super::super::rom_approval::test_approval_path(&cli.home).unwrap();
+        assert!(
+            !approval_path.exists(),
+            "isolated CLI has no preexisting approval"
+        );
+        let mut review_args = cli_rom_args(RomOperation::Update, &request_path);
+        review_args.push("--review-only".to_owned());
+        let initial_result = cli.run(&review_args, Some(server.endpoint()));
+        assert_eq!(
+            initial_result["exitCode"],
+            0,
+            "initial read-only review failed: {initial_result}; fake ADB: {:?}",
+            server.snapshot()
+        );
+        let initial: Value =
+            serde_json::from_str(initial_result["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(initial["mutationEligible"], false);
+        assert_eq!(initial["profile"]["id"], "konkr.pocket_advance");
+        assert_eq!(initial["operation"], "update");
+        assert_eq!(initial["device"]["usbConnection"], "1-2");
+        assert_eq!(initial["device"]["emulatorIdentity"]["qemuMarker"], "");
+        assert!(initial["device"]["emulatorIdentity"]["qemuProperties"].is_object());
+        assert_eq!(initial["destination"]["destinationOnlyEntries"], "retained");
+        cli.install_owner_approval(&initial, RomOperation::Update);
+
+        let approved_result = cli.run(&review_args, Some(server.endpoint()));
+        assert_eq!(
+            approved_result["exitCode"],
+            0,
+            "fresh approved review failed: {approved_result}; fake ADB: {:?}",
+            server.snapshot()
+        );
+        let approved: Value =
+            serde_json::from_str(approved_result["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(approved["mutationEligible"], true);
+        let review_digest = approved["reviewDigest"].as_str().unwrap();
+        if let Some(initial_digest) = initial["reviewDigest"].as_str() {
+            assert_ne!(review_digest, initial_digest);
+        }
+
+        let evidence_path = cli.root().join("konkr-update-evidence.json");
+        let mut mutation_args = cli_rom_args(RomOperation::Update, &request_path);
+        mutation_args.extend([
+            "--approve-review".to_owned(),
+            review_digest.to_owned(),
+            "--export-evidence".to_owned(),
+            evidence_path.to_string_lossy().into_owned(),
+        ]);
+        let mutation_result = cli.run(&mutation_args, Some(server.endpoint()));
+        assert_eq!(
+            mutation_result["exitCode"],
+            0,
+            "restricted physical Update failed: {mutation_result}; fake ADB: {:?}",
+            server.snapshot()
+        );
+        let outcome: Value =
+            serde_json::from_str(mutation_result["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(outcome["outcome"], "settled");
+        assert_eq!(outcome["transferOutcome"], "applied");
+        assert_eq!(outcome["remoteArtifactCleanup"], "cleaned");
+        assert_eq!(outcome["reviewDigest"], review_digest);
+        assert!(evidence_path.is_file());
+        let exported: Value =
+            serde_json::from_slice(&std::fs::read(&evidence_path).unwrap()).unwrap();
+        assert_eq!(exported["transferOutcome"], "applied");
+        assert_eq!(exported["remoteArtifactCleanup"], "cleaned");
+
+        let observed = server.snapshot();
+        let expected_files = std::collections::BTreeSet::from([
+            sentinel_path.to_owned(),
+            overlap_path.to_owned(),
+            "EmuChef/roms/sheep-it-up-copy.gb".to_owned(),
+        ]);
+        assert_eq!(
+            observed
+                .files
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected_files
+        );
+        assert_eq!(observed.files[overlap_path], sheep_bytes);
+        assert_eq!(
+            observed.files["EmuChef/roms/sheep-it-up-copy.gb"],
+            sheep_bytes
+        );
+        assert_eq!(observed.files[sentinel_path], sentinel_bytes);
+        assert!(observed
+            .directories
+            .contains_key("EmuChef/roms/extra/empty"));
+        assert!(observed.failures.is_empty(), "{:?}", observed.failures);
+        assert!(
+            observed
+                .shell_commands
+                .iter()
+                .filter(|command| command.contains("QEMU_STATUS="))
+                .count()
+                >= 5
+        );
+
+        let operation_id = outcome["operation"]["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let inspection = cli.run(
+            &[
+                "rom".to_owned(),
+                "inspect".to_owned(),
+                "--operation-id".to_owned(),
+                operation_id.clone(),
+            ],
+            None,
+        );
+        assert_eq!(
+            inspection["exitCode"], 0,
+            "settled operation inspect: {inspection}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(inspection["stdout"].as_str().unwrap()).unwrap()
+                ["status"],
+            "settled"
+        );
+
+        cli.remove_owner_approval();
+        assert!(!approval_path.exists(), "temporary approval was removed");
+        let host_requests_before_reconciliation = server.snapshot().host_requests.len();
+        let reconciliation = cli.run(
+            &[
+                "rom".to_owned(),
+                "reconcile".to_owned(),
+                "--operation-id".to_owned(),
+                operation_id,
+            ],
+            None,
+        );
+        assert_eq!(
+            reconciliation["exitCode"], 0,
+            "read-only reconciliation failed after approval removal: {reconciliation}"
+        );
+        let reconciliation: Value =
+            serde_json::from_str(reconciliation["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(reconciliation["alreadySettled"], true);
+        assert_eq!(reconciliation["deviceMutationPerformed"], false);
+        assert_eq!(
+            server.snapshot().host_requests.len(),
+            host_requests_before_reconciliation,
+            "settled read-only reconciliation does not contact ADB"
+        );
+    }
+
+    #[cfg(all(restricted_execution_copy_commit_helper, not(target_os = "windows")))]
+    #[test]
+    fn cli_physical_konkr_update_rejects_qemu_authority_drift_at_mutation_stages() {
+        for (behavior, expected_files, expected_directories) in [
+            (ServerBehavior::PhysicalQemuChangesBeforeMutation, 0, 0),
+            (ServerBehavior::PhysicalQemuChangesBeforeDirectory, 2, 0),
+            (ServerBehavior::PhysicalQemuChangesBeforeCleanup, 2, 2),
+        ] {
+            let cli = IsolatedCli::new();
+            let serial = "konkr-physical-test-serial";
+            let server = FakeAdbServer::start(
+                serial,
+                behavior,
+                vec![
+                    (
+                        "EmuChef/roms/sheep-it-up.gb".to_owned(),
+                        b"overlapping baseline bytes".to_vec(),
+                    ),
+                    (
+                        "EmuChef/keep.bin".to_owned(),
+                        b"destination-only sentinel".to_vec(),
+                    ),
+                ],
+            );
+            server.set_physical_target();
+            let request_path =
+                write_cli_request(&cli, RomOperation::Update, serial, test_adb_path());
+            let mut request: RomRequest = serde_json::from_slice(
+                &std::fs::read(&request_path).expect("read generated ROM request"),
+            )
+            .expect("decode generated ROM request");
+            request.profile_id = "konkr.pocket_advance".to_owned();
+            std::fs::remove_file(request.source.join("game.rom")).unwrap();
+            std::fs::create_dir_all(request.source.join("roms/extra/empty")).unwrap();
+            std::fs::write(
+                request.source.join("roms/sheep-it-up.gb"),
+                b"source ROM bytes",
+            )
+            .unwrap();
+            std::fs::write(
+                request.source.join("roms/sheep-it-up-copy.gb"),
+                b"source ROM bytes",
+            )
+            .unwrap();
+            std::fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+
+            let mut review_args = cli_rom_args(RomOperation::Update, &request_path);
+            review_args.push("--review-only".to_owned());
+            let initial = cli.run(&review_args, Some(server.endpoint()));
+            assert_eq!(initial["exitCode"], 0, "initial review: {initial}");
+            let initial: Value = serde_json::from_str(initial["stdout"].as_str().unwrap()).unwrap();
+            assert_eq!(initial["mutationEligible"], false);
+            cli.install_owner_approval(&initial, RomOperation::Update);
+
+            let fresh = cli.run(&review_args, Some(server.endpoint()));
+            assert_eq!(fresh["exitCode"], 0, "fresh review: {fresh}");
+            let fresh: Value = serde_json::from_str(fresh["stdout"].as_str().unwrap()).unwrap();
+            assert_eq!(fresh["mutationEligible"], true);
+            let review_digest = fresh["reviewDigest"].as_str().unwrap();
+            let mut mutation_args = cli_rom_args(RomOperation::Update, &request_path);
+            mutation_args.extend(["--approve-review".to_owned(), review_digest.to_owned()]);
+            let result = cli.run(&mutation_args, Some(server.endpoint()));
+            assert_ne!(
+                result["exitCode"], 0,
+                "physical QEMU authority drift was admitted for {behavior:?}: {result}"
+            );
+
+            let observed = server.snapshot();
+            assert_eq!(observed.publish_dispatches, expected_files, "{behavior:?}");
+            assert_eq!(
+                observed.directory_dispatches, expected_directories,
+                "{behavior:?}"
+            );
+            assert_eq!(
+                observed.files.get("EmuChef/keep.bin").map(Vec::as_slice),
+                Some(b"destination-only sentinel".as_slice()),
+                "destination-only content remains intact for {behavior:?}"
+            );
+            if expected_files > 0 {
+                assert!(
+                    observed.helper_root_exists,
+                    "recovery artifacts remain for {behavior:?}"
+                );
+                assert!(
+                    observed.remote_writer_lock_root_exists,
+                    "the writer lock remains available to recovery for {behavior:?}"
+                );
+            }
+            assert!(
+                observed.failures.is_empty(),
+                "{behavior:?}: {:?}",
+                observed.failures
+            );
+            if behavior == ServerBehavior::PhysicalQemuChangesBeforeCleanup {
+                let outcome: Value =
+                    serde_json::from_str(result["stdout"].as_str().unwrap()).unwrap();
+                assert_eq!(outcome["outcome"], "unresolved");
+                let operation_id = outcome["operation"]["operationId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                cli.remove_owner_approval();
+                server.set_device_listing(
+                    format!("List of devices attached\n{serial}\tdevice usb:1-5 transport_id:2\n")
+                        .into_bytes(),
+                );
+                let commands_before_reconciliation = observed.shell_commands.len();
+                let reconciliation = cli.run(
+                    &[
+                        "rom".to_owned(),
+                        "reconcile".to_owned(),
+                        "--operation-id".to_owned(),
+                        operation_id,
+                    ],
+                    Some(server.endpoint()),
+                );
+                let report: Value =
+                    serde_json::from_str(reconciliation["stdout"].as_str().unwrap()).unwrap();
+                assert_eq!(report["reconciliationIdentityMatches"], true);
+                assert_eq!(report["stableDeviceIdentityMatches"], true);
+                assert_eq!(report["transportAuthorityChanged"], true);
+                assert_eq!(report["usbConnectionAuthorityChanged"], true);
+                assert_eq!(report["authorityChanged"], true);
+                assert_eq!(report["deviceMutationPerformed"], false);
+                let reconciliation_commands =
+                    server.snapshot().shell_commands[commands_before_reconciliation..].join("\n");
+                assert!(!reconciliation_commands.contains("toybox mkdir"));
+                assert!(!reconciliation_commands.contains("toybox mv"));
+                assert!(!reconciliation_commands.contains("rm -"));
+            }
         }
     }
 
