@@ -601,7 +601,7 @@ test("automatic qualification guards shared state, restricted startup and the fi
   assert.match(safety, /--lib .* -- --exact /);
   assert.match(safety, /grep -Fxc "test \$name \.\.\. ok"/);
   const tests = [...safety.matchAll(/^ +([\w:]+::tests::\w+)$/gm)].map((match) => match[1]);
-  assert.equal(tests.length, 43);
+  assert.equal(tests.length, 56);
   assert.equal(new Set(tests).size, tests.length);
   assert.match(packaging, /run test:packaging/);
   assert.match(packaging, /run test:sidecar-packaging/);

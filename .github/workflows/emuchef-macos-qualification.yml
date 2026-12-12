@@ -173,6 +173,25 @@ jobs:
             sidecar::tests::uncertain_process_cleanup_blocks_reinitializing_the_runtime
             sidecar::tests::startup_transport_loss_retains_uncertain_cleanup_without_changing_public_status
 
+            # Keep the reservation and device identity until revocation is confirmed.
+            execution::tests::failed_setup_location_start_keeps_lease_when_revocation_is_unconfirmed
+            execution::tests::terminal_identity_invalidation_waits_for_setup_location_revocation_acknowledgement
+            execution::tests::unknown_execution_does_not_discard_a_setup_location_lease_without_revocation
+            execution::tests::poisoned_execution_store_is_recovered_but_active_mapping_remains_blocked
+            commands::tests::session_reset_does_not_commit_when_setup_lease_revocation_is_unconfirmed
+            commands::tests::failed_setup_lease_revocation_leaves_inventory_and_session_epoch_uncommitted
+            commands::tests::platform_tools_replacement_does_not_activate_when_setup_lease_revocation_is_unconfirmed
+            commands::tests::invalidating_inventory_revokes_setup_lease_before_session_epoch_advances
+            commands::tests::cardinality_transition_revokes_lease_for_unchanged_device_identity
+
+            # Host cleanup must cover descendants and report missing proof of ownership.
+            sidecar::tests::cleanup_child_reports_uncertainty_when_process_group_ownership_is_unavailable
+            sidecar::tests::cleanup_child_terminates_descendants_before_reaping_its_leader
+
+            # Recovery reports must withhold private paths and warn against an unsafe retry.
+            execution::tests::operation_fence_frontend_projection_omits_target_and_backup_paths
+            execution::tests::uncertain_operation_report_projection_is_sanitized_and_blocks_retry
+
             # Restricted startup requires explicit opt-in and a valid embedded identity.
             qualification_build::tests::qualification_mode_requires_every_gate
             qualification_build::tests::qualification_gate_inputs_capture_default_runtime_state

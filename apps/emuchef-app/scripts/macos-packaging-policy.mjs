@@ -6,6 +6,7 @@
  * 95% minimum independently from command execution and filesystem traversal.
  */
 import crypto from "node:crypto";
+import defaultCapability from "../src-tauri/capabilities/default.json" with { type: "json" };
 
 import {
   QUALIFIED_MACOS_TARGET,
@@ -263,7 +264,7 @@ function validQualificationManifest(manifest) {
   const { provenance, normalizedContent, rawArtifactIdentities: raw } = manifest ?? {};
   const content = normalizedContent?.content;
   if (!content || !validBuildIdentity(provenance, raw)) return false;
-  const { product, target, executables, infoPlist, catalog, capabilities, tauriSecurity } = content;
+  const { product, target, executables, infoPlist, catalog, tauriSecurity } = content;
   if (
     product?.productName !== "EmuChef" ||
     product.bundleIdentifier !== "com.emuchef.desktop" ||
@@ -279,11 +280,6 @@ function validQualificationManifest(manifest) {
     !Number.isSafeInteger(catalog?.fileCount) ||
     catalog.fileCount < 1 ||
     !isSha256(catalog.sha256) ||
-    !nonEmpty(capabilities?.value ?? {}, "identifier") ||
-    !Array.isArray(capabilities.value.permissions) ||
-    !capabilities.value.permissions.length ||
-    !capabilities.value.permissions.every(populatedString) ||
-    capabilities.semanticSha256 !== semanticDigest(capabilities.value) ||
     !nonEmpty(tauriSecurity ?? {}, "csp") ||
     Array.isArray(tauriSecurity.resources) ||
     !Object.entries(tauriSecurity.resources ?? {}).every(([name, path]) => populatedString(name) && populatedString(path)) ||
@@ -310,6 +306,8 @@ function validQualificationManifest(manifest) {
   const expected = createReleaseManifest({
     normalized: normalizedContentManifest({
       ...content,
+      // Match the complete capability that the candidate ships, including its window scope.
+      capabilities: { semanticSha256: semanticDigest(defaultCapability), value: defaultCapability },
       qualificationPolicy: qualificationPolicy({ ...target, appVersion: product.appVersion }),
     }),
     rawArtifacts: raw,

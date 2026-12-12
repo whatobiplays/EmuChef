@@ -337,6 +337,10 @@ test("matching invalid manifests and either invalid input fail repeatability qua
     ["normalizedContent.content.infoPlist.CFBundleVersion", "9.9.9"],
     ["normalizedContent.content.capabilities.value", {}],
     ["normalizedContent.content.capabilities.value", null],
+    ["normalizedContent.content.capabilities.value.description", null],
+    ["normalizedContent.content.capabilities.value.windows", [null]],
+    ["normalizedContent.content.capabilities.value.windows", ["*"]],
+    ["normalizedContent.content.capabilities.value.permissions", ["core:default", "core:default"]],
     ["normalizedContent.content.capabilities.value.permissions", [null]],
     ["normalizedContent.content.capabilities.value.permissions", [" "]],
     ["normalizedContent.content.capabilities.semanticSha256", semanticDigest("other")],
@@ -352,7 +356,7 @@ test("matching invalid manifests and either invalid input fail repeatability qua
     const parent = keys.reduce((object, part) => object[part], invalid);
     if (value === undefined) delete parent[key];
     else parent[key] = value;
-    if (field.endsWith(".permissions")) {
+    if (field.startsWith("normalizedContent.content.capabilities.value.")) {
       const { capabilities } = invalid.normalizedContent.content;
       capabilities.semanticSha256 = semanticDigest(capabilities.value);
     }
@@ -542,7 +546,7 @@ function qualifiedContent() {
   };
   return buildNormalizedContent(
     verification,
-    { identifier: "default", permissions: ["core:default"] },
+    JSON.parse(fs.readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8")),
     goodConfig.tauriConfig,
     { main: semanticDigest("main"), sidecar: semanticDigest("sidecar") },
   );

@@ -161,8 +161,9 @@ not mean connected, qualified, authorized, available, or enabled for execution;
 before device access.
 
 The `EmuChef execution feature matrix` checks that ordinary development,
-packaging and release scripts keep real execution disabled. Only
-`tauri:dev:real` opts in. The recorder contract still builds a Tauri fixture.
+packaging and release scripts keep real execution disabled. The explicit
+`tauri:dev:real` and `tauri:dev:phase6d6-ui-smoke` commands opt in. The latter
+requires a separate preflight. The recorder contract still builds a Tauri fixture.
 Applicable pull requests also run the shared safety tests in both Tauri modes,
 the restricted sidecar handshake, packaging policy and one complete ad-hoc
 package qualification. These checks still depend on Client code compiling.

@@ -2082,8 +2082,8 @@ The `EmuChef execution feature matrix` runs the full backend suite and the
 Rust-to-Node recorder contract, the Android fixture contract, execution policy
 and 14 native Engine configurations. Each native lane runs strict Clippy and
 behavioral tests. Execution policy keeps ordinary development, packaging and
-release scripts simulation-only. Only `tauri:dev:real` opts into the development
-feature.
+release scripts simulation-only. Two development commands opt in to the feature,
+`tauri:dev:real` and the gated `tauri:dev:phase6d6-ui-smoke`.
 
 On applicable pull requests, `EmuChef macOS qualification` verifies the shared
 operation fences and restricted startup in both Tauri feature configurations.
