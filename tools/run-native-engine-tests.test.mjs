@@ -214,8 +214,14 @@ test("restricted Unix runs each required CLI case only in the individually check
   const [broad, ...following] = calls;
   const build = following.pop();
   const exact = following.flatMap(exactTests);
-  assert.equal(following.length, 18);
-  assert.equal(new Set(exact).size, 18);
+  assert.equal(following.length, 20);
+  assert.equal(new Set(exact).size, 20);
+  for (const testName of [
+    "engine::rom::tests::cli_physical_konkr_update_publishes_union_settles_and_reconciles_without_approval",
+    "engine::rom::tests::cli_physical_konkr_update_rejects_qemu_authority_drift_at_mutation_stages",
+  ]) {
+    assert.ok(exact.includes(testName), testName);
+  }
   assert.deepEqual(exactTests(broad), []);
   assert.deepEqual(excludedTests(broad), exact);
   for (const selector of [

@@ -8378,8 +8378,26 @@ fn physical_konkr_update_identity_is_valid(
         && setup_location.volume_kind == VolumeKind::InternalShared
         && usb_connection.as_deref().is_some_and(valid_usb_connection)
         && emulator_identity.is_physical_target_observation()
+        && has_complete_stable_device_identity(facts)
         && facts.serial.as_deref() == Some(transport_serial)
         && android_serial_matches_transport(transport_serial, transport_serial, emulator_identity)
+}
+
+/// Requires every Android property encoded in the stable target identity digest.
+fn has_complete_stable_device_identity(facts: &DetectedDeviceFacts) -> bool {
+    [
+        facts.serial.as_deref(),
+        facts.firmware_build.as_deref(),
+        facts.manufacturer.as_deref(),
+        facts.brand.as_deref(),
+        facts.model.as_deref(),
+        facts.product.as_deref(),
+        facts.device.as_deref(),
+        facts.board.as_deref(),
+        facts.hardware.as_deref(),
+    ]
+    .into_iter()
+    .all(|value| value.is_some_and(|value| !value.trim().is_empty()))
 }
 
 fn expected_konkr_capability_defaults() -> crate::authored_models::DeviceCapabilityDefaults {
@@ -11584,6 +11602,62 @@ mod tests {
             &facts,
             &contradictory,
         ));
+    }
+
+    #[test]
+    fn physical_konkr_admission_rejects_missing_or_empty_stable_identity_properties() {
+        let response = device_property_response("12", "31", "arm64-v8a");
+        let facts = device_facts_from_properties(
+            parse_device_properties(response.as_bytes()).unwrap(),
+            "device-1",
+            &physical_identity_observation(),
+        )
+        .unwrap();
+        let identity = physical_identity_observation();
+        let setup = valid_request().setup_location;
+        let usb = Some("1-2".to_owned());
+
+        for property in [
+            "serial",
+            "firmware_build",
+            "manufacturer",
+            "brand",
+            "model",
+            "product",
+            "device",
+            "board",
+            "hardware",
+        ] {
+            for value in [None, Some("")] {
+                let mut incomplete = facts.clone();
+                let property_value = value.map(str::to_owned);
+                match property {
+                    "serial" => incomplete.serial = property_value,
+                    "firmware_build" => incomplete.firmware_build = property_value,
+                    "manufacturer" => incomplete.manufacturer = property_value,
+                    "brand" => incomplete.brand = property_value,
+                    "model" => incomplete.model = property_value,
+                    "product" => incomplete.product = property_value,
+                    "device" => incomplete.device = property_value,
+                    "board" => incomplete.board = property_value,
+                    "hardware" => incomplete.hardware = property_value,
+                    _ => unreachable!("property list contains only stable identity fields"),
+                }
+
+                assert!(
+                    !physical_konkr_update_identity_is_valid(
+                        "konkr.pocket_advance",
+                        RomOperation::Update,
+                        &setup,
+                        "device-1",
+                        &usb,
+                        &incomplete,
+                        &identity,
+                    ),
+                    "physical KONKR admission accepted missing or empty {property}"
+                );
+            }
+        }
     }
 
     #[test]
