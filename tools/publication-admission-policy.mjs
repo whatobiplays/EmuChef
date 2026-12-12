@@ -2,13 +2,25 @@ const ADMISSION_WORKFLOW_PATH = ".github/workflows/publication-admission.yml";
 /** Candidate Engine checks require an authenticated same-repository push to its default branch. */
 const EXPECTED_ENGINE_WORKFLOW_PATH = ".github/workflows/emuchef-execution-feature-matrix.yml";
 const EXPECTED_ENGINE_SOURCE_EVENT = "push";
-/** Exact job names from the current Engine feature-matrix workflow; update this inventory when that contract changes. */
+/** The authenticated Engine workflow must report each of these job names exactly once. */
 const EXPECTED_ENGINE_CHECKS = Object.freeze([
-  "Backend and frontend behavior",
+  "Backend behavior",
   "Phase 6C.1 Android fixture contract",
   "Execution feature policy",
-  "Tauri Rust (simulation-only)",
-  "Tauri Rust (real-execution)",
+  "Native Engine (macos-15, default)",
+  "Native Engine (macos-15, real-execution)",
+  "Native Engine (macos-15, android-copy-commit-helper)",
+  "Native Engine (macos-15, combined)",
+  "Native Engine (macos-15, restricted-candidate)",
+  "Native Engine (windows-2025, default)",
+  "Native Engine (windows-2025, real-execution)",
+  "Native Engine (windows-2025, android-copy-commit-helper)",
+  "Native Engine (windows-2025, combined)",
+  "Native Engine (ubuntu-24.04, default)",
+  "Native Engine (ubuntu-24.04, real-execution)",
+  "Native Engine (ubuntu-24.04, android-copy-commit-helper)",
+  "Native Engine (ubuntu-24.04, combined)",
+  "Native Engine (ubuntu-24.04, restricted-candidate)",
 ]);
 const PUBLICATION_ENABLED = false;
 const SECURITY_AUTHORITY_CONFIGURED = false;

@@ -36,8 +36,12 @@ export const APPLE_VARIABLE_ALLOWLIST = Object.freeze([
 const API_NOTARY_VARIABLES = ["APPLE_API_ISSUER", "APPLE_API_KEY", "APPLE_API_KEY_PATH"];
 const APPLE_ID_NOTARY_VARIABLES = ["APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID"];
 
+function populatedString(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+
 function nonEmpty(env, name) {
-  return typeof env[name] === "string" && env[name].trim() !== "";
+  return populatedString(env[name]);
 }
 
 /**
@@ -128,25 +132,7 @@ export function validatePackagingConfiguration({ packageJson, tauriConfig, cargo
   if (tauriConfig.build?.devUrl !== undefined) {
     throw new Error("production Tauri configuration must not define devUrl");
   }
-  if (
-    JSON.stringify(tauriConfig.app?.security?.csp ?? "").match(
-      /(?:https?|wss?):\/\/(?:localhost|127\.0\.0\.1)(?=[:/; ]|$)|unsafe-eval/,
-    )
-  ) {
-    throw new Error("production CSP contains a development or unsafe value");
-  }
-  if (JSON.stringify(tauriConfig.bundle?.externalBin) !== JSON.stringify(["binaries/emuchef"])) {
-    throw new Error("Tauri externalBin must contain only the Rust emuchef sidecar");
-  }
-  const resourceValues = Object.values(tauriConfig.bundle?.resources ?? {});
-  for (const directory of REQUIRED_CATALOG_DIRECTORIES) {
-    if (!resourceValues.includes(`catalog/${directory}`)) {
-      throw new Error(`Tauri resources omit catalog/${directory}`);
-    }
-  }
-  if (!resourceValues.includes("qualification/qualification-policy.json")) {
-    throw new Error("Tauri resources omit qualification policy metadata");
-  }
+  validateBundleInputs(tauriConfig.app?.security?.csp, tauriConfig.bundle);
   const macos = tauriConfig.bundle?.macOS ?? {};
   if (macos.signingIdentity !== "-" || macos.hardenedRuntime !== true || macos.minimumSystemVersion !== "11.0") {
     throw new Error("macOS bundle must use ad-hoc default signing, hardened runtime, and macOS 11.0 minimum");
@@ -155,6 +141,24 @@ export function validatePackagingConfiguration({ packageJson, tauriConfig, cargo
     throw new Error("macOS bundle icon is not configured");
   }
   return { appVersion: versions[0], architecture, targetTriple };
+}
+
+function validateBundleInputs(csp, bundle) {
+  if (JSON.stringify(csp ?? "").match(/(?:https?|wss?):\/\/(?:localhost|127\.0\.0\.1)(?=[:/; ]|$)|unsafe-eval/)) {
+    throw new Error("production CSP contains a development or unsafe value");
+  }
+  if (JSON.stringify(bundle?.externalBin) !== JSON.stringify(["binaries/emuchef"])) {
+    throw new Error("Tauri externalBin must contain only the Rust emuchef sidecar");
+  }
+  const resourceValues = Object.values(bundle?.resources ?? {});
+  for (const directory of REQUIRED_CATALOG_DIRECTORIES) {
+    if (!resourceValues.includes(`catalog/${directory}`)) {
+      throw new Error(`Tauri resources omit catalog/${directory}`);
+    }
+  }
+  if (!resourceValues.includes("qualification/qualification-policy.json")) {
+    throw new Error("Tauri resources omit qualification policy metadata");
+  }
 }
 
 export function qualificationPolicy({ appVersion, architecture, targetTriple }) {
@@ -234,10 +238,101 @@ export function createReleaseManifest({ normalized, rawArtifacts, provenance, si
   };
 }
 
+function isSha256(value) {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+function validBuildIdentity(provenance, raw) {
+  return (
+    typeof provenance?.sourceCommit === "string" &&
+    /^[a-f0-9]{40}$/.test(provenance.sourceCommit) &&
+    provenance.trackedWorktreeDirty === false &&
+    provenance.targetTriple === QUALIFIED_MACOS_TARGET &&
+    provenance.buildMode === "release" &&
+    ["node", "npm", "rustc", "cargo", "tauri"].every((name) => nonEmpty(provenance.toolchain ?? {}, name)) &&
+    nonEmpty(raw?.app ?? {}, "name") &&
+    nonEmpty(raw.dmg ?? {}, "name") &&
+    raw.app.identityScope === "this-produced-build-only" &&
+    raw.dmg.identityScope === "this-produced-build-only" &&
+    [raw.app.treeSha256, raw.app.mainExecutableSha256, raw.app.sidecarSha256, raw.dmg.sha256].every(isSha256)
+  );
+}
+
+/** Check each build independently before comparing the two normalized digests. */
+function validQualificationManifest(manifest) {
+  const { provenance, normalizedContent, rawArtifactIdentities: raw } = manifest ?? {};
+  const content = normalizedContent?.content;
+  if (!content || !validBuildIdentity(provenance, raw)) return false;
+  const { product, target, executables, infoPlist, catalog, capabilities, tauriSecurity } = content;
+  if (
+    product?.productName !== "EmuChef" ||
+    product.bundleIdentifier !== "com.emuchef.desktop" ||
+    !nonEmpty(product, "appVersion") ||
+    target?.targetTriple !== QUALIFIED_MACOS_TARGET ||
+    target.architecture !== requireQualifiedMacosTarget(QUALIFIED_MACOS_TARGET) ||
+    target.buildMode !== "release" ||
+    !nonEmpty(infoPlist ?? {}, "CFBundleExecutable") ||
+    executables?.main?.relativePath !== `Contents/MacOS/${infoPlist.CFBundleExecutable}` ||
+    executables.sidecar?.relativePath !== "Contents/MacOS/emuchef" ||
+    !isSha256(executables.main.unsignedContentSha256) ||
+    !isSha256(executables.sidecar.unsignedContentSha256) ||
+    !Number.isSafeInteger(catalog?.fileCount) ||
+    catalog.fileCount < 1 ||
+    !isSha256(catalog.sha256) ||
+    !nonEmpty(capabilities?.value ?? {}, "identifier") ||
+    !Array.isArray(capabilities.value.permissions) ||
+    !capabilities.value.permissions.length ||
+    !capabilities.value.permissions.every(populatedString) ||
+    capabilities.semanticSha256 !== semanticDigest(capabilities.value) ||
+    !nonEmpty(tauriSecurity ?? {}, "csp") ||
+    Array.isArray(tauriSecurity.resources) ||
+    !Object.entries(tauriSecurity.resources ?? {}).every(([name, path]) => populatedString(name) && populatedString(path)) ||
+    tauriSecurity.macOS?.hardenedRuntime !== true ||
+    tauriSecurity.macOS.minimumSystemVersion !== "11.0"
+  ) {
+    return false;
+  }
+
+  try {
+    assertSafeManifest(manifest);
+    validateBundleInputs(tauriSecurity.csp, tauriSecurity);
+    validateInfoPlist(infoPlist, {
+      productName: product.productName,
+      identifier: product.bundleIdentifier,
+      version: product.appVersion,
+    });
+  } catch {
+    return false;
+  }
+
+  // Recompute the digest and require the ad-hoc producer's schema and passing
+  // verification results. Raw hashes and toolchain versions belong to each build.
+  const expected = createReleaseManifest({
+    normalized: normalizedContentManifest({
+      ...content,
+      qualificationPolicy: qualificationPolicy({ ...target, appVersion: product.appVersion }),
+    }),
+    rawArtifacts: raw,
+    provenance,
+    signingState: "ad-hoc",
+  });
+  return canonicalJson(manifest) === canonicalJson(expected);
+}
+
 export function compareReleaseManifests(left, right) {
+  if (
+    !validQualificationManifest(left) ||
+    !validQualificationManifest(right) ||
+    left.provenance.sourceCommit !== right.provenance.sourceCommit
+  ) {
+    return {
+      normalizedContentMatches: false,
+      rawArtifactHashesMayDiffer: true,
+      result: "invalid-qualification-manifest",
+    };
+  }
   const normalizedMatch =
-    left?.normalizedContent?.normalizedContentSha256 ===
-    right?.normalizedContent?.normalizedContentSha256;
+    left.normalizedContent.normalizedContentSha256 === right.normalizedContent.normalizedContentSha256;
   return {
     normalizedContentMatches: normalizedMatch,
     rawArtifactHashesMayDiffer: true,

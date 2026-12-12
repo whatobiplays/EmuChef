@@ -109,10 +109,12 @@ To compare two builds, retain each manifest and run:
 npm --prefix apps/emuchef-app run package:macos:compare -- first.json second.json
 ```
 
-The comparison passes only when normalized content digests match. Raw artifact
-hash differences are reported as permitted volatility. No byte-for-byte app or
-DMG reproducibility claim exists without a separate repeat-build experiment
-that proves it.
+Run the comparison at the commit that produced both manifests. Each must
+record a clean tracked checkout, the qualified Apple Silicon release target,
+a verified ad-hoc bundle and a passing copied-app smoke check. The comparator
+validates the manifest and its normalized content, then recomputes each digest
+before comparing them. Invalid inputs fail even when both omit the same data.
+Raw app and DMG hashes may differ.
 
 ## 5. Explicit credentialed release operations
 
@@ -167,8 +169,10 @@ Packaging release assurance has two mandatory, non-substitutable gates:
 
 Passing the percentage gate never substitutes for integration qualification,
 and passing integration qualification never waives the 95% pure-policy gate.
-CI runs the policy gate, performs two complete non-credentialed qualifications,
-and compares their normalized manifests.
+On applicable pull requests, macOS CI runs both gates and retains the first
+sanitized manifest. Explicit dispatch adds the second qualification and the
+comparison. The Actions artifact retains both manifests and the comparison
+result for 14 days on successful dispatch.
 
 ## 7. Release checklist
 
