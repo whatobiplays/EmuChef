@@ -51,7 +51,29 @@ Physical use still requires separate authorization for the target, build,
 actions, paths and run scope. No capability-restricted physical run has been
 performed. Physical acceptance is `NOT RUN`.
 
-## Future KONKR Pocket Advance ROM Merge candidate
+## Planned ROM qualification
+
+[ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md) awaits cutover and separate authorization. The older ROM procedure
+and evidence format below cannot qualify this path.
+
+1. Confirm legacy disposition, exact approved restricted build, device,
+   Android build, Profile choice, Plan, internal volume, trusted ordinary
+   route, source hashes, available space, limits and stop and cleanup
+   boundaries. Bind RetroArch version and digest, installed usable Gambatte
+   core and a lawful, verified playable fixture. Resolve competing Profiles
+   explicitly. Require exclusive use and approval for possible original loss.
+2. Check the exact unambiguous serial, known-answer hash and selected
+   paths. Review additions and replacements. Use fresh consent for each
+   operation. Record direct push results, skips, size and Android SHA-256,
+   partial effects and termination. Stop on cancellation or session loss.
+   Never resume automatically or clean up failed content.
+3. Compare the controlled union after Add and fresh Update, including a
+   changed overlap, new file and unchanged destination-only sentinel.
+   Include a matching file where feasible. Record discovery and access
+   in RetroArch separately from loading and responsive gameplay. A copy
+   alone cannot establish app use or full device support.
+
+## Historical KONKR ROM Merge procedure (inactive)
 
 A future, separately authorized run may qualify only the ROM-copy operation on
 the KONKR Pocket Advance. The bounded scenario selects `feature.copy_roms`,

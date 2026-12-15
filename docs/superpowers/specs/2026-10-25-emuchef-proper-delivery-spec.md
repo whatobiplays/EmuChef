@@ -3,7 +3,7 @@
 **Product decisions:** Q1–Q83 and UX-1 A accepted.  
 **Status:** Product workflow and implementation/test synthesis; **not implementation, qualification, production-execution, or release authorization**. Functional requirements remain subordinate to the canonical requirements. Target runtime and client ownership are defined by [ADR 0014](../../adr/0014-rust-engine-and-operator-cli-ownership.md).
 **Scope:** EmuChef proper setup and OEM-assisted execution workflows. The earlier Apple Silicon/Tauri delivery context is an as-built planning record; the accepted target is a Rust Engine called in process by the Operator CLI. The CLI is an internal development and qualification interface, not a consumer product or distribution commitment. Q1–Q83 and UX-1 A remain requirements for the future GUI, whose acceptance is reevaluated after Engine completion. The initial Engine host matrix does not promise release support. The Apple Silicon first-release and pre-v1 API/schema and Config Editor compatibility clauses below are historical planning details; ADR 0014 governs the current architecture and compatibility policy, and the exact-build release gate owns any release decision.
-**Companion authority:** The normative product requirements are in `docs/product/emuchef-requirements.md`; architectural decisions and rationale are in `docs/adr/` (ADRs 0005–0011); current implemented runtime behavior is described by `docs/architecture/planner-executor.md` and the related `docs/architecture/` contracts; outstanding qualification obligations are inventoried in `docs/product/qualification-obligations.md` (original evidence and validators remain decisive). These are **repository-local paths**, not remote GitHub blob links; several source documents remain uncommitted. This specification translates those authorities into testable delivery seams and does **not** supersede them.
+**Companion authority:** The normative product requirements are in `docs/product/emuchef-requirements.md`; architectural decisions and rationale are in `docs/adr/` (ADRs 0005–0015); current implemented runtime behavior is described by `docs/architecture/planner-executor.md` and the related `docs/architecture/` contracts; outstanding qualification obligations are inventoried in `docs/product/qualification-obligations.md` (original evidence and validators remain decisive). These are **repository-local paths**, not remote GitHub blob links. This specification translates those authorities into testable delivery seams and does **not** supersede them.
 
 ## Problem Statement
 
@@ -78,6 +78,16 @@ When direct ADB root is unavailable at planning time and the applicable Device P
 53. As a release reviewer, I want EmuChef proper's Apple Silicon checks separated from deferred Config Editor and other-platform releases, so that release readiness is scoped accurately.
 
 ## Implementation Decisions
+
+**Amendment to decisions 7 and 9–11.** The original decisions below
+remain the historical basis of the [canonical specification](https://github.com/whatobiplays/EmuChef/issues/67).
+For ordinary content, [ADR 0015](../../adr/0015-verified-direct-copy-over-ordinary-adb.md) governs.
+Keep typed intent. Review exact source bytes, destination presence and
+type, and possible loss without backup. Skip matches and verify direct
+writes by size and Android SHA-256. Report partial success. Original
+hashes, app preparation, race-safe Create, backup mode, waivers and
+Recovery Originals still protect configuration. OEM admission and closure
+remain mandatory.
 
 1. **Reuse one Engine authority chain.** App Definition → Recipe/Device Plan → typed operator intent → Engine-owned review → one-use consent → ordinary Engine admission → observed outcome record. The in-process Rust Engine owns file/device resolution, admission, execution, and durable operation state. The Operator CLI supplies typed intent, presents review, and forwards one-use consent; saved intent carries no retained execution authority.
 2. **Preserve current and intended behavior separately.** The typed planner, Engine review boundary, operation reports and qualification observations remain the baseline. App-owned configuration definitions and standalone rendering are implemented. The existing native-authorized Create and Replace implementation is limited to the exact RetroArch `config` App Target, private backups, and a fresh report-bound waiver after backup failure. OEM execution, managed-property merging, general restore and recovery workflows remain separate work. Host implementation does not establish device qualification or production enablement.

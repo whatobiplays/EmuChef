@@ -1,5 +1,12 @@
 # Phase 6D.6 physical interruption qualification runbook
 
+**Evidence scope.** Retain the procedures and results below for their
+original workflows. They cannot qualify [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md). For ordinary ROMs use
+the [planned operator procedure](../manual/device-qualification-operator.md)
+after cutover and separate approval. No live interruption, storage fill or
+recovery exercise is due solely for retired guarantees. Independent device,
+lifecycle and release obligations remain open where applicable.
+
 This runbook is for a deliberate development-build qualification only. It does
 not enable ordinary production real execution, and it does not qualify signing,
 notarization, packaged-GUI behavior, release artifacts, or Phase 6E recipes.

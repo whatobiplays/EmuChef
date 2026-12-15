@@ -104,13 +104,25 @@ Use source folder `/host/ROMs` containing `A.rom` and `B.rom`; existing device d
 | **Replace Destination** | Explicitly replace the **selected destination file or directory tree** with source content. The resulting selected `ROMs` tree has only A and B; an ancestor such as `Emulation/` and sibling folders are out of scope | Show exact selected destructive boundary and existing contents affected, not just a generic warning |
 | **Mirror** | Make the selected destination tree match the source, including deleting destination-only `C.rom`; final content A and B | Enumerate deletion manifest, show count and expandable paths, and revalidate full relevant source/destination state immediately before irreversible work |
 
-Mirror is **not** equivalent to ADB `push --sync`: that flag updates newer files and does not delete extras. Fake and real execution must share the same semantic contract and qualification; the current fake/real mismatch is a foundational defect. Replace must never delete parent directories or sibling content by implicit path inference. All three modes must reject unsafe traversal, aliasing, self-copy, symlink escapes, or unproven boundaries as appropriate.
+Mirror is **not** equivalent to ADB `push --sync`: that flag updates newer files and does not delete extras. Fake and real execution must share the same semantic contract and qualification; parity alone cannot establish device support. Replace must never delete parent directories or sibling content by implicit path inference. All three modes must reject unsafe traversal, aliasing, self-copy, symlink escapes, or unproven boundaries as appropriate.
 
-T03 also defines staged transfer and verification **before irreversible deletion where supported**, interruption and partial-outcome classification, manifest drift handling, no unreviewed deletion expansion, and operation-specific write preconditions.
+For ordinary ADB content, [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md) requires one-use Engine review of
+the source manifest, exact target, additions and potential overwrites.
+Disclose exclusive use and possible loss of the only original. Check
+hash capability early, then actual volume and path access. Space estimates
+are advisory. Recheck source size and digest and destination presence
+and type. A regular file's old digest does not define overwrite authority.
+Skip matches. Push individual files directly and verify exact size and
+Android SHA-256. Continue independent work after isolated failures,
+skip dependents and report partial results. Stop on cancellation or
+session failure. No backup, pull, staging, cleanup or recovery applies.
+Only internal ROM Add or Update is in the initial scope. Future Replace
+and Mirror must verify or match every required transfer before revalidating
+and applying exact reviewed destination-only deletions.
 
 **Owner decision—ordered independent Recipe writes:** Distinct Recipes may write to overlapping directories and files, including intentional replacement or modification of files written earlier in the run. A global overlap rejection is rejected because a shared path does not establish a semantic conflict and the rejection would prohibit writes allowed by the selected copy policy. EmuChef does not try to infer whether two Recipes are semantically compatible. Each typed operation's `merge`, `replace`, or `sync` policy controls its writes and exact reviewed deletion set.
 
-The existing serial `ExecutionPlan.steps` order determines review order. Each later reviewed CopyCommit snapshot binds the incoming state projected from earlier overlapping reviewed operations, its resulting state, predecessor IDs, and exact deletion set. At execution, every affected predecessor must have a complete successful result matching its projection, the current destination must match the replayed predecessor results, and the later operation must pass its own source, destination, identity, and protected-write preconditions. The planner adds no implicit cross-Recipe dependency edges or concurrency. Overlapping writes within one Recipe remain blocked. A failed or uncertain operation invalidates only later overlapping reviews; disjoint work remains independently eligible. Unknown or unreviewable intermediate effects require a separate fresh review.
+The existing serial `ExecutionPlan.steps` order determines review order. Each later reviewed operation binds the incoming state projected from earlier overlapping reviewed operations, its resulting state, predecessor IDs, and exact deletion set. At execution, every affected predecessor must have a complete successful result matching its projection, the current destination must match the replayed predecessor results, and the later operation must pass its own source, destination, identity, and protected-write preconditions. The planner adds no implicit cross-Recipe dependency edges or concurrency. Overlapping writes within one Recipe remain blocked. A failed or uncertain operation invalidates only later overlapping reviews; disjoint work remains independently eligible. Unknown or unreviewable intermediate effects require a separate fresh review.
 
 This copy contract does not change T09 configuration composition. T09 still produces one validated, frozen configuration artifact per destination and stage, with reviewed intermediate states when sequential publication is required. T03 copy policy does not grant generic permission to overwrite protected `retroarch.cfg` or replace T09's managed-property merge rules. Remote directory operations are not assumed atomic.
 

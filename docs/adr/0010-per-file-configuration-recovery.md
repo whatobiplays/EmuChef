@@ -2,6 +2,10 @@
 
 **Status:** Accepted product direction; retention and interrupted-write details open.
 
+Recovery Originals, backup preferences, waivers and restore apply to
+configuration. Ordinary content under [ADR 0015](0015-verified-direct-copy-over-ordinary-adb.md) has no backup.
+Its presence check cannot replace race-safe configuration Create.
+
 **Target ownership:** The Rust Engine owns recovery admission and per-file
 restoration under ADR 0014. This decision does not replace the broader restore
 contract or establish current recovery behavior.

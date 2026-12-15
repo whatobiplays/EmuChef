@@ -1,5 +1,12 @@
 # Phase 6C.1 Non-root Executor Qualification
 
+**Evidence scope.** Retain the procedures and results below for their
+original workflows. They cannot qualify [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md). For ordinary ROMs use
+the [planned operator procedure](../manual/device-qualification-operator.md)
+after cutover and separate approval. No live interruption, storage fill or
+recovery exercise is due solely for retired guarantees. Independent device,
+lifecycle and release obligations remain open where applicable.
+
 Phase 6C.1 qualifies EmuChef's supported non-root executor operations. The
 automated implementation can be ready while physical-device qualification and
 the UI smoke remain unrun. Do not describe this phase as complete until the

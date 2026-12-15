@@ -1,8 +1,18 @@
 # Planner and Executor
 
+**Ordinary content target.** Under [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md), the Engine uses a thin
+Platform-Tools adapter. Every device command selects the reviewed serial
+with `-s` and checks for observed identity, transport and volume drift.
+Account exclusion covers every local mutator through termination, even
+after abrupt Engine loss. Report observed file outcomes and require
+fresh review after local activity ends. The staging, server binding,
+helper, durable dispatch, remote quiescence and settlement rules below
+describe existing paths. They do not govern future ordinary copies.
+Other routes retain their admission and recovery checks.
+
 **As-built contract:** This document describes the current Rust backend and its
 existing Tauri callers. The accepted target is a reusable Engine called in
-process by the Operator CLI; it is not implemented yet. See
+process by the Operator CLI; the restricted ROM route implements part of this target. See
 [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md). The frozen
 graphical clients have no compatibility promise under the target architecture.
 

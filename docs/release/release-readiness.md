@@ -1,3 +1,9 @@
+At [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md) cutover, reconcile the native job list and helper map
+with the actual build, its runners, authenticated evidence and admission
+policy together. Only a genuinely helper-free candidate could use an
+empty map. The existing checks below remain binding until then. No
+production enablement or publication follows from a transfer result.
+
 > **Release scope authority:** This document describes existing historical
 > release evidence and continuing checks for the as-built GUI. The approved
 > Engine architecture is in

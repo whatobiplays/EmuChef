@@ -1,5 +1,15 @@
 # Native Engine safety and ownership
 
+**Ordinary content target.** Under [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md), the Engine uses a thin
+Platform-Tools adapter. Every device command selects the reviewed serial
+with `-s` and checks for observed identity, transport and volume drift.
+Account exclusion covers every local mutator through termination, even
+after abrupt Engine loss. Report observed file outcomes and require
+fresh review after local activity ends. The staging, server binding,
+helper, durable dispatch, remote quiescence and settlement rules below
+describe existing paths. They do not govern future ordinary copies.
+Other routes retain their admission and recovery checks.
+
 The Rust backend keeps one Engine for each invocation. The Engine retains the operation proposed for review and accepts consent for that review. An operator may consider the review while other invocations have access to the mutation lock.
 
 ## Account and state directory
@@ -42,4 +52,4 @@ Optional qualification export runs after mandatory settlement. A failed export l
 
 ## Runtime boundary
 
-The CLI and sidecar reject production device mutation. Planning, validation, dry runs, authored catalog edits, and local recovery remain available. The operator workflow will connect concrete device review, consent, dispatch, progress, and trusted remote reconciliation using these foundations. Physical qualification and production eligibility require separate decisions.
+The CLI and sidecar reject production device mutation. Planning, validation, dry runs, authored catalog edits, and local recovery remain available. The current restricted ROM workflow connects concrete device review, consent, dispatch, progress, and trusted remote reconciliation using these foundations. Physical qualification and production eligibility require separate decisions.

@@ -543,6 +543,22 @@ effective capabilities, and `shared_storage` adds `shared_storage_write`.
 Conditions using a named target inherit the step's `app_ref`; the reviewed plan
 contains only concrete paths and effective constraints.
 
+A Recipe declares intent only. Resolve directory targets to exact leaves
+before review. For ordinary ADB content, [ADR 0015](adr/0015-verified-direct-copy-over-ordinary-adb.md) requires one-use Engine review of
+the source manifest, exact target, additions and potential overwrites.
+Disclose exclusive use and possible loss of the only original. Check
+hash capability early, then actual volume and path access. Space estimates
+are advisory. Recheck source size and digest and destination presence
+and type. A regular file's old digest does not define overwrite authority.
+Skip matches. Push individual files directly and verify exact size and
+Android SHA-256. Continue independent work after isolated failures,
+skip dependents and report partial results. Stop on cancellation or
+session failure. No backup, pull, staging, cleanup or recovery applies.
+Only internal ROM Add or Update (`merge`) is in the initial Engine scope.
+It preserves destination-only entries. Future Replace (`replace`)
+and Mirror (`sync`) must verify or match every required transfer before revalidating
+and applying exact reviewed destination-only deletions.
+
 Primary output:
 
 - `copied_paths`

@@ -1,5 +1,12 @@
 # Real-Device RetroArch Validation
 
+**Evidence scope.** Retain the procedures and results below for their
+original workflows. They cannot qualify [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md). For ordinary ROMs use
+the [planned operator procedure](../manual/device-qualification-operator.md)
+after cutover and separate approval. No live interruption, storage fill or
+recovery exercise is due solely for retired guarantees. Independent device,
+lifecycle and release obligations remain open where applicable.
+
 This runbook records manual evidence for the Rust planner and executor against a
 safe Android test device. It is not part of automated verification and must not
 be run against a device containing irreplaceable data.
