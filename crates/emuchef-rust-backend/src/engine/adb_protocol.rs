@@ -104,6 +104,8 @@ impl From<io::Error> for AdbProtocolError {
 pub(super) struct SelectedTransport {
     pub(super) serial: String,
     pub(super) transport_id: u64,
+    /// The current `usb:` token from `adb devices -l`, when this transport uses USB.
+    pub(super) usb_connection: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +113,7 @@ pub(super) struct DeviceListingEntry {
     pub(super) serial: String,
     pub(super) state: String,
     pub(super) transport_id: Option<u64>,
+    pub(super) usb_connection: Option<String>,
 }
 
 pub(super) struct ShellV2Output {
@@ -193,6 +196,7 @@ pub(super) fn parse_device_listing(
         }
 
         let mut transport_id = None;
+        let mut usb_connection = None;
         for field in fields {
             if field == "transport_id" {
                 return Err(AdbProtocolError::InvalidTransport);
@@ -208,6 +212,21 @@ pub(super) fn parse_device_listing(
                     .ok_or(AdbProtocolError::InvalidTransport)?;
                 transport_id = Some(parsed);
             }
+            if field == "usb" {
+                return Err(AdbProtocolError::InvalidTransport);
+            }
+            if let Some(value) = field.strip_prefix("usb:") {
+                if usb_connection.is_some()
+                    || value.is_empty()
+                    || value.len() > 128
+                    || !value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+                {
+                    return Err(AdbProtocolError::InvalidTransport);
+                }
+                usb_connection = Some(value.to_owned());
+            }
         }
         if let Some(transport_id) = transport_id {
             if !transport_ids.insert(transport_id) {
@@ -218,6 +237,7 @@ pub(super) fn parse_device_listing(
             serial: serial.to_owned(),
             state: state.to_owned(),
             transport_id,
+            usb_connection,
         });
     }
 
@@ -245,6 +265,7 @@ fn select_transport_from_entries(
             selected = Some(SelectedTransport {
                 serial: entry.serial.clone(),
                 transport_id,
+                usb_connection: entry.usb_connection.clone(),
             });
         } else if entry.transport_id == Some(expected_transport_id) {
             return Err(AdbProtocolError::AmbiguousTransport);
