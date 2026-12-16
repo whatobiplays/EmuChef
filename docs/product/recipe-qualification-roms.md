@@ -1,5 +1,12 @@
 # ROM Library Recipe Qualification
 
+**Evidence scope.** Retain the procedures and results below for their
+original workflows. They cannot qualify [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md). For ordinary ROMs use
+the [planned operator procedure](../manual/device-qualification-operator.md)
+after cutover and separate approval. No live interruption, storage fill or
+recovery exercise is due solely for retired guarantees. Independent device,
+lifecycle and release obligations remain open where applicable.
+
 **Owner:** EmuChef proper / Shared Runtime  
 **Status:** Standalone automated ROM-copy qualification complete; Phase 6E is In
 progress; physical and full end-to-end qualification remain deferred.

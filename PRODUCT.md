@@ -86,6 +86,12 @@ Users may select logical internal/SD Storage Targets and Setup Locations,
 ROMs/BIOS, a generated app configuration or a reusable template, and reviewed
 copy policies. Saved intent never stores reusable execution authority.
 
+Under [ADR 0015](docs/adr/0015-verified-direct-copy-over-ordinary-adb.md), the planned ROM workflow will skip matching files
+and verify each direct write by size and Android SHA-256. Space estimates
+are advisory. Some files may succeed while others fail. An interrupted
+overwrite can lose the original. EmuChef keeps no content backup.
+This workflow awaits implementation and qualification.
+
 A configuration file update preserves unrelated properties/comments where
 supported and binds reviewed output and original state to the target. Per-file
 original-byte backups are enabled by default, with per-file waivers after a

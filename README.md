@@ -9,6 +9,12 @@ for a future GUI, whose scope is reevaluated after Engine completion.
 The repository also contains React/Tauri graphical applications; both are
 frozen and retired from active supported use.
 
+Under [ADR 0015](docs/adr/0015-verified-direct-copy-over-ordinary-adb.md), the planned ROM workflow will skip matching files
+and verify each direct write by size and Android SHA-256. Space estimates
+are advisory. Some files may succeed while others fail. An interrupted
+overwrite can lose the original. EmuChef keeps no content backup.
+This workflow awaits implementation and qualification.
+
 > **Current target:** The Engine and Operator CLI architecture is defined in
 > [ADR 0014](docs/adr/0014-rust-engine-and-operator-cli-ownership.md). This
 > README's graphical application and package sections describe as-built code and

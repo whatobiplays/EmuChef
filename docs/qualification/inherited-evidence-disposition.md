@@ -4,6 +4,18 @@
 
 The companion [qualification obligation register](../product/qualification-obligations.md) retains QO-01 through QO-20. This inventory details QO-01 through QO-18 and supplemental rows A-01 through A-12; it does not create new product scope.
 
+## Applicability to ordinary transfers
+
+The controlled ARM64 AVD passed Add/Update and reconciliation on
+`a74f25b20c6d1e3e5f87f00ce3ac349b7b69ea84`. App use remained unqualified.
+The KONKR no-replace rename and quarantine move failed with `EINVAL`.
+The physical investigation remained incomplete. Neither result qualifies
+[ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md). Keep the original evidence, recovery artifacts and limitations.
+The [current gates](../product/qualification-obligations.md) require new
+transfer and app evidence. No replay is due solely for retired recovery,
+capacity reserve or remote writer guarantees. All independent gates and
+historical row statuses below retain their original scope.
+
 ## Gate and ownership rule
 
 The exact-build release gate is the downstream gate for every row. Its acceptance contract requires item-level applicable evidence or a reasoned, contract-grounded disposition. Each row names the evidence contract, target/build boundary, current disposition, accountable role, and any narrower acceptance obligation. Those criteria remain required when work is split across teams. A row is not complete merely because it has been routed to an owner.

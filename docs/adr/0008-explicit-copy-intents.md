@@ -1,12 +1,22 @@
 # ADR 0008: Explicit copy intents, previewed deletion, and execution parity
 
-**Status:** Accepted; the manifest-driven implementation is present, with production qualification still bounded.
+**Status:** Accepted. [ADR 0015](0015-verified-direct-copy-over-ordinary-adb.md) supersedes ordinary content staging, helper publication and original preservation.
 
 **Target ownership:** The Rust Engine owns copy planning, admission, execution,
 and reporting under ADR 0014. Existing adapter behavior remains as-built until
 the Engine replacement is implemented and qualified.
 
-EmuChef distinguishes non-destructive Add or Update Copy, intentional Replace Destination Copy, and Mirror Copy, which removes destination-only files. Non-destructive transfer is the default; replacement or deletion is deliberate. Mirror Copy prepares a concrete deletion manifest before review, presents its scope, and revalidates it immediately before execution. An operation is blocked if its scope cannot be determined or revalidated safely.
+Add or Update Copy preserves destination-only entries but can destroy an
+overlapping original. Replace Destination Copy and Mirror Copy require
+exact, previewed deletion sets. Preserve typed intent across simulation
+and execution, source checks, confinement and truthful partial results.
+For ordinary content, verify or match all required files before rechecking
+and applying any reviewed deletions. A failed transfer never authorizes
+deletion. Only Add or Update is in the initial Engine scope.
+
+## Existing adapters and historical evidence
+
+The following staging, helper, rename and cleanup behavior describes the existing implementation only.
 
 The fake and Android adapters implement these policies from the same reviewed source and destination manifests. Host source entries are opened relative to a retained source-root descriptor without following symlinks, checked as regular files, and hashed against their reviewed SHA-256 while copied. Android stages each checked source entry before mutation; the selected-root helper opens staged files without following symlinks, verifies the reviewed digest, and checks the exact publication temporary file before rename. Android Mirror removes only the reviewed deletion set. Results distinguish success, partial mutation, and uncertain state; failure does not imply whole-setup rollback.
 

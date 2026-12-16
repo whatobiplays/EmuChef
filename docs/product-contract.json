@@ -67,6 +67,7 @@
     "A product that implies rollback capabilities the runtime does not provide"
   ],
   "experience_principles": [
+    "Planned Verified Direct Copy skips matches, verifies size and Android SHA-256, reports partial success and warns that overwrites can lose originals without a content backup.",
     "Mandatory immutable review; simulation is optional",
     "Trusted Rust Engine authority; in-process Operator CLI for development and qualification",
     "Truthful accessible status and recovery",
@@ -93,6 +94,7 @@
     "docs/adr/0010-per-file-configuration-recovery.md",
     "docs/adr/0011-oem-assisted-privileged-execution.md",
     "docs/adr/0014-rust-engine-and-operator-cli-ownership.md",
+    "docs/adr/0015-verified-direct-copy-over-ordinary-adb.md",
     "docs/architecture/runtime-ownership.md",
     "docs/architecture/planner-executor.md",
     "docs/architecture/runtime-recipe-configuration.md",

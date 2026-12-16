@@ -2,6 +2,11 @@
 
 **Status:** Accepted product direction; device identity and discovery proof details open.
 
+[ADR 0015](0015-verified-direct-copy-over-ordinary-adb.md) starts with internal shared storage. Check hash
+capability early and access on the selected volume. Space estimates are
+advisory and require no staging reserve. Portable SD needs its own identity,
+access and qualification. Never fall back silently. Prove app use separately.
+
 **Target ownership:** The Rust Engine owns storage resolution and revalidation
 under ADR 0014. The current implementation status is described in the runtime
 architecture records.

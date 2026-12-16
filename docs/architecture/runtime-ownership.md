@@ -1,9 +1,19 @@
 # Runtime Ownership
 
+**Ordinary content target.** Under [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md), the Engine uses a thin
+Platform-Tools adapter. Every device command selects the reviewed serial
+with `-s` and checks for observed identity, transport and volume drift.
+Account exclusion covers every local mutator through termination, even
+after abrupt Engine loss. Report observed file outcomes and require
+fresh review after local activity ends. The staging, server binding,
+helper, durable dispatch, remote quiescence and settlement rules below
+describe existing paths. They do not govern future ordinary copies.
+Other routes retain their admission and recovery checks.
+
 **As-built inventory:** This table describes code that exists today. It is not
 the target architecture or a statement that a surface remains supported.
 Accepted target ownership is in [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md).
-The Engine extraction is not implemented. EmuChef and Config Editor graphical
+The in-process ROM route is restricted. EmuChef and Config Editor graphical
 applications are frozen and retired from active supported use; retain their
 source and existing evidence.
 

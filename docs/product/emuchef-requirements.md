@@ -2,7 +2,7 @@
 
 **Status:** Normative **product intent**, originally approved 2026-10-25 and refined for profile identity and qualification strategies 2026-11-15. **Implementation and physical qualification are not implied.**  
 **Scope:** The accepted implementation architecture is a Rust Engine called in process by an internal Operator CLI for development and qualification. The CLI is not a consumer product or an independently approved distribution target. Q1–Q83 and UX-1 A remain end-user product requirements for a future GUI; GUI scope is reevaluated after Engine completion. Initial native behavior qualification covers macOS ARM64, Windows x86-64, and Linux x86-64; this does not establish a supported release. The existing EmuChef and Config Editor graphical applications are frozen and retired from active supported use.
-**Authority:** This document governs *what must be true*; [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md) records the accepted Engine architecture, and ADRs 0005–0013 retain their product and implementation decisions. The [architecture contracts](../architecture/) describe *as-built behavior*, not the future Engine implementation. [Qualification obligations](qualification-obligations.md), the inherited-evidence disposition, and source validators govern *proof*. The [consolidated design proposal](emuchef-product-realignment-proposal.md) retains product rationale. GitHub Issues own live priority, status, and dependencies; issue status never establishes qualification.
+**Authority:** This document governs *what must be true*; [ADR 0014](../adr/0014-rust-engine-and-operator-cli-ownership.md) records the accepted Engine architecture, as amended for ordinary content by [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md). Earlier decisions apply outside that scope. The [architecture contracts](../architecture/) describe *as-built behavior*, not the future Engine implementation. [Qualification obligations](qualification-obligations.md), the inherited-evidence disposition, and source validators govern *proof*. The [consolidated design proposal](emuchef-product-realignment-proposal.md) retains product rationale. GitHub Issues own live priority, status, and dependencies; issue status never establishes qualification.
 
 **Delivery specification:** [EmuChef proper reviewed setup and OEM-assisted execution](../superpowers/specs/2026-10-25-emuchef-proper-delivery-spec.md) remains subordinate to these requirements and the accepted ADRs; the complete [GitHub reference spec #67](https://github.com/whatobiplays/EmuChef/issues/67) remains the source for Q1–Q83 and UX-1 A. [GitHub map #43](https://github.com/whatobiplays/EmuChef/issues/43) and its linked issue bodies are the live source for sequencing and dependencies. Historical ticket and edge counts do not define the current graph. Issue status and documentation do not grant execution or release authority.
 
@@ -27,7 +27,23 @@ Device Profile eligibility is evaluated independently of Device Plan availabilit
 - Existing installed apps may be running. If quiescence is unqualified, **review** required stop/preparation first; after it finishes, observe new app state and file bytes (which may have changed on stop), then create a fresh review. Apply the same app-state checks to restoration and later lifecycle actions.
 - Reusable library: templates and explicitly saved generated artifacts persist as **portable intent**, not retained executable authority; re-render against the current target and use the **same** composition, review and deployment path by G4. Backward compatibility with pre-v1 debug-only saved setups is not required; never silently lose user-authored documents. The historical Config Editor round-trip requirement applies only to recorded as-built artifacts. The editor remains frozen and receives no compatibility maintenance or API adaptation; any reactivation requires a separate owner decision.
 
+For ordinary ADB content, [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md) requires one-use Engine review of
+the source manifest, exact target, additions and potential overwrites.
+Disclose exclusive use and possible loss of the only original. Check
+hash capability early, then actual volume and path access. Space estimates
+are advisory. Recheck source size and digest and destination presence
+and type. A regular file's old digest does not define overwrite authority.
+Skip matches. Push individual files directly and verify exact size and
+Android SHA-256. Continue independent work after isolated failures,
+skip dependents and report partial results. Stop on cancellation or
+session failure. No backup, pull, staging, cleanup or recovery applies.
+Only internal ROM Add or Update is in the initial scope. Future Replace
+and Mirror must verify or match every required transfer before revalidating
+and applying exact reviewed destination-only deletions.
+
 ## 3. Backups, consent, recovery, and execution-admission boundary
+
+Backup mode, original hashes, waivers, app preparation and restoration below protect configuration. Ordinary content has no such mode. An Add cannot satisfy configuration Create. OEM bundle and invocation rules apply whenever that strategy is used.
 
 **Effective backup mode** is part of the immutable reviewed execution and every reviewed OEM stage/bundle. It can be **enabled** (default) or **globally disabled** after confirmed Advanced Settings opt-out. When disabled, review visibly says `Configuration backups disabled`; the execution makes no automatic backup attempts and does not repeatedly prompt for per-file waivers. Re-enabling affects **newly prepared and reviewed bundles** only, never later invocations of the same reviewed bundle.
 

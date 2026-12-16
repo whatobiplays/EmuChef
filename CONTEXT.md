@@ -4,7 +4,7 @@
 
 **Accepted normative product intent:** [EmuChef requirements](docs/product/emuchef-requirements.md) contains Q1–Q83 and UX-1 A, including generated configuration, device-profile OEM root-script execution, **atomic invocation admission/closure**, per-file recovery originals and cleanup. These are **accepted requirements, not yet implemented or physically qualified**; their presence in this document does not attest that the running app supports them.
 
-**Architectural decisions:** [ADRs 0005–0014](docs/adr/) record accepted product and architecture decisions. [ADR 0014](docs/adr/0014-rust-engine-and-operator-cli-ownership.md) defines the Rust Engine and Operator CLI target. **Current implemented runtime behavior:** the detailed sections below and the [architecture documents](docs/architecture/) describe the existing Rust, Tauri, React, and sidecar implementation; this is an as-built record, not the target architecture or a claim of active product support. Both graphical applications are frozen and retired from active supported use; their source and historical evidence are retained. **Qualification evidence:** the [qualification-obligation register](docs/product/qualification-obligations.md) and its inherited-evidence disposition index obligations; original records, runbooks, and validators establish whether evidence passed, is missing, or is deferred. **Active scheduling/tracking:** [EmuChef wayfinder map #43](https://github.com/whatobiplays/EmuChef/issues/43) and its linked issue bodies own work order and direct body-level blockers, not execution authority or physical evidence.
+**Architectural decisions:** [ADRs 0005–0015](docs/adr/) record accepted product and architecture decisions. [ADR 0014](docs/adr/0014-rust-engine-and-operator-cli-ownership.md) defines the Rust Engine and Operator CLI target. **Current implemented runtime behavior:** the detailed sections below and the [architecture documents](docs/architecture/) describe the existing Rust, Tauri, React, and sidecar implementation; this is an as-built record, not the target architecture or a claim of active product support. Both graphical applications are frozen and retired from active supported use; their source and historical evidence are retained. **Qualification evidence:** the [qualification-obligation register](docs/product/qualification-obligations.md) and its inherited-evidence disposition index obligations; original records, runbooks, and validators establish whether evidence passed, is missing, or is deferred. **Active scheduling/tracking:** [EmuChef wayfinder map #43](https://github.com/whatobiplays/EmuChef/issues/43) and its linked issue bodies own work order and direct body-level blockers, not execution authority or physical evidence.
 
 **Release authority:** Initial native Engine behavior qualification covers macOS ARM64, Windows x86-64, and Linux x86-64. This host matrix is not a release-support promise. Exact release scope, packaging evidence, production trust, and any enablement of real execution require the separate evidence and authorization recorded by [release readiness](docs/release/release-readiness.md). Existing Apple Silicon GUI signing and packaging records apply only to their recorded artifacts.
 
@@ -13,6 +13,31 @@
 The active all-tag ruleset `28427619` is a tag control, and active ruleset `28427950` is a branch control for `main`. The verified 2026-11-30 snapshot had zero tags and zero Releases. Hosted read-only evaluations on integrated `main` denied the frozen EmuChef GUI, frozen Config Editor, and unqualified Engine without qualification artifacts or release authorization. They establish evaluator denial only; no Release was attempted against EmuChef, so actual publication enforcement there remains unverified. The disposable fixture blocked a Release requiring a new tag but allowed one using an existing tag, which remains a route outside these tag and branch controls. See the canonical [publication protection status and route inventory](docs/release/publication-freeze-proposal.md), [hosted admission evidence](docs/release/evidence/publication-admission-hosted-2026-11-30.md), [fixture evidence](docs/release/evidence/publication-freeze-fixture-2026-11-30.md), and [release readiness](docs/release/release-readiness.md) for the full configuration and remaining gates.
 
 ## Native Engine and device-mutation authority
+
+### Ordinary content target
+
+[ADR 0015](docs/adr/0015-verified-direct-copy-over-ordinary-adb.md) defines Verified Direct Copy. The Engine owns discovery, review,
+one-use consent, admission, execution and reporting. The first scope is
+internal shared storage ROM Add or Update through the Operator CLI.
+The restricted helper route below cannot provide this workflow.
+
+Every device command uses the unambiguous reviewed serial alone with
+`-s`. Inventory, observed transport, Profile, volume and confined paths
+must still agree. Discovery exercises a known SHA-256 input before
+planning. Capacity estimates are advisory. Recheck reviewed source
+bytes and destination presence and type, skip equal files and push each
+remaining file directly to its exact leaf. Verify size and Android SHA-256.
+Continue independent work after isolated errors. Stop on cancellation
+or loss of session authority. Account exclusion covers surviving local
+mutators after Engine death. A fresh review after local activity ends
+requires exclusive use even if remote completion is unknown. No content
+backup, staging, durable ROM fence or recovery protects an overwritten
+original. Interruption can destroy it.
+
+### Current Engine implementation before cutover
+
+The following publication, receipt, cancellation and helper rules describe
+the existing implementation. Other routes retain their own safety obligations.
 
 File and directory publications create missing parent directories beneath the reviewed root after their matching per-invocation COMMIT. Traversal refuses links and syncs each created directory before success.
 
@@ -51,7 +76,7 @@ Stale-owner recovery follows two bounded mutation-side cases. A later admitted m
 
 Read-only reconciliation may settle an interrupted bootstrap as no change only after repeated observations bind its exact owner record to the admitted transaction, the record remains in its unique staged or retired path, no competing staged owner exists, any coexisting active owner has a valid and distinct identity, the device-wide mutex is idle, no later dispatch or helper root exists, no terminal or cleanup record exists, and the destination still matches the admitted baseline. It retains the remote owner record, records helper artifacts as not created, and writes only host-side settlement evidence. The settled device outcome and retained remote ownership artifact are reported separately.
 
-### ROM Tree Transfer CLI
+### ROM Tree Transfer CLI before cutover
 ADB transport selection binds the target by exact serial and transport ID. Unrelated rows may omit a transport ID; the selected device must provide one, and ambiguous identity still fails closed.
 
 Recovery reconciliation hashes the stored snapshot in its persisted JSON field order before rebuilding the remote transaction identity. Existing journal evidence stays valid as the typed recovery model evolves.
@@ -254,6 +279,17 @@ _Avoid_: Unconditional configuration replacement
 **Configuration Recovery Copy**:
 A protected copy of an existing application configuration file captured before EmuChef changes that file, available for explicit per-file restoration.
 _Avoid_: Whole-setup rollback
+
+- **Verified Direct Copy:** A reviewed file-copy effect that writes content directly to its selected destination and accepts successful completion only when its observed bytes match the reviewed source. It carries no original-byte preservation, atomic visibility, or interruption-recovery promise.
+- **Potential Overwrite:** A reviewed effect permitting replacement of an existing regular file at one exact selected destination. Its permission concerns the file path, presence and supported type, not a particular version of the original bytes.
+- **Already Matching:** An intended file that required no write because observed destination size and digest matched the reviewed source.
+- **Verified:** A completed transfer whose successful command result and subsequent destination observation establish the reviewed content. Verification is a point-in-time observation, not future durability, app usability, or a statement about all unrelated files.
+- **Failed:** A file-specific operation that definitively failed its required transfer or verification step, including a mismatch. The destination may have changed if a write was attempted.
+- **Unverified:** A file-specific operation for which a required result could not be established, including an interrupted in-flight write or failed observation after a reported successful push. The destination may be absent, partial or otherwise changed.
+- **Not Attempted:** An intended file for which no transfer or successful matching check was completed because prerequisite work prevented it or scheduling stopped. Include the reason and distinguish pre-dispatch rejection from interruption of an actual write.
+- **Partial Success:** A copy operation in which at least one intended file is Verified or Already Matching and at least one required file or effect is not successful. It is not whole-library success.
+- **Session-Fatal Failure:** Loss of a condition needed to safely continue the selected invocation, such as device/volume identity, transport availability or local command ownership. Stop scheduling further effects. User cancellation also stops scheduling but is a distinct termination reason.
+- **Exclusive-use precondition:** The operator's obligation not to run independent writers against the affected source/destination namespace or overlap an earlier potentially still-running remote transfer with new work. EmuChef additionally serializes its own invocations on the supported host/account, including surviving local mutating commands after abrupt owner loss. The condition is not a device-wide lock.
 
 **Add or Update Copy**:
 A file transfer that creates or updates selected files without deleting unrelated destination content.
@@ -1974,6 +2010,8 @@ destination with a logical storage label and relative path, and omits
 review fails closed. App Target review behavior retains its established
 contract.
 
+The following executor details describe the existing Setup Location adapter. See [ADR 0015](docs/adr/0015-verified-direct-copy-over-ordinary-adb.md) for ordinary content after cutover.
+
 The T04 ten-second observation lifetime applies to location resolution and
 refresh, not to immutable review validity. Before mutation, execution requires
 fresh matching volume identity and continuity, current access, canonical
@@ -3255,6 +3293,9 @@ directory copies from host sources capture one typed snapshot before review.
 App Target sources that reference runtime step outputs are rejected during
 review preparation because those outputs cannot be included in a stable source
 manifest before execution.
+
+The manifest and publication rules below describe the existing CopyCommit adapters. Ordinary content follows [ADR 0015](docs/adr/0015-verified-direct-copy-over-ordinary-adb.md) at cutover.
+
 The execution plan binds the operation, source path and manifest digest,
 selected destination identity, destination-before manifest digest, and exact
 deletion set. Review actions disclose every entry in that deletion set.
@@ -3386,6 +3427,8 @@ Replace creates a durable backup in a private Mac folder by default. The user ca
 Host and fake-device evidence covers planning, authorization, backup handling, and replacement reporting. It does not establish Android SELinux, FUSE, process, or filesystem behavior. The target remains pending physical qualification. No device operation or production enablement is established by the host implementation.
 
 RetroArch configuration Create and Replace remain separate from product-v2 configuration restore and execution-report schema v2. Private backup creation and its one-use waiver provide backup evidence for a reviewed write; they do not provide in-app restore, backup history, deletion controls, or automatic rollback.
+
+## Restricted ROM implementation and evidence before cutover
 
 Restricted ROM mutation requires an approved candidate and the Android CopyCommit helper. The owner-managed approval record has exactly four fields: `schemaVersion`, `cliSha256`, `targetStableIdentitySha256`, and `allowedOperations`. Its fixed account path is `~/Library/Application Support/EmuChef/rom-candidate-approval.json` on macOS, `~/.config/EmuChef/rom-candidate-approval.json` on Linux, and `%LOCALAPPDATA%\EmuChef\rom-candidate-approval.json` on Windows. Read-only review reports the running CLI digest and selected target digest so the owner can prepare the record. Engine admission rereads it under mutation exclusion; a missing, malformed, mismatched, or out-of-scope record blocks mutation. Removing approval leaves read-only inspection and reconciliation available. The local record prevents accidental self-authorization within the supported threat model; a malicious process under the same account can change it. Build provenance identifies source and build materials. Owner approval, operator consent, and Engine admission have separate roles.
 
