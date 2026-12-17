@@ -28,9 +28,11 @@ planning. Capacity estimates are advisory. Recheck reviewed source
 bytes and destination presence and type, skip equal files and push each
 remaining file directly to its exact leaf. Verify size and Android SHA-256.
 Continue independent work after isolated errors. Stop on cancellation
-or loss of session authority. Account exclusion covers surviving local
-mutators after Engine death. A fresh review after local activity ends
-requires exclusive use even if remote completion is unknown. No content
+or loss of session authority. While the Engine is alive, it keeps
+same-account exclusion through termination and reap of owned commands.
+After a crash, a local client may outlive the lock. Warn the operator
+and require exclusive use, fresh inspection and renewed consent before
+conflicting work under [ADR 0015](docs/adr/0015-verified-direct-copy-over-ordinary-adb.md#ownership-and-interruption). No content
 backup, staging, durable ROM fence or recovery protects an overwritten
 original. Interruption can destroy it.
 
@@ -289,7 +291,7 @@ _Avoid_: Whole-setup rollback
 - **Not Attempted:** An intended file for which no transfer or successful matching check was completed because prerequisite work prevented it or scheduling stopped. Include the reason and distinguish pre-dispatch rejection from interruption of an actual write.
 - **Partial Success:** A copy operation in which at least one intended file is Verified or Already Matching and at least one required file or effect is not successful. It is not whole-library success.
 - **Session-Fatal Failure:** Loss of a condition needed to safely continue the selected invocation, such as device/volume identity, transport availability or local command ownership. Stop scheduling further effects. User cancellation also stops scheduling but is a distinct termination reason.
-- **Exclusive-use precondition:** The operator's obligation not to run independent writers against the affected source/destination namespace or overlap an earlier potentially still-running remote transfer with new work. EmuChef additionally serializes its own invocations on the supported host/account, including surviving local mutating commands after abrupt owner loss. The condition is not a device-wide lock.
+- **Exclusive-use precondition:** The operator must keep independent writers away from the affected source and destination paths and wait for any earlier local or remote writes to stop before conflicting work. Same-account exclusion on the host provides no device-wide lock.
 
 **Add or Update Copy**:
 A file transfer that creates or updates selected files without deleting unrelated destination content.
