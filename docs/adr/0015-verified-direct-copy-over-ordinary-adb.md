@@ -141,24 +141,32 @@ sibling expansion, or substitution of `push --sync` for Mirror.
 
 ## Ownership and interruption
 
-Maintain per-account host exclusion across spawn, ownership transfer
-and the entire lifetime of every local mutating command, even after
-abrupt Engine death. An orphan is first-party activity. Engine exit,
-destructors and lock release alone prove nothing about a surviving child.
-Prevent conflicting admission until local mutation can no longer act.
-The native mechanism remains an implementation decision. Keep checking
-all applicable outstanding obligations at admission.
+While the Engine is alive, maintain same-account host exclusion across
+spawn and handoff until every owned local mutating command has exited
+and the Engine has reaped it. Block conflicting work if ownership is
+uncertain. Check all applicable outstanding obligations at admission.
+
+After abrupt Engine death, a surviving local client may outlive the
+lock and overlap a later operation. A synthetic child that replaced
+stdin remained active after the lock became available. This failed the
+original crash-exclusion requirement. It shows why an inherited descriptor
+cannot guarantee exclusion and establishes nothing about actual ADB
+behavior. Lock availability proves neither local exit nor remote
+completion or destination integrity.
 
 Support responsive cancellation through discovery, hashing, transfer
 and verification. Report phases and available ADB progress, bound output
 and use operation-specific limits. A silent hash need not be stalled.
-Stop scheduling, terminate and reap owned commands. Never kill the shared
-ADB server or tie exclusion to its lifetime. Local exit and readback
-cannot prove remote quiescence. Once local activity ends, a fresh
-invocation may inspect current state and request new consent without
-remote proof, subject to exclusive use and remaining gates. If an earlier remote write
-may still be running, the operator must wait before starting another. No automatic
-reconnect, retry, resume, re-review or restoration.
+On cancellation, stop scheduling, terminate owned commands and reap
+them before releasing exclusion. Never manage the shared ADB server
+or tie exclusion to its lifetime. Local exit and readback cannot prove
+remote quiescence.
+
+Warn operators that local or remote writes may continue after interruption.
+Before conflicting work, the operator must wait for possible writers to
+stop and restore exclusive use. A fresh invocation must inspect current
+state and obtain renewed consent, subject to all remaining gates. No
+automatic attach, reconnect, retry, resume, re-review or restoration.
 
 ## Cutover
 

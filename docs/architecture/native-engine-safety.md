@@ -3,9 +3,9 @@
 **Ordinary content target.** Under [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md), the Engine uses a thin
 Platform-Tools adapter. Every device command selects the reviewed serial
 with `-s` and checks for observed identity, transport and volume drift.
-Account exclusion covers every local mutator through termination, even
-after abrupt Engine loss. Report observed file outcomes and require
-fresh review after local activity ends. The staging, server binding,
+Follow ADR 0015 for live-owner exclusion and graceful cancellation.
+Report observed file outcomes. A client can outlive the lock after a
+crash, so apply ADR 0015's interruption rules. The staging, server binding,
 helper, durable dispatch, remote quiescence and settlement rules below
 describe existing paths. They do not govern future ordinary copies.
 Other routes retain their admission and recovery checks.

@@ -349,6 +349,8 @@ mod cancellation;
     )
 ))]
 mod direct_copy;
+#[cfg(all(test, target_os = "windows", target_arch = "x86_64"))]
+mod direct_copy_windows_tests;
 mod legacy_state;
 #[cfg(windows)]
 mod platform_sync;

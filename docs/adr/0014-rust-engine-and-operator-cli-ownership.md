@@ -6,9 +6,9 @@
 
 **Scoped supersession.** [ADR 0015](0015-verified-direct-copy-over-ordinary-adb.md) governs ordinary ADB content.
 Use the reviewed serial alone for selection and check observed transport
-drift. No custom server or helper is required. Hold account exclusion
-through all local mutating activity, including children surviving abrupt
-owner loss. Once it ends, require exclusive use and fresh review.
+drift. No custom server or helper is required. Follow ADR 0015 for
+same-account exclusion, graceful cancellation and fresh review after
+interruption. A surviving client can outlive the lock after a crash.
 Report observed effects, including partial or unknown results. A crash
 can prevent reporting. After reviewed one-time disposition, retain no
 ROM recovery compatibility path.

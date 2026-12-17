@@ -41,16 +41,60 @@ fn participant() {
             wait(dir, "spawn");
             let mut command = fixture(dir, "client");
             let group = isolate_process_group(&mut command).unwrap();
-            let child = spawn_client(&root, command).unwrap();
+            let mut child = spawn_client(&root, command).unwrap();
             signal(dir, "spawned");
             wait(dir, "attach");
-            let owned = group.attach_to(child);
-            signal(dir, "attached");
-            wait(dir, "cancel");
-            assert!(owned.cleanup(Duration::from_secs(5)));
+            if dir.join("normal-exit").exists() {
+                signal(dir, "attached");
+                let start = Instant::now();
+                loop {
+                    if let Some(status) = child.try_status().unwrap() {
+                        assert!(status.success());
+                        break;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(20));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                let owned = group.attach_to(child);
+                signal(dir, "attached");
+                wait(dir, "cancel");
+                assert!(owned.cleanup(Duration::from_secs(5)));
+            }
             signal(dir, "reaped");
+            if dir.join("replace-input").exists() {
+                wait(dir, "release");
+            }
+            drop(root);
         }
         "client" => {
+            if dir.join("replace-input").exists() {
+                use std::os::{
+                    fd::{AsFd, AsRawFd},
+                    unix::fs::MetadataExt,
+                };
+                let identity = |file: File| {
+                    let meta = file.metadata().unwrap();
+                    (meta.dev(), meta.ino())
+                };
+                let input = || {
+                    identity(File::from(
+                        std::io::stdin().as_fd().try_clone_to_owned().unwrap(),
+                    ))
+                };
+                assert_eq!(
+                    input(),
+                    identity(File::open(dir.join("mutation.lock")).unwrap())
+                );
+                let null = File::open("/dev/null").unwrap();
+                // SAFETY: replace only this fixture process's inherited stdin.
+                assert_eq!(
+                    unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) },
+                    0
+                );
+                assert_eq!(input(), identity(null));
+                signal(dir, "replaced");
+            }
             // Simulate an independent service launch with its own standard streams.
             // A replacement must also be outside the client's termination group.
             use std::os::unix::process::CommandExt;
@@ -86,50 +130,89 @@ fn blocked(dir: &Path) {
 #[test]
 fn local_client_exclusion() {
     for mode in ["before-attach", "after-attach", "cancel"] {
-        let temp = tempfile::tempdir().unwrap();
-        let d = temp.path();
-        let mut owner = fixture(d, "owner").spawn().unwrap();
-        wait(d, "locked");
-        blocked(d);
-        signal(d, "spawn");
-        wait(d, "spawned");
-        blocked(d);
-        if mode != "before-attach" {
-            signal(d, "attach");
-            wait(d, "attached");
-        }
-        wait(d, "started");
-        signal(d, "restart");
-        wait(d, "restarted");
-        wait(d, "client-ready");
-        if mode == "cancel" {
-            signal(d, "cancel");
-            assert!(owner.wait().unwrap().success());
-            wait(d, "reaped");
-        } else {
-            owner.kill().unwrap();
-            assert!(!owner.wait().unwrap().success());
-            blocked(d);
-            signal(d, "act");
-            wait(d, "acted");
-            blocked(d);
-            signal(d, "finish");
-        }
-        let file = File::open(d.join("mutation.lock")).unwrap();
-        let start = Instant::now();
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(5) => {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                err => panic!("lease not released: {err:?}"),
-            }
-        }
-        signal(d, "ping");
-        wait(d, "alive");
-        signal(d, "shutdown");
-        wait(d, "done");
-        println!("{mode}: exclusion, release and independent restart verified");
+        exercise(mode);
     }
+}
+
+#[test]
+fn live_owner_after_stdin_replacement() {
+    exercise("normal-exit");
+}
+
+#[test]
+fn graceful_cancellation_after_stdin_replacement() {
+    exercise("cancel-replaced");
+}
+
+fn exercise(mode: &str) {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let replace = matches!(mode, "normal-exit" | "cancel-replaced");
+    if replace {
+        signal(d, "replace-input");
+    }
+    if mode == "normal-exit" {
+        signal(d, "normal-exit");
+    }
+    let mut owner = fixture(d, "owner").spawn().unwrap();
+    wait(d, "locked");
+    blocked(d);
+    signal(d, "spawn");
+    wait(d, "spawned");
+    blocked(d);
+    if mode != "before-attach" {
+        signal(d, "attach");
+        wait(d, "attached");
+    }
+    wait(d, "started");
+    signal(d, "restart");
+    wait(d, "restarted");
+    wait(d, "client-ready");
+    if replace {
+        wait(d, "replaced");
+        blocked(d);
+        signal(d, "act");
+        wait(d, "acted");
+        blocked(d);
+        signal(
+            d,
+            if mode == "normal-exit" {
+                "finish"
+            } else {
+                "cancel"
+            },
+        );
+        wait(d, "reaped");
+        blocked(d);
+        signal(d, "release");
+        assert!(owner.wait().unwrap().success());
+    } else if mode == "cancel" {
+        signal(d, "cancel");
+        assert!(owner.wait().unwrap().success());
+        wait(d, "reaped");
+    } else {
+        owner.kill().unwrap();
+        assert!(!owner.wait().unwrap().success());
+        blocked(d);
+        signal(d, "act");
+        wait(d, "acted");
+        blocked(d);
+        signal(d, "finish");
+    }
+    let file = File::open(d.join("mutation.lock")).unwrap();
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            err => panic!("lease not released: {err:?}"),
+        }
+    }
+    signal(d, "ping");
+    wait(d, "alive");
+    signal(d, "shutdown");
+    wait(d, "done");
+    println!("{mode}: exclusion, release and independent restart verified");
 }
