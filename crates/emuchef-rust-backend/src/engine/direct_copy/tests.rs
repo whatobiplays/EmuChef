@@ -35,6 +35,37 @@ fn participant() {
     let d = PathBuf::from(std::env::var_os("EMU_FIXTURE_DIR").unwrap());
     let dir = d.as_path();
     match std::env::var("EMU_FIXTURE_ROLE").unwrap().as_str() {
+        "cancel-owner" => {
+            use crate::owned_process::{
+                run_owned_process_cancelable, ProcessCleanup, ProcessFailureKind,
+            };
+            let root = ResolvedRoot::for_test(d.clone(), false);
+            signal(dir, "locked");
+            wait(dir, "spawn");
+            let token = crate::engine::CancellationToken::new();
+            let cancel = token.clone();
+            let worker = std::thread::spawn(move || {
+                run_owned_process_cancelable(
+                    std::env::current_exe().unwrap().to_str().unwrap(),
+                    &[
+                        "--exact".into(),
+                        "engine::direct_copy::tests::cancellable_client".into(),
+                        "--ignored".into(),
+                    ],
+                    &token,
+                )
+            });
+            wait(dir, "cancel");
+            assert!(cancel.request());
+            let Err(error) = worker.join().unwrap() else {
+                panic!("client escaped cancellation")
+            };
+            assert_eq!(error.kind, ProcessFailureKind::Cancelled);
+            assert_eq!(error.cleanup, ProcessCleanup::Confirmed);
+            signal(dir, "reaped");
+            wait(dir, "release");
+            drop(root);
+        }
         "owner" => {
             let root = ResolvedRoot::for_test(d.clone(), false);
             signal(dir, "locked");
@@ -215,4 +246,50 @@ fn exercise(mode: &str) {
     signal(d, "shutdown");
     wait(d, "done");
     println!("{mode}: exclusion, release and independent restart verified");
+}
+
+#[test]
+#[ignore = "launched through the cancellable runner"]
+fn cancellable_client() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let d = PathBuf::from(std::env::var_os("EMU_FIXTURE_DIR").unwrap());
+    let input = File::open(d.join("input")).unwrap();
+    // SAFETY: this isolated helper replaces its own null stdin.
+    assert_eq!(
+        unsafe { libc::dup2(input.as_raw_fd(), libc::STDIN_FILENO) },
+        0
+    );
+    let mut bytes = [0; 5];
+    std::io::stdin().read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"ready");
+    signal(&d, "replaced");
+    wait(&d, "act");
+    signal(&d, "acted");
+    wait(&d, "never-finish");
+}
+
+#[test]
+fn cancellation_request_after_stdin_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    signal(d, "input");
+    let mut owner = fixture(d, "cancel-owner").spawn().unwrap();
+    wait(d, "locked");
+    blocked(d);
+    signal(d, "spawn");
+    wait(d, "replaced");
+    blocked(d);
+    signal(d, "act");
+    wait(d, "acted");
+    blocked(d);
+    signal(d, "cancel");
+    wait(d, "reaped");
+    blocked(d);
+    signal(d, "release");
+    assert!(owner.wait().unwrap().success());
+    File::open(d.join("mutation.lock"))
+        .unwrap()
+        .try_lock()
+        .unwrap();
 }

@@ -183,6 +183,9 @@ mod transfer {
                 }
                 let observed = device.inspect(&self.name);
                 device.check(ctx)?;
+                if device.source(&self.name) != Some(self.source) {
+                    return Ok(Failed);
+                }
                 match (self.replacement, observed) {
                     (true, Observation::Regular(actual)) if actual == self.source => {
                         return Ok(AlreadyMatching)
@@ -198,7 +201,9 @@ mod transfer {
                 Push::Completed => {}
             }
             device.check(ctx)?;
-            Ok(match device.inspect(&self.name) {
+            let readback = device.inspect(&self.name);
+            device.check(ctx)?;
+            Ok(match readback {
                 Observation::Regular(actual) if actual == self.source => Verified,
                 Observation::Unsafe => Unverified,
                 _ => Failed,
@@ -217,6 +222,9 @@ mod transfer {
         fail: Option<Push>,
         readback: Option<Observation>,
         stop: Option<Stop>,
+        inspections: std::cell::Cell<usize>,
+        source_changes_at: Option<usize>,
+        context_changes_at: Option<usize>,
         observations: std::cell::RefCell<std::collections::VecDeque<Observation>>,
     }
     impl Mock {
@@ -237,6 +245,9 @@ mod transfer {
                 fail: None,
                 readback: None,
                 stop: None,
+                inspections: Default::default(),
+                source_changes_at: None,
+                context_changes_at: None,
                 observations: Default::default(),
             }
         }
@@ -249,15 +260,20 @@ mod transfer {
             if let Some(reason) = self.stop {
                 return Err(reason);
             }
-            if expected != &self.context {
+            if expected != &self.context || self.context_changes_at == Some(self.inspections.get())
+            {
                 return Err(Stop::ContextLost);
             }
             Ok(())
         }
         fn source(&self, name: &str) -> Option<Fingerprint> {
+            if self.source_changes_at == Some(self.inspections.get()) {
+                return Some(Fingerprint::of(b"changed"));
+            }
             self.sources.get(name).copied()
         }
         fn inspect(&self, name: &str) -> Observation {
+            self.inspections.set(self.inspections.get() + 1);
             if let Some(value) = self.observations.borrow_mut().pop_front() {
                 return value;
             }
@@ -384,5 +400,27 @@ mod transfer {
         assert!(!report.files[0].1.dispatched);
         assert!(m.pushes.is_empty());
         assert!(m.observations.borrow().is_empty());
+    }
+
+    #[test]
+    fn source_drift_during_final_inspection_blocks_push() {
+        let mut m = Mock::new();
+        let review = Review::prepare(&m, m.context.clone(), &["a"]).unwrap();
+        m.source_changes_at = Some(m.inspections.get() + 2);
+        let report = run(review, &mut m, true);
+        assert_eq!(report.files[0].1.result, Failed);
+        assert!(m.pushes.is_empty());
+    }
+
+    #[test]
+    fn context_drift_during_readback_stops_remaining_work() {
+        let mut m = Mock::new();
+        let review = m.review();
+        m.context_changes_at = Some(m.inspections.get() + 3);
+        let report = run(review, &mut m, true);
+        assert_eq!(report.stopped, Some(Stop::ContextLost));
+        assert_eq!(report.files[0].1.result, Unverified);
+        assert_eq!(report.files[1].1.result, NotAttempted);
+        assert_eq!(m.pushes, ["a"]);
     }
 }

@@ -165,7 +165,17 @@ fn exercise(cancel: bool) {
     blocked();
     mark(d, "release");
     assert!(owner.wait().unwrap().success());
-    lock.try_lock().unwrap();
+    // Windows can finish releasing a closed file lock after process exit.
+    let start = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(5) => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(error) => panic!("account lock still unavailable: {error:?}"),
+        }
+    }
     mark(d, "ping");
     wait(d, "alive");
     mark(d, "stop");
