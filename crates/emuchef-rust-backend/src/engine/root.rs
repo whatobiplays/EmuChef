@@ -150,6 +150,14 @@ impl ResolvedRoot {
         }
     }
 
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    pub(super) fn fixture_lease(&self) -> io::Result<File> {
+        self._lock_file.try_clone()
+    }
+
     pub(super) fn release_fixture_lock(self) {
         // Other tests can fork while this fixture is open. Release the lock
         // explicitly so those children cannot delay the next fixture step.
