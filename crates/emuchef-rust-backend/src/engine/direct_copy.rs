@@ -13,7 +13,10 @@ fn spawn_client(root: &ResolvedRoot, command: Command) -> std::io::Result<async_
 mod tests;
 
 // Transfer fixtures stay limited to hosts with native ownership evidence.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 mod transfer {
     use super::ResolvedRoot;
     use sha2::{Digest, Sha256};
