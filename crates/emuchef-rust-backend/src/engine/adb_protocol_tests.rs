@@ -84,7 +84,7 @@ fn device_listing_parser_accepts_adb_37_padding_and_mixed_row_separators() {
 
     let mixed_listing = [
         actual_adb_37_listing.as_slice(),
-        b"physical-test-serial\tdevice product:test model:test transport_id:7\r\n",
+        b"physical-test-serial\tdevice usb:1-4 product:test model:test transport_id:7\r\n",
     ]
     .concat();
     let emulator = select_transport(&mixed_listing, "emulator-5554", 2).unwrap();
@@ -93,6 +93,33 @@ fn device_listing_parser_accepts_adb_37_padding_and_mixed_row_separators() {
     let physical = select_transport_for_serial(&mixed_listing, "physical-test-serial").unwrap();
     assert_eq!(physical.serial, "physical-test-serial");
     assert_eq!(physical.transport_id, 7);
+    assert_eq!(physical.usb_connection.as_deref(), Some("1-4"));
+}
+
+#[test]
+fn device_listing_preserves_explicit_usb_connection_metadata() {
+    let listing = b"usb-target device usb:1-2.3 product:test model:test transport_id:17\nnetwork-target device product:test model:test transport_id:18\n";
+
+    let selected = select_transport_for_serial(listing, "usb-target").unwrap();
+    assert_eq!(selected.serial, "usb-target");
+    assert_eq!(selected.transport_id, 17);
+    assert_eq!(selected.usb_connection.as_deref(), Some("1-2.3"));
+
+    let network = select_transport_for_serial(listing, "network-target").unwrap();
+    assert_eq!(network.usb_connection, None);
+
+    for malformed in [
+        b"serial device usb: transport_id:17\n".as_slice(),
+        b"serial device usb:1-2 usb:1-3 transport_id:17\n".as_slice(),
+        b"serial device usb:bad/path transport_id:17\n".as_slice(),
+        b"serial device usb transport_id:17\n".as_slice(),
+    ] {
+        assert!(
+            parse_device_listing(malformed).is_err(),
+            "malformed USB metadata was accepted: {:?}",
+            String::from_utf8_lossy(malformed)
+        );
+    }
 }
 
 #[test]
