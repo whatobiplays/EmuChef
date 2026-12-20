@@ -2612,6 +2612,11 @@ mod tests {
         RuntimeCapabilities,
     };
 
+    #[cfg(unix)]
+    mod dry_run_retention {
+        include!("dry_run_retention_tests.rs");
+    }
+
     #[test]
     fn restricted_deferred_launch_denies_a_fake_root_device() {
         let mut executor = FakeAdbCommandExecutor::default();
