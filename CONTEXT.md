@@ -587,12 +587,36 @@ valid only when the App Definition marks the property clearable. App Definition
 owns intrinsic defaults; Recipe exposure has no local default. Values are
 checked without type coercion, and validators must match the declared type.
 
-`reset: true` records a request for T11 to recompute the applicable
-recommendation. It does not require an App Definition default, and T07 does not
-resolve device recommendations. T11 selects the effective source in this
-order: explicit user choice, exact-model recommendation, brand recommendation,
-then device-independent default. Ambiguous matches and invalid choices fail
-without silent fallback.
+`reset: true` records a request to recompute the applicable recommendation. It
+does not require an App Definition default. The pure crate-private resolver
+accepts an already checked Device Profile and Device Plan context; recommendation
+data does not select a Profile or establish session authority. Device Plans may
+include an optional `recommendations` list. Each entry names a Recipe, managed
+property, matching tier (`exact_model`, `brand`, or `generic`), an exact
+normalized model or brand matcher for scoped tiers, and a typed JSON value.
+Generic entries omit the matcher. Managed values must satisfy the owning App
+Definition, including when a higher-priority value would shadow them. Explicit
+values take priority, followed by exact-model, brand, and generic values. When
+no recommendation applies, the App Definition's intrinsic default remains in
+control; the optional generic tier does not replace that default. Invalid
+explicit choices fail without silent fallback.
+Property identity includes the App Definition, its App Target, and the managed
+path. Equal property IDs in separate Apps remain independent; configurations
+that address the same App Target and path share one destination.
+Matching ties within one Recipe are errors. Distinct Recipe writes at the
+winning tier follow reviewed Recipe order. Restoring a value removes only that
+property's explicit override before resolving the current context again.
+Parsing and pure resolution do not create persisted state. The standalone
+`emuchef recommendations` command requires an explicit Profile and Plan, then
+uses the existing Planner recipe-availability check with supplied facts. When
+selected Recipes need permission applicability, the invocation must also
+provide an Android API level. The command rejects incompatible Plans and
+override or restore requests whose Recipe is inactive or whose destination
+does not resolve. It returns a read-only projection and grants no execution or
+GUI authority. It does not collect device identity or invoke ADB. Model and
+brand matching use their corresponding supplied facts; manufacturer data does
+not stand in for brand. Overrides and restore requests apply only within the
+invocation.
 
 App Definition saves revalidate Recipes that reference the App against its
 configurations and targets. The save is refused if an edit makes a Recipe

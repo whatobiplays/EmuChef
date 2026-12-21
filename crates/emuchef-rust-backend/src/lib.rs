@@ -80,6 +80,7 @@ mod recipe_qualification_retroarch_tests;
 mod recipe_qualification_roms_tests;
 #[cfg(test)]
 mod recipe_qualification_xaniteog_tests;
+pub(crate) mod recommendation_resolver;
 pub mod ref_index;
 mod remote_release_resolver;
 pub mod request;
