@@ -24,7 +24,15 @@ use crate::planner::{
 use crate::planner_runtime::{plan_with_adb_runner, ExplicitDeviceContext, PlanningRequest};
 use crate::{validation, yaml, ProcessOutput};
 
-const CLI_COMMANDS: &[&str] = &["plan", "validate", "apply", "engine", "-h", "--help"];
+const CLI_COMMANDS: &[&str] = &[
+    "plan",
+    "recommendations",
+    "validate",
+    "apply",
+    "engine",
+    "-h",
+    "--help",
+];
 
 #[cfg(test)]
 #[path = "cli_rom_tests.rs"]
@@ -37,6 +45,7 @@ pub(crate) fn is_cli_command(arg: &str) -> bool {
 pub(crate) fn run(args: &[String]) -> ProcessOutput {
     match args.first().map(String::as_str) {
         Some("plan") => run_plan(&args[1..]),
+        Some("recommendations") => run_recommendations(&args[1..]),
         Some("validate") => run_validate(&args[1..]),
         Some("apply") => run_apply(&args[1..]),
         Some("engine") => crate::engine::Engine::run_rom_cli(&args[1..]),
@@ -51,6 +60,322 @@ pub(crate) fn run(args: &[String]) -> ProcessOutput {
             stderr: format!("{}\n", cli_usage()),
         },
     }
+}
+
+#[derive(Debug, Default)]
+struct RecommendationCliConfig {
+    authored_root: String,
+    profile: Option<String>,
+    device_plan: Option<String>,
+    manufacturer: Option<String>,
+    brand: Option<String>,
+    model: Option<String>,
+    android_version: Option<String>,
+    android_api_level: Option<String>,
+    overrides: Vec<String>,
+    restores: Vec<String>,
+}
+
+fn run_recommendations(args: &[String]) -> ProcessOutput {
+    let config = match parse_recommendation_args(args) {
+        Ok(config) => config,
+        Err(output) => return output,
+    };
+    match project_recommendations(&config) {
+        Ok(value) => ProcessOutput {
+            exit_code: 0,
+            stdout: format!(
+                "{}\n",
+                serde_json::to_string_pretty(&value).expect("JSON value serializes")
+            ),
+            stderr: String::new(),
+        },
+        Err(code) => ProcessOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("Error: {code}\n"),
+        },
+    }
+}
+
+fn parse_recommendation_args(args: &[String]) -> Result<RecommendationCliConfig, ProcessOutput> {
+    let usage = recommendation_usage();
+    let mut config = RecommendationCliConfig {
+        authored_root: "authored".to_string(),
+        ..Default::default()
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let option = args[index].as_str();
+        if matches!(
+            option,
+            "--authored-root"
+                | "--profile"
+                | "--device-plan"
+                | "--manufacturer"
+                | "--brand"
+                | "--model"
+                | "--android-version"
+                | "--android-api-level"
+                | "--override"
+                | "--restore"
+        ) {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err(usage_error(
+                    usage,
+                    &format!(
+                        "emuchef recommendations: error: argument {option}: expected one argument"
+                    ),
+                ));
+            };
+            match option {
+                "--authored-root" => config.authored_root = value.clone(),
+                "--profile" => config.profile = Some(value.clone()),
+                "--device-plan" => config.device_plan = Some(value.clone()),
+                "--manufacturer" => config.manufacturer = Some(value.clone()),
+                "--brand" => config.brand = Some(value.clone()),
+                "--model" => config.model = Some(value.clone()),
+                "--android-version" => config.android_version = Some(value.clone()),
+                "--android-api-level" => config.android_api_level = Some(value.clone()),
+                "--override" => config.overrides.push(value.clone()),
+                "--restore" => config.restores.push(value.clone()),
+                _ => unreachable!(),
+            }
+        } else if matches!(option, "-h" | "--help") {
+            return Err(ProcessOutput {
+                exit_code: 0,
+                stdout: format!("{usage}\n"),
+                stderr: String::new(),
+            });
+        } else {
+            return Err(usage_error(
+                usage,
+                &format!("emuchef recommendations: error: unrecognized arguments: {option}"),
+            ));
+        }
+        index += 1;
+    }
+    if config.profile.is_none() || config.device_plan.is_none() || config.model.is_none() {
+        return Err(usage_error(
+            usage,
+            "emuchef recommendations: error: --profile, --device-plan, and --model are required",
+        ));
+    }
+    Ok(config)
+}
+
+fn project_recommendations(config: &RecommendationCliConfig) -> Result<JsonValue, &'static str> {
+    let root = PathBuf::from(&config.authored_root);
+    let snapshot = crate::catalog_source::CatalogSnapshot::legacy_local(&root)
+        .map_err(|_| "recommendation_catalog_invalid")?;
+    let facts = crate::device_probe::DetectedDeviceFacts {
+        manufacturer: config.manufacturer.clone(),
+        brand: config.brand.clone(),
+        model: config.model.clone(),
+        android_version: config
+            .android_version
+            .as_deref()
+            .and_then(|value| value.parse().ok()),
+        android_api_level: config
+            .android_api_level
+            .as_deref()
+            .and_then(|value| value.parse().ok()),
+        ..Default::default()
+    };
+    if (config.android_version.is_some() && facts.android_version.is_none())
+        || (config.android_api_level.is_some() && facts.android_api_level.is_none())
+        || facts
+            .android_api_level
+            .is_some_and(|api_level| api_level <= 0)
+    {
+        return Err("recommendation_facts_invalid");
+    }
+    let matched = crate::device_profile_resolution::match_device(&snapshot, &facts)
+        .map_err(|_| "recommendation_profile_matching_failed")?;
+    let profiles = matched
+        .get("profiles")
+        .and_then(JsonValue::as_array)
+        .ok_or("recommendation_profile_matching_failed")?;
+    let selected = profiles
+        .iter()
+        .find(|profile| profile["profileId"] == config.profile.as_deref().unwrap_or_default())
+        .ok_or("recommendation_profile_not_found")?;
+    if selected["eligibility"] != "eligible" || matched["resolutionStatus"] == "incomplete" {
+        return Err("recommendation_profile_ineligible");
+    }
+    if selected["generic"] == true && selected["requiresExplicitChoice"] != true {
+        return Err("recommendation_profile_choice_required");
+    }
+    let plan_id = config.device_plan.as_deref().unwrap_or_default();
+    if !selected["plans"]
+        .as_array()
+        .is_some_and(|plans| plans.iter().any(|plan| plan["planId"] == plan_id))
+    {
+        return Err("recommendation_plan_profile_mismatch");
+    }
+    let recipes = crate::planner::load_top_level_recipes(snapshot.root())
+        .map_err(|_| "recommendation_recipe_catalog_invalid")?;
+    let parts =
+        crate::planner_device_plan::load_planner_input_parts(snapshot.root(), plan_id, &recipes)
+            .map_err(|_| "recommendation_plan_invalid")?;
+    if parts.device_profile_ref != config.profile.as_deref().unwrap_or_default() {
+        return Err("recommendation_plan_profile_mismatch");
+    }
+    let recommendations =
+        crate::planner_device_plan::load_plan_recommendations(snapshot.root(), plan_id)
+            .map_err(|_| "recommendation_plan_invalid")?;
+    let app_catalog = crate::catalog::load_app_definition_catalog(snapshot.root());
+    if !app_catalog.diagnostics.is_empty() {
+        return Err("recommendation_app_catalog_invalid");
+    }
+    let apps = app_catalog
+        .entries
+        .into_iter()
+        .map(|(_, app)| app)
+        .collect::<Vec<_>>();
+    if recommendations
+        .iter()
+        .any(|entry| !parts.recipe_refs.contains(&entry.recipe_ref))
+    {
+        return Err("recommendation_recipe_not_in_plan");
+    }
+    crate::recommendation_resolver::validate_plan_recommendations(
+        &recommendations,
+        &recipes,
+        &apps,
+    )
+    .map_err(|_| "recommendation_authored_data_invalid")?;
+    let mut device_context = parts.device_context.clone();
+    if let Some(manufacturer) = &facts.manufacturer {
+        device_context.manufacturer = manufacturer.clone();
+    }
+    if let Some(model) = &facts.model {
+        device_context.model = model.clone();
+    }
+    if let Some(android_version) = facts.android_version {
+        device_context.android_version = android_version;
+    }
+    if let Some(android_api_level) = facts.android_api_level {
+        device_context.android_api_level = Some(android_api_level);
+    }
+    let planner_input = crate::planner::PlannerInput {
+        recipes: recipes.clone(),
+        selected_recipe_refs: parts.selected_recipe_refs.clone(),
+        explicit_input_bindings: OrderedMap::new(),
+        user_configuration_bindings: OrderedMap::new(),
+        device_plan_input_bindings: parts.device_plan_input_bindings.clone(),
+        plan_id: format!("recommendations:{plan_id}"),
+        device_plan_ref: parts.device_plan_ref.clone(),
+        device_profile_ref: parts.device_profile_ref.clone(),
+        device_context,
+        runtime_capabilities: parts.runtime_capabilities.clone(),
+        config_write_destination: None,
+        catalog_identity: None,
+        target_device: None,
+        device_plan_presentation: Some(crate::planner::ExecutionDevicePlanSnapshot {
+            id: parts.device_plan_ref.clone(),
+            name: parts.device_plan_name.clone(),
+            description: parts.device_plan_description.clone(),
+        }),
+    };
+    let compatibility =
+        crate::planner::plan_execution_for_recipe_availability(planner_input, &apps);
+    let recipe_order = compatibility
+        .execution_plan
+        .ok_or("recommendation_plan_incompatible")?
+        .source
+        .expanded_recipe_refs;
+    let context = crate::recommendation_resolver::RecommendationContext {
+        profile_id: &parts.device_profile_ref,
+        plan_id,
+        model: config.model.as_deref().unwrap_or_default(),
+        brand: config.brand.as_deref().unwrap_or_default(),
+    };
+    let mut explicit = BTreeMap::new();
+    let mut requested_destinations = std::collections::BTreeSet::new();
+    for raw in &config.overrides {
+        let (source, raw_value) = raw
+            .split_once('=')
+            .ok_or("recommendation_override_invalid")?;
+        let (recipe_id, property_id) = source
+            .split_once('/')
+            .ok_or("recommendation_override_invalid")?;
+        if recipe_id.is_empty() || property_id.is_empty() {
+            return Err("recommendation_override_invalid");
+        }
+        let entry = recommendations
+            .iter()
+            .find(|entry| entry.recipe_ref == recipe_id && entry.property_id == property_id)
+            .ok_or("recommendation_override_unknown")?;
+        let identity =
+            crate::recommendation_resolver::managed_property_identity(entry, &recipes, &apps)
+                .map_err(|_| "recommendation_override_invalid")?;
+        if !recipe_order.contains(&entry.recipe_ref) {
+            return Err("recommendation_override_inactive");
+        }
+        requested_destinations.insert(identity.clone());
+        let value = serde_json::from_str(raw_value)
+            .unwrap_or_else(|_| JsonValue::String(raw_value.to_string()));
+        if explicit.insert(identity, value).is_some() {
+            return Err("recommendation_override_duplicate");
+        }
+    }
+    for raw in &config.restores {
+        let (recipe_id, property_id) = raw
+            .split_once('/')
+            .ok_or("recommendation_restore_invalid")?;
+        let entry = recommendations
+            .iter()
+            .find(|entry| entry.recipe_ref == recipe_id && entry.property_id == property_id)
+            .ok_or("recommendation_restore_unknown")?;
+        let identity =
+            crate::recommendation_resolver::managed_property_identity(entry, &recipes, &apps)
+                .map_err(|_| "recommendation_restore_invalid")?;
+        if !recipe_order.contains(&entry.recipe_ref) {
+            return Err("recommendation_restore_inactive");
+        }
+        requested_destinations.insert(identity.clone());
+        crate::recommendation_resolver::restore_recommendation(&identity, &mut explicit);
+    }
+    let resolved = crate::recommendation_resolver::resolve_recommendations(
+        context,
+        &recommendations,
+        &recipes,
+        &recipe_order,
+        &apps,
+        &explicit,
+    )
+    .map_err(|error| match error {
+        crate::recommendation_resolver::RecommendationError::AmbiguousMatch => {
+            "recommendation_match_ambiguous"
+        }
+        crate::recommendation_resolver::RecommendationError::InvalidValue => {
+            "recommendation_value_invalid"
+        }
+        _ => "recommendation_authored_data_invalid",
+    })?;
+    if requested_destinations
+        .iter()
+        .any(|destination| !resolved.contains_key(destination))
+    {
+        return Err("recommendation_destination_unresolved");
+    }
+    let values = resolved.into_iter().map(|(identity, value)| serde_json::json!({
+        "destination": {"appId": identity.app_id, "targetId": identity.target_id, "path": identity.path},
+        "value": value.value,
+        "source": {"profileId": value.provenance.profile_id, "planId": value.provenance.plan_id,
+            "recipeId": value.provenance.recipe_id, "appId": value.provenance.app_id,
+            "configurationId": value.provenance.configuration_id, "propertyId": value.provenance.property_id,
+            "tier": match value.provenance.tier {
+                crate::planner_device_plan::RecommendationTier::ExactModel => "exact_model",
+                crate::planner_device_plan::RecommendationTier::Brand => "brand",
+                crate::planner_device_plan::RecommendationTier::Generic => "generic",
+            }, "explicit": value.provenance.explicit}
+    })).collect::<Vec<_>>();
+    Ok(
+        serde_json::json!({"readOnly": true, "operationalAuthority": false, "profileId": parts.device_profile_ref, "planId": plan_id, "recommendations": values}),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -1552,7 +1877,11 @@ fn plan_usage() -> &'static str {
 }
 
 fn cli_usage() -> &'static str {
-    "usage: emuchef {plan,validate,apply,engine} ...\n       emuchef --sidecar"
+    "usage: emuchef {plan,recommendations,validate,apply,engine} ...\n       emuchef --sidecar"
+}
+
+fn recommendation_usage() -> &'static str {
+    "usage: emuchef recommendations (read-only projection) --authored-root PATH --profile PROFILE_ID --device-plan PLAN_ID --model MODEL [--manufacturer VALUE] [--brand VALUE] [--android-version INTEGER] [--android-api-level INTEGER] [--override RECIPE/PROPERTY=JSON_OR_STRING] [--restore RECIPE/PROPERTY]"
 }
 
 #[cfg(test)]
@@ -1939,6 +2268,283 @@ mod tests {
         assert_ne!(rewritten, plan, "the Device Plan fixture should be updated");
         fs::write(&path, rewritten).expect("mutated Device Plan should be written");
         path
+    }
+
+    fn add_synthetic_recommendation(root: &TempDir) {
+        let template_directory = root.path().join("apps/retroarch");
+        fs::create_dir_all(&template_directory).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../authored/apps/retroarch/default.cfg"),
+            template_directory.join("default.cfg"),
+        )
+        .unwrap();
+        let path = root.path().join("device_plans/ayaneo.pocket_s2.base.yaml");
+        let mut plan = fs::read_to_string(&path).unwrap();
+        plan.push_str("\nrecommendations:\n  - recipe_ref: app.retroarch.provision\n    property_id: video_threaded\n    tier: exact_model\n    matcher: Pocket S2\n    value: true\n  - recipe_ref: app.retroarch.provision\n    property_id: video_threaded\n    tier: generic\n    value: false\n");
+        fs::write(path, plan).unwrap();
+    }
+
+    fn add_brand_only_recommendation(root: &TempDir) {
+        let path = root.path().join("device_plans/ayaneo.pocket_s2.base.yaml");
+        let mut plan = fs::read_to_string(&path).unwrap();
+        plan.push_str("\nrecommendations:\n  - recipe_ref: app.retroarch.provision\n    property_id: video_threaded\n    tier: brand\n    matcher: AYANEO\n    value: true\n  - recipe_ref: app.retroarch.provision\n    property_id: video_threaded\n    tier: generic\n    value: false\n");
+        fs::write(path, plan).unwrap();
+        let template_directory = root.path().join("apps/retroarch");
+        fs::create_dir_all(&template_directory).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../authored/apps/retroarch/default.cfg"),
+            template_directory.join("default.cfg"),
+        )
+        .unwrap();
+    }
+
+    fn set_profile_capability(root: &TempDir, capability: &str, enabled: bool) {
+        let path = root.path().join("device_profiles/ayaneo.pocket_s2.yaml");
+        let profile = fs::read_to_string(&path).unwrap();
+        let updated = profile.replace(
+            &format!("  {capability}: {}", !enabled),
+            &format!("  {capability}: {enabled}"),
+        );
+        fs::write(path, updated).unwrap();
+    }
+
+    fn make_recommendations_profile_compatible(root: &TempDir) {
+        for capability in [
+            "apk_install",
+            "shared_storage_write",
+            "shell_command",
+            "app_data_write",
+        ] {
+            set_profile_capability(root, capability, true);
+        }
+    }
+
+    fn add_synthetic_compatible_recipe(root: &TempDir) {
+        fs::write(
+            root.path().join("recipes/synthetic.compatible.yaml"),
+            "schema_version: 1\nkind: recipe\nid: synthetic.compatible\nname: Synthetic compatible Recipe\nsteps:\n  - id: wait\n    type: wait\n    name: Wait\n    user_toggleable: false\n    dependencies: []\n    constraints:\n      capabilities: []\n      conflicts_with: []\n    skip_if: []\n    params:\n      duration_ms: 1\n    verify: []\n",
+        )
+        .unwrap();
+        let path = root.path().join("device_plans/ayaneo.pocket_s2.base.yaml");
+        let plan = fs::read_to_string(&path)
+            .unwrap()
+            .replace("selected_by_default: true", "selected_by_default: false")
+            .replace(
+                "defaults:\n",
+                "  - recipe_ref: synthetic.compatible\n    selected_by_default: true\ndefaults:\n",
+            );
+        fs::write(path, plan).unwrap();
+    }
+
+    fn recommendations_args(root: &TempDir, extra: &[&str]) -> Vec<String> {
+        let mut args = vec![
+            "recommendations".to_string(),
+            "--authored-root".to_string(),
+            root.path().to_string_lossy().into_owned(),
+            "--profile".to_string(),
+            "ayaneo.pocket_s2".to_string(),
+            "--device-plan".to_string(),
+            "ayaneo.pocket_s2.base".to_string(),
+            "--manufacturer".to_string(),
+            "AYANEO".to_string(),
+            "--brand".to_string(),
+            "AYANEO".to_string(),
+            "--model".to_string(),
+            "Pocket S2".to_string(),
+            "--android-version".to_string(),
+            "14".to_string(),
+            "--android-api-level".to_string(),
+            "34".to_string(),
+        ];
+        args.extend(extra.iter().map(|value| value.to_string()));
+        args
+    }
+
+    #[test]
+    fn recommendations_normal_dispatch_returns_read_only_projection_and_restore() {
+        let root = copy_authored_catalog();
+        make_recommendations_profile_compatible(&root);
+        add_synthetic_recommendation(&root);
+        let before = fs::read(root.path().join("device_plans/ayaneo.pocket_s2.base.yaml")).unwrap();
+        let output = crate::run_with_args_and_input(
+            &recommendations_args(
+                &root,
+                &["--override", "app.retroarch.provision/video_threaded=false"],
+            ),
+            "",
+        );
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        let result: JsonValue = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(result["readOnly"], true);
+        assert_eq!(result["operationalAuthority"], false);
+        assert_eq!(result["recommendations"][0]["value"], false);
+        assert_eq!(
+            result["recommendations"][0]["source"]["tier"],
+            "exact_model"
+        );
+        assert!(result["recommendations"][0]["destination"]["path"].is_array());
+
+        let restored = crate::run_with_args_and_input(
+            &recommendations_args(
+                &root,
+                &[
+                    "--override",
+                    "app.retroarch.provision/video_threaded=false",
+                    "--restore",
+                    "app.retroarch.provision/video_threaded",
+                ],
+            ),
+            "",
+        );
+        assert_eq!(restored.exit_code, 0, "{}", restored.stderr);
+        let restored: JsonValue = serde_json::from_str(&restored.stdout).unwrap();
+        assert_eq!(restored["recommendations"][0]["value"], true);
+        assert_eq!(
+            fs::read(root.path().join("device_plans/ayaneo.pocket_s2.base.yaml")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn recommendations_explicit_profile_choice_resolves_planless_candidate_without_device_access() {
+        let root = copy_authored_catalog();
+        make_recommendations_profile_compatible(&root);
+        add_synthetic_recommendation(&root);
+        let source =
+            fs::read_to_string(root.path().join("device_profiles/ayaneo.pocket_s2.yaml")).unwrap();
+        let planless = source
+            .replace("ayaneo.pocket_s2", "synthetic.planless")
+            .replace("AYANEO Pocket S2", "Synthetic planless profile");
+        fs::write(
+            root.path().join("device_profiles/synthetic.planless.yaml"),
+            planless,
+        )
+        .unwrap();
+        let before = root.path().join("device_profiles/synthetic.planless.yaml");
+        let bytes_before = fs::read(&before).unwrap();
+        let output = crate::run_with_args_and_input(&recommendations_args(&root, &[]), "");
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        let projection: JsonValue = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(projection["profileId"], "ayaneo.pocket_s2");
+        assert_eq!(projection["operationalAuthority"], false);
+        assert_eq!(projection["recommendations"][0]["value"], true);
+        assert_eq!(fs::read(before).unwrap(), bytes_before);
+        assert!(!output.stdout.contains("serial"));
+    }
+
+    #[test]
+    fn recommendations_dispatch_has_help_and_rejects_adb_or_output_options() {
+        let help = crate::run_with_args_and_input(&["recommendations".into(), "--help".into()], "");
+        assert_eq!(help.exit_code, 0);
+        assert!(help.stdout.contains("read-only"));
+        for forbidden in ["--adb", "--serial", "--output"] {
+            let output =
+                crate::run_with_args_and_input(&["recommendations".into(), forbidden.into()], "");
+            assert_eq!(output.exit_code, 2);
+        }
+    }
+
+    #[test]
+    fn recommendations_rejects_ineligible_facts_and_profile_plan_mismatch() {
+        let root = copy_authored_catalog();
+        let mut ineligible = recommendations_args(&root, &[]);
+        let version_index = ineligible.iter().position(|value| value == "14").unwrap();
+        ineligible[version_index] = "13".into();
+        let output = crate::run_with_args_and_input(&ineligible, "");
+        assert_eq!(output.exit_code, 1);
+        assert!(output.stderr.contains("recommendation_profile_ineligible"));
+
+        let mut mismatch = recommendations_args(&root, &[]);
+        let plan_index = mismatch
+            .iter()
+            .position(|value| value == "ayaneo.pocket_s2.base")
+            .unwrap();
+        mismatch[plan_index] = "konkr.pocket_advance.base".into();
+        let output = crate::run_with_args_and_input(&mismatch, "");
+        assert_eq!(output.exit_code, 1);
+        assert!(output
+            .stderr
+            .contains("recommendation_plan_profile_mismatch"));
+    }
+
+    #[test]
+    fn recommendations_do_not_infer_brand_from_manufacturer() {
+        let root = copy_authored_catalog();
+        add_brand_only_recommendation(&root);
+        make_recommendations_profile_compatible(&root);
+        fs::remove_file(root.path().join("device_profiles/ayaneo.pocket_s2.yaml")).unwrap();
+        let profile_path = root.path().join("device_profiles/synthetic.brandless.yaml");
+        let profile = "schema_version: 1\nkind: device_profile\nid: synthetic.brandless\nname: Synthetic Brandless\nmatch:\n  manufacturer_contains: [AYANEO]\n  model_patterns: ['Pocket S2']\n  android_version:\n    min: 14\ncapability_defaults:\n  adb_available: true\n  apk_install: false\n  shared_storage_write: false\n  app_launch: true\n  shell_command: false\n  package_remove_for_user: false\n  root_shell: false\n  app_data_write: false\n";
+        let profile = profile
+            .replace("apk_install: false", "apk_install: true")
+            .replace("shared_storage_write: false", "shared_storage_write: true")
+            .replace("shell_command: false", "shell_command: true")
+            .replace("app_data_write: false", "app_data_write: true");
+        fs::write(profile_path, profile).unwrap();
+        let plan_path = root.path().join("device_plans/ayaneo.pocket_s2.base.yaml");
+        let plan = fs::read_to_string(&plan_path)
+            .unwrap()
+            .replace("ayaneo.pocket_s2.base", "synthetic.brandless.base")
+            .replace(
+                "device_profile_ref: ayaneo.pocket_s2",
+                "device_profile_ref: synthetic.brandless",
+            );
+        fs::write(plan_path, plan).unwrap();
+        let mut args = recommendations_args(&root, &[]);
+        let brand_option = args.iter().position(|value| value == "--brand").unwrap();
+        args.drain(brand_option..=brand_option + 1);
+        let profile_index = args
+            .iter()
+            .position(|value| value == "ayaneo.pocket_s2")
+            .unwrap();
+        args[profile_index] = "synthetic.brandless".into();
+        let plan_index = args
+            .iter()
+            .position(|value| value == "ayaneo.pocket_s2.base")
+            .unwrap();
+        args[plan_index] = "synthetic.brandless.base".into();
+        let output = crate::run_with_args_and_input(&args, "");
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        let result: JsonValue = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(result["recommendations"][0]["value"], false);
+        assert_eq!(result["recommendations"][0]["source"]["tier"], "generic");
+    }
+
+    #[test]
+    fn recommendations_reject_plan_recipe_with_unavailable_required_capability() {
+        let root = copy_authored_catalog();
+        make_recommendations_profile_compatible(&root);
+        add_synthetic_recommendation(&root);
+        let recipe_path = root.path().join("recipes/app.retroarch.provision.yaml");
+        let recipe = fs::read_to_string(&recipe_path).unwrap();
+        let incompatible = recipe.replacen("capabilities: []", "capabilities: [root_shell]", 1);
+        assert_ne!(incompatible, recipe);
+        fs::write(recipe_path, incompatible).unwrap();
+        let output = crate::run_with_args_and_input(&recommendations_args(&root, &[]), "");
+        assert_eq!(output.exit_code, 1);
+        assert!(output.stderr.contains("recommendation_plan_incompatible"));
+    }
+
+    #[test]
+    fn recommendations_reject_override_and_restore_for_inactive_recipe_destination() {
+        let root = copy_authored_catalog();
+        make_recommendations_profile_compatible(&root);
+        add_synthetic_recommendation(&root);
+        add_synthetic_compatible_recipe(&root);
+        for operation in [
+            ["--override", "app.retroarch.provision/video_threaded=false"],
+            ["--restore", "app.retroarch.provision/video_threaded"],
+        ] {
+            let output =
+                crate::run_with_args_and_input(&recommendations_args(&root, &operation), "");
+            assert_eq!(output.exit_code, 1);
+            assert!(
+                output.stderr.contains("recommendation_override_inactive")
+                    || output.stderr.contains("recommendation_restore_inactive"),
+                "{}",
+                output.stderr
+            );
+        }
     }
 
     fn run_authored_root(root: &TempDir) -> ProcessOutput {

@@ -603,8 +603,17 @@ that address the same App Target and path share one destination.
 Matching ties within one Recipe are errors. Distinct Recipe writes at the
 winning tier follow reviewed Recipe order. Restoring a value removes only that
 property's explicit override before resolving the current context again.
-Parsing and pure resolution do not activate recommendations in Planner or
-create persisted state.
+Parsing and pure resolution do not create persisted state. The standalone
+`emuchef recommendations` command requires an explicit Profile and Plan, then
+uses the existing Planner recipe-availability check with supplied facts. When
+selected Recipes need permission applicability, the invocation must also
+provide an Android API level. The command rejects incompatible Plans and
+override or restore requests whose Recipe is inactive or whose destination
+does not resolve. It returns a read-only projection and grants no execution or
+GUI authority. It does not collect device identity or invoke ADB. Model and
+brand matching use their corresponding supplied facts; manufacturer data does
+not stand in for brand. Overrides and restore requests apply only within the
+invocation.
 
 App Definition saves revalidate Recipes that reference the App against its
 configurations and targets. The save is refused if an edit makes a Recipe

@@ -448,6 +448,20 @@ fn load_device_plans(authored_root: &Path) -> Result<Vec<DevicePlanRecord>, Plan
         .collect()
 }
 
+pub(crate) fn load_plan_recommendations(
+    authored_root: &Path,
+    plan_id: &str,
+) -> Result<Vec<DevicePlanRecommendationYaml>, PlannerLoadError> {
+    let plans = load_device_plans(authored_root)?;
+    let plan = plans
+        .iter()
+        .find(|record| record.plan.id == plan_id)
+        .ok_or_else(|| {
+            PlannerLoadError::new("device_plan_not_found", "Device Plan was not found.")
+        })?;
+    Ok(plan.plan.recommendations.clone())
+}
+
 pub(crate) fn validate_device_plan_files(
     authored_root: &Path,
 ) -> Result<Vec<(PathBuf, PlannerLoadError)>, PlannerLoadError> {

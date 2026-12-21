@@ -140,7 +140,7 @@ pub(crate) fn restore_recommendation(
     explicit_values.remove(identity);
 }
 
-fn managed_property_identity(
+pub(crate) fn managed_property_identity(
     entry: &DevicePlanRecommendationYaml,
     recipes: &[Recipe],
     apps: &[AppDefinitionV1],
