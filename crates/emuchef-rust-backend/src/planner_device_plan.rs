@@ -131,9 +131,30 @@ struct DevicePlanYaml {
     #[serde(default)]
     recipes: Vec<DevicePlanRecipeYaml>,
     #[serde(default)]
+    recommendations: Vec<DevicePlanRecommendationYaml>,
+    #[serde(default)]
     defaults: Mapping,
     #[serde(default)]
     overrides: Mapping,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecommendationTier {
+    ExactModel,
+    Brand,
+    Generic,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevicePlanRecommendationYaml {
+    pub(crate) recipe_ref: String,
+    pub(crate) property_id: String,
+    pub(crate) tier: RecommendationTier,
+    #[serde(default)]
+    pub(crate) matcher: Option<String>,
+    pub(crate) value: JsonValue,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -447,6 +468,11 @@ pub(crate) fn validate_device_plan_paths(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(recipe_catalog_unreadable(error)),
     };
+    let app_definitions = top_level_yaml_files(&authored_root.join("apps"))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|path| crate::authored_models::load_app_definition(path).ok())
+        .collect::<Vec<_>>();
     let mut parsed_plans = Vec::with_capacity(paths.len());
     let mut paths_by_id = BTreeMap::<String, Vec<PathBuf>>::new();
 
@@ -538,6 +564,50 @@ pub(crate) fn validate_device_plan_paths(
                     ),
                 ));
             }
+        }
+
+        for recommendation in &plan.recommendations {
+            if !plan
+                .recipes
+                .iter()
+                .any(|selection| selection.recipe_ref == recommendation.recipe_ref)
+            {
+                issues.push((
+                    path.clone(),
+                    PlannerLoadError::new(
+                        "device_plan_recommendation_recipe_not_selected",
+                        "Device Plan recommendation references a Recipe outside this Plan.",
+                    ),
+                ));
+            }
+        }
+
+        if let Err(error) = crate::recommendation_resolver::validate_plan_recommendations(
+            &plan.recommendations,
+            &recipes,
+            &app_definitions,
+        ) {
+            let code = match error {
+                crate::recommendation_resolver::RecommendationError::UnknownRecipe => {
+                    "device_plan_recommendation_recipe_invalid"
+                }
+                crate::recommendation_resolver::RecommendationError::UnknownManagedProperty => {
+                    "device_plan_recommendation_property_invalid"
+                }
+                crate::recommendation_resolver::RecommendationError::InvalidValue => {
+                    "device_plan_recommendation_value_invalid"
+                }
+                crate::recommendation_resolver::RecommendationError::InvalidMatcher => {
+                    "device_plan_recommendation_matcher_invalid"
+                }
+                crate::recommendation_resolver::RecommendationError::AmbiguousMatch => {
+                    "device_plan_recommendation_ambiguous"
+                }
+            };
+            issues.push((
+                path.clone(),
+                PlannerLoadError::new(code, "Device Plan recommendation is invalid."),
+            ));
         }
 
         if let Err(error) = device_plan_input_bindings(&plan, &recipes) {
@@ -891,4 +961,41 @@ fn is_yaml_extension(path: &Path) -> bool {
         path.extension().and_then(|extension| extension.to_str()),
         Some("yaml" | "yml")
     )
+}
+
+#[cfg(test)]
+mod recommendation_authored_tests {
+    use super::*;
+
+    #[test]
+    fn device_plan_recommendations_are_optional_and_typed() {
+        let base = "schema_version: 1\nkind: device_plan\nid: plan.test\ndevice_profile_ref: profile.test\n";
+        let legacy: DevicePlanYaml = serde_yaml::from_str(base).unwrap();
+        assert!(legacy.recommendations.is_empty());
+
+        let source = format!("{base}recommendations:\n  - recipe_ref: recipe.test\n    property_id: mode\n    tier: exact_model\n    matcher: Model X\n    value: safe\n");
+        let parsed: DevicePlanYaml = serde_yaml::from_str(&source).unwrap();
+        assert_eq!(parsed.recommendations.len(), 1);
+        assert_eq!(
+            parsed.recommendations[0].tier,
+            RecommendationTier::ExactModel
+        );
+        assert_eq!(parsed.recommendations[0].value, serde_json::json!("safe"));
+
+        let invalid = source.replace("tier: exact_model", "tier: invented");
+        assert!(serde_yaml::from_str::<DevicePlanYaml>(&invalid).is_err());
+
+        let authored = tempfile::tempdir().unwrap();
+        let plan_directory = authored.path().join("device_plans");
+        fs::create_dir(&plan_directory).unwrap();
+        let plan_path = plan_directory.join("plan.test.yaml");
+        fs::write(&plan_path, &source).unwrap();
+        let issues = validate_device_plan_files(authored.path()).unwrap();
+        assert!(issues.iter().any(|(path, error)| {
+            path == &plan_path && error.code() == "device_plan_recommendation_recipe_not_selected"
+        }));
+        assert!(issues.iter().any(|(path, error)| {
+            path == &plan_path && error.code() == "device_plan_recommendation_recipe_invalid"
+        }));
+    }
 }

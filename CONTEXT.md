@@ -587,12 +587,24 @@ valid only when the App Definition marks the property clearable. App Definition
 owns intrinsic defaults; Recipe exposure has no local default. Values are
 checked without type coercion, and validators must match the declared type.
 
-`reset: true` records a request for T11 to recompute the applicable
-recommendation. It does not require an App Definition default, and T07 does not
-resolve device recommendations. T11 selects the effective source in this
-order: explicit user choice, exact-model recommendation, brand recommendation,
-then device-independent default. Ambiguous matches and invalid choices fail
-without silent fallback.
+`reset: true` records a request to recompute the applicable recommendation. It
+does not require an App Definition default. The pure crate-private resolver
+accepts an already checked Device Profile and Device Plan context; recommendation
+data does not select a Profile or establish session authority. Device Plans may
+include an optional `recommendations` list. Each entry names a Recipe, managed
+property, matching tier (`exact_model`, `brand`, or `generic`), an exact
+normalized model or brand matcher for scoped tiers, and a typed JSON value.
+Generic entries omit the matcher. Managed values must satisfy the owning App
+Definition, including when a higher-priority value would shadow them. Explicit
+values take priority, followed by exact-model, brand, and generic values.
+Property identity includes the App Definition, its App Target, and the managed
+path. Equal property IDs in separate Apps remain independent; configurations
+that address the same App Target and path share one destination.
+Matching ties within one Recipe are errors. Distinct Recipe writes at the
+winning tier follow reviewed Recipe order. Restoring a value removes only that
+property's explicit override before resolving the current context again.
+Parsing and pure resolution do not activate recommendations in Planner or
+create persisted state.
 
 App Definition saves revalidate Recipes that reference the App against its
 configurations and targets. The save is refused if an edit makes a Recipe
