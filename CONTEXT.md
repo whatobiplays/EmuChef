@@ -596,7 +596,10 @@ property, matching tier (`exact_model`, `brand`, or `generic`), an exact
 normalized model or brand matcher for scoped tiers, and a typed JSON value.
 Generic entries omit the matcher. Managed values must satisfy the owning App
 Definition, including when a higher-priority value would shadow them. Explicit
-values take priority, followed by exact-model, brand, and generic values.
+values take priority, followed by exact-model, brand, and generic values. When
+no recommendation applies, the App Definition's intrinsic default remains in
+control; the optional generic tier does not replace that default. Invalid
+explicit choices fail without silent fallback.
 Property identity includes the App Definition, its App Target, and the managed
 path. Equal property IDs in separate Apps remain independent; configurations
 that address the same App Target and path share one destination.

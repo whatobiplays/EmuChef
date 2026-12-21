@@ -201,7 +201,7 @@ fn project_recommendations(config: &RecommendationCliConfig) -> Result<JsonValue
         .iter()
         .find(|profile| profile["profileId"] == config.profile.as_deref().unwrap_or_default())
         .ok_or("recommendation_profile_not_found")?;
-    if selected["eligibility"] != "eligible" || matched["resolutionStatus"] == "incomplete" {
+    if selected["eligibility"] != "eligible" {
         return Err("recommendation_profile_ineligible");
     }
     if selected["generic"] == true && selected["requiresExplicitChoice"] != true {
@@ -2430,6 +2430,55 @@ mod tests {
         assert_eq!(projection["recommendations"][0]["value"], true);
         assert_eq!(fs::read(before).unwrap(), bytes_before);
         assert!(!output.stdout.contains("serial"));
+    }
+
+    #[test]
+    fn recommendations_explicit_choice_ignores_unrelated_incomplete_profile() {
+        let root = copy_authored_catalog();
+        make_recommendations_profile_compatible(&root);
+        add_synthetic_recommendation(&root);
+
+        let selected_path = root.path().join("device_profiles/ayaneo.pocket_s2.yaml");
+        let original = fs::read_to_string(&selected_path).unwrap();
+        let selected = original.replace("  brand_contains:\n    - AYANEO\n", "");
+        fs::write(selected_path, selected).unwrap();
+        let incomplete = original
+            .replace("ayaneo.pocket_s2", "synthetic.incomplete")
+            .replace("AYANEO Pocket S2", "Synthetic incomplete competitor");
+        fs::write(
+            root.path()
+                .join("device_profiles/synthetic.incomplete.yaml"),
+            incomplete,
+        )
+        .unwrap();
+
+        let mut args = recommendations_args(&root, &[]);
+        let brand_option = args.iter().position(|value| value == "--brand").unwrap();
+        args.drain(brand_option..=brand_option + 1);
+        let snapshot = crate::catalog_source::CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let facts = crate::device_probe::DetectedDeviceFacts {
+            manufacturer: Some("AYANEO".into()),
+            model: Some("Pocket S2".into()),
+            android_version: Some(14),
+            ..Default::default()
+        };
+        let matched = crate::device_profile_resolution::match_device(&snapshot, &facts).unwrap();
+        assert_eq!(matched["resolutionStatus"], "incomplete");
+        assert_eq!(
+            matched["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|profile| profile["profileId"] == "ayaneo.pocket_s2")
+                .unwrap()["eligibility"],
+            "eligible"
+        );
+
+        let output = crate::run_with_args_and_input(&args, "");
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        let projection: JsonValue = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(projection["profileId"], "ayaneo.pocket_s2");
+        assert_eq!(projection["recommendations"][0]["value"], true);
     }
 
     #[test]
