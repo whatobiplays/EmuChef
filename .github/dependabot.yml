@@ -4,3 +4,23 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: npm
+    directory: /apps/config-editor
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /apps/emuchef-app
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /apps/config-editor/src-tauri
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /apps/emuchef-app/src-tauri
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /crates/emuchef-rust-backend
+    schedule:
+      interval: weekly
