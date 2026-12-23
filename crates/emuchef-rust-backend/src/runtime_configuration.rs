@@ -822,7 +822,7 @@ pub(crate) fn prepare_configuration(
     prepare_configuration_with_restriction(request, false)
 }
 
-/// Current profile context supplied by a caller that has just confirmed a profile.
+/// The caller supplies fresh device facts from the session that confirmed the profile.
 /// This value is request-scoped and carries no persisted or reusable authority.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -876,9 +876,11 @@ fn confirmed_saved_inputs(
 
     let recipes = crate::planner::load_top_level_recipes(request.catalog.root())
         .map_err(|_| "saved_device_plan_unresolved")?;
-    let parts = planner_device_plan::load_planner_input_parts(
-        request.catalog.root(),
-        &saved.device_plan,
+    let inventory = planner_device_plan::DevicePlanInventory::load(request.catalog.root())
+        .map_err(|_| "saved_device_plan_unresolved")?;
+    let parts = planner_device_plan::planner_input_parts_from_inventory(
+        &inventory,
+        requested_plan,
         &recipes,
     )
     .map_err(|_| "saved_device_plan_unresolved")?;
@@ -886,9 +888,9 @@ fn confirmed_saved_inputs(
         return Err("confirmed_profile_mismatch");
     }
 
-    let match_result =
-        crate::device_profile_resolution::match_device(&request.catalog, &confirmation.facts)
-            .map_err(|_| "profile_eligibility_unavailable")?;
+    let match_result = inventory
+        .match_device(&confirmation.facts)
+        .map_err(|_| "profile_eligibility_unavailable")?;
     let selected_profile = match_result["profiles"]
         .as_array()
         .and_then(|profiles| {
@@ -2504,6 +2506,68 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn one_inventory_supplies_both_profile_eligibility_and_planner_inputs() {
+        let (temp, catalog, saved) = saved_intent_fixture();
+        require_brand_for_competing_profile(catalog.root());
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let recipes = crate::planner::load_top_level_recipes(catalog.root()).unwrap();
+        let expected_parts = planner_device_plan::load_planner_input_parts(
+            catalog.root(),
+            &saved.device_plan,
+            &recipes,
+        )
+        .unwrap();
+        let expected_match =
+            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
+        assert_eq!(expected_match["resolutionStatus"], "incomplete");
+
+        let inventory = planner_device_plan::DevicePlanInventory::load(catalog.root()).unwrap();
+        temp.close().unwrap();
+        assert_eq!(
+            planner_device_plan::planner_input_parts_from_inventory(
+                &inventory,
+                &saved.device_plan,
+                &recipes,
+            )
+            .unwrap(),
+            expected_parts,
+        );
+        assert_eq!(
+            inventory.match_device(&confirmation.facts).unwrap(),
+            expected_match
+        );
+    }
+
+    #[test]
+    fn matching_still_requires_plan_names_that_ordinary_planning_can_omit() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let path = catalog.root().join("device_plans/plan.beta.yaml");
+        let plan = fs::read_to_string(&path).unwrap();
+        fs::write(path, plan.replace("name: Beta\n", "")).unwrap();
+        let recipes = crate::planner::load_top_level_recipes(catalog.root()).unwrap();
+        let parts =
+            planner_device_plan::load_planner_input_parts(catalog.root(), "plan.beta", &recipes)
+                .unwrap();
+        assert_eq!(parts.device_plan_name, None);
+
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert!(
+            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).is_err()
+        );
+        assert_eq!(
+            confirmed_saved_inputs(
+                &saved_intent_request(catalog, "plan.alpha"),
+                &saved,
+                Some(&confirmation),
+            )
+            .unwrap_err(),
+            "profile_eligibility_unavailable",
+        );
     }
 
     #[test]

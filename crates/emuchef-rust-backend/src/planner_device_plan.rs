@@ -70,6 +70,7 @@ struct DeviceProfileRecord {
     #[cfg(test)]
     path: PathBuf,
     profile: DeviceProfileYaml,
+    source: String,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +78,34 @@ struct DevicePlanRecord {
     #[cfg(test)]
     path: PathBuf,
     plan: DevicePlanYaml,
+    source: String,
+}
+
+/// Matching needs metadata the planner ignores. Keep each validated document
+/// with its planner record so both views use the same catalog contents.
+pub(crate) struct DevicePlanInventory {
+    profiles: Vec<DeviceProfileRecord>,
+    plans: Vec<DevicePlanRecord>,
+}
+
+impl DevicePlanInventory {
+    pub(crate) fn load(root: &Path) -> Result<Self, PlannerLoadError> {
+        Ok(Self {
+            profiles: load_device_profiles(root)?,
+            plans: load_device_plans(root)?,
+        })
+    }
+
+    pub(crate) fn match_device(
+        &self,
+        facts: &DetectedDeviceFacts,
+    ) -> Result<JsonValue, serde_yaml::Error> {
+        crate::device_profile_resolution::match_device_from_sources(
+            self.profiles.iter().map(|record| record.source.as_str()),
+            self.plans.iter().map(|record| record.source.as_str()),
+            facts,
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -319,8 +348,20 @@ pub(crate) fn load_planner_input_parts(
     device_plan_ref: &str,
     recipes: &[Recipe],
 ) -> Result<PlannerInputParts, PlannerLoadError> {
-    let profile_records = load_device_profiles(authored_root)?;
-    let plan_records = load_device_plans(authored_root)?;
+    planner_input_parts_from_inventory(
+        &DevicePlanInventory::load(authored_root)?,
+        device_plan_ref,
+        recipes,
+    )
+}
+
+pub(crate) fn planner_input_parts_from_inventory(
+    inventory: &DevicePlanInventory,
+    device_plan_ref: &str,
+    recipes: &[Recipe],
+) -> Result<PlannerInputParts, PlannerLoadError> {
+    let profile_records = &inventory.profiles;
+    let plan_records = &inventory.plans;
     let plan = plan_records
         .iter()
         .find(|record| record.plan.id == device_plan_ref)
@@ -411,7 +452,8 @@ fn load_device_profiles(
     top_level_yaml_files(&authored_root.join("device_profiles"))?
         .into_iter()
         .map(|path| {
-            let profile = parse_authored_yaml::<DeviceProfileYaml>(&path, "device_profile")?;
+            let (profile, source) =
+                parse_authored_yaml_with_source::<DeviceProfileYaml>(&path, "device_profile")?;
             if !seen_ids.insert(profile.id.clone()) {
                 return Err(PlannerLoadError::new(
                     "device_profile_id_conflict",
@@ -422,6 +464,7 @@ fn load_device_profiles(
                 #[cfg(test)]
                 path,
                 profile,
+                source,
             })
         })
         .collect()
@@ -432,7 +475,8 @@ fn load_device_plans(authored_root: &Path) -> Result<Vec<DevicePlanRecord>, Plan
     top_level_yaml_files(&authored_root.join("device_plans"))?
         .into_iter()
         .map(|path| {
-            let plan = parse_authored_yaml::<DevicePlanYaml>(&path, "device_plan")?;
+            let (plan, source) =
+                parse_authored_yaml_with_source::<DevicePlanYaml>(&path, "device_plan")?;
             if !seen_ids.insert(plan.id.clone()) {
                 return Err(PlannerLoadError::new(
                     "device_plan_id_conflict",
@@ -443,6 +487,7 @@ fn load_device_plans(authored_root: &Path) -> Result<Vec<DevicePlanRecord>, Plan
                 #[cfg(test)]
                 path,
                 plan,
+                source,
             })
         })
         .collect()
@@ -711,6 +756,16 @@ fn parse_authored_yaml<T>(path: &Path, expected_kind: &str) -> Result<T, Planner
 where
     T: for<'de> Deserialize<'de>,
 {
+    parse_authored_yaml_with_source(path, expected_kind).map(|(record, _)| record)
+}
+
+fn parse_authored_yaml_with_source<T>(
+    path: &Path,
+    expected_kind: &str,
+) -> Result<(T, String), PlannerLoadError>
+where
+    T: for<'de> Deserialize<'de>,
+{
     let text = fs::read_to_string(path).map_err(|error| {
         PlannerLoadError::new("io", format!("Failed to read {}: {error}", path.display()))
     })?;
@@ -758,7 +813,7 @@ where
         ));
     }
 
-    serde_yaml::from_value(value).map_err(|error| {
+    let record = serde_yaml::from_value(value).map_err(|error| {
         PlannerLoadError::new(
             "authored_data_invalid",
             format!(
@@ -766,7 +821,8 @@ where
                 path_file_name(path)
             ),
         )
-    })
+    })?;
+    Ok((record, text))
 }
 
 fn selected_recipe_refs(plan: &DevicePlanYaml) -> Vec<String> {

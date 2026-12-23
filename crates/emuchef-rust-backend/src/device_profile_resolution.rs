@@ -84,6 +84,28 @@ pub(crate) fn match_device(
 ) -> Result<Value, ApiError> {
     let profiles: Vec<ProfileYaml> = load_yaml_directory(snapshot.root(), "device_profiles")?;
     let plans: Vec<PlanYaml> = load_yaml_directory(snapshot.root(), "device_plans")?;
+    Ok(resolve_profiles(profiles, &plans, facts))
+}
+
+pub(crate) fn match_device_from_sources<'a>(
+    profiles: impl Iterator<Item = &'a str>,
+    plans: impl Iterator<Item = &'a str>,
+    facts: &DetectedDeviceFacts,
+) -> Result<Value, serde_yaml::Error> {
+    let profiles = profiles
+        .map(serde_yaml::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    let plans = plans
+        .map(serde_yaml::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(resolve_profiles(profiles, &plans, facts))
+}
+
+fn resolve_profiles(
+    profiles: Vec<ProfileYaml>,
+    plans: &[PlanYaml],
+    facts: &DetectedDeviceFacts,
+) -> Value {
     let mut resolved = Vec::new();
     let explicit_only_model = facts.model.as_deref().is_some_and(|model| {
         profiles.iter().any(|profile| {
@@ -177,13 +199,11 @@ pub(crate) fn match_device(
         })
         .collect();
     let blocked = eligible.is_empty() && generic.is_empty();
-    Ok(
-        json!({ "profiles": resolved, "resolutionStatus": status, "selectedProfileId": selected,
+    json!({ "profiles": resolved, "resolutionStatus": status, "selectedProfileId": selected,
         "confidence": resolved.iter().filter(|p| !p.generic && p.eligibility != Eligibility::Incompatible).max_by_key(|p| match p.confidence.as_str() { "exact" => 3, "high" => 2, _ => 1 }).map(|p| p.confidence.as_str()).unwrap_or("none"),
         "recommendedPlanId": recommended, "requiresExplicitChoice": !automatic && !blocked,
         "candidates": candidates, "safeGenericPlans": generic, "blankSetupPlans": blank,
-        "blocked": blocked, "blockReason": blocked.then_some("Device identification is incomplete or unsupported. Read device information again.") }),
-    )
+        "blocked": blocked, "blockReason": blocked.then_some("Device identification is incomplete or unsupported. Read device information again.") })
 }
 
 fn load_yaml_directory<T: for<'de> Deserialize<'de>>(
