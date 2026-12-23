@@ -829,7 +829,7 @@ pub(crate) fn prepare_configuration(
 pub(crate) struct CurrentProfileConfirmation {
     pub profile_id: String,
     pub device_plan_id: String,
-    pub catalog_identity: Option<CatalogIdentity>,
+    pub catalog: CatalogSnapshot,
     pub facts: crate::device_probe::DetectedDeviceFacts,
 }
 
@@ -858,7 +858,12 @@ fn confirmed_saved_inputs(
     confirmation: Option<&CurrentProfileConfirmation>,
 ) -> Result<(Vec<Recipe>, PlannerInputParts), &'static str> {
     let confirmation = confirmation.ok_or("profile_confirmation_required")?;
-    if confirmation.catalog_identity != request.catalog.identity().cloned() {
+    let same_catalog = match (confirmation.catalog.identity(), request.catalog.identity()) {
+        (Some(confirmed), Some(requested)) => confirmed == requested,
+        (None, None) => confirmation.catalog.root() == request.catalog.root(),
+        _ => false,
+    };
+    if !same_catalog {
         return Err("profile_confirmation_stale");
     }
     let requested_plan = request
@@ -2294,6 +2299,7 @@ mod tests {
     }
 
     fn profile_confirmation(
+        catalog: &CatalogSnapshot,
         profile_id: &str,
         plan_id: &str,
         model: &str,
@@ -2301,7 +2307,7 @@ mod tests {
         CurrentProfileConfirmation {
             profile_id: profile_id.to_string(),
             device_plan_id: plan_id.to_string(),
-            catalog_identity: None,
+            catalog: catalog.clone(),
             facts: crate::device_probe::DetectedDeviceFacts {
                 model: Some(model.to_string()),
                 ..Default::default()
@@ -2326,7 +2332,8 @@ mod tests {
     #[test]
     fn saved_intent_preflight_admits_only_fresh_matching_plan_and_profile() {
         let (_temp, catalog, saved) = saved_v2_intent_fixture();
-        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         let prepared = prepare_confirmed_saved_configuration(
             saved_intent_request(catalog.clone(), "plan.alpha"),
             saved,
@@ -2362,7 +2369,8 @@ mod tests {
     fn assert_reassigned_plan_requires_repair(root: &Path, saved: UserConfiguration) {
         reassign_alpha_plan(root);
         let current = CatalogSnapshot::legacy_local(root).unwrap();
-        let confirmation = profile_confirmation("profile.beta", "plan.alpha", "BetaDevice");
+        let confirmation =
+            profile_confirmation(&current, "profile.beta", "plan.alpha", "BetaDevice");
 
         assert_eq!(
             prepare_confirmed_saved_configuration(
@@ -2379,7 +2387,12 @@ mod tests {
     fn saved_intent_preflight_keeps_the_validated_plan_if_the_file_changes() {
         let (_temp, catalog, saved) = saved_v2_intent_fixture();
         let request = saved_intent_request(catalog, "plan.alpha");
-        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let confirmation = profile_confirmation(
+            &request.catalog,
+            "profile.alpha",
+            "plan.alpha",
+            "AlphaDevice",
+        );
         let (recipes, parts) =
             confirmed_saved_inputs(&request, &saved, Some(&confirmation)).unwrap();
 
@@ -2426,7 +2439,8 @@ mod tests {
     #[test]
     fn saved_intent_preflight_requires_repair_without_an_originating_contract() {
         let (_temp, catalog, saved) = saved_intent_fixture();
-        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         assert_eq!(
             prepare_confirmed_saved_configuration(
                 saved_intent_request(catalog, "plan.alpha"),
@@ -2442,7 +2456,8 @@ mod tests {
     fn saved_intent_preflight_waits_for_complete_model_identification() {
         let (_temp, catalog, saved) = saved_v2_intent_fixture();
         require_brand_for_competing_profile(catalog.root());
-        let mut confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let mut confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         let matches =
             crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
         assert_eq!(matches["resolutionStatus"], "incomplete");
@@ -2504,7 +2519,8 @@ mod tests {
             catalog.root(),
         )
         .unwrap();
-        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         let matches =
             crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
         assert_eq!(matches["resolutionStatus"], "incomplete");
@@ -2518,7 +2534,86 @@ mod tests {
     }
 
     #[test]
-    fn saved_intent_preflight_rejects_absent_stale_cross_profile_and_wrong_plan() {
+    fn legacy_confirmation_matches_only_the_same_canonical_catalog_root() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_other_temp, other, _) = saved_v2_intent_fixture();
+        let alias = CatalogSnapshot::legacy_local(catalog.root().join("recipes/..")).unwrap();
+        let confirmation =
+            profile_confirmation(&alias, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let request = saved_intent_request(catalog, "plan.alpha");
+        let prepared = prepare_confirmed_saved_configuration(
+            request.clone(),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared
+                .user_configuration_bindings
+                .get("shared.recipe/value"),
+            Some(&json!("saved-non-default"))
+        );
+
+        let different = profile_confirmation(&other, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(request, saved, Some(&different)).err(),
+            Some("profile_confirmation_stale")
+        );
+    }
+
+    #[test]
+    fn identified_confirmation_compares_catalog_identity_independently_of_root() {
+        use crate::catalog_source::{CatalogSource, CatalogSourceKind, LocalCatalogSource};
+
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_other_temp, other, _) = saved_v2_intent_fixture();
+        let identified = |root: &Path, version: &str| {
+            LocalCatalogSource::new(
+                root,
+                CatalogIdentity {
+                    source_kind: CatalogSourceKind::Bundled,
+                    source_id: "example.catalog".into(),
+                    version: Some(version.into()),
+                    cache_key: None,
+                    content_digest: None,
+                },
+            )
+            .resolve()
+            .unwrap()
+        };
+        let current = identified(catalog.root(), "current");
+        let equivalent = identified(other.root(), "current");
+        let previous = identified(catalog.root(), "previous");
+        let confirmation =
+            profile_confirmation(&current, "profile.alpha", "plan.alpha", "AlphaDevice");
+        prepare_confirmed_saved_configuration(
+            saved_intent_request(equivalent, "plan.alpha"),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+
+        for (confirmed, requested) in [
+            (&previous, &current),
+            (&current, &catalog),
+            (&catalog, &current),
+        ] {
+            let confirmation =
+                profile_confirmation(confirmed, "profile.alpha", "plan.alpha", "AlphaDevice");
+            assert_eq!(
+                prepare_confirmed_saved_configuration(
+                    saved_intent_request(requested.clone(), "plan.alpha"),
+                    saved.clone(),
+                    Some(&confirmation),
+                )
+                .err(),
+                Some("profile_confirmation_stale")
+            );
+        }
+    }
+
+    #[test]
+    fn saved_intent_preflight_rejects_absent_cross_profile_and_wrong_plan() {
         let (_temp, catalog, saved) = saved_intent_fixture();
 
         assert_eq!(
@@ -2532,26 +2627,8 @@ mod tests {
             "profile_confirmation_required"
         );
 
-        let mut stale = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
-        stale.catalog_identity = Some(crate::catalog_source::CatalogIdentity {
-            source_kind: crate::catalog_source::CatalogSourceKind::Bundled,
-            source_id: "stale.catalog".into(),
-            version: Some("old".into()),
-            cache_key: None,
-            content_digest: None,
-        });
-        assert_eq!(
-            prepare_confirmed_saved_configuration(
-                saved_intent_request(catalog.clone(), "plan.alpha"),
-                saved.clone(),
-                Some(&stale),
-            )
-            .err()
-            .unwrap(),
-            "profile_confirmation_stale"
-        );
-
-        let ineligible = profile_confirmation("profile.alpha", "plan.alpha", "BetaDevice");
+        let ineligible =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "BetaDevice");
         assert_eq!(
             prepare_confirmed_saved_configuration(
                 saved_intent_request(catalog.clone(), "plan.alpha"),
@@ -2563,7 +2640,8 @@ mod tests {
             "confirmed_profile_ineligible"
         );
 
-        let other_profile = profile_confirmation("profile.beta", "plan.alpha", "BetaDevice");
+        let other_profile =
+            profile_confirmation(&catalog, "profile.beta", "plan.alpha", "BetaDevice");
         assert_eq!(
             prepare_confirmed_saved_configuration(
                 saved_intent_request(catalog.clone(), "plan.alpha"),
@@ -2575,7 +2653,7 @@ mod tests {
             "confirmed_profile_mismatch"
         );
 
-        let wrong_plan = profile_confirmation("profile.beta", "plan.beta", "BetaDevice");
+        let wrong_plan = profile_confirmation(&catalog, "profile.beta", "plan.beta", "BetaDevice");
         assert_eq!(
             prepare_confirmed_saved_configuration(
                 saved_intent_request(catalog, "plan.beta"),
@@ -2605,7 +2683,8 @@ mod tests {
     #[test]
     fn saved_intent_preflight_requires_the_saved_recipe_selection_and_order() {
         let (temp, catalog, saved) = saved_v2_intent_fixture();
-        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         fs::write(
             catalog.root().join("recipes/extra.yaml"),
             "schema_version: 1\nkind: recipe\nid: extra.recipe\nname: Extra recipe\nrecipe_dependencies: []\nprovides:\n features: []\ninputs: {}\nartifacts: {}\nartifact_groups: {}\nsteps: []\n",
@@ -2643,7 +2722,8 @@ mod tests {
     #[test]
     fn matching_confirmation_preserves_only_saved_explicit_entries() {
         let (_temp, catalog, saved) = saved_v2_intent_fixture();
-        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         let mut request = saved_intent_request(catalog, "plan.alpha");
         request.selected_recipes = Some(saved.selected_recipes.clone());
         let prepared =
@@ -2671,7 +2751,8 @@ mod tests {
     fn unresolved_saved_plan_is_rejected_before_binding_resolution() {
         let (_temp, catalog, mut saved) = saved_intent_fixture();
         saved.device_plan = "missing.plan".into();
-        let confirmation = profile_confirmation("profile.alpha", "missing.plan", "AlphaDevice");
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "missing.plan", "AlphaDevice");
         let mut request = saved_intent_request(catalog, "missing.plan");
         request.device_plan = Some("missing.plan".into());
         assert_eq!(
