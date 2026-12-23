@@ -915,6 +915,16 @@ fn confirmed_saved_inputs(
         return Err("saved_configuration_repair_required");
     }
 
+    // The planner expands recipes in request order. Restore the same ordered
+    // selection that was checked against the saved baseline.
+    if request
+        .selected_recipes
+        .as_ref()
+        .is_some_and(|selection| selection != &saved.selected_recipes)
+    {
+        return Err("saved_recipe_selection_mismatch");
+    }
+
     Ok((recipes, parts))
 }
 
@@ -2509,15 +2519,51 @@ mod tests {
     }
 
     #[test]
+    fn saved_intent_preflight_requires_the_saved_recipe_selection_and_order() {
+        let (temp, catalog, saved) = saved_v2_intent_fixture();
+        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        fs::write(
+            catalog.root().join("recipes/extra.yaml"),
+            "schema_version: 1\nkind: recipe\nid: extra.recipe\nname: Extra recipe\nrecipe_dependencies: []\nprovides:\n features: []\ninputs: {}\nartifacts: {}\nartifact_groups: {}\nsteps: []\n",
+        )
+        .unwrap();
+
+        let mut both = saved.clone();
+        both.selected_recipes.push("extra.recipe".into());
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut both,
+            &temp.path().join("both.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        for (saved, selection) in [
+            (&saved, both.selected_recipes.clone()),
+            (&saved, vec![]),
+            (&both, vec!["extra.recipe".into(), "shared.recipe".into()]),
+        ] {
+            let mut request = saved_intent_request(catalog.clone(), "plan.alpha");
+            request.selected_recipes = Some(selection.clone());
+            let mut ordinary_request = request.clone();
+            ordinary_request.user_configuration =
+                Some(UserConfigurationSource::Inline(Box::new(saved.clone())));
+            let ordinary = prepare_configuration(ordinary_request).unwrap();
+            assert_eq!(ordinary.expanded_recipe_refs, selection);
+            assert_eq!(
+                prepare_confirmed_saved_configuration(request, saved.clone(), Some(&confirmation))
+                    .err(),
+                Some("saved_recipe_selection_mismatch")
+            );
+        }
+    }
+
+    #[test]
     fn matching_confirmation_preserves_only_saved_explicit_entries() {
         let (_temp, catalog, saved) = saved_v2_intent_fixture();
         let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
-        let prepared = prepare_confirmed_saved_configuration(
-            saved_intent_request(catalog, "plan.alpha"),
-            saved,
-            Some(&confirmation),
-        )
-        .unwrap();
+        let mut request = saved_intent_request(catalog, "plan.alpha");
+        request.selected_recipes = Some(saved.selected_recipes.clone());
+        let prepared =
+            prepare_confirmed_saved_configuration(request, saved, Some(&confirmation)).unwrap();
         assert_eq!(prepared.effective_device_plan, "plan.alpha");
         assert_eq!(
             prepared
