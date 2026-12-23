@@ -837,10 +837,26 @@ pub(crate) struct CurrentProfileConfirmation {
 /// Accepted intent continues through the shared configuration and binding resolver.
 #[allow(dead_code)]
 pub(crate) fn prepare_confirmed_saved_configuration(
-    mut request: ConfigurationContextRequest,
+    request: ConfigurationContextRequest,
     saved: UserConfiguration,
     confirmation: Option<&CurrentProfileConfirmation>,
 ) -> Result<PreparedConfiguration, &'static str> {
+    let (recipes, parts) = confirmed_saved_inputs(&request, &saved, confirmation)?;
+    Ok(prepare_loaded_configuration(
+        request,
+        false,
+        parts.device_plan_ref.clone(),
+        Some(saved),
+        recipes,
+        Ok(parts),
+    ))
+}
+
+fn confirmed_saved_inputs(
+    request: &ConfigurationContextRequest,
+    saved: &UserConfiguration,
+    confirmation: Option<&CurrentProfileConfirmation>,
+) -> Result<(Vec<Recipe>, PlannerInputParts), &'static str> {
     let confirmation = confirmation.ok_or("profile_confirmation_required")?;
     if confirmation.catalog_identity != request.catalog.identity().cloned() {
         return Err("profile_confirmation_stale");
@@ -884,23 +900,31 @@ pub(crate) fn prepare_confirmed_saved_configuration(
         return Err("confirmed_profile_ineligible");
     }
 
-    request.user_configuration = Some(UserConfigurationSource::Inline(Box::new(saved)));
-    prepare_configuration(request).map_err(|_| "saved_configuration_prepare_failed")
+    // The saved plan fingerprint includes its originating profile. A plan ID
+    // can survive reassignment, and legacy setups have no baseline to compare.
+    let current = user_configuration::compatibility_baseline_from_parts(
+        saved,
+        request.catalog.root(),
+        &recipes,
+        &parts,
+    )
+    .map_err(|_| "saved_configuration_repair_required")?;
+    if user_configuration::compatibility_baseline_state(saved, &current)
+        != user_configuration::CompatibilityBaselineState::Unchanged
+    {
+        return Err("saved_configuration_repair_required");
+    }
+
+    Ok((recipes, parts))
 }
 
 fn prepare_configuration_with_restriction(
-    request: ConfigurationContextRequest,
+    mut request: ConfigurationContextRequest,
     restrict_privileged_execution: bool,
 ) -> Result<PreparedConfiguration, ConfigurationContextError> {
     let recipes = crate::planner::load_top_level_recipes(request.catalog.root())
         .map_err(ConfigurationContextError::Catalog)?;
-    let recipe_map = recipes
-        .iter()
-        .cloned()
-        .map(|recipe| (recipe.id.clone(), recipe))
-        .collect::<HashMap<_, _>>();
-
-    let saved = match request.user_configuration {
+    let saved = match request.user_configuration.take() {
         Some(UserConfigurationSource::Reference(reference)) => Some(
             user_configuration::load_user_configuration_reference(
                 request.configuration_root.as_deref(),
@@ -922,12 +946,38 @@ fn prepare_configuration_with_restriction(
         })
         .ok_or(ConfigurationContextError::MissingDevicePlan)?;
 
-    let mut diagnostics = Vec::new();
-    let device_plan_parts = match planner_device_plan::load_planner_input_parts(
+    let parts = planner_device_plan::load_planner_input_parts(
         request.catalog.root(),
         &effective_device_plan,
         &recipes,
-    ) {
+    );
+    Ok(prepare_loaded_configuration(
+        request,
+        restrict_privileged_execution,
+        effective_device_plan,
+        saved,
+        recipes,
+        parts,
+    ))
+}
+
+// Resolve the exact inputs supplied by the caller. Reloading a confirmed plan
+// here could apply saved choices to a profile assigned after validation.
+fn prepare_loaded_configuration(
+    request: ConfigurationContextRequest,
+    restrict_privileged_execution: bool,
+    effective_device_plan: String,
+    saved: Option<UserConfiguration>,
+    recipes: Vec<Recipe>,
+    parts: Result<PlannerInputParts, PlannerLoadError>,
+) -> PreparedConfiguration {
+    let recipe_map = recipes
+        .iter()
+        .cloned()
+        .map(|recipe| (recipe.id.clone(), recipe))
+        .collect::<HashMap<_, _>>();
+    let mut diagnostics = Vec::new();
+    let device_plan_parts = match parts {
         Ok(parts) => Some(parts),
         Err(error) => {
             diagnostics.push(planner_load_diagnostic(&error, &effective_device_plan));
@@ -996,7 +1046,7 @@ fn prepare_configuration_with_restriction(
         &binding_resolution.resolved_inputs,
     ));
 
-    Ok(PreparedConfiguration {
+    PreparedConfiguration {
         catalog: request.catalog,
         effective_device_plan,
         recipes,
@@ -1022,7 +1072,7 @@ fn prepare_configuration_with_restriction(
         target_device: request.target_device,
         binding_resolution,
         diagnostics,
-    })
+    }
 }
 
 impl PreparedConfiguration {
@@ -2203,6 +2253,17 @@ mod tests {
         (temp, catalog, saved)
     }
 
+    fn saved_v2_intent_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        (temp, catalog, saved)
+    }
+
     fn saved_intent_request(catalog: CatalogSnapshot, plan: &str) -> ConfigurationContextRequest {
         ConfigurationContextRequest {
             catalog,
@@ -2249,7 +2310,7 @@ mod tests {
 
     #[test]
     fn saved_intent_preflight_admits_only_fresh_matching_plan_and_profile() {
-        let (_temp, catalog, saved) = saved_intent_fixture();
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
         let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
         let prepared = prepare_confirmed_saved_configuration(
             saved_intent_request(catalog.clone(), "plan.alpha"),
@@ -2275,6 +2336,91 @@ mod tests {
             .any(|binding| binding.key == "shared.recipe/value"
                 && binding.value == Some(json!("saved-non-default"))
                 && binding.source == Some(BindingSource::UserConfiguration)));
+    }
+
+    fn reassign_alpha_plan(root: &Path) {
+        let plan = root.join("device_plans/plan.alpha.yaml");
+        let original = fs::read_to_string(&plan).unwrap();
+        fs::write(&plan, original.replace("profile.alpha", "profile.beta")).unwrap();
+    }
+
+    fn assert_reassigned_plan_requires_repair(root: &Path, saved: UserConfiguration) {
+        reassign_alpha_plan(root);
+        let current = CatalogSnapshot::legacy_local(root).unwrap();
+        let confirmation = profile_confirmation("profile.beta", "plan.alpha", "BetaDevice");
+
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(current, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("saved_configuration_repair_required")
+        );
+    }
+
+    #[test]
+    fn saved_intent_preflight_keeps_the_validated_plan_if_the_file_changes() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let request = saved_intent_request(catalog, "plan.alpha");
+        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let (recipes, parts) =
+            confirmed_saved_inputs(&request, &saved, Some(&confirmation)).unwrap();
+
+        reassign_alpha_plan(request.catalog.root());
+        let reloaded = prepare_configuration(request.clone()).unwrap();
+        assert_eq!(
+            reloaded.device_plan_parts.unwrap().device_profile_ref,
+            "profile.beta"
+        );
+
+        let prepared = prepare_loaded_configuration(
+            request,
+            false,
+            parts.device_plan_ref.clone(),
+            Some(saved),
+            recipes,
+            Ok(parts),
+        );
+        let input = prepared.planner_input("review".into()).unwrap();
+        assert_eq!(input.device_profile_ref, "profile.alpha");
+        assert_eq!(
+            input.user_configuration_bindings.get("shared.recipe/value"),
+            Some(&json!("saved-non-default"))
+        );
+    }
+
+    #[test]
+    fn saved_intent_preflight_rejects_a_plan_reassigned_to_another_profile() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        assert_reassigned_plan_requires_repair(catalog.root(), saved);
+    }
+
+    #[test]
+    fn saved_intent_preflight_ignores_a_matching_nested_catalog() {
+        let (temp, _nested, saved) = saved_v2_intent_fixture();
+        let (_outer_temp, outer, _) = saved_intent_fixture();
+        // The snapshot root has its own plans alongside the old authored/ catalog.
+        for directory in ["recipes", "device_profiles", "device_plans"] {
+            fs::rename(outer.root().join(directory), temp.path().join(directory)).unwrap();
+        }
+        assert_reassigned_plan_requires_repair(temp.path(), saved);
+    }
+
+    #[test]
+    fn saved_intent_preflight_requires_repair_without_an_originating_contract() {
+        let (_temp, catalog, saved) = saved_intent_fixture();
+        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("saved_configuration_repair_required")
+        );
     }
 
     #[test]
@@ -2364,7 +2510,7 @@ mod tests {
 
     #[test]
     fn matching_confirmation_preserves_only_saved_explicit_entries() {
-        let (_temp, catalog, saved) = saved_intent_fixture();
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
         let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
         let prepared = prepare_confirmed_saved_configuration(
             saved_intent_request(catalog, "plan.alpha"),

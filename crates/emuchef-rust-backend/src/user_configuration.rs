@@ -773,7 +773,17 @@ pub fn build_compatibility_baseline(
             "The selected device setup cannot establish a compatibility baseline: {error}"
         ))
     })?;
-    let app_definitions = catalog::load_app_definition_catalog(&normalized_root)
+    compatibility_baseline_from_parts(configuration, &normalized_root, &recipes, &parts)
+}
+
+/// Fingerprint the plan and recipes already loaded from this catalog root.
+pub(crate) fn compatibility_baseline_from_parts(
+    configuration: &UserConfiguration,
+    root: &Path,
+    recipes: &[Recipe],
+    parts: &planner_device_plan::PlannerInputParts,
+) -> Result<SavedCompatibilityBaseline, UserConfigurationLoadError> {
+    let app_definitions = catalog::load_app_definition_catalog(root)
         .entries
         .into_iter()
         .map(|(_, app)| (app.id.clone(), app))
