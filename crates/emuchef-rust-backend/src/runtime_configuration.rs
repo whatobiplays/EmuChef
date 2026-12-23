@@ -892,6 +892,11 @@ fn confirmed_saved_inputs(
                 .find(|profile| profile["profileId"] == confirmation.profile_id)
         })
         .ok_or("confirmed_profile_unresolved")?;
+    // Missing evidence for a competing model blocks model selection. A confirmed
+    // generic fallback still has to satisfy its own eligibility and plan checks.
+    if match_result["resolutionStatus"] == "incomplete" && selected_profile["generic"] != true {
+        return Err("profile_identification_incomplete");
+    }
     if selected_profile["eligibility"] != "eligible"
         || !selected_profile["plans"]
             .as_array()
@@ -2431,6 +2436,85 @@ mod tests {
             .err(),
             Some("saved_configuration_repair_required")
         );
+    }
+
+    #[test]
+    fn saved_intent_preflight_waits_for_complete_model_identification() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        require_brand_for_competing_profile(catalog.root());
+        let mut confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let matches =
+            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
+        assert_eq!(matches["resolutionStatus"], "incomplete");
+        assert_eq!(matches["candidates"][0]["profileId"], "profile.alpha");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog.clone(), "plan.alpha"),
+                saved.clone(),
+                Some(&confirmation),
+            )
+            .err(),
+            Some("profile_identification_incomplete")
+        );
+
+        for (brand, status) in [("Beta", "choice_required"), ("Alpha", "resolved")] {
+            confirmation.facts.brand = Some(brand.into());
+            let matches =
+                crate::device_profile_resolution::match_device(&catalog, &confirmation.facts)
+                    .unwrap();
+            assert_eq!(matches["resolutionStatus"], status);
+            let prepared = prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog.clone(), "plan.alpha"),
+                saved.clone(),
+                Some(&confirmation),
+            )
+            .unwrap();
+            assert_eq!(
+                prepared
+                    .user_configuration_bindings
+                    .get("shared.recipe/value"),
+                Some(&json!("saved-non-default"))
+            );
+        }
+    }
+
+    fn require_brand_for_competing_profile(root: &Path) {
+        let path = root.join("device_profiles/profile.beta.yaml");
+        let profile = fs::read_to_string(&path).unwrap();
+        fs::write(
+            path,
+            profile.replace(
+                "model_patterns: ['^BetaDevice$']",
+                "model_patterns: ['^AlphaDevice$']\n brand_contains: [Beta]",
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn incomplete_model_identification_allows_a_confirmed_eligible_generic_profile() {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        require_brand_for_competing_profile(catalog.root());
+        let path = catalog.root().join("device_profiles/profile.alpha.yaml");
+        let profile = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{profile}metadata:\n safe_generic: true\n")).unwrap();
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        let confirmation = profile_confirmation("profile.alpha", "plan.alpha", "AlphaDevice");
+        let matches =
+            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
+        assert_eq!(matches["resolutionStatus"], "incomplete");
+        assert_eq!(matches["safeGenericPlans"][0]["profileId"], "profile.alpha");
+        prepare_confirmed_saved_configuration(
+            saved_intent_request(catalog, "plan.alpha"),
+            saved,
+            Some(&confirmation),
+        )
+        .unwrap();
     }
 
     #[test]
