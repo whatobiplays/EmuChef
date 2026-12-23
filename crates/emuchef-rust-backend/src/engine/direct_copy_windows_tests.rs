@@ -155,11 +155,15 @@ fn exercise(cancel: bool) {
     blocked();
     mark(d, if cancel { "cancel" } else { "finish" });
     wait(d, "completed");
-    for process in processes {
+    for (name, process) in ["client", "descendant"].into_iter().zip(processes) {
         // SAFETY: the retained handle identifies the original process even after exit.
+        let start = Instant::now();
+        let outcome = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
         assert_eq!(
-            unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
-            0
+            outcome,
+            0,
+            "{name} process wait returned {outcome} after {:?} (expected WAIT_OBJECT_0)",
+            start.elapsed()
         );
     }
     blocked();
