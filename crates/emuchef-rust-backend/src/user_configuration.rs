@@ -773,10 +773,41 @@ pub fn build_compatibility_baseline(
             "The selected device setup cannot establish a compatibility baseline: {error}"
         ))
     })?;
-    let app_definitions = catalog::load_app_definition_catalog(&normalized_root)
+    compatibility_baseline_from_parts(configuration, &normalized_root, &recipes, &parts)
+}
+
+/// Fingerprint the plan and recipes already loaded from this catalog root.
+pub(crate) fn compatibility_baseline_from_parts(
+    configuration: &UserConfiguration,
+    root: &Path,
+    recipes: &[Recipe],
+    parts: &planner_device_plan::PlannerInputParts,
+) -> Result<SavedCompatibilityBaseline, UserConfigurationLoadError> {
+    let app_definitions = catalog::load_app_definition_catalog(root)
         .entries
         .into_iter()
-        .map(|(_, app)| (app.id.clone(), app))
+        .map(|(_, app)| app)
+        .collect::<Vec<_>>();
+    compatibility_baseline_from_parts_with_app_definitions(
+        configuration,
+        recipes,
+        parts,
+        &app_definitions,
+    )
+}
+
+/// Fingerprint authored contracts using the App Definitions already admitted
+/// for this preparation.
+pub(crate) fn compatibility_baseline_from_parts_with_app_definitions(
+    configuration: &UserConfiguration,
+    recipes: &[Recipe],
+    parts: &planner_device_plan::PlannerInputParts,
+    admitted_app_definitions: &[crate::authored_models::AppDefinitionV1],
+) -> Result<SavedCompatibilityBaseline, UserConfigurationLoadError> {
+    let app_definitions = admitted_app_definitions
+        .iter()
+        .cloned()
+        .map(|app| (app.id.clone(), app))
         .collect::<HashMap<_, _>>();
 
     let device_plan_value = json!({

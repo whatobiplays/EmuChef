@@ -94,6 +94,7 @@ pub struct RuntimeConfigurationDiagnostic {
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedConfiguration {
     pub catalog: CatalogSnapshot,
+    pub admitted_app_definitions: Option<Vec<crate::authored_models::AppDefinitionV1>>,
     pub effective_device_plan: String,
     pub recipes: Vec<Recipe>,
     pub selected_recipe_refs: Vec<String>,
@@ -571,12 +572,25 @@ fn freeze_uploaded_retroarch_configuration(
 fn retroarch_app_definition(
     prepared: &PreparedConfiguration,
 ) -> Result<crate::authored_models::AppDefinitionV1, &'static str> {
-    crate::catalog::load_app_definition_catalog(prepared.catalog.root())
-        .entries
+    app_definitions_for_prepared(prepared)
         .into_iter()
-        .map(|(_, app)| app)
         .find(|app| app.id == "retroarch")
         .ok_or("configuration_app_definition_missing")
+}
+
+fn app_definitions_for_prepared(
+    prepared: &PreparedConfiguration,
+) -> Vec<crate::authored_models::AppDefinitionV1> {
+    prepared
+        .admitted_app_definitions
+        .clone()
+        .unwrap_or_else(|| {
+            crate::catalog::load_app_definition_catalog(prepared.catalog.root())
+                .entries
+                .into_iter()
+                .map(|(_, app)| app)
+                .collect()
+        })
 }
 
 fn retroarch_target_identity(
@@ -822,19 +836,153 @@ pub(crate) fn prepare_configuration(
     prepare_configuration_with_restriction(request, false)
 }
 
-fn prepare_configuration_with_restriction(
+/// The caller supplies fresh device facts from the session that confirmed the profile.
+/// This value is request-scoped and carries no persisted or reusable authority.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct CurrentProfileConfirmation {
+    pub profile_id: String,
+    pub device_plan_id: String,
+    pub catalog: CatalogSnapshot,
+    pub facts: crate::device_probe::DetectedDeviceFacts,
+}
+
+/// Prepare saved intent after confirming the current profile and catalog.
+/// The current App Definition catalog must have no diagnostics before saved
+/// configuration inputs are admitted.
+/// Callers must also apply current planning facts, including Android API level,
+/// to the request context before planning. Confirmation facts establish profile
+/// eligibility and are not copied into the planner context.
+#[allow(dead_code)]
+pub(crate) fn prepare_confirmed_saved_configuration(
     request: ConfigurationContextRequest,
+    saved: UserConfiguration,
+    confirmation: Option<&CurrentProfileConfirmation>,
+) -> Result<PreparedConfiguration, &'static str> {
+    let (recipes, parts, app_definitions) = confirmed_saved_inputs(&request, &saved, confirmation)?;
+    let mut prepared = prepare_loaded_configuration(
+        request,
+        false,
+        parts.device_plan_ref.clone(),
+        Some(saved),
+        recipes,
+        Ok(parts),
+    );
+    prepared.admitted_app_definitions = Some(app_definitions);
+    Ok(prepared)
+}
+
+fn confirmed_saved_inputs(
+    request: &ConfigurationContextRequest,
+    saved: &UserConfiguration,
+    confirmation: Option<&CurrentProfileConfirmation>,
+) -> Result<
+    (
+        Vec<Recipe>,
+        PlannerInputParts,
+        Vec<crate::authored_models::AppDefinitionV1>,
+    ),
+    &'static str,
+> {
+    let confirmation = confirmation.ok_or("profile_confirmation_required")?;
+    let same_catalog = match (confirmation.catalog.identity(), request.catalog.identity()) {
+        (Some(confirmed), Some(requested)) => confirmed == requested,
+        (None, None) => confirmation.catalog.root() == request.catalog.root(),
+        _ => false,
+    };
+    if !same_catalog {
+        return Err("profile_confirmation_stale");
+    }
+    let requested_plan = request
+        .device_plan
+        .as_deref()
+        .ok_or("requested_device_plan_required")?;
+    if saved.device_plan != requested_plan || confirmation.device_plan_id != requested_plan {
+        return Err("saved_device_plan_mismatch");
+    }
+
+    let recipes = crate::planner::load_top_level_recipes(request.catalog.root())
+        .map_err(|_| "saved_device_plan_unresolved")?;
+    let inventory = planner_device_plan::DevicePlanInventory::load(request.catalog.root())
+        .map_err(|_| "saved_device_plan_unresolved")?;
+    let parts = planner_device_plan::planner_input_parts_from_inventory(
+        &inventory,
+        requested_plan,
+        &recipes,
+    )
+    .map_err(|_| "saved_device_plan_unresolved")?;
+    if parts.device_profile_ref != confirmation.profile_id {
+        return Err("confirmed_profile_mismatch");
+    }
+
+    let match_result = inventory
+        .match_device(&confirmation.facts)
+        .map_err(|_| "profile_eligibility_unavailable")?;
+    let selected_profile = match_result["profiles"]
+        .as_array()
+        .and_then(|profiles| {
+            profiles
+                .iter()
+                .find(|profile| profile["profileId"] == confirmation.profile_id)
+        })
+        .ok_or("confirmed_profile_unresolved")?;
+    // Missing evidence for a competing model blocks model selection. A confirmed
+    // generic fallback still has to satisfy its own eligibility and plan checks.
+    if match_result["resolutionStatus"] == "incomplete" && selected_profile["generic"] != true {
+        return Err("profile_identification_incomplete");
+    }
+    if selected_profile["eligibility"] != "eligible"
+        || !selected_profile["plans"]
+            .as_array()
+            .is_some_and(|plans| plans.iter().any(|plan| plan["planId"] == requested_plan))
+    {
+        return Err("confirmed_profile_ineligible");
+    }
+
+    // The saved plan fingerprint includes its originating profile. A plan ID
+    // can survive reassignment, and legacy setups have no baseline to compare.
+    let app_catalog = crate::catalog::load_app_definition_catalog(request.catalog.root());
+    if !app_catalog.diagnostics.is_empty() {
+        return Err("app_definition_catalog_invalid");
+    }
+    let app_definitions = app_catalog
+        .entries
+        .into_iter()
+        .map(|(_, app)| app)
+        .collect::<Vec<_>>();
+    let current = user_configuration::compatibility_baseline_from_parts_with_app_definitions(
+        saved,
+        &recipes,
+        &parts,
+        &app_definitions,
+    )
+    .map_err(|_| "saved_configuration_repair_required")?;
+    if user_configuration::compatibility_baseline_state(saved, &current)
+        != user_configuration::CompatibilityBaselineState::Unchanged
+    {
+        return Err("saved_configuration_repair_required");
+    }
+
+    // The planner expands recipes in request order. Restore the same ordered
+    // selection that was checked against the saved baseline.
+    if request
+        .selected_recipes
+        .as_ref()
+        .is_some_and(|selection| selection != &saved.selected_recipes)
+    {
+        return Err("saved_recipe_selection_mismatch");
+    }
+
+    Ok((recipes, parts, app_definitions))
+}
+
+fn prepare_configuration_with_restriction(
+    mut request: ConfigurationContextRequest,
     restrict_privileged_execution: bool,
 ) -> Result<PreparedConfiguration, ConfigurationContextError> {
     let recipes = crate::planner::load_top_level_recipes(request.catalog.root())
         .map_err(ConfigurationContextError::Catalog)?;
-    let recipe_map = recipes
-        .iter()
-        .cloned()
-        .map(|recipe| (recipe.id.clone(), recipe))
-        .collect::<HashMap<_, _>>();
-
-    let saved = match request.user_configuration {
+    let saved = match request.user_configuration.take() {
         Some(UserConfigurationSource::Reference(reference)) => Some(
             user_configuration::load_user_configuration_reference(
                 request.configuration_root.as_deref(),
@@ -856,12 +1004,38 @@ fn prepare_configuration_with_restriction(
         })
         .ok_or(ConfigurationContextError::MissingDevicePlan)?;
 
-    let mut diagnostics = Vec::new();
-    let device_plan_parts = match planner_device_plan::load_planner_input_parts(
+    let parts = planner_device_plan::load_planner_input_parts(
         request.catalog.root(),
         &effective_device_plan,
         &recipes,
-    ) {
+    );
+    Ok(prepare_loaded_configuration(
+        request,
+        restrict_privileged_execution,
+        effective_device_plan,
+        saved,
+        recipes,
+        parts,
+    ))
+}
+
+// Resolve the exact inputs supplied by the caller. Reloading a confirmed plan
+// here could apply saved choices to a profile assigned after validation.
+fn prepare_loaded_configuration(
+    request: ConfigurationContextRequest,
+    restrict_privileged_execution: bool,
+    effective_device_plan: String,
+    saved: Option<UserConfiguration>,
+    recipes: Vec<Recipe>,
+    parts: Result<PlannerInputParts, PlannerLoadError>,
+) -> PreparedConfiguration {
+    let recipe_map = recipes
+        .iter()
+        .cloned()
+        .map(|recipe| (recipe.id.clone(), recipe))
+        .collect::<HashMap<_, _>>();
+    let mut diagnostics = Vec::new();
+    let device_plan_parts = match parts {
         Ok(parts) => Some(parts),
         Err(error) => {
             diagnostics.push(planner_load_diagnostic(&error, &effective_device_plan));
@@ -930,8 +1104,9 @@ fn prepare_configuration_with_restriction(
         &binding_resolution.resolved_inputs,
     ));
 
-    Ok(PreparedConfiguration {
+    PreparedConfiguration {
         catalog: request.catalog,
+        admitted_app_definitions: None,
         effective_device_plan,
         recipes,
         selected_recipe_refs,
@@ -956,7 +1131,7 @@ fn prepare_configuration_with_restriction(
         target_device: request.target_device,
         binding_resolution,
         diagnostics,
-    })
+    }
 }
 
 impl PreparedConfiguration {
@@ -1239,7 +1414,7 @@ pub(crate) fn plan_configuration_with_restriction(
         generated_input_file = Some(temporary);
     }
 
-    let result = plan_prepared_input(&prepared.catalog, input);
+    let result = plan_prepared_configuration(&prepared, input);
     let required_operation_step_ids = result.required_operation_step_ids;
     let mut diagnostics = prepared.diagnostics.clone();
     diagnostics.extend(
@@ -1423,9 +1598,6 @@ fn retroarch_config_write_target_identity(
     Ok(Some(target_identity))
 }
 
-/// Plan against the App Definitions owned by the same catalog snapshot as the
-/// prepared Recipe input. Planning copies the referenced app facts into the
-/// immutable execution plan; review and execution do not reopen the catalog.
 pub(crate) fn plan_prepared_input(
     catalog: &CatalogSnapshot,
     input: crate::planner::PlannerInput,
@@ -1436,6 +1608,18 @@ pub(crate) fn plan_prepared_input(
         .map(|(_, app)| app)
         .collect::<Vec<_>>();
     crate::planner::plan_execution_with_app_definitions(input, &app_definitions)
+}
+
+fn plan_prepared_configuration(
+    prepared: &PreparedConfiguration,
+    input: crate::planner::PlannerInput,
+) -> crate::planner::PlanningResult {
+    match prepared.admitted_app_definitions.as_deref() {
+        Some(app_definitions) => {
+            crate::planner::plan_execution_with_app_definitions(input, app_definitions)
+        }
+        None => plan_prepared_input(&prepared.catalog, input),
+    }
 }
 
 #[derive(Debug)]
@@ -1912,11 +2096,7 @@ pub(crate) fn describe_configuration_with_restriction(
         .iter()
         .map(|recipe| (recipe.id.as_str(), recipe))
         .collect::<HashMap<_, _>>();
-    let app_definitions = crate::catalog::load_app_definition_catalog(prepared.catalog.root())
-        .entries
-        .into_iter()
-        .map(|(_, app)| app)
-        .collect::<Vec<_>>();
+    let app_definitions = app_definitions_for_prepared(&prepared);
     let mut target_diagnostics = Vec::new();
     let recipe_options = prepared
         .recipes
@@ -2090,6 +2270,153 @@ fn planner_load_diagnostic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::user_configuration::parse_user_configuration;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn saved_intent_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("authored");
+        for directory in ["recipes", "device_profiles", "device_plans"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        fs::write(
+            root.join("recipes/shared.yaml"),
+            "schema_version: 1\nkind: recipe\nid: shared.recipe\nname: Shared recipe\nrecipe_dependencies: []\nprovides:\n features: []\ninputs:\n value:\n  type: string\n  role: mode\n  label: Shared value\n  required: false\n  default: default-value\n absent:\n  type: string\n  role: mode\n  label: Absent value\n  required: false\n  default: absent-default\nartifacts: {}\nartifact_groups: {}\nsteps: []\n",
+        )
+        .unwrap();
+        for (profile, model) in [
+            ("profile.alpha", "AlphaDevice"),
+            ("profile.beta", "BetaDevice"),
+        ] {
+            fs::write(
+                root.join(format!("device_profiles/{profile}.yaml")),
+                format!(
+                    "schema_version: 1\nkind: device_profile\nid: {profile}\nname: {profile}\nmatch:\n model_patterns: ['^{model}$']\ncapability_defaults:\n adb_available: true\n apk_install: true\n shared_storage_write: true\n app_launch: true\n shell_command: true\n package_remove_for_user: false\n root_shell: false\n app_data_write: false\ndevice_tags: []\n"
+                ),
+            )
+            .unwrap();
+        }
+        for (plan, name, profile) in [
+            ("plan.alpha", "Alpha", "profile.alpha"),
+            ("plan.beta", "Beta", "profile.beta"),
+        ] {
+            fs::write(
+                root.join(format!("device_plans/{plan}.yaml")),
+                format!(
+                    "schema_version: 1\nkind: device_plan\nid: {plan}\nname: {name}\ndevice_profile_ref: {profile}\nrecipes:\n - recipe_ref: shared.recipe\n   selected_by_default: true\ndefaults: {{}}\noverrides: {{}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let saved = parse_user_configuration(
+            "schema_version: 1\nkind: user_configuration\nid: saved.alpha\nname: Saved Alpha\ndevice_plan: plan.alpha\nselected_recipes: [shared.recipe]\nbindings:\n shared.recipe/value:\n  value: saved-non-default\n",
+        )
+        .unwrap();
+        let catalog = CatalogSnapshot::legacy_local(&root).unwrap();
+        (temp, catalog, saved)
+    }
+
+    fn saved_v2_intent_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        (temp, catalog, saved)
+    }
+
+    fn add_launch_app_recipe(root: &Path, package_id: &str) {
+        fs::create_dir_all(root.join("apps")).unwrap();
+        fs::write(
+            root.join("apps/test.app.yaml"),
+            format!(
+                "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: {package_id}\nlauncher_activity: com.example.test.MainActivity\n"
+            ),
+        )
+        .unwrap();
+        let recipe_path = root.join("recipes/shared.yaml");
+        let recipe = fs::read_to_string(&recipe_path).unwrap();
+        fs::write(
+            recipe_path,
+            recipe.replace(
+                "steps: []",
+                "steps:\n - id: launch_test_app\n   type: launch_app\n   app_ref: test.app\n   name: Launch test app\n   user_toggleable: false\n   dependencies: []\n   constraints:\n    capabilities: [app_launch]\n    conflicts_with: []\n   skip_if: []\n   params: {}\n   verify: []",
+            ),
+        )
+        .unwrap();
+    }
+
+    fn saved_v2_launch_app_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        add_launch_app_recipe(catalog.root(), "com.example.test");
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        (temp, catalog, saved)
+    }
+
+    fn assert_saved_baseline_unchanged_with_apps(
+        catalog: &CatalogSnapshot,
+        saved: &UserConfiguration,
+        app_definitions: &[crate::authored_models::AppDefinitionV1],
+    ) {
+        let recipes = crate::planner::load_top_level_recipes(catalog.root()).unwrap();
+        let inventory = planner_device_plan::DevicePlanInventory::load(catalog.root()).unwrap();
+        let parts = planner_device_plan::planner_input_parts_from_inventory(
+            &inventory,
+            &saved.device_plan,
+            &recipes,
+        )
+        .unwrap();
+        let current = user_configuration::compatibility_baseline_from_parts_with_app_definitions(
+            saved,
+            &recipes,
+            &parts,
+            app_definitions,
+        )
+        .unwrap();
+        assert_eq!(
+            user_configuration::compatibility_baseline_state(saved, &current),
+            user_configuration::CompatibilityBaselineState::Unchanged
+        );
+    }
+
+    fn saved_intent_request(catalog: CatalogSnapshot, plan: &str) -> ConfigurationContextRequest {
+        ConfigurationContextRequest {
+            catalog,
+            configuration_root: None,
+            user_configuration: None,
+            device_plan: Some(plan.to_string()),
+            selected_recipes: None,
+            explicit_bindings: OrderedMap::new(),
+            device_context: None,
+            target_device: None,
+            runtime_capability_availability: None,
+        }
+    }
+
+    fn profile_confirmation(
+        catalog: &CatalogSnapshot,
+        profile_id: &str,
+        plan_id: &str,
+        model: &str,
+    ) -> CurrentProfileConfirmation {
+        CurrentProfileConfirmation {
+            profile_id: profile_id.to_string(),
+            device_plan_id: plan_id.to_string(),
+            catalog: catalog.clone(),
+            facts: crate::device_probe::DetectedDeviceFacts {
+                model: Some(model.to_string()),
+                ..Default::default()
+            },
+        }
+    }
 
     fn capabilities() -> crate::planner::RuntimeCapabilities {
         crate::planner::RuntimeCapabilities {
@@ -2103,6 +2430,775 @@ mod tests {
             app_data_write: true,
             root_shell_route: None,
         }
+    }
+
+    #[test]
+    fn saved_intent_preflight_admits_only_fresh_matching_plan_and_profile() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let prepared = prepare_confirmed_saved_configuration(
+            saved_intent_request(catalog.clone(), "plan.alpha"),
+            saved,
+            Some(&confirmation),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.effective_device_plan, "plan.alpha");
+        assert_eq!(
+            prepared
+                .user_configuration_bindings
+                .get("shared.recipe/value"),
+            Some(&json!("saved-non-default"))
+        );
+        assert!(!prepared
+            .user_configuration_bindings
+            .contains_key("shared.recipe/absent"));
+        assert!(prepared
+            .binding_resolution
+            .resolved_inputs
+            .iter()
+            .any(|binding| binding.key == "shared.recipe/value"
+                && binding.value == Some(json!("saved-non-default"))
+                && binding.source == Some(BindingSource::UserConfiguration)));
+    }
+
+    fn reassign_alpha_plan(root: &Path) {
+        let plan = root.join("device_plans/plan.alpha.yaml");
+        let original = fs::read_to_string(&plan).unwrap();
+        fs::write(&plan, original.replace("profile.alpha", "profile.beta")).unwrap();
+    }
+
+    fn assert_reassigned_plan_requires_repair(root: &Path, saved: UserConfiguration) {
+        reassign_alpha_plan(root);
+        let current = CatalogSnapshot::legacy_local(root).unwrap();
+        let confirmation =
+            profile_confirmation(&current, "profile.beta", "plan.alpha", "BetaDevice");
+
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(current, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("saved_configuration_repair_required")
+        );
+    }
+
+    #[test]
+    fn saved_intent_preflight_keeps_the_validated_plan_if_the_file_changes() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let request = saved_intent_request(catalog, "plan.alpha");
+        let confirmation = profile_confirmation(
+            &request.catalog,
+            "profile.alpha",
+            "plan.alpha",
+            "AlphaDevice",
+        );
+        let (recipes, parts, admitted_app_definitions) =
+            confirmed_saved_inputs(&request, &saved, Some(&confirmation)).unwrap();
+
+        reassign_alpha_plan(request.catalog.root());
+        let reloaded = prepare_configuration(request.clone()).unwrap();
+        assert_eq!(
+            reloaded.device_plan_parts.unwrap().device_profile_ref,
+            "profile.beta"
+        );
+
+        let mut prepared = prepare_loaded_configuration(
+            request,
+            false,
+            parts.device_plan_ref.clone(),
+            Some(saved),
+            recipes,
+            Ok(parts),
+        );
+        prepared.admitted_app_definitions = Some(admitted_app_definitions);
+        let input = prepared.planner_input("review".into()).unwrap();
+        assert_eq!(input.device_profile_ref, "profile.alpha");
+        assert_eq!(
+            input.user_configuration_bindings.get("shared.recipe/value"),
+            Some(&json!("saved-non-default"))
+        );
+    }
+
+    #[test]
+    fn saved_intent_preflight_rejects_a_plan_reassigned_to_another_profile() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        assert_reassigned_plan_requires_repair(catalog.root(), saved);
+    }
+
+    #[test]
+    fn saved_intent_preflight_ignores_a_matching_nested_catalog() {
+        let (temp, _nested, saved) = saved_v2_intent_fixture();
+        let (_outer_temp, outer, _) = saved_intent_fixture();
+        // The snapshot root has its own plans alongside the old authored/ catalog.
+        for directory in ["recipes", "device_profiles", "device_plans"] {
+            fs::rename(outer.root().join(directory), temp.path().join(directory)).unwrap();
+        }
+        assert_reassigned_plan_requires_repair(temp.path(), saved);
+    }
+
+    #[test]
+    fn saved_intent_preflight_requires_repair_without_an_originating_contract() {
+        let (_temp, catalog, saved) = saved_intent_fixture();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("saved_configuration_repair_required")
+        );
+    }
+
+    #[test]
+    fn saved_intent_preflight_waits_for_complete_model_identification() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        require_brand_for_competing_profile(catalog.root());
+        let mut confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let matches =
+            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
+        assert_eq!(matches["resolutionStatus"], "incomplete");
+        assert_eq!(matches["candidates"][0]["profileId"], "profile.alpha");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog.clone(), "plan.alpha"),
+                saved.clone(),
+                Some(&confirmation),
+            )
+            .err(),
+            Some("profile_identification_incomplete")
+        );
+
+        for (brand, status) in [("Beta", "choice_required"), ("Alpha", "resolved")] {
+            confirmation.facts.brand = Some(brand.into());
+            let matches =
+                crate::device_profile_resolution::match_device(&catalog, &confirmation.facts)
+                    .unwrap();
+            assert_eq!(matches["resolutionStatus"], status);
+            let prepared = prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog.clone(), "plan.alpha"),
+                saved.clone(),
+                Some(&confirmation),
+            )
+            .unwrap();
+            assert_eq!(
+                prepared
+                    .user_configuration_bindings
+                    .get("shared.recipe/value"),
+                Some(&json!("saved-non-default"))
+            );
+        }
+    }
+
+    fn require_brand_for_competing_profile(root: &Path) {
+        let path = root.join("device_profiles/profile.beta.yaml");
+        let profile = fs::read_to_string(&path).unwrap();
+        fs::write(
+            path,
+            profile.replace(
+                "model_patterns: ['^BetaDevice$']",
+                "model_patterns: ['^AlphaDevice$']\n brand_contains: [Beta]",
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn one_inventory_supplies_both_profile_eligibility_and_planner_inputs() {
+        let (temp, catalog, saved) = saved_intent_fixture();
+        require_brand_for_competing_profile(catalog.root());
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let recipes = crate::planner::load_top_level_recipes(catalog.root()).unwrap();
+        let expected_parts = planner_device_plan::load_planner_input_parts(
+            catalog.root(),
+            &saved.device_plan,
+            &recipes,
+        )
+        .unwrap();
+        let expected_match =
+            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
+        assert_eq!(expected_match["resolutionStatus"], "incomplete");
+
+        let inventory = planner_device_plan::DevicePlanInventory::load(catalog.root()).unwrap();
+        temp.close().unwrap();
+        assert_eq!(
+            planner_device_plan::planner_input_parts_from_inventory(
+                &inventory,
+                &saved.device_plan,
+                &recipes,
+            )
+            .unwrap(),
+            expected_parts,
+        );
+        assert_eq!(
+            inventory.match_device(&confirmation.facts).unwrap(),
+            expected_match
+        );
+    }
+
+    #[test]
+    fn confirmed_preparation_plans_with_its_admitted_app_definitions() {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        add_launch_app_recipe(catalog.root(), "com.example.alpha");
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let request = saved_intent_request(catalog.clone(), "plan.alpha");
+        let prepared = prepare_confirmed_saved_configuration(
+            request.clone(),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.admitted_app_definitions.as_ref().unwrap()[0].package_id,
+            "com.example.alpha"
+        );
+
+        fs::write(
+            catalog.root().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.beta\nlauncher_activity: com.example.test.MainActivity\n",
+        )
+        .unwrap();
+        let input = prepared.planner_input("review.alpha".into()).unwrap();
+        let result = plan_prepared_configuration(&prepared, input);
+        assert_eq!(
+            result.status,
+            crate::planner::PlanningStatus::Success,
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(
+            result.execution_plan.unwrap().apps[0].package_id,
+            "com.example.alpha"
+        );
+        assert_eq!(
+            prepare_confirmed_saved_configuration(request, saved, Some(&confirmation),)
+                .unwrap_err(),
+            "saved_configuration_repair_required"
+        );
+
+        let mut ordinary_request = saved_intent_request(catalog.clone(), "plan.alpha");
+        ordinary_request.user_configuration = None;
+        let ordinary = prepare_configuration(ordinary_request).unwrap();
+        assert!(ordinary.admitted_app_definitions.is_none());
+        fs::write(
+            catalog.root().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.current\nlauncher_activity: com.example.test.MainActivity\n",
+        )
+        .unwrap();
+        let input = ordinary.planner_input("ordinary.alpha".into()).unwrap();
+        let result = plan_prepared_configuration(&ordinary, input);
+        assert_eq!(result.status, crate::planner::PlanningStatus::Success);
+        assert_eq!(
+            result.execution_plan.unwrap().apps[0].package_id,
+            "com.example.current"
+        );
+    }
+
+    #[test]
+    fn confirmed_saved_app_catalog_rejects_malformed_unrelated_definition() {
+        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+        fs::write(
+            catalog.root().join("apps/unrelated.yaml"),
+            "schema_version: [\n",
+        )
+        .unwrap();
+        let app_catalog = crate::catalog::load_app_definition_catalog(catalog.root());
+        assert!(!app_catalog.diagnostics.is_empty());
+        assert!(app_catalog
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic["severity"] == "error"));
+        assert!(app_catalog
+            .entries
+            .iter()
+            .any(|(_, app)| app.id == "test.app"));
+        let app_definitions = app_catalog
+            .entries
+            .into_iter()
+            .map(|(_, app)| app)
+            .collect::<Vec<_>>();
+        assert_saved_baseline_unchanged_with_apps(&catalog, &saved, &app_definitions);
+
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("app_definition_catalog_invalid")
+        );
+    }
+
+    #[test]
+    fn confirmed_saved_app_catalog_rejects_duplicate_package_with_unchanged_baseline() {
+        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+        fs::write(
+            catalog.root().join("apps/duplicate-package.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: duplicate.package.app\nname: Duplicate package app\npackage_id: com.example.test\nlauncher_activity: com.example.test.MainActivity\n",
+        )
+        .unwrap();
+        let app_catalog = crate::catalog::load_app_definition_catalog(catalog.root());
+        assert!(app_catalog
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "app_package_id_conflict"));
+        let app_definitions = app_catalog
+            .entries
+            .into_iter()
+            .map(|(_, app)| app)
+            .collect::<Vec<_>>();
+        assert_saved_baseline_unchanged_with_apps(&catalog, &saved, &app_definitions);
+
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("app_definition_catalog_invalid")
+        );
+    }
+
+    #[test]
+    fn confirmed_saved_app_catalog_admits_valid_non_default_binding() {
+        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let prepared = prepare_confirmed_saved_configuration(
+            saved_intent_request(catalog, "plan.alpha"),
+            saved,
+            Some(&confirmation),
+        )
+        .unwrap();
+
+        assert_eq!(
+            prepared
+                .user_configuration_bindings
+                .get("shared.recipe/value"),
+            Some(&json!("saved-non-default"))
+        );
+        assert!(prepared
+            .binding_resolution
+            .resolved_inputs
+            .iter()
+            .any(|binding| binding.key == "shared.recipe/value"
+                && binding.value == Some(json!("saved-non-default"))
+                && binding.source == Some(BindingSource::UserConfiguration)));
+    }
+
+    #[test]
+    fn confirmed_saved_preparation_rejects_duplicate_app_definition_identity() {
+        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+        fs::write(
+            catalog.root().join("apps/test.app.copy.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.test\nlauncher_activity: com.example.test.MainActivity\n",
+        )
+        .unwrap();
+        let app_catalog = crate::catalog::load_app_definition_catalog(catalog.root());
+        assert!(app_catalog
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "app_definition_id_conflict"));
+        let app_definitions = app_catalog
+            .entries
+            .into_iter()
+            .map(|(_, app)| app)
+            .collect::<Vec<_>>();
+        assert_saved_baseline_unchanged_with_apps(&catalog, &saved, &app_definitions);
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("app_definition_catalog_invalid")
+        );
+    }
+
+    #[test]
+    fn confirmed_facts_do_not_replace_the_callers_planning_context() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let mut confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        confirmation.facts.android_api_level = Some(35);
+
+        let prepared = prepare_confirmed_saved_configuration(
+            saved_intent_request(catalog.clone(), "plan.alpha"),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared
+                .planner_input("review.missing-api".into())
+                .unwrap()
+                .device_context
+                .android_api_level,
+            None
+        );
+
+        let mut request = saved_intent_request(catalog, "plan.alpha");
+        request.device_context = Some(DeviceContextOverride {
+            android_api_level: Some(35),
+            ..Default::default()
+        });
+        let prepared =
+            prepare_confirmed_saved_configuration(request, saved, Some(&confirmation)).unwrap();
+        assert_eq!(
+            prepared
+                .planner_input("review.current-api".into())
+                .unwrap()
+                .device_context
+                .android_api_level,
+            Some(35)
+        );
+    }
+
+    #[test]
+    fn matching_accepts_plans_without_optional_names() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let path = catalog.root().join("device_plans/plan.beta.yaml");
+        let plan = fs::read_to_string(&path).unwrap();
+        fs::write(&path, plan.replace("name: Beta\n", "")).unwrap();
+        let recipes = crate::planner::load_top_level_recipes(catalog.root()).unwrap();
+        let parts =
+            planner_device_plan::load_planner_input_parts(catalog.root(), "plan.beta", &recipes)
+                .unwrap();
+        assert_eq!(parts.device_plan_name, None);
+
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let matched =
+            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
+        assert_eq!(
+            matched["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|profile| profile["profileId"] == "profile.beta")
+                .unwrap()["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|plan| plan["planId"] == "plan.beta")
+                .unwrap()
+                .get("name"),
+            Some(&json!("plan.beta"))
+        );
+        let prepared = prepare_confirmed_saved_configuration(
+            saved_intent_request(catalog, "plan.alpha"),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared
+                .device_plan_parts
+                .unwrap()
+                .device_plan_name
+                .as_deref(),
+            Some("Alpha")
+        );
+
+        let invalid_plan = fs::read_to_string(&path)
+            .unwrap()
+            .replace("device_profile_ref: profile.beta\n", "");
+        fs::write(&path, invalid_plan).unwrap();
+        assert!(crate::device_profile_resolution::match_device(
+            &confirmation.catalog,
+            &confirmation.facts
+        )
+        .is_err());
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(confirmation.catalog.clone(), "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .unwrap_err(),
+            "saved_device_plan_unresolved"
+        );
+    }
+
+    #[test]
+    fn incomplete_model_identification_allows_a_confirmed_eligible_generic_profile() {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        require_brand_for_competing_profile(catalog.root());
+        let path = catalog.root().join("device_profiles/profile.alpha.yaml");
+        let profile = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{profile}metadata:\n safe_generic: true\n")).unwrap();
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let matches =
+            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
+        assert_eq!(matches["resolutionStatus"], "incomplete");
+        assert_eq!(matches["safeGenericPlans"][0]["profileId"], "profile.alpha");
+        prepare_confirmed_saved_configuration(
+            saved_intent_request(catalog, "plan.alpha"),
+            saved,
+            Some(&confirmation),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_confirmation_matches_only_the_same_canonical_catalog_root() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_other_temp, other, _) = saved_v2_intent_fixture();
+        let alias = CatalogSnapshot::legacy_local(catalog.root().join("recipes/..")).unwrap();
+        let confirmation =
+            profile_confirmation(&alias, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let request = saved_intent_request(catalog, "plan.alpha");
+        let prepared = prepare_confirmed_saved_configuration(
+            request.clone(),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared
+                .user_configuration_bindings
+                .get("shared.recipe/value"),
+            Some(&json!("saved-non-default"))
+        );
+
+        let different = profile_confirmation(&other, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(request, saved, Some(&different)).err(),
+            Some("profile_confirmation_stale")
+        );
+    }
+
+    #[test]
+    fn identified_confirmation_compares_catalog_identity_independently_of_root() {
+        use crate::catalog_source::{CatalogSource, CatalogSourceKind, LocalCatalogSource};
+
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_other_temp, other, _) = saved_v2_intent_fixture();
+        let identified = |root: &Path, version: &str| {
+            LocalCatalogSource::new(
+                root,
+                CatalogIdentity {
+                    source_kind: CatalogSourceKind::Bundled,
+                    source_id: "example.catalog".into(),
+                    version: Some(version.into()),
+                    cache_key: None,
+                    content_digest: None,
+                },
+            )
+            .resolve()
+            .unwrap()
+        };
+        let current = identified(catalog.root(), "current");
+        let equivalent = identified(other.root(), "current");
+        let previous = identified(catalog.root(), "previous");
+        let confirmation =
+            profile_confirmation(&current, "profile.alpha", "plan.alpha", "AlphaDevice");
+        prepare_confirmed_saved_configuration(
+            saved_intent_request(equivalent, "plan.alpha"),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+
+        for (confirmed, requested) in [
+            (&previous, &current),
+            (&current, &catalog),
+            (&catalog, &current),
+        ] {
+            let confirmation =
+                profile_confirmation(confirmed, "profile.alpha", "plan.alpha", "AlphaDevice");
+            assert_eq!(
+                prepare_confirmed_saved_configuration(
+                    saved_intent_request(requested.clone(), "plan.alpha"),
+                    saved.clone(),
+                    Some(&confirmation),
+                )
+                .err(),
+                Some("profile_confirmation_stale")
+            );
+        }
+    }
+
+    #[test]
+    fn saved_intent_preflight_rejects_absent_cross_profile_and_wrong_plan() {
+        let (_temp, catalog, saved) = saved_intent_fixture();
+
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog.clone(), "plan.alpha"),
+                saved.clone(),
+                None,
+            )
+            .err()
+            .unwrap(),
+            "profile_confirmation_required"
+        );
+
+        let ineligible =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "BetaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog.clone(), "plan.alpha"),
+                saved.clone(),
+                Some(&ineligible),
+            )
+            .err()
+            .unwrap(),
+            "confirmed_profile_ineligible"
+        );
+
+        let other_profile =
+            profile_confirmation(&catalog, "profile.beta", "plan.alpha", "BetaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog.clone(), "plan.alpha"),
+                saved.clone(),
+                Some(&other_profile),
+            )
+            .err()
+            .unwrap(),
+            "confirmed_profile_mismatch"
+        );
+
+        let wrong_plan = profile_confirmation(&catalog, "profile.beta", "plan.beta", "BetaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.beta"),
+                saved,
+                Some(&wrong_plan),
+            )
+            .err()
+            .unwrap(),
+            "saved_device_plan_mismatch"
+        );
+    }
+
+    #[test]
+    fn ordinary_preparation_keeps_existing_saved_configuration_behavior() {
+        let (_temp, catalog, saved) = saved_intent_fixture();
+        let mut request = saved_intent_request(catalog, "plan.alpha");
+        request.user_configuration = Some(UserConfigurationSource::Inline(Box::new(saved)));
+        let prepared = prepare_configuration(request).unwrap();
+        assert_eq!(
+            prepared
+                .user_configuration_bindings
+                .get("shared.recipe/value"),
+            Some(&json!("saved-non-default"))
+        );
+    }
+
+    #[test]
+    fn saved_intent_preflight_requires_the_saved_recipe_selection_and_order() {
+        let (temp, catalog, saved) = saved_v2_intent_fixture();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        fs::write(
+            catalog.root().join("recipes/extra.yaml"),
+            "schema_version: 1\nkind: recipe\nid: extra.recipe\nname: Extra recipe\nrecipe_dependencies: []\nprovides:\n features: []\ninputs: {}\nartifacts: {}\nartifact_groups: {}\nsteps: []\n",
+        )
+        .unwrap();
+
+        let mut both = saved.clone();
+        both.selected_recipes.push("extra.recipe".into());
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut both,
+            &temp.path().join("both.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        for (saved, selection) in [
+            (&saved, both.selected_recipes.clone()),
+            (&saved, vec![]),
+            (&both, vec!["extra.recipe".into(), "shared.recipe".into()]),
+        ] {
+            let mut request = saved_intent_request(catalog.clone(), "plan.alpha");
+            request.selected_recipes = Some(selection.clone());
+            let mut ordinary_request = request.clone();
+            ordinary_request.user_configuration =
+                Some(UserConfigurationSource::Inline(Box::new(saved.clone())));
+            let ordinary = prepare_configuration(ordinary_request).unwrap();
+            assert_eq!(ordinary.expanded_recipe_refs, selection);
+            assert_eq!(
+                prepare_confirmed_saved_configuration(request, saved.clone(), Some(&confirmation))
+                    .err(),
+                Some("saved_recipe_selection_mismatch")
+            );
+        }
+    }
+
+    #[test]
+    fn matching_confirmation_preserves_only_saved_explicit_entries() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let mut request = saved_intent_request(catalog, "plan.alpha");
+        request.selected_recipes = Some(saved.selected_recipes.clone());
+        let prepared =
+            prepare_confirmed_saved_configuration(request, saved, Some(&confirmation)).unwrap();
+        assert_eq!(prepared.effective_device_plan, "plan.alpha");
+        assert_eq!(
+            prepared
+                .user_configuration_bindings
+                .get("shared.recipe/value"),
+            Some(&json!("saved-non-default"))
+        );
+        assert!(!prepared
+            .user_configuration_bindings
+            .contains_key("shared.recipe/absent"));
+        assert!(prepared
+            .binding_resolution
+            .resolved_inputs
+            .iter()
+            .any(|binding| binding.key == "shared.recipe/value"
+                && binding.value == Some(json!("saved-non-default"))
+                && binding.source == Some(BindingSource::UserConfiguration)));
+    }
+
+    #[test]
+    fn unresolved_saved_plan_is_rejected_before_binding_resolution() {
+        let (_temp, catalog, mut saved) = saved_intent_fixture();
+        saved.device_plan = "missing.plan".into();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "missing.plan", "AlphaDevice");
+        let mut request = saved_intent_request(catalog, "missing.plan");
+        request.device_plan = Some("missing.plan".into());
+        assert_eq!(
+            prepare_confirmed_saved_configuration(request, saved, Some(&confirmation),)
+                .err()
+                .unwrap(),
+            "saved_device_plan_unresolved"
+        );
     }
 
     #[test]
