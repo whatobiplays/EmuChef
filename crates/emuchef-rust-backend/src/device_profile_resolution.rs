@@ -39,7 +39,8 @@ struct ProfileYaml {
 #[derive(Clone, Debug, Deserialize)]
 struct PlanYaml {
     id: String,
-    name: String,
+    #[serde(default)]
+    name: Option<String>,
     description: Option<String>,
     device_profile_ref: String,
 }
@@ -135,7 +136,9 @@ fn resolve_profiles(
             "low"
         };
         let profile_plans = plans.iter().filter(|plan| plan.device_profile_ref == profile.id).map(|plan| json!({
-            "planId": plan.id, "name": plan.name, "description": plan.description,
+            "planId": plan.id,
+            "name": plan.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&plan.id),
+            "description": plan.description,
             "profileId": profile.id, "profileName": profile.name,
             "profileDescription": profile.description, "confidence": confidence,
             "reasons": evidence.reasons, "requiresExplicitChoice": generic || profile_requires_explicit_selection(&profile) || explicit_only_model,

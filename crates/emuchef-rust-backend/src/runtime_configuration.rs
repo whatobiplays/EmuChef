@@ -2740,11 +2740,11 @@ mod tests {
     }
 
     #[test]
-    fn matching_still_requires_plan_names_that_ordinary_planning_can_omit() {
+    fn matching_accepts_plans_without_optional_names() {
         let (_temp, catalog, saved) = saved_v2_intent_fixture();
         let path = catalog.root().join("device_plans/plan.beta.yaml");
         let plan = fs::read_to_string(&path).unwrap();
-        fs::write(path, plan.replace("name: Beta\n", "")).unwrap();
+        fs::write(&path, plan.replace("name: Beta\n", "")).unwrap();
         let recipes = crate::planner::load_top_level_recipes(catalog.root()).unwrap();
         let parts =
             planner_device_plan::load_planner_input_parts(catalog.root(), "plan.beta", &recipes)
@@ -2753,17 +2753,55 @@ mod tests {
 
         let confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
-        assert!(
-            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).is_err()
-        );
+        let matched =
+            crate::device_profile_resolution::match_device(&catalog, &confirmation.facts).unwrap();
         assert_eq!(
-            confirmed_saved_inputs(
-                &saved_intent_request(catalog, "plan.alpha"),
-                &saved,
+            matched["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|profile| profile["profileId"] == "profile.beta")
+                .unwrap()["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|plan| plan["planId"] == "plan.beta")
+                .unwrap()
+                .get("name"),
+            Some(&json!("plan.beta"))
+        );
+        let prepared = prepare_confirmed_saved_configuration(
+            saved_intent_request(catalog, "plan.alpha"),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared
+                .device_plan_parts
+                .unwrap()
+                .device_plan_name
+                .as_deref(),
+            Some("Alpha")
+        );
+
+        let invalid_plan = fs::read_to_string(&path)
+            .unwrap()
+            .replace("device_profile_ref: profile.beta\n", "");
+        fs::write(&path, invalid_plan).unwrap();
+        assert!(crate::device_profile_resolution::match_device(
+            &confirmation.catalog,
+            &confirmation.facts
+        )
+        .is_err());
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(confirmation.catalog.clone(), "plan.alpha"),
+                saved,
                 Some(&confirmation),
             )
             .unwrap_err(),
-            "profile_eligibility_unavailable",
+            "saved_device_plan_unresolved"
         );
     }
 
