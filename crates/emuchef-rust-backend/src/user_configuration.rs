@@ -786,7 +786,28 @@ pub(crate) fn compatibility_baseline_from_parts(
     let app_definitions = catalog::load_app_definition_catalog(root)
         .entries
         .into_iter()
-        .map(|(_, app)| (app.id.clone(), app))
+        .map(|(_, app)| app)
+        .collect::<Vec<_>>();
+    compatibility_baseline_from_parts_with_app_definitions(
+        configuration,
+        recipes,
+        parts,
+        &app_definitions,
+    )
+}
+
+/// Fingerprint authored contracts using the App Definitions already admitted
+/// for this preparation.
+pub(crate) fn compatibility_baseline_from_parts_with_app_definitions(
+    configuration: &UserConfiguration,
+    recipes: &[Recipe],
+    parts: &planner_device_plan::PlannerInputParts,
+    admitted_app_definitions: &[crate::authored_models::AppDefinitionV1],
+) -> Result<SavedCompatibilityBaseline, UserConfigurationLoadError> {
+    let app_definitions = admitted_app_definitions
+        .iter()
+        .cloned()
+        .map(|app| (app.id.clone(), app))
         .collect::<HashMap<_, _>>();
 
     let device_plan_value = json!({

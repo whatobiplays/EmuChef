@@ -94,6 +94,7 @@ pub struct RuntimeConfigurationDiagnostic {
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedConfiguration {
     pub catalog: CatalogSnapshot,
+    pub admitted_app_definitions: Option<Vec<crate::authored_models::AppDefinitionV1>>,
     pub effective_device_plan: String,
     pub recipes: Vec<Recipe>,
     pub selected_recipe_refs: Vec<String>,
@@ -571,12 +572,25 @@ fn freeze_uploaded_retroarch_configuration(
 fn retroarch_app_definition(
     prepared: &PreparedConfiguration,
 ) -> Result<crate::authored_models::AppDefinitionV1, &'static str> {
-    crate::catalog::load_app_definition_catalog(prepared.catalog.root())
-        .entries
+    app_definitions_for_prepared(prepared)
         .into_iter()
-        .map(|(_, app)| app)
         .find(|app| app.id == "retroarch")
         .ok_or("configuration_app_definition_missing")
+}
+
+fn app_definitions_for_prepared(
+    prepared: &PreparedConfiguration,
+) -> Vec<crate::authored_models::AppDefinitionV1> {
+    prepared
+        .admitted_app_definitions
+        .clone()
+        .unwrap_or_else(|| {
+            crate::catalog::load_app_definition_catalog(prepared.catalog.root())
+                .entries
+                .into_iter()
+                .map(|(_, app)| app)
+                .collect()
+        })
 }
 
 fn retroarch_target_identity(
@@ -833,30 +847,41 @@ pub(crate) struct CurrentProfileConfirmation {
     pub facts: crate::device_probe::DetectedDeviceFacts,
 }
 
-/// Prepare saved intent only after the caller's current profile context matches it.
-/// Accepted intent continues through the shared configuration and binding resolver.
+/// Prepare saved intent after confirming the current profile and catalog.
+/// Callers must also apply current planning facts, including Android API level,
+/// to the request context before planning. Confirmation facts establish profile
+/// eligibility and are not copied into the planner context.
 #[allow(dead_code)]
 pub(crate) fn prepare_confirmed_saved_configuration(
     request: ConfigurationContextRequest,
     saved: UserConfiguration,
     confirmation: Option<&CurrentProfileConfirmation>,
 ) -> Result<PreparedConfiguration, &'static str> {
-    let (recipes, parts) = confirmed_saved_inputs(&request, &saved, confirmation)?;
-    Ok(prepare_loaded_configuration(
+    let (recipes, parts, app_definitions) = confirmed_saved_inputs(&request, &saved, confirmation)?;
+    let mut prepared = prepare_loaded_configuration(
         request,
         false,
         parts.device_plan_ref.clone(),
         Some(saved),
         recipes,
         Ok(parts),
-    ))
+    );
+    prepared.admitted_app_definitions = Some(app_definitions);
+    Ok(prepared)
 }
 
 fn confirmed_saved_inputs(
     request: &ConfigurationContextRequest,
     saved: &UserConfiguration,
     confirmation: Option<&CurrentProfileConfirmation>,
-) -> Result<(Vec<Recipe>, PlannerInputParts), &'static str> {
+) -> Result<
+    (
+        Vec<Recipe>,
+        PlannerInputParts,
+        Vec<crate::authored_models::AppDefinitionV1>,
+    ),
+    &'static str,
+> {
     let confirmation = confirmation.ok_or("profile_confirmation_required")?;
     let same_catalog = match (confirmation.catalog.identity(), request.catalog.identity()) {
         (Some(confirmed), Some(requested)) => confirmed == requested,
@@ -914,11 +939,16 @@ fn confirmed_saved_inputs(
 
     // The saved plan fingerprint includes its originating profile. A plan ID
     // can survive reassignment, and legacy setups have no baseline to compare.
-    let current = user_configuration::compatibility_baseline_from_parts(
+    let app_definitions = crate::catalog::load_app_definition_catalog(request.catalog.root())
+        .entries
+        .into_iter()
+        .map(|(_, app)| app)
+        .collect::<Vec<_>>();
+    let current = user_configuration::compatibility_baseline_from_parts_with_app_definitions(
         saved,
-        request.catalog.root(),
         &recipes,
         &parts,
+        &app_definitions,
     )
     .map_err(|_| "saved_configuration_repair_required")?;
     if user_configuration::compatibility_baseline_state(saved, &current)
@@ -937,7 +967,7 @@ fn confirmed_saved_inputs(
         return Err("saved_recipe_selection_mismatch");
     }
 
-    Ok((recipes, parts))
+    Ok((recipes, parts, app_definitions))
 }
 
 fn prepare_configuration_with_restriction(
@@ -1070,6 +1100,7 @@ fn prepare_loaded_configuration(
 
     PreparedConfiguration {
         catalog: request.catalog,
+        admitted_app_definitions: None,
         effective_device_plan,
         recipes,
         selected_recipe_refs,
@@ -1377,7 +1408,7 @@ pub(crate) fn plan_configuration_with_restriction(
         generated_input_file = Some(temporary);
     }
 
-    let result = plan_prepared_input(&prepared.catalog, input);
+    let result = plan_prepared_configuration(&prepared, input);
     let required_operation_step_ids = result.required_operation_step_ids;
     let mut diagnostics = prepared.diagnostics.clone();
     diagnostics.extend(
@@ -1561,9 +1592,6 @@ fn retroarch_config_write_target_identity(
     Ok(Some(target_identity))
 }
 
-/// Plan against the App Definitions owned by the same catalog snapshot as the
-/// prepared Recipe input. Planning copies the referenced app facts into the
-/// immutable execution plan; review and execution do not reopen the catalog.
 pub(crate) fn plan_prepared_input(
     catalog: &CatalogSnapshot,
     input: crate::planner::PlannerInput,
@@ -1574,6 +1602,18 @@ pub(crate) fn plan_prepared_input(
         .map(|(_, app)| app)
         .collect::<Vec<_>>();
     crate::planner::plan_execution_with_app_definitions(input, &app_definitions)
+}
+
+fn plan_prepared_configuration(
+    prepared: &PreparedConfiguration,
+    input: crate::planner::PlannerInput,
+) -> crate::planner::PlanningResult {
+    match prepared.admitted_app_definitions.as_deref() {
+        Some(app_definitions) => {
+            crate::planner::plan_execution_with_app_definitions(input, app_definitions)
+        }
+        None => plan_prepared_input(&prepared.catalog, input),
+    }
 }
 
 #[derive(Debug)]
@@ -2050,11 +2090,7 @@ pub(crate) fn describe_configuration_with_restriction(
         .iter()
         .map(|recipe| (recipe.id.as_str(), recipe))
         .collect::<HashMap<_, _>>();
-    let app_definitions = crate::catalog::load_app_definition_catalog(prepared.catalog.root())
-        .entries
-        .into_iter()
-        .map(|(_, app)| app)
-        .collect::<Vec<_>>();
+    let app_definitions = app_definitions_for_prepared(&prepared);
     let mut target_diagnostics = Vec::new();
     let recipe_options = prepared
         .recipes
@@ -2286,6 +2322,27 @@ mod tests {
         (temp, catalog, saved)
     }
 
+    fn add_launch_app_recipe(root: &Path, package_id: &str) {
+        fs::create_dir_all(root.join("apps")).unwrap();
+        fs::write(
+            root.join("apps/test.app.yaml"),
+            format!(
+                "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: {package_id}\nlauncher_activity: com.example.test.MainActivity\n"
+            ),
+        )
+        .unwrap();
+        let recipe_path = root.join("recipes/shared.yaml");
+        let recipe = fs::read_to_string(&recipe_path).unwrap();
+        fs::write(
+            recipe_path,
+            recipe.replace(
+                "steps: []",
+                "steps:\n - id: launch_test_app\n   type: launch_app\n   app_ref: test.app\n   name: Launch test app\n   user_toggleable: false\n   dependencies: []\n   constraints:\n    capabilities: [app_launch]\n    conflicts_with: []\n   skip_if: []\n   params: {}\n   verify: []",
+            ),
+        )
+        .unwrap();
+    }
+
     fn saved_intent_request(catalog: CatalogSnapshot, plan: &str) -> ConfigurationContextRequest {
         ConfigurationContextRequest {
             catalog,
@@ -2395,7 +2452,7 @@ mod tests {
             "plan.alpha",
             "AlphaDevice",
         );
-        let (recipes, parts) =
+        let (recipes, parts, admitted_app_definitions) =
             confirmed_saved_inputs(&request, &saved, Some(&confirmation)).unwrap();
 
         reassign_alpha_plan(request.catalog.root());
@@ -2405,7 +2462,7 @@ mod tests {
             "profile.beta"
         );
 
-        let prepared = prepare_loaded_configuration(
+        let mut prepared = prepare_loaded_configuration(
             request,
             false,
             parts.device_plan_ref.clone(),
@@ -2413,6 +2470,7 @@ mod tests {
             recipes,
             Ok(parts),
         );
+        prepared.admitted_app_definitions = Some(admitted_app_definitions);
         let input = prepared.planner_input("review".into()).unwrap();
         assert_eq!(input.device_profile_ref, "profile.alpha");
         assert_eq!(
@@ -2539,6 +2597,145 @@ mod tests {
         assert_eq!(
             inventory.match_device(&confirmation.facts).unwrap(),
             expected_match
+        );
+    }
+
+    #[test]
+    fn confirmed_preparation_plans_with_its_admitted_app_definitions() {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        add_launch_app_recipe(catalog.root(), "com.example.alpha");
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let request = saved_intent_request(catalog.clone(), "plan.alpha");
+        let prepared = prepare_confirmed_saved_configuration(
+            request.clone(),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.admitted_app_definitions.as_ref().unwrap()[0].package_id,
+            "com.example.alpha"
+        );
+
+        fs::write(
+            catalog.root().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.beta\nlauncher_activity: com.example.test.MainActivity\n",
+        )
+        .unwrap();
+        let input = prepared.planner_input("review.alpha".into()).unwrap();
+        let result = plan_prepared_configuration(&prepared, input);
+        assert_eq!(
+            result.status,
+            crate::planner::PlanningStatus::Success,
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(
+            result.execution_plan.unwrap().apps[0].package_id,
+            "com.example.alpha"
+        );
+        assert_eq!(
+            prepare_confirmed_saved_configuration(request, saved, Some(&confirmation),)
+                .unwrap_err(),
+            "saved_configuration_repair_required"
+        );
+
+        let mut ordinary_request = saved_intent_request(catalog.clone(), "plan.alpha");
+        ordinary_request.user_configuration = None;
+        let ordinary = prepare_configuration(ordinary_request).unwrap();
+        assert!(ordinary.admitted_app_definitions.is_none());
+        fs::write(
+            catalog.root().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.current\nlauncher_activity: com.example.test.MainActivity\n",
+        )
+        .unwrap();
+        let input = ordinary.planner_input("ordinary.alpha".into()).unwrap();
+        let result = plan_prepared_configuration(&ordinary, input);
+        assert_eq!(result.status, crate::planner::PlanningStatus::Success);
+        assert_eq!(
+            result.execution_plan.unwrap().apps[0].package_id,
+            "com.example.current"
+        );
+    }
+
+    #[test]
+    fn confirmed_planning_preserves_duplicate_app_definitions_for_rejection() {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        add_launch_app_recipe(catalog.root(), "com.example.duplicate");
+        fs::write(
+            catalog.root().join("apps/test.app.copy.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Duplicate test app\npackage_id: com.example.duplicate\nlauncher_activity: com.example.test.MainActivity\n",
+        )
+        .unwrap();
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let prepared = prepare_confirmed_saved_configuration(
+            saved_intent_request(catalog, "plan.alpha"),
+            saved,
+            Some(&confirmation),
+        )
+        .unwrap();
+        assert_eq!(prepared.admitted_app_definitions.as_ref().unwrap().len(), 2);
+
+        let input = prepared.planner_input("review.duplicate".into()).unwrap();
+        let result = plan_prepared_configuration(&prepared, input);
+        assert_eq!(result.status, crate::planner::PlanningStatus::Error);
+        assert!(result
+            .errors
+            .iter()
+            .any(|error| error.code == "app_definition_ambiguous"));
+        assert!(result.execution_plan.is_none());
+    }
+
+    #[test]
+    fn confirmed_facts_do_not_replace_the_callers_planning_context() {
+        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let mut confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        confirmation.facts.android_api_level = Some(35);
+
+        let prepared = prepare_confirmed_saved_configuration(
+            saved_intent_request(catalog.clone(), "plan.alpha"),
+            saved.clone(),
+            Some(&confirmation),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared
+                .planner_input("review.missing-api".into())
+                .unwrap()
+                .device_context
+                .android_api_level,
+            None
+        );
+
+        let mut request = saved_intent_request(catalog, "plan.alpha");
+        request.device_context = Some(DeviceContextOverride {
+            android_api_level: Some(35),
+            ..Default::default()
+        });
+        let prepared =
+            prepare_confirmed_saved_configuration(request, saved, Some(&confirmation)).unwrap();
+        assert_eq!(
+            prepared
+                .planner_input("review.current-api".into())
+                .unwrap()
+                .device_context
+                .android_api_level,
+            Some(35)
         );
     }
 
