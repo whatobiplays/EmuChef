@@ -848,6 +848,8 @@ pub(crate) struct CurrentProfileConfirmation {
 }
 
 /// Prepare saved intent after confirming the current profile and catalog.
+/// The current App Definition catalog must have no diagnostics before saved
+/// configuration inputs are admitted.
 /// Callers must also apply current planning facts, including Android API level,
 /// to the request context before planning. Confirmation facts establish profile
 /// eligibility and are not copied into the planner context.
@@ -939,7 +941,11 @@ fn confirmed_saved_inputs(
 
     // The saved plan fingerprint includes its originating profile. A plan ID
     // can survive reassignment, and legacy setups have no baseline to compare.
-    let app_definitions = crate::catalog::load_app_definition_catalog(request.catalog.root())
+    let app_catalog = crate::catalog::load_app_definition_catalog(request.catalog.root());
+    if !app_catalog.diagnostics.is_empty() {
+        return Err("app_definition_catalog_invalid");
+    }
+    let app_definitions = app_catalog
         .entries
         .into_iter()
         .map(|(_, app)| app)
@@ -2343,6 +2349,44 @@ mod tests {
         .unwrap();
     }
 
+    fn saved_v2_launch_app_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        add_launch_app_recipe(catalog.root(), "com.example.test");
+        user_configuration::prepare_configuration_for_v2_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        (temp, catalog, saved)
+    }
+
+    fn assert_saved_baseline_unchanged_with_apps(
+        catalog: &CatalogSnapshot,
+        saved: &UserConfiguration,
+        app_definitions: &[crate::authored_models::AppDefinitionV1],
+    ) {
+        let recipes = crate::planner::load_top_level_recipes(catalog.root()).unwrap();
+        let inventory = planner_device_plan::DevicePlanInventory::load(catalog.root()).unwrap();
+        let parts = planner_device_plan::planner_input_parts_from_inventory(
+            &inventory,
+            &saved.device_plan,
+            &recipes,
+        )
+        .unwrap();
+        let current = user_configuration::compatibility_baseline_from_parts_with_app_definitions(
+            saved,
+            &recipes,
+            &parts,
+            app_definitions,
+        )
+        .unwrap();
+        assert_eq!(
+            user_configuration::compatibility_baseline_state(saved, &current),
+            user_configuration::CompatibilityBaselineState::Unchanged
+        );
+    }
+
     fn saved_intent_request(catalog: CatalogSnapshot, plan: &str) -> ConfigurationContextRequest {
         ConfigurationContextRequest {
             catalog,
@@ -2666,20 +2710,79 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_planning_preserves_duplicate_app_definitions_for_rejection() {
-        let (temp, catalog, mut saved) = saved_intent_fixture();
-        add_launch_app_recipe(catalog.root(), "com.example.duplicate");
+    fn confirmed_saved_app_catalog_rejects_malformed_unrelated_definition() {
+        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
         fs::write(
-            catalog.root().join("apps/test.app.copy.yaml"),
-            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Duplicate test app\npackage_id: com.example.duplicate\nlauncher_activity: com.example.test.MainActivity\n",
+            catalog.root().join("apps/unrelated.yaml"),
+            "schema_version: [\n",
         )
         .unwrap();
-        user_configuration::prepare_configuration_for_v2_write(
-            &mut saved,
-            &temp.path().join("saved.yaml"),
-            catalog.root(),
+        let app_catalog = crate::catalog::load_app_definition_catalog(catalog.root());
+        assert!(!app_catalog.diagnostics.is_empty());
+        assert!(app_catalog
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic["severity"] == "error"));
+        assert!(app_catalog
+            .entries
+            .iter()
+            .any(|(_, app)| app.id == "test.app"));
+        let app_definitions = app_catalog
+            .entries
+            .into_iter()
+            .map(|(_, app)| app)
+            .collect::<Vec<_>>();
+        assert_saved_baseline_unchanged_with_apps(&catalog, &saved, &app_definitions);
+
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("app_definition_catalog_invalid")
+        );
+    }
+
+    #[test]
+    fn confirmed_saved_app_catalog_rejects_duplicate_package_with_unchanged_baseline() {
+        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+        fs::write(
+            catalog.root().join("apps/duplicate-package.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: duplicate.package.app\nname: Duplicate package app\npackage_id: com.example.test\nlauncher_activity: com.example.test.MainActivity\n",
         )
         .unwrap();
+        let app_catalog = crate::catalog::load_app_definition_catalog(catalog.root());
+        assert!(app_catalog
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "app_package_id_conflict"));
+        let app_definitions = app_catalog
+            .entries
+            .into_iter()
+            .map(|(_, app)| app)
+            .collect::<Vec<_>>();
+        assert_saved_baseline_unchanged_with_apps(&catalog, &saved, &app_definitions);
+
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("app_definition_catalog_invalid")
+        );
+    }
+
+    #[test]
+    fn confirmed_saved_app_catalog_admits_valid_non_default_binding() {
+        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
         let confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         let prepared = prepare_confirmed_saved_configuration(
@@ -2688,16 +2791,52 @@ mod tests {
             Some(&confirmation),
         )
         .unwrap();
-        assert_eq!(prepared.admitted_app_definitions.as_ref().unwrap().len(), 2);
 
-        let input = prepared.planner_input("review.duplicate".into()).unwrap();
-        let result = plan_prepared_configuration(&prepared, input);
-        assert_eq!(result.status, crate::planner::PlanningStatus::Error);
-        assert!(result
-            .errors
+        assert_eq!(
+            prepared
+                .user_configuration_bindings
+                .get("shared.recipe/value"),
+            Some(&json!("saved-non-default"))
+        );
+        assert!(prepared
+            .binding_resolution
+            .resolved_inputs
             .iter()
-            .any(|error| error.code == "app_definition_ambiguous"));
-        assert!(result.execution_plan.is_none());
+            .any(|binding| binding.key == "shared.recipe/value"
+                && binding.value == Some(json!("saved-non-default"))
+                && binding.source == Some(BindingSource::UserConfiguration)));
+    }
+
+    #[test]
+    fn confirmed_saved_preparation_rejects_duplicate_app_definition_identity() {
+        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+        fs::write(
+            catalog.root().join("apps/test.app.copy.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.test\nlauncher_activity: com.example.test.MainActivity\n",
+        )
+        .unwrap();
+        let app_catalog = crate::catalog::load_app_definition_catalog(catalog.root());
+        assert!(app_catalog
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "app_definition_id_conflict"));
+        let app_definitions = app_catalog
+            .entries
+            .into_iter()
+            .map(|(_, app)| app)
+            .collect::<Vec<_>>();
+        assert_saved_baseline_unchanged_with_apps(&catalog, &saved, &app_definitions);
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("app_definition_catalog_invalid")
+        );
     }
 
     #[test]
