@@ -401,9 +401,10 @@ optional request replacements:
 ```
 
 The surrounding protocol uses camelCase request fields. `userConfiguration`
-accepts either an ID/path string or an inline document object. An inline object
-uses the canonical persisted document schema and therefore keeps snake_case
-document fields:
+accepts either an ID/path string or an inline document object. Inline
+documents use the canonical persisted schema and snake_case document fields.
+For transient discovery or planning inputs, callers can send the existing
+request-level `devicePlan`, `selectedRecipes`, and `bindings` fields directly:
 
 Setup Location references are bound to the current device session and are not
 portable saved paths. A saved configuration may omit this required input;
@@ -417,15 +418,9 @@ saved content.
   "type": "describeConfiguration",
   "payload": {
     "authoredRoot": "/path/to/authored",
-    "userConfiguration": {
-      "schema_version": 1,
-      "kind": "user_configuration",
-      "id": "example.config",
-      "name": "Example",
-      "device_plan": "ayaneo.pocket_s_mini.base",
-      "selected_recipes": ["feature.copy_roms"],
-      "bindings": {}
-    }
+    "devicePlan": "ayaneo.pocket_s_mini.base",
+    "selectedRecipes": ["feature.copy_roms"],
+    "bindings": {}
   }
 }
 ```
@@ -434,6 +429,13 @@ Inline documents are structurally parsed by the same V3 parser as YAML
 documents, do not perform file lookup, and do not accept camelCase aliases for
 document fields. V1 and V2 inline documents receive the same explicit legacy
 format error as file-backed documents.
+
+The frozen Config Editor still declares `InlineUserConfiguration` with
+`schema_version: 1`. Its current bridge can forward that shape, but Rust rejects
+it at the live request boundary. The editor therefore cannot currently create
+or send an inline V3 saved document. Use a V3 document produced by the Rust
+writer or the transient request fields above. ADR 0014 keeps client adaptation
+outside this backend change.
 
 An explicitly present `devicePlan` replaces the saved `device_plan`. An
 explicitly present `selectedRecipes` replaces saved or device-plan selection;

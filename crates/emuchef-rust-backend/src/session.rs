@@ -1103,7 +1103,7 @@ impl DocumentSessionManager {
             .map_err(|error| {
                 ApiError::save_failed(
                     format!("Failed to save user configuration as: {error}"),
-                    json!({ "documentId": document_id, "path": path }),
+                    json!({ "documentId": document_id, "path": path, "reason": error.code }),
                 )
             })?;
         Ok(json!({
@@ -1496,6 +1496,21 @@ mod catalog_refactor_dirty_session_tests {
         assert_eq!(error.code, crate::errors::ApiErrorCode::SaveFailed);
         assert_eq!(error.details["reason"], "user_configuration_legacy_format");
         assert_eq!(fs::read(&configuration_path).unwrap(), legacy);
+        let document = sessions.user_configuration_document(document_id).unwrap();
+        assert_eq!(document.configuration().id, document_identity);
+        assert_eq!(document.path(), document_path);
+        assert_eq!(document.is_dirty(), was_dirty);
+
+        let save_as_path = temporary.path().join("save-as.yaml");
+        let save_as_error = sessions
+            .save_user_configuration_as(document_id, save_as_path.to_str().unwrap(), Some(""), None)
+            .expect_err("Save As errors must preserve their typed reason");
+        assert_eq!(save_as_error.code, crate::errors::ApiErrorCode::SaveFailed);
+        assert_eq!(
+            save_as_error.details["reason"],
+            "user_configuration_structural_invalid"
+        );
+        assert!(!save_as_path.exists());
         let document = sessions.user_configuration_document(document_id).unwrap();
         assert_eq!(document.configuration().id, document_identity);
         assert_eq!(document.path(), document_path);

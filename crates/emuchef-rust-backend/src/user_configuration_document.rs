@@ -308,15 +308,48 @@ fn ensure_path_is_not_legacy(path: &Path) -> Result<(), UserConfigurationLoadErr
             })
         }
     };
-    let text = std::str::from_utf8(&bytes).map_err(|error| UserConfigurationLoadError {
-        kind: crate::user_configuration::UserConfigurationLoadErrorKind::Yaml,
-        code: "user_configuration_yaml_invalid",
-        message: format!("Existing user configuration is not valid UTF-8: {error}"),
+    let value = serde_yaml::from_slice::<serde_yaml::Value>(&bytes).map_err(|error| {
+        UserConfigurationLoadError::with_code(
+            "user_configuration_destination_unclassifiable",
+            format!("Existing user configuration cannot be classified safely: {error}"),
+        )
     })?;
-    match crate::user_configuration::parse_user_configuration(text) {
-        Ok(_) => Ok(()),
-        Err(error) if error.code == "user_configuration_legacy_format" => Err(error),
-        Err(_) => Ok(()),
+    let Some(mapping) = value.as_mapping() else {
+        return Err(UserConfigurationLoadError::with_code(
+            "user_configuration_destination_unclassifiable",
+            "Existing user configuration must be a mapping with a recognized kind and schema version.",
+        ));
+    };
+    let kind = mapping
+        .get(serde_yaml::Value::String("kind".to_string()))
+        .and_then(serde_yaml::Value::as_str);
+    if kind != Some("user_configuration") {
+        return Err(UserConfigurationLoadError::with_code(
+            "user_configuration_destination_unclassifiable",
+            "Existing destination is not a user configuration with a recognized V3 header.",
+        ));
+    }
+    let schema_version = mapping
+        .get(serde_yaml::Value::String("schema_version".to_string()))
+        .and_then(serde_yaml::Value::as_i64)
+        .ok_or_else(|| {
+            UserConfigurationLoadError::with_code(
+                "user_configuration_destination_unclassifiable",
+                "Existing user configuration has no classifiable integer schema_version.",
+            )
+        })?;
+    match schema_version {
+        1 | 2 => Err(UserConfigurationLoadError::with_code(
+            "user_configuration_legacy_format",
+            format!(
+                "User configuration schema version {schema_version} is no longer supported. Create a new setup in schema version 3."
+            ),
+        )),
+        3 => Ok(()),
+        version => Err(UserConfigurationLoadError::with_code(
+            "user_configuration_unsupported_format",
+            format!("Unsupported user-configuration schema_version {version}."),
+        )),
     }
 }
 

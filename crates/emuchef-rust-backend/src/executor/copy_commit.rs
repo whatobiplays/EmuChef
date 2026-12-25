@@ -3752,7 +3752,9 @@ fn metadata_is_link_or_reparse(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn open_absolute_directory_nofollow_windows(path: &Path) -> Result<File, CopyCommitError> {
+pub(crate) fn open_absolute_directory_nofollow_windows(
+    path: &Path,
+) -> Result<File, CopyCommitError> {
     use std::os::windows::fs::OpenOptionsExt;
 
     if !path.is_absolute() {
@@ -3818,7 +3820,7 @@ fn open_absolute_directory_nofollow_windows(path: &Path) -> Result<File, CopyCom
 }
 
 #[cfg(windows)]
-fn open_child_directory_windows(
+pub(crate) fn open_child_directory_windows(
     parent: &File,
     component: &std::ffi::OsStr,
 ) -> std::io::Result<File> {
@@ -3833,7 +3835,7 @@ fn open_child_directory_windows(
 }
 
 #[cfg(windows)]
-fn open_child_file_windows(
+pub(crate) fn open_child_file_windows(
     parent: &File,
     component: &std::ffi::OsStr,
 ) -> Result<File, CopyCommitError> {
@@ -3869,7 +3871,7 @@ fn windows_handle_is_reparse_or_wrong_type(file: &File, directory: bool) -> std:
 }
 
 #[cfg(windows)]
-fn windows_file_identity(file: &File) -> Result<String, CopyCommitError> {
+pub(crate) fn windows_file_identity(file: &File) -> Result<String, CopyCommitError> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,

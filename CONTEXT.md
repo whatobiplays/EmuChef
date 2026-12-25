@@ -1675,6 +1675,13 @@ fields fail closed. Additive V3 `x-*` extensions are preserved; other
 structurally safe unknown fields remain visible pending sanitation until an
 explicit save removes them and reports that consequence.
 
+The frozen Config Editor still declares its inline user-configuration type as
+schema V1. Rust rejects that shape at the live request boundary, so the editor
+cannot currently construct an inline V3 saved document. Callers can use a V3
+document produced by the Rust writer or the existing transient request fields
+for device plan, selected recipes, and bindings. ADR 0014 keeps client
+adaptation outside this backend contract.
+
 Tauri owns native setup dialogs, absolute paths, sidecar document identifiers,
 opaque document and preview handles, compatibility and comparison decisions,
 repair revisions, file writes, and the private ten-entry Recent index. Preview

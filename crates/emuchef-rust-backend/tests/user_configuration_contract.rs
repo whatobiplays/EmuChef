@@ -583,6 +583,46 @@ fn inline_legacy_versions_are_rejected_with_a_typed_error() {
 
 #[test]
 fn save_rejects_legacy_bytes_replacing_an_open_v3_document() {
+    for version in [1, 2] {
+        let temp = TempDir::new().expect("temp root should be created");
+        let authored_root = write_authored_root(&temp, false);
+        let path = temp.path().join("configuration.yaml");
+        let mut document = UserConfigurationDocument::create(
+            &path,
+            "test.default",
+            "Test Default",
+            "test.plan",
+            vec!["feature.test".to_string()],
+            Default::default(),
+            Some(authored_root.to_str().unwrap()),
+        )
+        .expect("current document should be created with a baseline");
+        document
+            .set_binding("feature.test/value", Some(json!("saved")))
+            .unwrap();
+        let identity = document.configuration().id.clone();
+        let path_before = document.path().to_path_buf();
+        let legacy = valid_yaml().replacen(
+            "schema_version: 3",
+            &format!("schema_version: {version}"),
+            1,
+        );
+        fs::write(&path, &legacy).expect("legacy replacement should be written");
+
+        let error = document
+            .save()
+            .expect_err("save must refuse legacy bytes observed at the destination");
+
+        assert_eq!(error.code, "user_configuration_legacy_format");
+        assert_eq!(fs::read(&path).unwrap(), legacy.as_bytes());
+        assert_eq!(document.path(), path_before);
+        assert_eq!(document.configuration().id, identity);
+        assert!(document.is_dirty());
+    }
+}
+
+#[test]
+fn save_rejects_an_unclassifiable_destination_without_changing_bytes_or_state() {
     let temp = TempDir::new().expect("temp root should be created");
     let authored_root = write_authored_root(&temp, false);
     let path = temp.path().join("configuration.yaml");
@@ -601,18 +641,52 @@ fn save_rejects_legacy_bytes_replacing_an_open_v3_document() {
         .unwrap();
     let identity = document.configuration().id.clone();
     let path_before = document.path().to_path_buf();
-    let legacy = valid_yaml().replacen("schema_version: 3", "schema_version: 2", 1);
-    fs::write(&path, &legacy).expect("legacy replacement should be written");
+    let malformed = b"schema_version: 3\nkind: user_configuration\nbroken: [\n";
+    fs::write(&path, malformed).expect("malformed replacement should be written");
 
     let error = document
         .save()
-        .expect_err("save must refuse legacy bytes observed at the destination");
+        .expect_err("an unclassifiable destination must be preserved");
 
-    assert_eq!(error.code, "user_configuration_legacy_format");
-    assert_eq!(fs::read(&path).unwrap(), legacy.as_bytes());
+    assert_eq!(error.code, "user_configuration_destination_unclassifiable");
+    assert_eq!(fs::read(&path).unwrap(), malformed);
     assert_eq!(document.path(), path_before);
     assert_eq!(document.configuration().id, identity);
     assert!(document.is_dirty());
+}
+
+#[test]
+fn save_repairs_a_parseable_v3_header_with_invalid_document_fields() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    let path = temp.path().join("configuration.yaml");
+    let mut document = UserConfigurationDocument::create(
+        &path,
+        "test.default",
+        "Test Default",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        Default::default(),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .expect("current document should be created with a baseline");
+    document
+        .set_binding("feature.test/value", Some(json!("saved")))
+        .unwrap();
+    fs::write(
+        &path,
+        "schema_version: 3\nkind: user_configuration\ninvalid-substantive-field: [legacy editor damage]\n",
+    )
+    .expect("parseable V3 header replacement should be written");
+
+    document
+        .save()
+        .expect("a parseable V3 header remains repairable by Save");
+
+    let saved = load_user_configuration(&path).expect("Save should restore a valid V3 document");
+    assert_eq!(saved.id, "test.default");
+    assert_eq!(saved.bindings["feature.test/value"], json!("saved"));
+    assert!(!document.is_dirty());
 }
 
 #[test]
@@ -661,6 +735,24 @@ fn missing_selected_permission_set_fails_before_baseline_creation() {
     )
     .expect("selected permission set should be added");
     assert!(build_compatibility_baseline(&configuration, &path, &authored_root).is_ok());
+}
+
+#[test]
+fn permission_set_without_app_reference_fails_before_baseline_creation() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    fs::write(
+        authored_root.join("recipes/feature.test.yaml"),
+        "schema_version: 1\nkind: recipe\nid: feature.test\nname: Feature test\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts: {}\nsteps:\n  - id: permissions\n    type: grant_permissions\n    name: Grant permissions\n    user_toggleable: false\n    params:\n      permission_set: baseline\n",
+    )
+    .expect("permission Recipe should be written");
+    let path = write_configuration(&temp, valid_yaml());
+    let configuration = load_user_configuration(&path).unwrap();
+
+    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("a selected App Definition permission set requires app_ref");
+
+    assert_eq!(error.code, "permission_app_ref_required");
 }
 
 #[test]

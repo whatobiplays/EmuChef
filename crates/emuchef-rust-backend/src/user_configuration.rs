@@ -1020,6 +1020,18 @@ fn validate_selected_app_contracts(
                 "Recipe '{id}' is unavailable for compatibility baseline creation."
             ))
         })?;
+        if let Some(error) = crate::planner::validate_recipe_static_contracts(recipe)
+            .into_iter()
+            .find(|error| error.code == "permission_app_ref_required")
+        {
+            return Err(UserConfigurationLoadError::with_code(
+                "permission_app_ref_required",
+                format!(
+                    "Selected Recipe '{}' has invalid permission authority: {}",
+                    recipe.id, error.message
+                ),
+            ));
+        }
         for app_id in recipe
             .steps
             .iter()
