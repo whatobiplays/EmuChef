@@ -154,6 +154,13 @@ impl UserConfigurationDocument {
     }
 
     pub fn save(&mut self) -> Result<(), UserConfigurationLoadError> {
+        self.save_with_parent_sync(sync_parent)
+    }
+
+    pub(crate) fn save_with_parent_sync(
+        &mut self,
+        parent_sync: impl FnOnce(&Path) -> Result<(), UserConfigurationLoadError>,
+    ) -> Result<(), UserConfigurationLoadError> {
         ensure_path_is_not_legacy(&self.path)?;
         let mut proposed = self.configuration.clone();
         let root = self.authored_root.as_deref().ok_or_else(|| {
@@ -164,7 +171,7 @@ impl UserConfigurationDocument {
         })?;
         prepare_configuration_for_v3_write(&mut proposed, &self.path, root)?;
         let yaml = emit_user_configuration_yaml(&proposed)?;
-        atomic_write_replace(&self.path, yaml.as_bytes())?;
+        atomic_write_replace_with_parent_sync(&self.path, yaml.as_bytes(), parent_sync)?;
         self.configuration = proposed;
         self.current_yaml = yaml.clone();
         self.saved_yaml = yaml;
@@ -185,6 +192,16 @@ impl UserConfigurationDocument {
         path: impl AsRef<Path>,
         id: Option<&str>,
         name: Option<&str>,
+    ) -> Result<(), UserConfigurationLoadError> {
+        self.save_as_with_identity_and_parent_sync(path, id, name, sync_parent)
+    }
+
+    pub(crate) fn save_as_with_identity_and_parent_sync(
+        &mut self,
+        path: impl AsRef<Path>,
+        id: Option<&str>,
+        name: Option<&str>,
+        parent_sync: impl FnOnce(&Path) -> Result<(), UserConfigurationLoadError>,
     ) -> Result<(), UserConfigurationLoadError> {
         let path = path.as_ref().to_path_buf();
         let mut configuration = self.configuration.clone();
@@ -208,7 +225,7 @@ impl UserConfigurationDocument {
         }
         prepare_configuration_for_v3_write(&mut configuration, &path, root)?;
         let yaml = emit_user_configuration_yaml(&configuration)?;
-        atomic_write_new(&path, yaml.as_bytes())?;
+        atomic_write_new_with_parent_sync(&path, yaml.as_bytes(), parent_sync)?;
         self.path = path;
         self.configuration = configuration;
         self.current_yaml = yaml.clone();
@@ -377,6 +394,14 @@ fn compatibility_to_dto(
 }
 
 fn atomic_write_new(path: &Path, bytes: &[u8]) -> Result<(), UserConfigurationLoadError> {
+    atomic_write_new_with_parent_sync(path, bytes, sync_parent)
+}
+
+fn atomic_write_new_with_parent_sync(
+    path: &Path,
+    bytes: &[u8],
+    parent_sync: impl FnOnce(&Path) -> Result<(), UserConfigurationLoadError>,
+) -> Result<(), UserConfigurationLoadError> {
     let parent = path
         .parent()
         .ok_or_else(|| io_error("Destination directory is unavailable."))?;
@@ -392,11 +417,15 @@ fn atomic_write_new(path: &Path, bytes: &[u8]) -> Result<(), UserConfigurationLo
             error.error
         ))
     })?;
-    sync_parent(parent)?;
+    parent_sync(parent)?;
     Ok(())
 }
 
-fn atomic_write_replace(path: &Path, bytes: &[u8]) -> Result<(), UserConfigurationLoadError> {
+fn atomic_write_replace_with_parent_sync(
+    path: &Path,
+    bytes: &[u8],
+    parent_sync: impl FnOnce(&Path) -> Result<(), UserConfigurationLoadError>,
+) -> Result<(), UserConfigurationLoadError> {
     let parent = path
         .parent()
         .ok_or_else(|| io_error("Destination directory is unavailable."))?;
@@ -412,7 +441,7 @@ fn atomic_write_replace(path: &Path, bytes: &[u8]) -> Result<(), UserConfigurati
             error.error
         ))
     })?;
-    sync_parent(parent)?;
+    parent_sync(parent)?;
     Ok(())
 }
 
@@ -432,13 +461,28 @@ fn write_and_sync(
 }
 
 fn sync_parent(parent: &Path) -> Result<(), UserConfigurationLoadError> {
-    fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
+    #[cfg(windows)]
+    {
+        crate::engine::platform_sync::sync_windows_directory(
+            parent,
+            crate::engine::platform_sync::DirectoryFlushMode::Standard,
+        )
         .map_err(|error| {
             io_error(format!(
                 "Configuration directory could not be synchronized: {error}"
             ))
         })
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| {
+                io_error(format!(
+                    "Configuration directory could not be synchronized: {error}"
+                ))
+            })
+    }
 }
 
 fn io_error(message: impl Into<String>) -> UserConfigurationLoadError {

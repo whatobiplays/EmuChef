@@ -3,8 +3,152 @@ use std::{fs, path::Path, process::Command};
 use super::{scan_tree, SourceTreeReader};
 use crate::user_configuration::{
     build_compatibility_baseline, compatibility_baseline_state, CompatibilityBaselineState,
+    UserConfigurationLoadError,
 };
 use crate::user_configuration_document::UserConfigurationDocument;
+
+#[test]
+fn v3_writer_create_save_save_as_and_failure_state_follow_parent_sync() {
+    let temp = tempfile::tempdir().expect("create test root");
+    let authored_root = write_template_authored_root(temp.path());
+    let destination = temp.path().join("setup.yaml");
+    let copy = temp.path().join("setup-copy.yaml");
+    let mut document = UserConfigurationDocument::create(
+        &destination,
+        "test.default",
+        "Test Default",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        Default::default(),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .expect("Create should sync the destination directory");
+
+    document
+        .set_binding("feature.test/threaded", Some(serde_json::json!(true)))
+        .expect("binding should be updated");
+    document
+        .save()
+        .expect("Save should sync the destination directory");
+    assert!(!document.is_dirty());
+
+    fs::write(&copy, b"pre-existing destination\n").expect("write no-clobber fixture");
+    let copy_before = fs::read(&copy).expect("read no-clobber fixture");
+    let original_path = document.path().to_path_buf();
+    document
+        .save_as(&copy)
+        .expect_err("Save As must preserve no-clobber behavior");
+    assert_eq!(fs::read(&copy).unwrap(), copy_before);
+    assert_eq!(document.path(), original_path);
+
+    document
+        .save_as(&copy.with_file_name("setup-copy-new.yaml"))
+        .expect("Save As should sync the new destination directory");
+    assert!(!document.is_dirty());
+
+    let identity = document.configuration().id.clone();
+    document
+        .set_binding("feature.test/threaded", Some(serde_json::json!(false)))
+        .expect("second binding update should be dirty");
+    let current_yaml = document.yaml().to_string();
+    let error = document
+        .save_with_parent_sync(|_| {
+            Err(UserConfigurationLoadError::with_code(
+                "user_configuration_io",
+                "injected parent-directory sync failure",
+            ))
+        })
+        .expect_err("a parent-directory sync failure must reach the caller");
+    assert_eq!(error.code, "user_configuration_io");
+    assert_eq!(fs::read_to_string(document.path()).unwrap(), current_yaml);
+    assert_eq!(document.configuration().id, identity);
+    assert_eq!(document.yaml(), current_yaml);
+    assert!(document.is_dirty());
+
+    let save_as_path = temp.path().join("sync-failed-save-as.yaml");
+    let live_path = document.path().to_path_buf();
+    let error = document
+        .save_as_with_identity_and_parent_sync(
+            &save_as_path,
+            Some("test.copy"),
+            Some("Test copy"),
+            |_| {
+                Err(UserConfigurationLoadError::with_code(
+                    "user_configuration_io",
+                    "injected parent-directory sync failure",
+                ))
+            },
+        )
+        .expect_err("Save As must return a parent-directory sync failure");
+    assert_eq!(error.code, "user_configuration_io");
+    assert!(save_as_path.exists(), "publication precedes directory sync");
+    assert!(
+        crate::user_configuration::load_user_configuration(&save_as_path).is_ok(),
+        "a sync failure can leave a complete V3 destination on disk"
+    );
+    assert_eq!(document.path(), live_path);
+    assert_eq!(document.configuration().id, identity);
+    assert_eq!(document.yaml(), current_yaml);
+    assert!(document.is_dirty());
+}
+
+#[test]
+fn v3_writer_preserves_legacy_bytes_and_repairs_parseable_v3_on_windows() {
+    let temp = tempfile::tempdir().expect("create test root");
+    let authored_root = write_template_authored_root(temp.path());
+    let destination = temp.path().join("setup.yaml");
+    let mut document = UserConfigurationDocument::create(
+        &destination,
+        "test.default",
+        "Test Default",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        Default::default(),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .expect("Create should sync the destination directory");
+
+    document
+        .set_binding("feature.test/threaded", Some(serde_json::json!(true)))
+        .expect("binding should be updated");
+    let original_path = document.path().to_path_buf();
+    let original_id = document.configuration().id.clone();
+    let original_yaml = document.yaml().to_string();
+    let legacy = b"schema_version: 2\nkind: user_configuration\nlegacy: retained\n";
+    fs::write(&destination, legacy).expect("replace destination with legacy bytes");
+    let error = document
+        .save()
+        .expect_err("Save must reject legacy bytes before publication");
+    assert_eq!(error.code, "user_configuration_legacy_format");
+    assert_eq!(fs::read(&destination).unwrap(), legacy);
+    assert_eq!(document.path(), original_path);
+    assert_eq!(document.configuration().id, original_id);
+    assert_eq!(document.yaml(), original_yaml);
+    assert!(document.is_dirty());
+
+    let malformed = b"schema_version: 3\nkind: user_configuration\nbroken: [\n";
+    fs::write(&destination, malformed).expect("replace destination with unclassifiable bytes");
+    let error = document
+        .save()
+        .expect_err("Save must preserve an unclassifiable destination");
+    assert_eq!(error.code, "user_configuration_destination_unclassifiable");
+    assert_eq!(fs::read(&destination).unwrap(), malformed);
+    assert_eq!(document.path(), original_path);
+    assert_eq!(document.configuration().id, original_id);
+    assert_eq!(document.yaml(), original_yaml);
+    assert!(document.is_dirty());
+
+    fs::write(
+        &destination,
+        b"schema_version: 3\nkind: user_configuration\ninvalid: [repairable]\n",
+    )
+    .expect("write parseable V3 header with invalid fields");
+    document
+        .save()
+        .expect("Save should repair a parseable V3 header");
+    assert!(crate::user_configuration::load_user_configuration(&destination).is_ok());
+    assert!(!document.is_dirty());
+}
 
 #[test]
 fn selected_template_v3_writer_and_comparison_capture_bounded_file() {
