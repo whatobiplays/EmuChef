@@ -6,17 +6,17 @@ use emuchef_rust_backend::{
     user_configuration::{
         build_compatibility_baseline, classify_user_configuration_reference,
         compatibility_baseline_state, emit_user_configuration_yaml, load_user_configuration,
-        parse_user_configuration, resolve_user_configuration_path,
+        parse_inline_user_configuration, parse_user_configuration, resolve_user_configuration_path,
         validate_user_configuration_with_catalog, CompatibilityBaselineState,
         UserConfigurationReferenceKind,
     },
-    user_configuration_document::{document_to_dto, UserConfigurationDocument},
+    user_configuration_document::UserConfigurationDocument,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
 fn valid_yaml() -> &'static str {
-    "schema_version: 1\nkind: user_configuration\nid: test.default\nname: Test Default\ndevice_plan: test.plan\nselected_recipes:\n  - feature.test\nbindings:\n  feature.test/value:\n    value: saved\n"
+    "schema_version: 3\nkind: user_configuration\nid: test.default\nname: Test Default\ndevice_plan: test.plan\nselected_recipes:\n  - feature.test\nbindings:\n  feature.test/value:\n    value: saved\ncompatibility:\n  device_plan:\n    id: test.plan\n    label: Test plan\n    fingerprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  recipes: []\n"
 }
 
 fn write_configuration(temp: &TempDir, text: &str) -> PathBuf {
@@ -81,6 +81,53 @@ fn write_app_authority_recipe(authored_root: &Path, step_app: &str, cache: &str)
         ),
     )
     .expect("App authority Recipe should be written");
+}
+
+fn write_target_condition_fixture(authored_root: &Path, kind: &str, location: &str, path: &str) {
+    fs::write(
+        authored_root.join("apps/test.app.yaml"),
+        format!(
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets:\n  selected:\n    kind: {kind}\n    location: {location}\n    path: {path}\n  unrelated:\n    kind: file\n    location: external_app_data\n    path: files/unrelated.cfg\n"
+        ),
+    )
+    .expect("target App Definition should be written");
+    fs::write(
+        authored_root.join("recipes/feature.test.yaml"),
+        "schema_version: 1\nkind: recipe\nid: feature.test\nname: Feature test\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts: {}\nsteps:\n  - id: stop\n    type: force_stop_app\n    name: Stop test app\n    user_toggleable: false\n    app_ref: test.app\n    skip_if:\n      - type: path_exists\n        params:\n          path: {app_target: selected}\n    params: {}\n",
+    )
+    .expect("condition-only target Recipe should be written");
+}
+
+fn write_app_configuration_fixture(
+    authored_root: &Path,
+    selected_template: &str,
+    selected_contents: &str,
+    unused_contents: &str,
+) {
+    fs::create_dir_all(authored_root.join("apps/test.app"))
+        .expect("App Definition template directory should be created");
+    fs::write(
+        authored_root.join("apps/test.app.yaml"),
+        "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates:\n      default:\n        path: test.app/default.cfg\n        variables: {threaded: boolean, alternate: boolean}\n      unused:\n        path: test.app/unused.cfg\n        variables: {unused_value: boolean}\n    managed_properties: {}\n",
+    )
+    .expect("App Configuration definition should be written");
+    fs::write(
+        authored_root.join("apps/test.app/default.cfg"),
+        selected_contents,
+    )
+    .expect("selected template should be written");
+    fs::write(
+        authored_root.join("apps/test.app/unused.cfg"),
+        unused_contents,
+    )
+    .expect("unused template should be written");
+    fs::write(
+        authored_root.join("recipes/feature.test.yaml"),
+        format!(
+            "schema_version: 1\nkind: recipe\nid: feature.test\nname: Feature test\nrecipe_dependencies: []\nprovides: {{features: []}}\ninputs:\n  threaded:\n    type: boolean\n    required: false\n  alternate:\n    type: boolean\n    required: false\nartifacts: {{}}\nsteps: []\nconfig:\n  app_ref: test.app\n  configuration: main\n  target: config\n  base:\n    template: {selected_template}\n  variables:\n    threaded: threaded\n    alternate: alternate\n"
+        ),
+    )
+    .expect("App Configuration Recipe should be written");
 }
 
 #[test]
@@ -206,7 +253,7 @@ fn catalog_semantics_are_diagnostics_and_sensitive_values_are_redacted() {
     let authored_root = write_authored_root(&temp, true);
     let path = write_configuration(
         &temp,
-        "schema_version: 1\nkind: user_configuration\nid: test.default\nname: Test Default\ndevice_plan: test.plan\nselected_recipes:\n  - feature.test\nbindings:\n  feature.test/value:\n    value: DO_NOT_LEAK\n  feature.test/destination:\n    value: /data/private\n  feature.test/missing:\n    value: ignored\n  other.recipe/value:\n    value: ignored\n",
+        "schema_version: 3\nkind: user_configuration\nid: test.default\nname: Test Default\ndevice_plan: test.plan\nselected_recipes:\n  - feature.test\nbindings:\n  feature.test/value:\n    value: DO_NOT_LEAK\n  feature.test/destination:\n    value: /data/private\n  feature.test/missing:\n    value: ignored\n  other.recipe/value:\n    value: ignored\ncompatibility:\n  device_plan:\n    id: test.plan\n    label: Test plan\n    fingerprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  recipes: []\n",
     );
     let configuration = load_user_configuration(&path)
         .expect("semantic errors must not prevent structural loading");
@@ -233,7 +280,7 @@ fn catalog_semantics_are_diagnostics_and_sensitive_values_are_redacted() {
     }
 
     let missing = parse_user_configuration(
-        "schema_version: 1\nkind: user_configuration\nid: missing.default\nname: Missing\ndevice_plan: test.plan\nselected_recipes: [feature.test]\nbindings: {}\n",
+        "schema_version: 3\nkind: user_configuration\nid: missing.default\nname: Missing\ndevice_plan: test.plan\nselected_recipes: [feature.test]\nbindings: {}\ncompatibility:\n  device_plan:\n    id: test.plan\n    label: Test plan\n    fingerprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  recipes: []\n",
     )
     .unwrap();
     let missing_diagnostics =
@@ -281,7 +328,7 @@ fn sidecar_user_configuration_document_remains_editable_with_semantic_errors() {
     let authored_root = write_authored_root(&temp, false);
     let path = write_configuration(
         &temp,
-        "schema_version: 1\nkind: user_configuration\nid: test.default\nname: Test Default\ndevice_plan: test.plan\nselected_recipes: [feature.test]\nbindings:\n  feature.test/value:\n    value: invalid\n",
+        "schema_version: 3\nkind: user_configuration\nid: test.default\nname: Test Default\ndevice_plan: test.plan\nselected_recipes: [feature.test]\nbindings:\n  feature.test/value:\n    value: invalid\ncompatibility:\n  device_plan:\n    id: test.plan\n    label: Test plan\n    fingerprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  recipes: []\n",
     );
     let requests = [
         json!({
@@ -499,39 +546,121 @@ fn save_as_collision_preserves_source_destination_and_live_identity() {
 }
 
 #[test]
-fn v1_open_has_no_historical_baseline_and_first_explicit_save_establishes_v2() {
+fn legacy_v1_and_v2_are_rejected_without_rewriting_source_bytes() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let _authored_root = write_authored_root(&temp, false);
+    for version in [1, 2] {
+        let legacy = valid_yaml().replacen(
+            "schema_version: 3",
+            &format!("schema_version: {version}"),
+            1,
+        );
+        let path = write_configuration(&temp, &legacy);
+        let original = fs::read(&path).unwrap();
+        let error = UserConfigurationDocument::open(&path, None).unwrap_err();
+        assert_eq!(error.code, "user_configuration_legacy_format");
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn inline_legacy_versions_are_rejected_with_a_typed_error() {
+    for version in [1, 2] {
+        let document = json!({
+            "schema_version": version,
+            "kind": "user_configuration",
+            "id": "legacy.default",
+            "name": "Legacy default",
+            "device_plan": "test.plan",
+            "selected_recipes": [],
+            "bindings": {},
+        });
+        let error = parse_inline_user_configuration(&document)
+            .expect_err("inline legacy versions must be rejected");
+        assert_eq!(error.code, "user_configuration_legacy_format");
+    }
+}
+
+#[test]
+fn save_rejects_legacy_bytes_replacing_an_open_v3_document() {
     let temp = TempDir::new().expect("temp root should be created");
     let authored_root = write_authored_root(&temp, false);
-    let path = write_configuration(&temp, valid_yaml());
-    let original = fs::read(&path).unwrap();
-    let mut document =
-        UserConfigurationDocument::open(&path, Some(authored_root.to_string_lossy().as_ref()))
-            .unwrap();
-    let opened = document_to_dto(&document, "doc-1");
-    assert_eq!(
-        opened["compatibilityStatus"]["baselineState"],
-        "pending_first_v2_save"
-    );
-    assert_eq!(
-        fs::read(&path).unwrap(),
-        original,
-        "inspection must not rewrite V1"
-    );
+    let path = temp.path().join("configuration.yaml");
+    let mut document = UserConfigurationDocument::create(
+        &path,
+        "test.default",
+        "Test Default",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        Default::default(),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .expect("current document should be created with a baseline");
+    document
+        .set_binding("feature.test/value", Some(json!("saved")))
+        .unwrap();
+    let identity = document.configuration().id.clone();
+    let path_before = document.path().to_path_buf();
+    let legacy = valid_yaml().replacen("schema_version: 3", "schema_version: 2", 1);
+    fs::write(&path, &legacy).expect("legacy replacement should be written");
 
-    document.save().unwrap();
-    let saved = document_to_dto(&document, "doc-1");
-    assert_eq!(saved["compatibilityStatus"]["baselineState"], "unchanged");
-    let text = fs::read_to_string(&path).unwrap();
-    assert!(text.starts_with("schema_version: 2\n"));
-    assert!(text.contains("compatibility:"));
-    for prohibited in [
-        "plan_digest",
-        "review_handle",
-        "execution_handle",
-        "device_serial",
-    ] {
-        assert!(!text.contains(prohibited));
-    }
+    let error = document
+        .save()
+        .expect_err("save must refuse legacy bytes observed at the destination");
+
+    assert_eq!(error.code, "user_configuration_legacy_format");
+    assert_eq!(fs::read(&path).unwrap(), legacy.as_bytes());
+    assert_eq!(document.path(), path_before);
+    assert_eq!(document.configuration().id, identity);
+    assert!(document.is_dirty());
+}
+
+#[test]
+fn create_requires_catalog_root_for_a_current_baseline() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let path = temp.path().join("configuration.yaml");
+    let error = UserConfigurationDocument::create(
+        &path,
+        "test.default",
+        "Test Default",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        Default::default(),
+        None,
+    )
+    .expect_err("new current documents require a catalog-backed baseline");
+    assert_eq!(error.code, "user_configuration_catalog_root_required");
+    assert!(!path.exists());
+}
+
+#[test]
+fn missing_selected_permission_set_fails_before_baseline_creation() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    fs::write(
+        authored_root.join("apps/test.app.yaml"),
+        "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.test\npermission_sets:\n  baseline:\n    runtime:\n      - permission: android.permission.POST_NOTIFICATIONS\n",
+    )
+    .expect("app permission set should be written");
+    fs::write(
+        authored_root.join("recipes/feature.test.yaml"),
+        "schema_version: 1\nkind: recipe\nid: feature.test\nname: Feature test\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts: {}\nsteps:\n  - id: permissions\n    type: grant_permissions\n    name: Grant permissions\n    user_toggleable: false\n    app_ref: test.app\n    params:\n      permission_set: elevated\n",
+    )
+    .expect("permission Recipe should be written");
+    let path = write_configuration(&temp, valid_yaml());
+    let configuration = load_user_configuration(&path).unwrap();
+
+    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("missing selected permission set must fail baseline creation");
+    assert_eq!(error.code, "permission_set_missing");
+
+    let app_path = authored_root.join("apps/test.app.yaml");
+    fs::write(
+        &app_path,
+        "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.test\npermission_sets:\n  baseline:\n    runtime:\n      - permission: android.permission.POST_NOTIFICATIONS\n  elevated:\n    runtime:\n      - permission: android.permission.WRITE_SECURE_SETTINGS\n",
+    )
+    .expect("selected permission set should be added");
+    assert!(build_compatibility_baseline(&configuration, &path, &authored_root).is_ok());
 }
 
 #[test]
@@ -582,6 +711,306 @@ fn authored_contract_fingerprints_ignore_labels_and_resolved_values() {
         compatibility_baseline_state(&first_configuration, &second),
         CompatibilityBaselineState::Unchanged
     );
+}
+
+#[test]
+fn condition_only_target_location_path_and_kind_are_fingerprinted() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    let path = write_configuration(&temp, valid_yaml());
+    let configuration = load_user_configuration(&path).unwrap();
+    write_target_condition_fixture(&authored_root, "directory", "shared_storage", "Demo/system");
+    let original = build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
+
+    for (kind, location, target_path) in [
+        ("file", "shared_storage", "Demo/system"),
+        ("directory", "app_data", "Demo/system"),
+        ("directory", "shared_storage", "Demo/other"),
+    ] {
+        write_target_condition_fixture(&authored_root, kind, location, target_path);
+        let changed = build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
+        assert_ne!(
+            original.recipes[0].fingerprint,
+            changed.recipes[0].fingerprint,
+            "condition-only target change {kind}/{location}/{target_path} must change the Recipe fingerprint"
+        );
+    }
+
+    write_target_condition_fixture(&authored_root, "directory", "shared_storage", "Demo/system");
+    let without_unrelated =
+        build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
+    fs::write(
+        authored_root.join("apps/test.app.yaml"),
+        fs::read_to_string(authored_root.join("apps/test.app.yaml"))
+            .unwrap()
+            .replace(
+                "path: files/unrelated.cfg",
+                "path: files/renamed-unrelated.cfg",
+            ),
+    )
+    .unwrap();
+    let unrelated_changed =
+        build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
+    assert_eq!(
+        without_unrelated.recipes[0].fingerprint, unrelated_changed.recipes[0].fingerprint,
+        "an unrelated App Target must not affect the selected Recipe fingerprint"
+    );
+
+    let recipe_path = authored_root.join("recipes/feature.test.yaml");
+    fs::write(
+        &recipe_path,
+        fs::read_to_string(&recipe_path)
+            .unwrap()
+            .replace("app_target: selected", "app_target: missing"),
+    )
+    .unwrap();
+    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("a missing selected condition-only target must fail before hashing");
+    assert!(error.message.contains("App Target"), "{error}");
+}
+
+#[test]
+fn missing_transitive_app_definition_fails_before_baseline_creation() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    let path = write_configuration(&temp, valid_yaml());
+    let configuration = load_user_configuration(&path).unwrap();
+    write_test_app_definition(
+        &authored_root,
+        "test.app",
+        "com.example.test",
+        "Test app",
+        "user_provided",
+    );
+    let root_recipe_path = authored_root.join("recipes/feature.test.yaml");
+    fs::write(
+        &root_recipe_path,
+        fs::read_to_string(&root_recipe_path).unwrap().replace(
+            "recipe_dependencies: []",
+            "recipe_dependencies: [feature.dep]",
+        ),
+    )
+    .unwrap();
+    let dependency_path = authored_root.join("recipes/feature.dep.yaml");
+    fs::write(
+        &dependency_path,
+        "schema_version: 1\nkind: recipe\nid: feature.dep\nname: Dependency\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts:\n  installer:\n    type: app_artifact\n    app_ref: test.app\n    artifact: apk\nsteps: []\n",
+    )
+    .unwrap();
+    assert!(build_compatibility_baseline(&configuration, &path, &authored_root).is_ok());
+
+    fs::write(
+        dependency_path,
+        "schema_version: 1\nkind: recipe\nid: feature.dep\nname: Dependency\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts:\n  installer:\n    type: app_artifact\n    app_ref: missing.app\n    artifact: apk\nsteps: []\n",
+    )
+    .unwrap();
+    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("a missing dependency App Definition must fail before hashing");
+    assert!(error.message.contains("App Definition"), "{error}");
+}
+
+#[test]
+fn missing_transitive_app_artifact_fails_before_baseline_creation() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    let path = write_configuration(&temp, valid_yaml());
+    let configuration = load_user_configuration(&path).unwrap();
+    write_test_app_definition(
+        &authored_root,
+        "test.app",
+        "com.example.test",
+        "Test app",
+        "user_provided",
+    );
+    fs::write(
+        authored_root.join("recipes/feature.test.yaml"),
+        fs::read_to_string(authored_root.join("recipes/feature.test.yaml"))
+            .unwrap()
+            .replace(
+                "recipe_dependencies: []",
+                "recipe_dependencies: [feature.dep]",
+            ),
+    )
+    .unwrap();
+    fs::write(
+        authored_root.join("recipes/feature.dep.yaml"),
+        "schema_version: 1\nkind: recipe\nid: feature.dep\nname: Dependency\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts:\n  installer:\n    type: app_artifact\n    app_ref: test.app\n    artifact: missing-apk\nsteps: []\n",
+    )
+    .unwrap();
+
+    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("a missing selected App Artifact must fail before hashing");
+    assert_eq!(error.code, "app_artifact_unknown");
+    assert!(error.message.contains("test.app/missing-apk"), "{error}");
+}
+
+#[test]
+fn transitive_dependency_order_is_preserved_in_the_compatibility_snapshot() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    let path = write_configuration(&temp, valid_yaml());
+    let configuration = load_user_configuration(&path).unwrap();
+    for id in ["feature.first", "feature.second"] {
+        fs::write(
+            authored_root.join(format!("recipes/{id}.yaml")),
+            format!(
+                "schema_version: 1\nkind: recipe\nid: {id}\nname: {id}\nrecipe_dependencies: []\nprovides: {{features: []}}\ninputs: {{}}\nartifacts: {{}}\nsteps:\n  - id: wait\n    type: wait\n    name: Wait\n    user_toggleable: false\n    dependencies: []\n    constraints: {{capabilities: [], conflicts_with: []}}\n    skip_if: []\n    params: {{duration_ms: 1}}\n    verify: []\n"
+            ),
+        )
+        .unwrap();
+    }
+    let root_recipe_path = authored_root.join("recipes/feature.test.yaml");
+    let root_recipe = fs::read_to_string(&root_recipe_path).unwrap();
+    fs::write(
+        &root_recipe_path,
+        root_recipe.replace(
+            "recipe_dependencies: []",
+            "recipe_dependencies: [feature.first, feature.second]",
+        ),
+    )
+    .unwrap();
+    let first = build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
+    let first_order = first
+        .recipes
+        .iter()
+        .map(|recipe| recipe.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        first_order,
+        vec!["feature.first", "feature.second", "feature.test"]
+    );
+
+    let root_recipe = fs::read_to_string(&root_recipe_path).unwrap();
+    fs::write(
+        root_recipe_path,
+        root_recipe.replace(
+            "recipe_dependencies: [feature.first, feature.second]",
+            "recipe_dependencies: [feature.second, feature.first]",
+        ),
+    )
+    .unwrap();
+    let reordered = build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
+    let reordered_ids = reordered
+        .recipes
+        .iter()
+        .map(|recipe| recipe.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reordered_ids,
+        vec!["feature.second", "feature.first", "feature.test"]
+    );
+    assert_ne!(
+        first.recipes.last().unwrap().fingerprint,
+        reordered.recipes.last().unwrap().fingerprint,
+        "dependency declaration order changes the parent Recipe fingerprint"
+    );
+}
+
+#[test]
+fn selected_template_placeholders_are_checked_before_hashing_and_unused_templates_are_ignored() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    let path = write_configuration(&temp, valid_yaml());
+    let configuration = load_user_configuration(&path).unwrap();
+    write_app_configuration_fixture(
+        &authored_root,
+        "default",
+        "video_threaded={{emuchef:threaded}}\n",
+        "unused_value={{emuchef:undeclared}}\n",
+    );
+    let original = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect("a selected template with declared and bound placeholders is valid");
+
+    let app_definition_path = authored_root.join("apps/test.app.yaml");
+    let app_definition = fs::read_to_string(&app_definition_path).unwrap();
+    fs::write(
+        &app_definition_path,
+        app_definition.replace(
+            "{threaded: boolean, alternate: boolean}",
+            "{alternate: boolean, threaded: boolean}",
+        ),
+    )
+    .unwrap();
+    let recipe_path = authored_root.join("recipes/feature.test.yaml");
+    let recipe = fs::read_to_string(&recipe_path).unwrap();
+    fs::write(
+        &recipe_path,
+        recipe.replace(
+            "threaded: threaded\n    alternate: alternate",
+            "alternate: alternate\n    threaded: threaded",
+        ),
+    )
+    .unwrap();
+    let reordered_maps =
+        build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
+    assert_eq!(
+        original.recipes[0].fingerprint, reordered_maps.recipes[0].fingerprint,
+        "canonical map order must not change the Recipe fingerprint"
+    );
+
+    fs::write(
+        authored_root.join("apps/test.app/unused.cfg"),
+        "unused_value={{emuchef:still_undeclared}}\n",
+    )
+    .unwrap();
+    let unused_changed = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect("invalid content in an unused template is outside the projection");
+    assert_eq!(
+        original.recipes[0].fingerprint,
+        unused_changed.recipes[0].fingerprint
+    );
+
+    fs::write(
+        authored_root.join("apps/test.app/default.cfg"),
+        "video_threaded=false\n",
+    )
+    .unwrap();
+    let template_changed =
+        build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
+    assert_ne!(
+        original.recipes[0].fingerprint,
+        template_changed.recipes[0].fingerprint
+    );
+
+    fs::write(
+        authored_root.join("apps/test.app/default.cfg"),
+        "video_threaded={{emuchef:threaded}}\n",
+    )
+    .unwrap();
+    fs::write(
+        authored_root.join("recipes/feature.test.yaml"),
+        fs::read_to_string(authored_root.join("recipes/feature.test.yaml"))
+            .unwrap()
+            .replace("threaded: threaded", "threaded: alternate"),
+    )
+    .unwrap();
+    let variable_binding_changed =
+        build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
+    assert_ne!(
+        original.recipes[0].fingerprint,
+        variable_binding_changed.recipes[0].fingerprint
+    );
+
+    fs::write(
+        authored_root.join("apps/test.app/default.cfg"),
+        "video_threaded={{emuchef:undeclared}}\n",
+    )
+    .unwrap();
+    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("an unbound selected placeholder must fail before hashing");
+    assert!(error.message.contains("template"), "{error}");
+
+    fs::remove_file(authored_root.join("apps/test.app/unused.cfg")).unwrap();
+    fs::write(
+        authored_root.join("recipes/feature.test.yaml"),
+        fs::read_to_string(authored_root.join("recipes/feature.test.yaml"))
+            .unwrap()
+            .replace("template: default", "template: unused"),
+    )
+    .unwrap();
+    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("a missing selected template must fail before hashing");
+    assert!(error.message.contains("template"), "{error}");
 }
 
 #[test]
@@ -669,10 +1098,10 @@ fn authored_app_authority_and_recipe_cache_policy_change_compatibility_fingerpri
 }
 
 #[test]
-fn v2_additive_extension_policy_preserves_namespaced_fields_and_reports_unsupported_fields() {
+fn v3_additive_extension_policy_preserves_namespaced_fields_and_reports_unsupported_fields() {
     let fingerprint = "a".repeat(64);
     let text = format!(
-        "schema_version: 2\nkind: user_configuration\nid: test.default\nname: Test\ndevice_plan: test.plan\nselected_recipes: []\nbindings: {{}}\ncompatibility:\n  device_plan:\n    id: test.plan\n    label: Test plan\n    fingerprint: {fingerprint}\n  recipes: []\nx-vendor-note: safe additive metadata\nlegacy_extra: pending sanitation\n"
+        "schema_version: 3\nkind: user_configuration\nid: test.default\nname: Test\ndevice_plan: test.plan\nselected_recipes: []\nbindings: {{}}\ncompatibility:\n  device_plan:\n    id: test.plan\n    label: Test plan\n    fingerprint: {fingerprint}\n  recipes: []\nx-vendor-note: safe additive metadata\nlegacy_extra: pending sanitation\n"
     );
     let parsed = parse_user_configuration(&text).unwrap();
     assert_eq!(parsed.extensions["x-vendor-note"], "safe additive metadata");

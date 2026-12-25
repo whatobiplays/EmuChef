@@ -195,35 +195,34 @@ executor as a new configuration responsibility.
 
 ## 7. Persisted user-configuration schema
 
-Schema version 1 uses this canonical shape:
+Schema version 3 is the only current saved user-configuration format. It keeps
+portable intent in `kind`, `id`, `name`, `device_plan`, `selected_recipes`, and
+`bindings`, and requires a `compatibility` baseline written from the current
+authored catalog. The baseline records the plan fingerprint and ordered recipe
+fingerprints. Fingerprints cover selected authored semantics, including
+referenced app targets, app configuration behavior, static selected permission
+sets, and dependency order. User-entered values and presentation labels do not
+become compatibility evidence.
 
-```yaml
-schema_version: 1
-kind: user_configuration
-id: example.pocket-s-mini.roms
-name: Pocket S Mini ROM Setup
-device_plan: ayaneo.pocket_s_mini.base
-selected_recipes:
-  - feature.copy_roms
-bindings:
-  feature.copy_roms/destination:
-    value: /sdcard/Emulation/ROMs
-  feature.copy_roms/policy:
-    value: sync
-  feature.copy_roms/source:
-    value: /Users/example/Emulation/ROMs
-```
+The Rust writer creates and refreshes the baseline. A new document, Save, and
+Save As require a catalog root and reject missing selected references before
+publication. Structural loading remains catalog-independent; catalog-aware
+validation reports semantic diagnostics for an otherwise valid V3 document.
+The baseline does not authorize automatic reuse or execution. Guarded reuse
+still requires the existing fresh profile and plan confirmation checks.
 
-The complete example is
-[`examples/user-configurations/example.pocket-s-mini.roms.yaml`](../../examples/user-configurations/example.pocket-s-mini.roms.yaml).
+V1 and V2 documents are explicitly rejected. EmuChef does not migrate them or
+infer historical fingerprints. Open and Save leave incompatible source bytes
+untouched. The checked-in V1 Pocket S Mini example remains a legacy rejection
+fixture; it is not a current-format example.
 
-`schema_version`, `kind`, `id`, `name`, `device_plan`, `selected_recipes`, and
-`bindings` are required. `device_plan` must be a non-empty string. A persisted
-document remains self-contained even when a request-level `devicePlan` replaces
-its saved value for discovery or planning.
+`schema_version`, `kind`, `id`, `name`, `device_plan`, `selected_recipes`,
+`bindings`, and `compatibility` are required. `device_plan` must be a non-empty
+string. A persisted document remains self-contained even when a request-level
+`devicePlan` replaces its saved value for discovery or planning.
 
-Each binding entry is strict and contains exactly one value-source field. Schema
-version 1 implements only direct `value` bindings. Zero fields, multiple source
+Each binding entry is strict and contains exactly one value-source field. V3
+implements direct `value` bindings. Zero fields, multiple source
 fields, unsupported source fields, and unknown binding-entry fields are
 structural errors.
 
@@ -426,9 +425,10 @@ saved content.
 }
 ```
 
-Inline documents are structurally parsed by the same schema-v1 parser as YAML
+Inline documents are structurally parsed by the same V3 parser as YAML
 documents, do not perform file lookup, and do not accept camelCase aliases for
-document fields.
+document fields. V1 and V2 inline documents receive the same explicit legacy
+format error as file-backed documents.
 
 An explicitly present `devicePlan` replaces the saved `device_plan`. An
 explicitly present `selectedRecipes` replaces saved or device-plan selection;

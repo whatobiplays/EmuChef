@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::user_configuration::{
     build_compatibility_baseline, compatibility_baseline_state, emit_user_configuration_yaml,
-    load_user_configuration, prepare_configuration_for_v2_write, validate_binding_key,
+    load_user_configuration, prepare_configuration_for_v3_write, validate_binding_key,
     validate_configuration_identifier, validate_user_configuration_with_catalog,
     CompatibilityBaselineState, UserConfiguration, UserConfigurationLoadError,
 };
@@ -56,6 +56,12 @@ impl UserConfigurationDocument {
         bindings: IndexMap<String, Value>,
         authored_root: Option<&str>,
     ) -> Result<Self, UserConfigurationLoadError> {
+        let authored_root = authored_root.ok_or_else(|| {
+            UserConfigurationLoadError::with_code(
+                "user_configuration_catalog_root_required",
+                "A new user configuration requires an authored catalog root to establish its V3 compatibility baseline.",
+            )
+        })?;
         validate_configuration_identifier(id, "user-configuration id")?;
         if name.trim().is_empty() {
             return Err(structural_error(
@@ -73,7 +79,7 @@ impl UserConfigurationDocument {
         }
         let path = path.as_ref().to_path_buf();
         let mut configuration = UserConfiguration {
-            schema_version: 1,
+            schema_version: 3,
             kind: "user_configuration".to_string(),
             id: id.to_string(),
             name: name.to_string(),
@@ -84,12 +90,10 @@ impl UserConfigurationDocument {
             extensions: BTreeMap::new(),
             unsupported_extensions: Vec::new(),
         };
-        if let Some(root) = authored_root.map(Path::new) {
-            prepare_configuration_for_v2_write(&mut configuration, &path, root)?;
-        }
+        prepare_configuration_for_v3_write(&mut configuration, &path, Path::new(authored_root))?;
         let current_yaml = emit_user_configuration_yaml(&configuration)?;
         atomic_write_new(&path, current_yaml.as_bytes())?;
-        Self::open(path, authored_root)
+        Self::open(path, Some(authored_root))
     }
 
     pub fn set_binding(
@@ -150,10 +154,15 @@ impl UserConfigurationDocument {
     }
 
     pub fn save(&mut self) -> Result<(), UserConfigurationLoadError> {
+        ensure_path_is_not_legacy(&self.path)?;
         let mut proposed = self.configuration.clone();
-        if let Some(root) = self.authored_root.as_deref() {
-            prepare_configuration_for_v2_write(&mut proposed, &self.path, root)?;
-        }
+        let root = self.authored_root.as_deref().ok_or_else(|| {
+            UserConfigurationLoadError::with_code(
+                "user_configuration_catalog_root_required",
+                "Saving a user configuration requires an authored catalog root to validate and refresh its V3 compatibility baseline.",
+            )
+        })?;
+        prepare_configuration_for_v3_write(&mut proposed, &self.path, root)?;
         let yaml = emit_user_configuration_yaml(&proposed)?;
         atomic_write_replace(&self.path, yaml.as_bytes())?;
         self.configuration = proposed;
@@ -179,6 +188,12 @@ impl UserConfigurationDocument {
     ) -> Result<(), UserConfigurationLoadError> {
         let path = path.as_ref().to_path_buf();
         let mut configuration = self.configuration.clone();
+        let root = self.authored_root.as_deref().ok_or_else(|| {
+            UserConfigurationLoadError::with_code(
+                "user_configuration_catalog_root_required",
+                "Saving a user configuration requires an authored catalog root to validate and refresh its V3 compatibility baseline.",
+            )
+        })?;
         if let Some(id) = id {
             validate_configuration_identifier(id, "user-configuration id")?;
             configuration.id = id.to_string();
@@ -191,9 +206,7 @@ impl UserConfigurationDocument {
             }
             configuration.name = name.to_string();
         }
-        if let Some(root) = self.authored_root.as_deref() {
-            prepare_configuration_for_v2_write(&mut configuration, &path, root)?;
-        }
+        prepare_configuration_for_v3_write(&mut configuration, &path, root)?;
         let yaml = emit_user_configuration_yaml(&configuration)?;
         atomic_write_new(&path, yaml.as_bytes())?;
         self.path = path;
@@ -267,7 +280,7 @@ pub fn document_to_dto(document: &UserConfigurationDocument, document_id: &str) 
 impl UserConfigurationDocument {
     fn compatibility_baseline_state(&self) -> &'static str {
         if self.configuration.compatibility.is_none() {
-            return "pending_first_v2_save";
+            return "repair_required";
         }
         let Some(root) = self.authored_root.as_deref() else {
             return "unavailable";
@@ -277,10 +290,33 @@ impl UserConfigurationDocument {
             return "repair_required";
         };
         match compatibility_baseline_state(&self.configuration, &current) {
-            CompatibilityBaselineState::PendingFirstV2Save => "pending_first_v2_save",
             CompatibilityBaselineState::Unchanged => "unchanged",
             CompatibilityBaselineState::MateriallyChanged => "materially_changed",
         }
+    }
+}
+
+fn ensure_path_is_not_legacy(path: &Path) -> Result<(), UserConfigurationLoadError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(UserConfigurationLoadError {
+                kind: crate::user_configuration::UserConfigurationLoadErrorKind::Io,
+                code: "user_configuration_io",
+                message: format!("Failed to inspect existing user configuration: {error}"),
+            })
+        }
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|error| UserConfigurationLoadError {
+        kind: crate::user_configuration::UserConfigurationLoadErrorKind::Yaml,
+        code: "user_configuration_yaml_invalid",
+        message: format!("Existing user configuration is not valid UTF-8: {error}"),
+    })?;
+    match crate::user_configuration::parse_user_configuration(text) {
+        Ok(_) => Ok(()),
+        Err(error) if error.code == "user_configuration_legacy_format" => Err(error),
+        Err(_) => Ok(()),
     }
 }
 

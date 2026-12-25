@@ -816,6 +816,16 @@ pub(crate) enum ConfigurationContextError {
     Catalog(PlannerLoadError),
 }
 
+impl ConfigurationContextError {
+    pub(crate) fn code(&self) -> &str {
+        match self {
+            Self::MissingDevicePlan => "configuration_context_missing_device_plan",
+            Self::UserConfiguration(error) => error.code,
+            Self::Catalog(error) => error.code(),
+        }
+    }
+}
+
 impl std::fmt::Display for ConfigurationContextError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -950,13 +960,15 @@ fn confirmed_saved_inputs(
         .into_iter()
         .map(|(_, app)| app)
         .collect::<Vec<_>>();
-    let current = user_configuration::compatibility_baseline_from_parts_with_app_definitions(
-        saved,
-        &recipes,
-        &parts,
-        &app_definitions,
-    )
-    .map_err(|_| "saved_configuration_repair_required")?;
+    let current =
+        user_configuration::compatibility_baseline_from_parts_with_root_and_app_definitions(
+            saved,
+            &recipes,
+            &parts,
+            &app_definitions,
+            request.catalog.root(),
+        )
+        .map_err(|_| "saved_configuration_repair_required")?;
     if user_configuration::compatibility_baseline_state(saved, &current)
         != user_configuration::CompatibilityBaselineState::Unchanged
     {
@@ -2309,17 +2321,19 @@ mod tests {
             )
             .unwrap();
         }
-        let saved = parse_user_configuration(
-            "schema_version: 1\nkind: user_configuration\nid: saved.alpha\nname: Saved Alpha\ndevice_plan: plan.alpha\nselected_recipes: [shared.recipe]\nbindings:\n shared.recipe/value:\n  value: saved-non-default\n",
+        let mut saved = parse_user_configuration(
+            "schema_version: 3\nkind: user_configuration\nid: saved.alpha\nname: Saved Alpha\ndevice_plan: plan.alpha\nselected_recipes: [shared.recipe]\nbindings:\n shared.recipe/value:\n  value: saved-non-default\ncompatibility:\n device_plan:\n  id: plan.alpha\n  label: Alpha\n  fingerprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n recipes: []\n",
         )
         .unwrap();
+        // This fixture exercises an in-memory V3 document with no baseline.
+        saved.compatibility = None;
         let catalog = CatalogSnapshot::legacy_local(&root).unwrap();
         (temp, catalog, saved)
     }
 
-    fn saved_v2_intent_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
+    fn saved_v3_intent_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
         let (temp, catalog, mut saved) = saved_intent_fixture();
-        user_configuration::prepare_configuration_for_v2_write(
+        user_configuration::prepare_configuration_for_v3_write(
             &mut saved,
             &temp.path().join("saved.yaml"),
             catalog.root(),
@@ -2349,10 +2363,37 @@ mod tests {
         .unwrap();
     }
 
-    fn saved_v2_launch_app_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
+    fn saved_v3_launch_app_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
         let (temp, catalog, mut saved) = saved_intent_fixture();
         add_launch_app_recipe(catalog.root(), "com.example.test");
-        user_configuration::prepare_configuration_for_v2_write(
+        user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            catalog.root(),
+        )
+        .unwrap();
+        (temp, catalog, saved)
+    }
+
+    fn saved_v3_app_artifact_fixture() -> (TempDir, CatalogSnapshot, UserConfiguration) {
+        let (temp, catalog, mut saved) = saved_intent_fixture();
+        add_launch_app_recipe(catalog.root(), "com.example.test");
+        fs::write(
+            catalog.root().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.test\nlauncher_activity: com.example.test.MainActivity\nartifacts:\n apk:\n  kind: apk\n  source:\n   strategy: user_provided\n",
+        )
+        .unwrap();
+        let recipe_path = catalog.root().join("recipes/shared.yaml");
+        let recipe = fs::read_to_string(&recipe_path).unwrap();
+        fs::write(
+            recipe_path,
+            recipe.replace(
+                "artifacts: {}",
+                "artifacts:\n installer:\n  type: app_artifact\n  app_ref: test.app\n  artifact: apk",
+            ),
+        )
+        .unwrap();
+        user_configuration::prepare_configuration_for_v3_write(
             &mut saved,
             &temp.path().join("saved.yaml"),
             catalog.root(),
@@ -2374,16 +2415,49 @@ mod tests {
             &recipes,
         )
         .unwrap();
-        let current = user_configuration::compatibility_baseline_from_parts_with_app_definitions(
-            saved,
-            &recipes,
-            &parts,
-            app_definitions,
-        )
-        .unwrap();
+        let current =
+            user_configuration::compatibility_baseline_from_parts_with_root_and_app_definitions(
+                saved,
+                &recipes,
+                &parts,
+                app_definitions,
+                catalog.root(),
+            )
+            .unwrap();
         assert_eq!(
             user_configuration::compatibility_baseline_state(saved, &current),
             user_configuration::CompatibilityBaselineState::Unchanged
+        );
+    }
+
+    fn assert_saved_projection_rejects_ambiguous_apps(
+        catalog: &CatalogSnapshot,
+        saved: &UserConfiguration,
+        app_definitions: &[crate::authored_models::AppDefinitionV1],
+        expected_message: &str,
+    ) {
+        let recipes = crate::planner::load_top_level_recipes(catalog.root()).unwrap();
+        let inventory = planner_device_plan::DevicePlanInventory::load(catalog.root()).unwrap();
+        let parts = planner_device_plan::planner_input_parts_from_inventory(
+            &inventory,
+            &saved.device_plan,
+            &recipes,
+        )
+        .unwrap();
+        let error =
+            user_configuration::compatibility_baseline_from_parts_with_root_and_app_definitions(
+                saved,
+                &recipes,
+                &parts,
+                app_definitions,
+                catalog.root(),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "user_configuration_structural_invalid");
+        assert!(
+            error.message.contains(expected_message),
+            "{}",
+            error.message
         );
     }
 
@@ -2434,7 +2508,7 @@ mod tests {
 
     #[test]
     fn saved_intent_preflight_admits_only_fresh_matching_plan_and_profile() {
-        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_temp, catalog, saved) = saved_v3_intent_fixture();
         let confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         let prepared = prepare_confirmed_saved_configuration(
@@ -2488,7 +2562,7 @@ mod tests {
 
     #[test]
     fn saved_intent_preflight_keeps_the_validated_plan_if_the_file_changes() {
-        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_temp, catalog, saved) = saved_v3_intent_fixture();
         let request = saved_intent_request(catalog, "plan.alpha");
         let confirmation = profile_confirmation(
             &request.catalog,
@@ -2525,13 +2599,13 @@ mod tests {
 
     #[test]
     fn saved_intent_preflight_rejects_a_plan_reassigned_to_another_profile() {
-        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_temp, catalog, saved) = saved_v3_intent_fixture();
         assert_reassigned_plan_requires_repair(catalog.root(), saved);
     }
 
     #[test]
     fn saved_intent_preflight_ignores_a_matching_nested_catalog() {
-        let (temp, _nested, saved) = saved_v2_intent_fixture();
+        let (temp, _nested, saved) = saved_v3_intent_fixture();
         let (_outer_temp, outer, _) = saved_intent_fixture();
         // The snapshot root has its own plans alongside the old authored/ catalog.
         for directory in ["recipes", "device_profiles", "device_plans"] {
@@ -2558,7 +2632,7 @@ mod tests {
 
     #[test]
     fn saved_intent_preflight_waits_for_complete_model_identification() {
-        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_temp, catalog, saved) = saved_v3_intent_fixture();
         require_brand_for_competing_profile(catalog.root());
         let mut confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
@@ -2648,7 +2722,7 @@ mod tests {
     fn confirmed_preparation_plans_with_its_admitted_app_definitions() {
         let (temp, catalog, mut saved) = saved_intent_fixture();
         add_launch_app_recipe(catalog.root(), "com.example.alpha");
-        user_configuration::prepare_configuration_for_v2_write(
+        user_configuration::prepare_configuration_for_v3_write(
             &mut saved,
             &temp.path().join("saved.yaml"),
             catalog.root(),
@@ -2711,7 +2785,7 @@ mod tests {
 
     #[test]
     fn confirmed_saved_app_catalog_rejects_malformed_unrelated_definition() {
-        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+        let (_temp, catalog, saved) = saved_v3_launch_app_fixture();
         fs::write(
             catalog.root().join("apps/unrelated.yaml"),
             "schema_version: [\n",
@@ -2748,8 +2822,8 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_saved_app_catalog_rejects_duplicate_package_with_unchanged_baseline() {
-        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+    fn confirmed_saved_app_catalog_rejects_duplicate_package_for_selected_app() {
+        let (_temp, catalog, saved) = saved_v3_launch_app_fixture();
         fs::write(
             catalog.root().join("apps/duplicate-package.yaml"),
             "schema_version: 1\nkind: app_definition\nid: duplicate.package.app\nname: Duplicate package app\npackage_id: com.example.test\nlauncher_activity: com.example.test.MainActivity\n",
@@ -2765,7 +2839,12 @@ mod tests {
             .into_iter()
             .map(|(_, app)| app)
             .collect::<Vec<_>>();
-        assert_saved_baseline_unchanged_with_apps(&catalog, &saved, &app_definitions);
+        assert_saved_projection_rejects_ambiguous_apps(
+            &catalog,
+            &saved,
+            &app_definitions,
+            "ambiguous package identity",
+        );
 
         let confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
@@ -2782,7 +2861,7 @@ mod tests {
 
     #[test]
     fn confirmed_saved_app_catalog_admits_valid_non_default_binding() {
-        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+        let (_temp, catalog, saved) = saved_v3_launch_app_fixture();
         let confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         let prepared = prepare_confirmed_saved_configuration(
@@ -2809,7 +2888,7 @@ mod tests {
 
     #[test]
     fn confirmed_saved_preparation_rejects_duplicate_app_definition_identity() {
-        let (_temp, catalog, saved) = saved_v2_launch_app_fixture();
+        let (_temp, catalog, saved) = saved_v3_launch_app_fixture();
         fs::write(
             catalog.root().join("apps/test.app.copy.yaml"),
             "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.test\nlauncher_activity: com.example.test.MainActivity\n",
@@ -2825,7 +2904,12 @@ mod tests {
             .into_iter()
             .map(|(_, app)| app)
             .collect::<Vec<_>>();
-        assert_saved_baseline_unchanged_with_apps(&catalog, &saved, &app_definitions);
+        assert_saved_projection_rejects_ambiguous_apps(
+            &catalog,
+            &saved,
+            &app_definitions,
+            "App Definition 'test.app' is missing or ambiguous",
+        );
         let confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         assert_eq!(
@@ -2840,8 +2924,33 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_saved_preparation_rejects_missing_selected_app_artifact() {
+        let (_temp, catalog, saved) = saved_v3_app_artifact_fixture();
+        let recipe_path = catalog.root().join("recipes/shared.yaml");
+        fs::write(
+            &recipe_path,
+            fs::read_to_string(&recipe_path)
+                .unwrap()
+                .replace("artifact: apk", "artifact: missing-apk"),
+        )
+        .unwrap();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("saved_configuration_repair_required")
+        );
+    }
+
+    #[test]
     fn confirmed_facts_do_not_replace_the_callers_planning_context() {
-        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_temp, catalog, saved) = saved_v3_intent_fixture();
         let mut confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         confirmation.facts.android_api_level = Some(35);
@@ -2880,7 +2989,7 @@ mod tests {
 
     #[test]
     fn matching_accepts_plans_without_optional_names() {
-        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_temp, catalog, saved) = saved_v3_intent_fixture();
         let path = catalog.root().join("device_plans/plan.beta.yaml");
         let plan = fs::read_to_string(&path).unwrap();
         fs::write(&path, plan.replace("name: Beta\n", "")).unwrap();
@@ -2951,7 +3060,7 @@ mod tests {
         let path = catalog.root().join("device_profiles/profile.alpha.yaml");
         let profile = fs::read_to_string(&path).unwrap();
         fs::write(path, format!("{profile}metadata:\n safe_generic: true\n")).unwrap();
-        user_configuration::prepare_configuration_for_v2_write(
+        user_configuration::prepare_configuration_for_v3_write(
             &mut saved,
             &temp.path().join("saved.yaml"),
             catalog.root(),
@@ -2973,8 +3082,8 @@ mod tests {
 
     #[test]
     fn legacy_confirmation_matches_only_the_same_canonical_catalog_root() {
-        let (_temp, catalog, saved) = saved_v2_intent_fixture();
-        let (_other_temp, other, _) = saved_v2_intent_fixture();
+        let (_temp, catalog, saved) = saved_v3_intent_fixture();
+        let (_other_temp, other, _) = saved_v3_intent_fixture();
         let alias = CatalogSnapshot::legacy_local(catalog.root().join("recipes/..")).unwrap();
         let confirmation =
             profile_confirmation(&alias, "profile.alpha", "plan.alpha", "AlphaDevice");
@@ -3003,8 +3112,8 @@ mod tests {
     fn identified_confirmation_compares_catalog_identity_independently_of_root() {
         use crate::catalog_source::{CatalogSource, CatalogSourceKind, LocalCatalogSource};
 
-        let (_temp, catalog, saved) = saved_v2_intent_fixture();
-        let (_other_temp, other, _) = saved_v2_intent_fixture();
+        let (_temp, catalog, saved) = saved_v3_intent_fixture();
+        let (_other_temp, other, _) = saved_v3_intent_fixture();
         let identified = |root: &Path, version: &str| {
             LocalCatalogSource::new(
                 root,
@@ -3120,7 +3229,7 @@ mod tests {
 
     #[test]
     fn saved_intent_preflight_requires_the_saved_recipe_selection_and_order() {
-        let (temp, catalog, saved) = saved_v2_intent_fixture();
+        let (temp, catalog, saved) = saved_v3_intent_fixture();
         let confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         fs::write(
@@ -3131,7 +3240,7 @@ mod tests {
 
         let mut both = saved.clone();
         both.selected_recipes.push("extra.recipe".into());
-        user_configuration::prepare_configuration_for_v2_write(
+        user_configuration::prepare_configuration_for_v3_write(
             &mut both,
             &temp.path().join("both.yaml"),
             catalog.root(),
@@ -3159,7 +3268,7 @@ mod tests {
 
     #[test]
     fn matching_confirmation_preserves_only_saved_explicit_entries() {
-        let (_temp, catalog, saved) = saved_v2_intent_fixture();
+        let (_temp, catalog, saved) = saved_v3_intent_fixture();
         let confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
         let mut request = saved_intent_request(catalog, "plan.alpha");

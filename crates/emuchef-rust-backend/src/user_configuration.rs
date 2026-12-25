@@ -5,7 +5,7 @@
 //! are catalog-aware diagnostics and never prevent a structurally valid
 //! document from being loaded or canonically emitted.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -18,8 +18,9 @@ use serde_yaml::{Mapping, Value as YamlValue};
 use sha2::{Digest, Sha256};
 
 use crate::catalog;
-use crate::model::{InputDeclaration, Recipe};
-use crate::model::{ParamValue, StepCondition};
+use crate::model::{
+    InputDeclaration, ParamValue, Recipe, RecipeConfigurationBaseV1, StepCondition,
+};
 use crate::planner;
 use crate::planner_device_plan;
 
@@ -87,8 +88,6 @@ pub struct SavedCompatibilityBaseline {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CompatibilityBaselineState {
-    /// V1 can be validated now but has no historical authored-contract record.
-    PendingFirstV2Save,
     Unchanged,
     MateriallyChanged,
 }
@@ -104,8 +103,8 @@ pub struct UserConfiguration {
     pub bindings: IndexMap<String, JsonValue>,
     pub compatibility: Option<SavedCompatibilityBaseline>,
     pub extensions: BTreeMap<String, JsonValue>,
-    /// Unknown fields are retained in memory during inspection. An explicit V2
-    /// write may sanitize these fields only after reporting them to the caller.
+    /// Unknown fields remain visible during inspection. A V3 write may sanitize
+    /// them only after reporting them to the caller.
     pub unsupported_extensions: Vec<String>,
 }
 
@@ -124,6 +123,14 @@ pub struct UserConfigurationLoadError {
 }
 
 impl UserConfigurationLoadError {
+    pub(crate) fn with_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            kind: UserConfigurationLoadErrorKind::Structural,
+            code,
+            message: message.into(),
+        }
+    }
+
     fn io(message: impl Into<String>) -> Self {
         Self {
             kind: UserConfigurationLoadErrorKind::Io,
@@ -299,10 +306,17 @@ fn parse_user_configuration_mapping(
     mapping: &Mapping,
 ) -> Result<UserConfiguration, UserConfigurationLoadError> {
     let schema_version = required_i64(mapping, "schema_version")?;
-    if !matches!(schema_version, 1 | 2) {
-        return Err(UserConfigurationLoadError::structural(format!(
-            "Unsupported user-configuration schema_version {schema_version}."
-        )));
+    if matches!(schema_version, 1 | 2) {
+        return Err(UserConfigurationLoadError::with_code(
+            "user_configuration_legacy_format",
+            format!("User configuration schema version {schema_version} is no longer supported. Create a new setup in schema version 3."),
+        ));
+    }
+    if schema_version != 3 {
+        return Err(UserConfigurationLoadError::with_code(
+            "user_configuration_unsupported_format",
+            format!("Unsupported user-configuration schema_version {schema_version}."),
+        ));
     }
     let kind = required_non_empty_string(mapping, "kind")?;
     if kind != "user_configuration" {
@@ -316,14 +330,10 @@ fn parse_user_configuration_mapping(
     let device_plan = required_non_empty_string(mapping, "device_plan")?;
     let selected_recipes = required_identifier_list(mapping, "selected_recipes")?;
     let bindings = parse_bindings(required_mapping(mapping, "bindings")?)?;
-    let compatibility = if schema_version == 2 {
-        Some(parse_compatibility(required_mapping(
-            mapping,
-            "compatibility",
-        )?)?)
-    } else {
-        None
-    };
+    let compatibility = Some(parse_compatibility(required_mapping(
+        mapping,
+        "compatibility",
+    )?)?);
 
     let mut extensions = BTreeMap::new();
     let mut unsupported_extensions = Vec::new();
@@ -773,36 +783,58 @@ pub fn build_compatibility_baseline(
             "The selected device setup cannot establish a compatibility baseline: {error}"
         ))
     })?;
-    compatibility_baseline_from_parts(configuration, &normalized_root, &recipes, &parts)
-}
-
-/// Fingerprint the plan and recipes already loaded from this catalog root.
-pub(crate) fn compatibility_baseline_from_parts(
-    configuration: &UserConfiguration,
-    root: &Path,
-    recipes: &[Recipe],
-    parts: &planner_device_plan::PlannerInputParts,
-) -> Result<SavedCompatibilityBaseline, UserConfigurationLoadError> {
-    let app_definitions = catalog::load_app_definition_catalog(root)
+    let app_definitions = catalog::load_app_definition_catalog(&normalized_root)
         .entries
         .into_iter()
         .map(|(_, app)| app)
         .collect::<Vec<_>>();
-    compatibility_baseline_from_parts_with_app_definitions(
+    compatibility_baseline_from_parts_with_root_and_app_definitions(
         configuration,
-        recipes,
-        parts,
+        &recipes,
+        &parts,
         &app_definitions,
+        &normalized_root,
     )
 }
 
-/// Fingerprint authored contracts using the App Definitions already admitted
-/// for this preparation.
-pub(crate) fn compatibility_baseline_from_parts_with_app_definitions(
+pub(crate) fn compatibility_baseline_from_parts_with_root_and_app_definitions(
     configuration: &UserConfiguration,
     recipes: &[Recipe],
     parts: &planner_device_plan::PlannerInputParts,
     admitted_app_definitions: &[crate::authored_models::AppDefinitionV1],
+    root: &Path,
+) -> Result<SavedCompatibilityBaseline, UserConfigurationLoadError> {
+    let recipe_by_id = recipes
+        .iter()
+        .map(|recipe| (recipe.id.as_str(), recipe))
+        .collect::<HashMap<_, _>>();
+    let expanded = expanded_recipe_contracts(&configuration.selected_recipes, &recipe_by_id)?;
+    let expanded_map = recipes
+        .iter()
+        .filter(|recipe| expanded.contains(&recipe.id))
+        .map(|recipe| (recipe.id.clone(), recipe.clone()))
+        .collect::<HashMap<_, _>>();
+    validate_referenced_app_identities(&expanded, &expanded_map, admitted_app_definitions)?;
+    let apps = admitted_app_definitions
+        .iter()
+        .map(|app| (app.id.clone(), app.clone()))
+        .collect::<HashMap<_, _>>();
+    validate_selected_app_contracts(&expanded, &expanded_map, &apps, Some(root))?;
+    compatibility_baseline_from_parts_with_app_definitions_and_root(
+        configuration,
+        recipes,
+        parts,
+        admitted_app_definitions,
+        Some(root),
+    )
+}
+
+fn compatibility_baseline_from_parts_with_app_definitions_and_root(
+    configuration: &UserConfiguration,
+    recipes: &[Recipe],
+    parts: &planner_device_plan::PlannerInputParts,
+    admitted_app_definitions: &[crate::authored_models::AppDefinitionV1],
+    root: Option<&Path>,
 ) -> Result<SavedCompatibilityBaseline, UserConfigurationLoadError> {
     let app_definitions = admitted_app_definitions
         .iter()
@@ -811,10 +843,12 @@ pub(crate) fn compatibility_baseline_from_parts_with_app_definitions(
         .collect::<HashMap<_, _>>();
 
     let device_plan_value = json!({
+        "format": "emuchef.user_configuration.v3",
+        "snapshot": "device_plan",
         "id": parts.device_plan_ref,
         "profile": parts.device_profile_ref,
-        "recipes": sorted_strings(parts.recipe_refs.clone()),
-        "selectedRecipes": sorted_strings(parts.selected_recipe_refs.clone()),
+        "recipes": parts.recipe_refs,
+        "selectedRecipes": parts.selected_recipe_refs,
         "overrides": parts.device_plan_input_bindings,
         "profileCapabilities": parts.runtime_capabilities,
     });
@@ -858,11 +892,10 @@ pub(crate) fn compatibility_baseline_from_parts_with_app_definitions(
             id: recipe.id.clone(),
             label: recipe.name.clone(),
             selected: selected.contains(recipe.id.as_str()),
-            fingerprint: fingerprint_value(&recipe_contract_value(recipe, &app_definitions)),
+            fingerprint: fingerprint_value(&recipe_contract_value(recipe, &app_definitions, root)?),
             inputs,
         });
     }
-    recipe_snapshots.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(SavedCompatibilityBaseline {
         device_plan,
         recipes: recipe_snapshots,
@@ -874,7 +907,7 @@ pub fn compatibility_baseline_state(
     current: &SavedCompatibilityBaseline,
 ) -> CompatibilityBaselineState {
     match &configuration.compatibility {
-        None => CompatibilityBaselineState::PendingFirstV2Save,
+        None => CompatibilityBaselineState::MateriallyChanged,
         Some(saved) if baseline_semantics_equal(saved, current) => {
             CompatibilityBaselineState::Unchanged
         }
@@ -882,20 +915,29 @@ pub fn compatibility_baseline_state(
     }
 }
 
-/// Convert a validated document to V2 and establish the first durable baseline.
+/// Validate a V3 document and refresh its durable authored-contract baseline.
 /// Unsupported extensions are returned so callers can disclose sanitation.
-pub fn prepare_configuration_for_v2_write(
+pub fn prepare_configuration_for_v3_write(
     configuration: &mut UserConfiguration,
     configuration_path: &Path,
     authored_root: &Path,
 ) -> Result<Vec<String>, UserConfigurationLoadError> {
+    if configuration.schema_version != 3 {
+        return Err(UserConfigurationLoadError::with_code(
+            "user_configuration_legacy_format",
+            format!(
+                "User configuration schema version {} cannot be written as V3.",
+                configuration.schema_version
+            ),
+        ));
+    }
     let baseline = build_compatibility_baseline(configuration, configuration_path, authored_root)?;
     let sanitized = configuration.unsupported_extensions.clone();
     for key in &sanitized {
         configuration.extensions.remove(key);
     }
     configuration.unsupported_extensions.clear();
-    configuration.schema_version = 2;
+    configuration.schema_version = 3;
     configuration.compatibility = Some(baseline);
     Ok(sanitized)
 }
@@ -931,6 +973,7 @@ fn expanded_recipe_contracts(
         recipes: &HashMap<&str, &Recipe>,
         visiting: &mut HashSet<String>,
         expanded: &mut HashSet<String>,
+        order: &mut Vec<String>,
     ) -> Result<(), UserConfigurationLoadError> {
         if expanded.contains(id) {
             return Ok(());
@@ -946,27 +989,325 @@ fn expanded_recipe_contracts(
             )));
         }
         for dependency in &recipe.recipe_dependencies {
-            visit(dependency, recipes, visiting, expanded)?;
+            visit(dependency, recipes, visiting, expanded, order)?;
         }
         visiting.remove(id);
         expanded.insert(id.to_string());
+        order.push(id.to_string());
         Ok(())
     }
 
     let mut expanded = HashSet::new();
+    let mut order = Vec::new();
     let mut visiting = HashSet::new();
     for id in selected {
-        visit(id, recipes, &mut visiting, &mut expanded)?;
+        visit(id, recipes, &mut visiting, &mut expanded, &mut order)?;
     }
-    let mut expanded = expanded.into_iter().collect::<Vec<_>>();
-    expanded.sort();
-    Ok(expanded)
+    Ok(order)
+}
+
+fn validate_selected_app_contracts(
+    expanded: &[String],
+    recipes: &HashMap<String, Recipe>,
+    apps: &HashMap<String, crate::authored_models::AppDefinitionV1>,
+    root: Option<&Path>,
+) -> Result<(), UserConfigurationLoadError> {
+    let app_values = apps.values().cloned().collect::<Vec<_>>();
+    let mut referenced = HashSet::new();
+    for id in expanded {
+        let recipe = recipes.get(id).ok_or_else(|| {
+            UserConfigurationLoadError::structural(format!(
+                "Recipe '{id}' is unavailable for compatibility baseline creation."
+            ))
+        })?;
+        for app_id in recipe
+            .steps
+            .iter()
+            .filter_map(|step| step.app_ref.clone())
+            .chain(
+                recipe
+                    .artifacts
+                    .values()
+                    .filter_map(|artifact| match artifact {
+                        crate::model::RecipeArtifact::AppArtifact(reference) => {
+                            Some(reference.app_ref.clone())
+                        }
+                        crate::model::RecipeArtifact::RemoteFile(_) => None,
+                    }),
+            )
+            .chain(recipe.config.iter().map(|config| config.app_ref.clone()))
+        {
+            referenced.insert(app_id);
+        }
+        let config_errors =
+            catalog::validate_recipe_configuration("selected recipe", recipe, &app_values);
+        if let Some(error) = config_errors.first() {
+            return Err(UserConfigurationLoadError::structural(format!(
+                "Selected Recipe '{}' has an invalid App Configuration reference: {}",
+                recipe.id,
+                error["message"].as_str().unwrap_or("invalid reference")
+            )));
+        }
+        for step in &recipe.steps {
+            if step.type_name != "grant_permissions" {
+                continue;
+            }
+            let Some(app_id) = step.app_ref.as_deref() else {
+                continue;
+            };
+            let Some(app) = apps.get(app_id) else {
+                return Err(UserConfigurationLoadError::structural(format!(
+                    "Selected permission step '{}' names unavailable App Definition '{app_id}'.",
+                    step.id
+                )));
+            };
+            let Some(ParamValue::Literal(JsonValue::String(set))) =
+                step.params.get("permission_set")
+            else {
+                continue;
+            };
+            let exists = app
+                .permission_sets
+                .as_ref()
+                .is_some_and(|sets| match set.as_str() {
+                    "baseline" => sets.baseline.is_some(),
+                    "elevated" => sets.elevated.is_some(),
+                    _ => false,
+                });
+            if !exists {
+                return Err(UserConfigurationLoadError::with_code("permission_set_missing", format!("App Definition '{app_id}' does not define the selected '{set}' permission set.")));
+            }
+        }
+    }
+    for app_id in referenced {
+        let app = apps.get(&app_id).ok_or_else(|| {
+            UserConfigurationLoadError::structural(format!(
+                "Selected authored reference names unavailable App Definition '{app_id}'."
+            ))
+        })?;
+        if !crate::authored_models::validate_app_definition(app).is_empty() {
+            return Err(UserConfigurationLoadError::structural(format!(
+                "Selected App Definition '{app_id}' is invalid."
+            )));
+        }
+        for recipe_id in expanded {
+            let recipe = recipes
+                .get(recipe_id)
+                .expect("expanded recipe was validated");
+            for (artifact_id, artifact) in &recipe.artifacts {
+                let crate::model::RecipeArtifact::AppArtifact(reference) = artifact else {
+                    continue;
+                };
+                if reference.app_ref == app_id && !app.artifacts.contains_key(&reference.artifact) {
+                    return Err(UserConfigurationLoadError::with_code(
+                        "app_artifact_unknown",
+                        format!(
+                            "Selected Recipe '{}' artifact '{artifact_id}' refers to missing App Artifact '{app_id}/{}'.",
+                            recipe.id, reference.artifact
+                        ),
+                    ));
+                }
+            }
+        }
+        for recipe_id in expanded {
+            let recipe = recipes
+                .get(recipe_id)
+                .expect("expanded recipe was validated");
+            for target_id in target_ids_for_recipe_app(recipe, &app_id) {
+                let Some(target) = app.targets.get(&target_id) else {
+                    return Err(UserConfigurationLoadError::structural(format!(
+                        "Selected Recipe '{}' names unavailable App Target '{app_id}/{target_id}'.",
+                        recipe.id
+                    )));
+                };
+                if !crate::authored_models::is_valid_target_path(target.location, &target.path) {
+                    return Err(UserConfigurationLoadError::structural(format!(
+                        "Selected App Target '{app_id}/{target_id}' has an invalid authored path."
+                    )));
+                }
+            }
+            if root.is_some()
+                && recipe
+                    .config
+                    .as_ref()
+                    .is_some_and(|config| config.app_ref == app_id)
+            {
+                if let Some(root) = root {
+                    crate::configuration_renderer::selected_template_contract(app, recipe, root)
+                        .map_err(|error| UserConfigurationLoadError::structural(format!("Selected Recipe '{}' has an invalid App Configuration template: {error}", recipe.id)))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_referenced_app_identities(
+    expanded: &[String],
+    recipes: &HashMap<String, Recipe>,
+    app_definitions: &[crate::authored_models::AppDefinitionV1],
+) -> Result<(), UserConfigurationLoadError> {
+    let referenced = expanded
+        .iter()
+        .filter_map(|recipe_id| recipes.get(recipe_id))
+        .flat_map(recipe_app_reference_ids)
+        .collect::<BTreeSet<_>>();
+    for app_id in referenced {
+        let matches = app_definitions
+            .iter()
+            .filter(|app| app.id == app_id)
+            .collect::<Vec<_>>();
+        let [app] = matches.as_slice() else {
+            return Err(UserConfigurationLoadError::structural(format!(
+                "Selected authored reference to App Definition '{app_id}' is missing or ambiguous."
+            )));
+        };
+        if app_definitions
+            .iter()
+            .any(|other| other.id != app.id && other.package_id == app.package_id)
+        {
+            return Err(UserConfigurationLoadError::structural(format!(
+                "Selected App Definition '{}' has an ambiguous package identity.",
+                app.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn recipe_app_reference_ids(recipe: &Recipe) -> BTreeSet<String> {
+    recipe
+        .steps
+        .iter()
+        .filter_map(|step| step.app_ref.clone())
+        .chain(
+            recipe
+                .artifacts
+                .values()
+                .filter_map(|artifact| match artifact {
+                    crate::model::RecipeArtifact::AppArtifact(reference) => {
+                        Some(reference.app_ref.clone())
+                    }
+                    crate::model::RecipeArtifact::RemoteFile(_) => None,
+                }),
+        )
+        .chain(recipe.config.iter().map(|config| config.app_ref.clone()))
+        .collect()
+}
+
+fn recipe_config_contract_value(
+    recipe: &Recipe,
+    apps: &HashMap<String, crate::authored_models::AppDefinitionV1>,
+    root: Option<&Path>,
+) -> Result<JsonValue, UserConfigurationLoadError> {
+    let Some(config) = &recipe.config else {
+        return Ok(JsonValue::Null);
+    };
+    let app = apps.get(&config.app_ref).ok_or_else(|| {
+        UserConfigurationLoadError::structural(format!(
+            "Selected App Definition '{}' is unavailable.",
+            config.app_ref
+        ))
+    })?;
+    let configuration = app
+        .configurations
+        .get(&config.configuration)
+        .ok_or_else(|| {
+            UserConfigurationLoadError::structural(format!(
+                "Selected App Configuration '{}' is unavailable.",
+                config.configuration
+            ))
+        })?;
+    let template = match &config.base {
+        RecipeConfigurationBaseV1::Template(id) => root.map(|root| crate::configuration_renderer::selected_template_contract(app, recipe, root))
+            .transpose().map_err(|error| UserConfigurationLoadError::structural(error.to_string()))?.unwrap_or_else(|| json!({"kind":"app_definition_template","id":id,"path":configuration.templates.get(id).map(|template| template.path.as_str())})),
+        RecipeConfigurationBaseV1::Input(id) => json!({"kind":"recipe_input","id":id}),
+    };
+    let managed_properties = serde_json::to_value(&configuration.managed_properties)
+        .map_err(|error| UserConfigurationLoadError::structural(error.to_string()))?;
+    Ok(json!({
+        "app": config.app_ref,
+        "configuration": config.configuration,
+        "target": config.target,
+        "format": configuration.format,
+        "appConfigurationTarget": configuration.target,
+        "base": match &config.base { RecipeConfigurationBaseV1::Template(id) => json!({"template":id}), RecipeConfigurationBaseV1::Input(id) => json!({"input":id}) },
+        "inputTemplateVariables": config.input_template_variables,
+        "variables": config.variables,
+        "properties": config.properties.iter().map(|(id, property)| {
+            let operation = match &property.override_operation {
+                Some(crate::model::RecipeConfigOverrideV1::Value(value)) => json!({"value":value}),
+                Some(crate::model::RecipeConfigOverrideV1::Clear) => json!({"clear":true}),
+                Some(crate::model::RecipeConfigOverrideV1::Reset) => json!({"reset":true}),
+                None => JsonValue::Null,
+            };
+            (id.clone(), json!({"required":property.required,"override":operation}))
+        }).collect::<JsonMap<_,_>>(),
+        "unmanagedLiterals": config.unmanaged_literals.iter().map(|literal| json!({"path":literal.path,"type":format!("{:?}", literal.type_name),"value":literal.value})).collect::<Vec<_>>(),
+        "managedProperties": managed_properties,
+        "template": template,
+    }))
+}
+
+fn target_ids_for_recipe_app(recipe: &Recipe, app_id: &str) -> Vec<String> {
+    fn collect(value: &JsonValue, output: &mut Vec<String>) {
+        match value {
+            JsonValue::Object(object) => {
+                if let Some(id) = object.get("app_target").and_then(JsonValue::as_str) {
+                    output.push(id.to_string());
+                }
+                for value in object.values() {
+                    collect(value, output);
+                }
+            }
+            JsonValue::Array(values) => {
+                for value in values {
+                    collect(value, output);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    for step in &recipe.steps {
+        if step.app_ref.as_deref() != Some(app_id) {
+            continue;
+        }
+        for value in step.params.values() {
+            if let ParamValue::AppTarget(id) = value {
+                ids.push(id.clone());
+            }
+        }
+        for condition in step.skip_if.iter().chain(&step.verify) {
+            collect(
+                &JsonValue::Object(
+                    condition
+                        .params
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                ),
+                &mut ids,
+            );
+        }
+    }
+    if let Some(config) = recipe
+        .config
+        .as_ref()
+        .filter(|config| config.app_ref == app_id)
+    {
+        ids.push(config.target.clone());
+    }
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 fn recipe_contract_value(
     recipe: &Recipe,
     app_definitions: &HashMap<String, crate::authored_models::AppDefinitionV1>,
-) -> JsonValue {
+    root: Option<&Path>,
+) -> Result<JsonValue, UserConfigurationLoadError> {
     let inputs = recipe
         .inputs
         .iter()
@@ -998,13 +1339,16 @@ fn recipe_contract_value(
         .map(|(id, members)| (id.clone(), json!(sorted_strings(members.clone()))))
         .collect::<JsonMap<_, _>>();
     let mut value = json!({
+        "format": "emuchef.user_configuration.v3",
+        "snapshot": "recipe",
         "id": recipe.id,
-        "dependencies": sorted_strings(recipe.recipe_dependencies.clone()),
+        "dependencies": recipe.recipe_dependencies,
         "provides": sorted_strings(recipe.provides.features.clone()),
         "inputs": inputs,
         "artifacts": artifacts,
         "artifactGroups": artifact_groups,
         "steps": recipe.steps.iter().map(step_contract_value).collect::<Vec<_>>(),
+        "config": recipe_config_contract_value(recipe, app_definitions, root)?,
     });
     let mut referenced_app_ids = recipe
         .steps
@@ -1021,6 +1365,7 @@ fn recipe_contract_value(
                     crate::model::RecipeArtifact::RemoteFile(_) => None,
                 }),
         )
+        .chain(recipe.config.iter().map(|config| config.app_ref.clone()))
         .collect::<Vec<_>>();
     referenced_app_ids.sort();
     referenced_app_ids.dedup();
@@ -1049,9 +1394,51 @@ fn recipe_contract_value(
                             _ => None,
                         })
                         .collect::<JsonMap<_, _>>();
+                    let targets = target_ids_for_recipe_app(recipe, &app_id)
+                        .into_iter()
+                        .filter_map(|id| app.targets.get(&id).map(|target| (id, json!(target))))
+                        .collect::<JsonMap<_, _>>();
+                    let permission_sets = recipe
+                        .steps
+                        .iter()
+                        .filter_map(|step| {
+                            if step.type_name != "grant_permissions"
+                                || step.app_ref.as_deref() != Some(&app_id)
+                            {
+                                return None;
+                            }
+                            let ParamValue::Literal(JsonValue::String(set)) =
+                                step.params.get("permission_set")?
+                            else {
+                                return None;
+                            };
+                            let selected =
+                                app.permission_sets.as_ref().and_then(|sets| {
+                                    match set.as_str() {
+                                        "baseline" => sets.baseline.as_ref(),
+                                        "elevated" => sets.elevated.as_ref(),
+                                        _ => None,
+                                    }
+                                })?;
+                            Some((set.clone(), json!(selected)))
+                        })
+                        .collect::<JsonMap<_, _>>();
+                    let launcher = recipe
+                        .steps
+                        .iter()
+                        .any(|step| {
+                            step.type_name == "launch_app"
+                                && step.app_ref.as_deref() == Some(&app_id)
+                        })
+                        .then(|| app.launcher_activity.clone())
+                        .flatten();
                     json!({
+                        "app_id": app.id,
                         "package_id": app.package_id,
                         "artifacts": artifacts,
+                        "targets": targets,
+                        "permissionSets": permission_sets,
+                        "launcherActivity": launcher,
                     })
                 });
                 (app_id, contract.unwrap_or(JsonValue::Null))
@@ -1065,7 +1452,7 @@ fn recipe_contract_value(
                 JsonValue::Object(app_contracts),
             );
     }
-    value
+    Ok(value)
 }
 
 fn input_contract_value(id: &str, input: &InputDeclaration) -> JsonValue {
@@ -1128,7 +1515,12 @@ fn sorted_strings(mut values: Vec<String>) -> Vec<String> {
 }
 
 fn fingerprint_value(value: &JsonValue) -> String {
-    let canonical = canonical_json(value);
+    let value = if value.get("format").is_some() {
+        value.clone()
+    } else {
+        json!({"format":"emuchef.user_configuration.v3", "snapshot":"input", "contract":value})
+    };
+    let canonical = canonical_json(&value);
     let bytes = serde_json::to_vec(&canonical).expect("JSON contract values must serialize");
     Sha256::digest(bytes)
         .iter()

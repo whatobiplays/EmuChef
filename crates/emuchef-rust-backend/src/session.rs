@@ -1378,8 +1378,11 @@ fn wrong_document_kind(document_id: &str, expected_kind: &str) -> ApiError {
 fn user_configuration_load_error(
     action: &str,
     error: crate::user_configuration::UserConfigurationLoadError,
-    details: Value,
+    mut details: Value,
 ) -> ApiError {
+    if let Value::Object(object) = &mut details {
+        object.insert("reason".to_string(), Value::String(error.code.to_string()));
+    }
     ApiError::load_failed(
         format!("Failed to {action} user configuration: {error}"),
         details,

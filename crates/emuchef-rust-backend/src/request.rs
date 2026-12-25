@@ -1287,7 +1287,7 @@ fn handle_emit_user_configuration_yaml_from_path(
     let configuration = user_configuration::load_user_configuration(&path).map_err(|error| {
         ApiError::load_failed(
             format!("Failed to load user configuration: {error}"),
-            json!({ "path": path }),
+            json!({ "path": path, "reason": error.code }),
         )
     })?;
     let yaml =
@@ -1307,7 +1307,7 @@ fn handle_validate_user_configuration_path(object: &Map<String, Value>) -> Resul
     let configuration = user_configuration::load_user_configuration(&path).map_err(|error| {
         ApiError::load_failed(
             format!("Failed to load user configuration: {error}"),
-            json!({ "path": path }),
+            json!({ "path": path, "reason": error.code }),
         )
     })?;
     let diagnostics = authored_root.map_or_else(Vec::new, |root| {
@@ -2164,7 +2164,7 @@ fn handle_runtime_configuration_request(
             request,
             restrict_privileged_execution,
             configuration_backup_enabled,
-                configuration_backup_waiver_digest,
+            configuration_backup_waiver_digest,
         )
         .and_then(|result| {
             let required_step_ids = result.restricted_qualification_required_step_ids.clone();
@@ -2172,8 +2172,7 @@ fn handle_runtime_configuration_request(
             serde_json::to_value(result)
                 .map(|mut value| {
                     if restrict_privileged_execution && has_plan {
-                        value["restrictedQualificationRequiredStepIds"] =
-                            json!(required_step_ids);
+                        value["restrictedQualificationRequiredStepIds"] = json!(required_step_ids);
                     }
                     value
                 })
@@ -2205,7 +2204,10 @@ fn handle_runtime_configuration_request(
     .map_err(|error| {
         ApiError::load_failed(
             format!("Failed to prepare runtime configuration: {error}"),
-            json!({ "operation": if plan { "planConfiguration" } else { "describeConfiguration" } }),
+            json!({
+                "operation": if plan { "planConfiguration" } else { "describeConfiguration" },
+                "reason": error.code(),
+            }),
         )
     })?;
     if plan && restrict_privileged_execution {
@@ -2928,7 +2930,7 @@ fn optional_user_configuration_source(
                 .map_err(|error| {
                     ApiError::load_failed(
                         format!("Failed to load inline user configuration: {error}"),
-                        json!({ "field": "userConfiguration" }),
+                        json!({ "field": "userConfiguration", "reason": error.code }),
                     )
                 })
         }
