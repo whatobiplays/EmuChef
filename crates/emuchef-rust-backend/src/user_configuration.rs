@@ -1169,19 +1169,14 @@ fn validate_selected_app_contracts(
         let recipe = recipes
             .get(recipe_id)
             .expect("expanded recipe was validated");
-        if let Some(error) = crate::planner::validate_recipe_app_authority(recipe, &app_values)
-            .into_iter()
-            .find(|error| {
-                matches!(
-                    error.code.as_str(),
-                    "app_launcher_activity_required" | "app_target_kind_invalid"
-                )
-            })
-        {
+        for error in crate::planner::validate_recipe_app_authority(recipe, &app_values) {
             let code = match error.code.as_str() {
+                "app_context_required" => "app_context_required",
+                "app_condition_context_required" => "app_condition_context_required",
                 "app_launcher_activity_required" => "app_launcher_activity_required",
                 "app_target_kind_invalid" => "app_target_kind_invalid",
-                _ => unreachable!("only selected app contract errors are retained"),
+                "app_target_sync_requires_directory" => "app_target_sync_requires_directory",
+                _ => continue,
             };
             return Err(UserConfigurationLoadError::with_code(
                 code,

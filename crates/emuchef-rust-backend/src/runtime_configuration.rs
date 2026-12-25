@@ -2342,6 +2342,62 @@ mod tests {
         (temp, catalog, saved)
     }
 
+    fn add_invalid_selected_app_authority(root: &Path, error_code: &str, through_dependency: bool) {
+        let source_input = if error_code != "app_context_required" {
+            " source:\n  type: file\n  role: generic\n  label: Source file\n  required: false\n"
+        } else {
+            ""
+        };
+        let step = if error_code == "app_context_required" {
+            "\n - id: launch\n   type: launch_app\n   name: Launch app\n   user_toggleable: false\n   params: {}\n"
+        } else if error_code == "app_condition_context_required" {
+            "\n - id: copy_config\n   type: copy_files\n   name: Copy config\n   user_toggleable: false\n   verify: [{type: package_installed, params: {}}]\n   params:\n    source: {ref: inputs.source}\n    dest: /sdcard/test.cfg\n    copy_policy: merge\n"
+        } else {
+            "\n - id: copy_config\n   type: copy_files\n   name: Copy config\n   user_toggleable: false\n   app_ref: test.app\n   params:\n    source: {ref: inputs.source}\n    dest: {app_target: config}\n    copy_policy: sync\n"
+        };
+        if error_code == "app_target_sync_requires_directory" {
+            fs::create_dir_all(root.join("apps")).unwrap();
+            fs::write(
+                root.join("apps/test.app.yaml"),
+                "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets:\n config:\n  kind: file\n  location: external_app_data\n  path: files/test.cfg\n",
+            )
+            .unwrap();
+        }
+
+        let recipe_path = root.join("recipes/shared.yaml");
+        let mut main = fs::read_to_string(&recipe_path).unwrap();
+        if through_dependency {
+            main = main.replace(
+                "recipe_dependencies: []",
+                "recipe_dependencies: [authority.dependency]",
+            );
+        } else {
+            if !source_input.is_empty() {
+                main = main.replace(
+                    "inputs:\n value:",
+                    &format!("inputs:\n{source_input} value:"),
+                );
+            }
+            main = main.replace("steps: []", &format!("steps:{step}"));
+        }
+        fs::write(&recipe_path, main).unwrap();
+
+        if through_dependency {
+            let dependency_inputs = if source_input.is_empty() {
+                " {}".to_string()
+            } else {
+                format!("\n{source_input}")
+            };
+            fs::write(
+                root.join("recipes/authority.dependency.yaml"),
+                format!(
+                    "schema_version: 1\nkind: recipe\nid: authority.dependency\nname: Authority dependency\nrecipe_dependencies: []\nprovides: {{features: []}}\ninputs:{dependency_inputs}\nartifacts: {{}}\nsteps:{step}"
+                ),
+            )
+            .unwrap();
+        }
+    }
+
     fn add_launch_app_recipe(root: &Path, package_id: &str) {
         fs::create_dir_all(root.join("apps")).unwrap();
         fs::write(
@@ -2997,6 +3053,44 @@ mod tests {
             .err(),
             Some("saved_configuration_repair_required")
         );
+    }
+
+    #[test]
+    fn confirmed_saved_preparation_rejects_invalid_selected_app_authority_for_direct_and_dependency_recipes(
+    ) {
+        for error_code in [
+            "app_context_required",
+            "app_condition_context_required",
+            "app_target_sync_requires_directory",
+        ] {
+            for through_dependency in [false, true] {
+                let (temp, catalog, saved) = saved_v3_intent_fixture();
+                add_invalid_selected_app_authority(catalog.root(), error_code, through_dependency);
+                let error = user_configuration::build_compatibility_baseline(
+                    &saved,
+                    &temp.path().join("saved.yaml"),
+                    catalog.root(),
+                )
+                .expect_err("selected authority must fail projection before drift comparison");
+                assert_eq!(
+                    error.code, error_code,
+                    "through_dependency={through_dependency}"
+                );
+                let confirmation =
+                    profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+
+                assert_eq!(
+                    prepare_confirmed_saved_configuration(
+                        saved_intent_request(catalog, "plan.alpha"),
+                        saved,
+                        Some(&confirmation),
+                    )
+                    .err(),
+                    Some("saved_configuration_repair_required"),
+                    "{error_code} through_dependency={through_dependency}"
+                );
+            }
+        }
     }
 
     #[test]

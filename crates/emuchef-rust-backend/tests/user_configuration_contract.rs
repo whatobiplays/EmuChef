@@ -50,6 +50,63 @@ fn write_authored_root(temp: &TempDir, sensitive: bool) -> PathBuf {
     root
 }
 
+fn write_selected_app_authority_case(
+    authored_root: &Path,
+    error_code: &str,
+    through_dependency: bool,
+    selected_step: bool,
+    copy_policy: &str,
+) {
+    let inputs = if error_code != "app_context_required" {
+        "\n  source:\n    type: file\n    role: generic\n    label: Source file\n    required: false"
+    } else {
+        ""
+    };
+    let dependency_inputs = if inputs.is_empty() { " {}" } else { inputs };
+    let step = if !selected_step {
+        "[]".to_string()
+    } else if error_code == "app_context_required" {
+        "\n  - id: launch\n    type: launch_app\n    name: Launch app\n    user_toggleable: false\n    params: {}".to_string()
+    } else if error_code == "app_condition_context_required" {
+        "\n  - id: copy_config\n    type: copy_files\n    name: Copy config\n    user_toggleable: false\n    skip_if: [{type: package_installed, params: {}}]\n    params:\n      source: {ref: inputs.source}\n      dest: /sdcard/test.cfg\n      copy_policy: merge".to_string()
+    } else {
+        format!(
+            "\n  - id: copy_config\n    type: copy_files\n    name: Copy config\n    user_toggleable: false\n    app_ref: test.app\n    params:\n      source: {{ref: inputs.source}}\n      dest: {{app_target: config}}\n      copy_policy: {copy_policy}"
+        )
+    };
+    let main_dependencies = if through_dependency {
+        "[feature.dependency]"
+    } else {
+        "[]"
+    };
+    let main_step = if through_dependency { "[]" } else { &step };
+    fs::write(
+        authored_root.join("recipes/feature.test.yaml"),
+        format!(
+            "schema_version: 1\nkind: recipe\nid: feature.test\nname: Feature test\nrecipe_dependencies: {main_dependencies}\nprovides: {{features: []}}\ninputs:\n  value:\n    type: string\n    role: mode\n    label: Value\n    required: false\n    default: saved{inputs}\nartifacts: {{}}\nsteps: {main_step}"
+        ),
+    )
+    .expect("selected Recipe should be written");
+
+    if through_dependency {
+        fs::write(
+            authored_root.join("recipes/feature.dependency.yaml"),
+            format!(
+                "schema_version: 1\nkind: recipe\nid: feature.dependency\nname: Feature dependency\nrecipe_dependencies: []\nprovides: {{features: []}}\ninputs:{dependency_inputs}\nartifacts: {{}}\nsteps: {step}"
+            ),
+        )
+        .expect("dependency Recipe should be written");
+    }
+
+    if error_code == "app_target_sync_requires_directory" {
+        fs::write(
+            authored_root.join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\n",
+        )
+        .expect("file-target App Definition should be written");
+    }
+}
+
 fn write_test_app_definition(
     authored_root: &Path,
     id: &str,
@@ -705,6 +762,129 @@ fn create_requires_catalog_root_for_a_current_baseline() {
     .expect_err("new current documents require a catalog-backed baseline");
     assert_eq!(error.code, "user_configuration_catalog_root_required");
     assert!(!path.exists());
+}
+
+#[test]
+fn selected_app_authority_errors_block_create_for_direct_and_dependency_recipes() {
+    for error_code in [
+        "app_context_required",
+        "app_condition_context_required",
+        "app_target_sync_requires_directory",
+    ] {
+        for through_dependency in [false, true] {
+            let temp = TempDir::new().expect("temp root should be created");
+            let authored_root = write_authored_root(&temp, false);
+            write_selected_app_authority_case(
+                &authored_root,
+                error_code,
+                through_dependency,
+                true,
+                "sync",
+            );
+            let path = temp.path().join("configuration.yaml");
+            let configuration =
+                parse_user_configuration(valid_yaml()).expect("configuration fixture should load");
+
+            let projection_error =
+                build_compatibility_baseline(&configuration, &path, &authored_root)
+                    .expect_err("invalid selected app authority must fail baseline creation");
+            assert_eq!(projection_error.code, error_code);
+
+            let create_error = UserConfigurationDocument::create(
+                &path,
+                "test.default",
+                "Test Default",
+                "test.plan",
+                vec!["feature.test".to_string()],
+                Default::default(),
+                Some(authored_root.to_str().unwrap()),
+            )
+            .expect_err("invalid selected app authority must fail Create");
+            assert_eq!(create_error.code, error_code);
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[test]
+fn selected_app_authority_errors_block_save_without_changing_bytes_or_dirty_state() {
+    for error_code in [
+        "app_context_required",
+        "app_condition_context_required",
+        "app_target_sync_requires_directory",
+    ] {
+        for through_dependency in [false, true] {
+            let temp = TempDir::new().expect("temp root should be created");
+            let authored_root = write_authored_root(&temp, false);
+            write_selected_app_authority_case(
+                &authored_root,
+                error_code,
+                through_dependency,
+                false,
+                "merge",
+            );
+            let path = temp.path().join("configuration.yaml");
+            let mut document = UserConfigurationDocument::create(
+                &path,
+                "test.default",
+                "Test Default",
+                "test.plan",
+                vec!["feature.test".to_string()],
+                Default::default(),
+                Some(authored_root.to_str().unwrap()),
+            )
+            .expect("valid selected app authority should create a V3 document");
+            let original_bytes = fs::read(&path).expect("created bytes should be readable");
+            document
+                .set_binding("feature.test/value", Some(json!("saved")))
+                .expect("binding should become dirty");
+            let current_yaml = document.yaml().to_string();
+
+            write_selected_app_authority_case(
+                &authored_root,
+                error_code,
+                through_dependency,
+                true,
+                "sync",
+            );
+            let error = document
+                .save()
+                .expect_err("invalid selected app authority must block Save");
+
+            assert_eq!(error.code, error_code);
+            assert_eq!(fs::read(&path).unwrap(), original_bytes);
+            assert_eq!(document.yaml(), current_yaml);
+            assert!(document.is_dirty());
+        }
+    }
+}
+
+#[test]
+fn file_target_merge_remains_valid_for_v3_baseline_creation() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    write_selected_app_authority_case(
+        &authored_root,
+        "app_target_sync_requires_directory",
+        false,
+        true,
+        "merge",
+    );
+    let path = temp.path().join("configuration.yaml");
+
+    let document = UserConfigurationDocument::create(
+        &path,
+        "test.default",
+        "Test Default",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        Default::default(),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .expect("a file target supports merge policy");
+
+    assert!(document.configuration().compatibility.is_some());
+    assert!(path.exists());
 }
 
 #[test]
