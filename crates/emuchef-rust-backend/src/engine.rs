@@ -359,6 +359,7 @@ mod rom;
 mod rom_approval;
 mod root;
 mod safety_state;
+mod setup_session;
 
 #[cfg(test)]
 #[path = "engine/safety_state_tests.rs"]
