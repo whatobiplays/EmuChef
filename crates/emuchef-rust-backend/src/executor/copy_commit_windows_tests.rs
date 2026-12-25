@@ -42,7 +42,7 @@ fn v3_writer_create_save_save_as_and_failure_state_follow_parent_sync() {
     assert_eq!(document.path(), original_path);
 
     document
-        .save_as(&copy.with_file_name("setup-copy-new.yaml"))
+        .save_as(copy.with_file_name("setup-copy-new.yaml"))
         .expect("Save As should sync the new destination directory");
     assert!(!document.is_dirty());
 
