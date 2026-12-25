@@ -1659,6 +1659,8 @@ no authored app authority retain their existing fingerprint semantics.
 Configuration identity changes do not change fingerprints.
 Selected `launch_app` steps require their App Definition to declare
 `launcher_activity`; unused App Definitions do not affect the projection.
+Condition-only App Target references must use a target kind accepted by the
+consuming condition.
 
 Schema V3 is the only saved user-configuration format. V1 and V2 are rejected
 explicitly at read and write boundaries; there is no migration or dual reader.

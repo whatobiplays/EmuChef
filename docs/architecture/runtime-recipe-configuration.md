@@ -205,7 +205,9 @@ sets, and dependency order. User-entered values and presentation labels do not
 become compatibility evidence.
 Before fingerprinting a selected app reference, the writer applies static
 launch checks: a selected `launch_app` step requires the App Definition's
-`launcher_activity`. Unused App Definitions do not affect this check.
+`launcher_activity`. Condition-only App Target references must use a target
+kind accepted by their condition. Unused App Definitions do not affect these
+checks.
 
 The Rust writer creates and refreshes the baseline. A new document, Save, and
 Save As require a catalog root and reject missing selected references before

@@ -1145,12 +1145,22 @@ fn validate_selected_app_contracts(
             .expect("expanded recipe was validated");
         if let Some(error) = crate::planner::validate_recipe_app_authority(recipe, &app_values)
             .into_iter()
-            .find(|error| error.code == "app_launcher_activity_required")
+            .find(|error| {
+                matches!(
+                    error.code.as_str(),
+                    "app_launcher_activity_required" | "app_target_kind_invalid"
+                )
+            })
         {
+            let code = match error.code.as_str() {
+                "app_launcher_activity_required" => "app_launcher_activity_required",
+                "app_target_kind_invalid" => "app_target_kind_invalid",
+                _ => unreachable!("only selected app contract errors are retained"),
+            };
             return Err(UserConfigurationLoadError::with_code(
-                "app_launcher_activity_required",
+                code,
                 format!(
-                    "Selected Recipe '{}' has invalid launch authority: {}",
+                    "Selected Recipe '{}' has invalid app authority: {}",
                     recipe.id, error.message
                 ),
             ));

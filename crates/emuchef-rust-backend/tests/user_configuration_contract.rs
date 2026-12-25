@@ -913,6 +913,36 @@ fn selected_launch_requires_launcher_activity_before_write_and_ignores_unused_ap
 }
 
 #[test]
+fn selected_file_exists_condition_rejects_directory_target_before_write() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    write_target_condition_fixture(&authored_root, "directory", "shared_storage", "Demo/system");
+    let recipe_path = authored_root.join("recipes/feature.test.yaml");
+    fs::write(
+        &recipe_path,
+        fs::read_to_string(&recipe_path)
+            .unwrap()
+            .replace("type: path_exists", "type: file_exists"),
+    )
+    .unwrap();
+    let path = temp.path().join("invalid-target-kind.yaml");
+
+    let error = UserConfigurationDocument::create(
+        &path,
+        "saved.invalid-target-kind",
+        "Saved invalid target kind",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        Default::default(),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .expect_err("a file_exists condition cannot select a directory App Target");
+
+    assert_eq!(error.code, "app_target_kind_invalid");
+    assert!(!path.exists());
+}
+
+#[test]
 fn transitive_dependency_order_is_preserved_in_the_compatibility_snapshot() {
     let temp = TempDir::new().expect("temp root should be created");
     let authored_root = write_authored_root(&temp, false);

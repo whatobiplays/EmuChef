@@ -2959,6 +2959,32 @@ mod tests {
                 .replace("launcher_activity: com.example.test.MainActivity\n", ""),
         )
         .unwrap();
+        let recipes = crate::planner::load_top_level_recipes(catalog.root()).unwrap();
+        let inventory = planner_device_plan::DevicePlanInventory::load(catalog.root()).unwrap();
+        let parts = planner_device_plan::planner_input_parts_from_inventory(
+            &inventory,
+            &saved.device_plan,
+            &recipes,
+        )
+        .unwrap();
+        let app_catalog = crate::catalog::load_app_definition_catalog(catalog.root());
+        assert!(app_catalog.diagnostics.is_empty());
+        let app_definitions = app_catalog
+            .entries
+            .into_iter()
+            .map(|(_, app)| app)
+            .collect::<Vec<_>>();
+        let projection_error =
+            user_configuration::compatibility_baseline_from_parts_with_root_and_app_definitions(
+                &saved,
+                &recipes,
+                &parts,
+                &app_definitions,
+                catalog.root(),
+            )
+            .expect_err("the selected launch reference must fail static projection");
+        assert_eq!(projection_error.code, "app_launcher_activity_required");
+
         let confirmation =
             profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
 
