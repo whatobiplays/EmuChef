@@ -1139,6 +1139,23 @@ fn validate_selected_app_contracts(
             }
         }
     }
+    for recipe_id in expanded {
+        let recipe = recipes
+            .get(recipe_id)
+            .expect("expanded recipe was validated");
+        if let Some(error) = crate::planner::validate_recipe_app_authority(recipe, &app_values)
+            .into_iter()
+            .find(|error| error.code == "app_launcher_activity_required")
+        {
+            return Err(UserConfigurationLoadError::with_code(
+                "app_launcher_activity_required",
+                format!(
+                    "Selected Recipe '{}' has invalid launch authority: {}",
+                    recipe.id, error.message
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 

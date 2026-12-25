@@ -1079,7 +1079,7 @@ pub(crate) fn selected_template_contract(
     let captured =
         crate::app_definition_persistence::capture_opened_app_definition_file_bounded_under_root(
             authored_root,
-            &PathBuf::from("apps").join(&template.path),
+            PathBuf::from("apps").join(&template.path),
             MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT,
         )
         .map_err(|error| {

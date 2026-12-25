@@ -1657,6 +1657,8 @@ bytes, resolved values or artifacts, generated plans, catalog load order, host
 paths, device facts, runtime state, review, or execution state. Recipes with
 no authored app authority retain their existing fingerprint semantics.
 Configuration identity changes do not change fingerprints.
+Selected `launch_app` steps require their App Definition to declare
+`launcher_activity`; unused App Definitions do not affect the projection.
 
 Schema V3 is the only saved user-configuration format. V1 and V2 are rejected
 explicitly at read and write boundaries; there is no migration or dual reader.

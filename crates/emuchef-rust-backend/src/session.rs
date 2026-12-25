@@ -1082,7 +1082,7 @@ impl DocumentSessionManager {
         document.save().map_err(|error| {
             ApiError::save_failed(
                 format!("Failed to save user configuration: {error}"),
-                json!({ "documentId": document_id }),
+                json!({ "documentId": document_id, "reason": error.code }),
             )
         })?;
         Ok(json!({
@@ -1429,6 +1429,77 @@ mod catalog_refactor_dirty_session_tests {
 
         assert!(!diagnostic.contains(missing_root.to_string_lossy().as_ref()));
         assert!(!diagnostic.contains(temporary.path().to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn user_configuration_save_preserves_legacy_reason_bytes_and_document_state() {
+        let temporary = tempfile::TempDir::new().expect("temporary catalog");
+        let authored_root = temporary.path().join("authored");
+        for directory in ["recipes", "device_profiles", "device_plans"] {
+            fs::create_dir_all(authored_root.join(directory)).unwrap();
+        }
+        fs::write(
+            authored_root.join("recipes/test.recipe.yaml"),
+            "schema_version: 1\nkind: recipe\nid: test.recipe\nname: Test recipe\nrecipe_dependencies: []\nprovides: {features: []}\ninputs:\n  value:\n    type: string\n    role: mode\n    label: Value\n    required: false\n    default: initial\nartifacts: {}\nartifact_groups: {}\nsteps: []\n",
+        )
+        .unwrap();
+        fs::write(
+            authored_root.join("device_profiles/test.profile.yaml"),
+            "schema_version: 1\nkind: device_profile\nid: test.profile\nname: Test profile\nmatch: {}\ncapability_defaults: {adb_available: true, apk_install: true, shared_storage_write: true, app_launch: true, shell_command: true, package_remove_for_user: false, root_shell: false, app_data_write: false}\ndevice_tags: []\n",
+        )
+        .unwrap();
+        fs::write(
+            authored_root.join("device_plans/test.plan.yaml"),
+            "schema_version: 1\nkind: device_plan\nid: test.plan\nname: Test plan\ndevice_profile_ref: test.profile\nrecipes:\n  - recipe_ref: test.recipe\n    selected_by_default: true\ndefaults: {}\noverrides: {}\n",
+        )
+        .unwrap();
+
+        let configuration_path = temporary.path().join("saved.yaml");
+        UserConfigurationDocument::create(
+            &configuration_path,
+            "saved.test",
+            "Saved test",
+            "test.plan",
+            vec!["test.recipe".to_string()],
+            IndexMap::new(),
+            Some(authored_root.to_str().unwrap()),
+        )
+        .expect("current V3 document should be created");
+
+        let mut sessions = DocumentSessionManager::default();
+        let opened = sessions
+            .open_user_configuration(
+                configuration_path.to_str().unwrap(),
+                Some(authored_root.to_str().unwrap()),
+            )
+            .expect("current V3 document should open");
+        let document_id = opened["document"]["documentId"].as_str().unwrap();
+        sessions
+            .set_user_configuration_binding(document_id, "test.recipe/value", Some(json!("edited")))
+            .expect("binding edit should make the open document dirty");
+        let (document_identity, document_path, was_dirty) = {
+            let document = sessions.user_configuration_document(document_id).unwrap();
+            (
+                document.configuration().id.clone(),
+                document.path().to_path_buf(),
+                document.is_dirty(),
+            )
+        };
+        assert!(was_dirty);
+
+        let legacy = b"schema_version: 2\nkind: user_configuration\nid: legacy.test\nname: Legacy test\ndevice_plan: test.plan\nselected_recipes: [test.recipe]\nbindings: {}\n";
+        fs::write(&configuration_path, legacy).unwrap();
+        let error = sessions
+            .save_user_configuration(document_id)
+            .expect_err("the sidecar Save entry point must refuse observed legacy bytes");
+
+        assert_eq!(error.code, crate::errors::ApiErrorCode::SaveFailed);
+        assert_eq!(error.details["reason"], "user_configuration_legacy_format");
+        assert_eq!(fs::read(&configuration_path).unwrap(), legacy);
+        let document = sessions.user_configuration_document(document_id).unwrap();
+        assert_eq!(document.configuration().id, document_identity);
+        assert_eq!(document.path(), document_path);
+        assert_eq!(document.is_dirty(), was_dirty);
     }
 
     #[test]

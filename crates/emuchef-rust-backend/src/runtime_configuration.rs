@@ -2949,6 +2949,31 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_saved_preparation_rejects_missing_selected_launcher_activity() {
+        let (_temp, catalog, saved) = saved_v3_launch_app_fixture();
+        let app_path = catalog.root().join("apps/test.app.yaml");
+        fs::write(
+            &app_path,
+            fs::read_to_string(&app_path)
+                .unwrap()
+                .replace("launcher_activity: com.example.test.MainActivity\n", ""),
+        )
+        .unwrap();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+
+        assert_eq!(
+            prepare_confirmed_saved_configuration(
+                saved_intent_request(catalog, "plan.alpha"),
+                saved,
+                Some(&confirmation),
+            )
+            .err(),
+            Some("saved_configuration_repair_required")
+        );
+    }
+
+    #[test]
     fn confirmed_facts_do_not_replace_the_callers_planning_context() {
         let (_temp, catalog, saved) = saved_v3_intent_fixture();
         let mut confirmation =

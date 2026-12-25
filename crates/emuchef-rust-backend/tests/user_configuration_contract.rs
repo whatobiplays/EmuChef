@@ -845,6 +845,74 @@ fn missing_transitive_app_artifact_fails_before_baseline_creation() {
 }
 
 #[test]
+fn selected_launch_requires_launcher_activity_before_write_and_ignores_unused_apps() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = temp.path().join("authored");
+    for directory in ["recipes", "device_plans", "device_profiles", "apps"] {
+        fs::create_dir_all(authored_root.join(directory)).unwrap();
+    }
+    fs::write(
+        authored_root.join("recipes/launch.recipe.yaml"),
+        "schema_version: 1\nkind: recipe\nid: launch.recipe\nname: Launch recipe\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts: {}\nartifact_groups: {}\nsteps:\n  - id: launch\n    type: launch_app\n    name: Launch selected app\n    user_toggleable: false\n    app_ref: selected.app\n    dependencies: []\n    constraints: {capabilities: [app_launch], conflicts_with: []}\n    skip_if: []\n    params: {}\n    verify: []\n",
+    )
+    .unwrap();
+    fs::write(
+        authored_root.join("device_profiles/test.profile.yaml"),
+        "schema_version: 1\nkind: device_profile\nid: test.profile\nname: Test profile\nmatch: {}\ncapability_defaults: {adb_available: true, apk_install: true, shared_storage_write: true, app_launch: true, shell_command: true, package_remove_for_user: false, root_shell: false, app_data_write: false}\ndevice_tags: []\n",
+    )
+    .unwrap();
+    fs::write(
+        authored_root.join("device_plans/test.plan.yaml"),
+        "schema_version: 1\nkind: device_plan\nid: test.plan\nname: Test plan\ndevice_profile_ref: test.profile\nrecipes:\n  - recipe_ref: launch.recipe\n    selected_by_default: true\ndefaults: {}\noverrides: {}\n",
+    )
+    .unwrap();
+    let selected_app_path = authored_root.join("apps/selected.app.yaml");
+    fs::write(
+        &selected_app_path,
+        "schema_version: 1\nkind: app_definition\nid: selected.app\nname: Selected app\npackage_id: com.example.selected\nlauncher_activity: com.example.selected.MainActivity\n",
+    )
+    .unwrap();
+    fs::write(
+        authored_root.join("apps/unused.app.yaml"),
+        "schema_version: 1\nkind: app_definition\nid: unused.app\nname: Unused app\npackage_id: com.example.unused\n",
+    )
+    .unwrap();
+
+    let valid_path = temp.path().join("valid.yaml");
+    UserConfigurationDocument::create(
+        &valid_path,
+        "saved.valid",
+        "Saved valid",
+        "test.plan",
+        vec!["launch.recipe".to_string()],
+        Default::default(),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .expect("an unused App Definition without launch metadata must not block the write");
+
+    let selected_app = fs::read_to_string(&selected_app_path).unwrap();
+    fs::write(
+        &selected_app_path,
+        selected_app.replace("launcher_activity: com.example.selected.MainActivity\n", ""),
+    )
+    .unwrap();
+    let invalid_path = temp.path().join("missing-launcher.yaml");
+    let error = UserConfigurationDocument::create(
+        &invalid_path,
+        "saved.invalid",
+        "Saved invalid",
+        "test.plan",
+        vec!["launch.recipe".to_string()],
+        Default::default(),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .expect_err("selected launch without a launcher activity must fail before writing");
+
+    assert_eq!(error.code, "app_launcher_activity_required");
+    assert!(!invalid_path.exists());
+}
+
+#[test]
 fn transitive_dependency_order_is_preserved_in_the_compatibility_snapshot() {
     let temp = TempDir::new().expect("temp root should be created");
     let authored_root = write_authored_root(&temp, false);
