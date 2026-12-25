@@ -75,6 +75,15 @@ fn selected_template_capture_rejects_reparse_component_for_writer_and_comparison
         .expect("remove selected template directory before junction creation");
     create_junction(&selected_template_directory, &external_template);
 
+    let capture_error =
+        crate::app_definition_persistence::capture_opened_app_definition_file_bounded_under_root(
+            &authored_root,
+            Path::new("apps/test.app/default.cfg"),
+            1024,
+        )
+        .expect_err("bounded capture must reject a selected reparse-point component");
+    assert_eq!(capture_error.code, "app_definition_path_invalid");
+
     let comparison_error =
         build_compatibility_baseline(document.configuration(), &destination, &authored_root)
             .expect_err("comparison must reject a selected reparse-point component");
