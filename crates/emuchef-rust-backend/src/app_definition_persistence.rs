@@ -520,6 +520,8 @@ fn open_child_at(
 /// Capture a catalog file through held, no-follow Windows directory handles.
 /// The byte limit, opened file identity, and current path binding are checked
 /// before the captured contents are returned to a caller.
+/// The supplied root is observed before canonicalization, and the later
+/// no-follow root walk must resolve to that same directory identity.
 #[cfg(windows)]
 pub(crate) fn capture_opened_app_definition_file_bounded_under_root(
     root: impl AsRef<Path>,
@@ -534,10 +536,29 @@ pub(crate) fn capture_opened_app_definition_file_bounded_under_root(
     let root = root.as_ref();
     let relative_path = relative_path.as_ref();
     let candidate_path = root.join(relative_path);
-    let root_metadata = fs::metadata(root).map_err(|error| {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let mut root_options = fs::OpenOptions::new();
+    root_options
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    let observed_root = root_options.open(root).map_err(|error| {
         AppDefinitionPersistenceError::io(
             "app_definition_file_unavailable",
             "An authored catalog root could not be inspected",
+            root,
+            error,
+        )
+    })?;
+    let root_metadata = observed_root.metadata().map_err(|error| {
+        AppDefinitionPersistenceError::io(
+            "app_definition_file_unavailable",
+            "An authored catalog root identity could not be read",
             root,
             error,
         )
@@ -549,13 +570,8 @@ pub(crate) fn capture_opened_app_definition_file_bounded_under_root(
             Some(root),
         ));
     }
-    let root_identity = windows_metadata_file_identity(&root_metadata).ok_or_else(|| {
-        AppDefinitionPersistenceError::new(
-            "app_definition_file_unavailable",
-            "An authored catalog root identity could not be read",
-            Some(root),
-        )
-    })?;
+    let root_identity = windows_file_identity(&observed_root)
+        .map_err(|error| windows_capture_error(error, root))?;
     let canonical_root = fs::canonicalize(root).map_err(|error| {
         AppDefinitionPersistenceError::io(
             "app_definition_file_unavailable",
@@ -566,9 +582,10 @@ pub(crate) fn capture_opened_app_definition_file_bounded_under_root(
     })?;
     let mut parent = open_absolute_directory_nofollow_windows(&canonical_root)
         .map_err(|error| windows_capture_error(error, &candidate_path))?;
-    let opened_root_identity = windows_file_identity(&parent)
-        .map_err(|error| windows_capture_error(error, &canonical_root))?;
-    if opened_root_identity != root_identity {
+    if windows_file_identity(&parent)
+        .map_err(|error| windows_capture_error(error, &canonical_root))?
+        != root_identity
+    {
         return Err(stale_file(&canonical_root));
     }
 
@@ -700,17 +717,6 @@ pub(crate) fn capture_opened_app_definition_file_bounded_under_root(
         bytes,
         identity: FileIdentity::from_metadata(&before),
     })
-}
-
-#[cfg(windows)]
-fn windows_metadata_file_identity(metadata: &fs::Metadata) -> Option<String> {
-    use std::os::windows::fs::MetadataExt;
-
-    Some(format!(
-        "{:08x}:{:016x}",
-        metadata.volume_serial_number()?,
-        metadata.file_index()?
-    ))
 }
 
 #[cfg(windows)]
