@@ -724,20 +724,11 @@ fn windows_child_directory_error(
     error: std::io::Error,
     path: &Path,
 ) -> AppDefinitionPersistenceError {
-    if error.kind() == std::io::ErrorKind::InvalidInput {
-        AppDefinitionPersistenceError::new(
-            "app_definition_path_invalid",
-            format!("A catalog directory cannot be opened safely: {error}"),
-            Some(path),
-        )
-    } else {
-        AppDefinitionPersistenceError::io(
-            "app_definition_file_unavailable",
-            "A catalog directory could not be opened safely",
-            path,
-            error,
-        )
-    }
+    AppDefinitionPersistenceError::new(
+        "app_definition_path_invalid",
+        format!("A catalog directory component could not be opened safely: {error}"),
+        Some(path),
+    )
 }
 
 #[cfg(windows)]
