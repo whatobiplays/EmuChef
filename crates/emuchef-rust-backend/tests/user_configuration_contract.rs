@@ -756,6 +756,29 @@ fn permission_set_without_app_reference_fails_before_baseline_creation() {
 }
 
 #[test]
+fn app_aware_permission_step_without_selected_set_fails_before_baseline_creation() {
+    let temp = TempDir::new().expect("temp root should be created");
+    let authored_root = write_authored_root(&temp, false);
+    fs::write(
+        authored_root.join("apps/test.app.yaml"),
+        "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.test\npermission_sets:\n  baseline:\n    runtime: []\n",
+    )
+    .expect("valid App Definition should be written");
+    fs::write(
+        authored_root.join("recipes/feature.test.yaml"),
+        "schema_version: 1\nkind: recipe\nid: feature.test\nname: Feature test\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts: {}\nsteps:\n  - id: permissions\n    type: grant_permissions\n    name: Grant permissions\n    user_toggleable: false\n    app_ref: test.app\n    params:\n      policy:\n        on_failure: fail\n",
+    )
+    .expect("permission Recipe should be written");
+    let path = write_configuration(&temp, valid_yaml());
+    let configuration = load_user_configuration(&path).unwrap();
+
+    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("an app-aware permission step must select a permission set");
+
+    assert_eq!(error.code, "missing_required_param");
+}
+
+#[test]
 fn authored_contract_fingerprints_ignore_labels_and_resolved_values() {
     let temp = TempDir::new().expect("temp root should be created");
     let authored_root = write_authored_root(&temp, false);

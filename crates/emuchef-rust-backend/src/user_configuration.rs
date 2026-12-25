@@ -1022,10 +1022,24 @@ fn validate_selected_app_contracts(
         })?;
         if let Some(error) = crate::planner::validate_recipe_static_contracts(recipe)
             .into_iter()
-            .find(|error| error.code == "permission_app_ref_required")
+            .find(|error| {
+                error.code == "permission_app_ref_required"
+                    || (error.details["param"] == "permission_set"
+                        && matches!(
+                            error.code.as_str(),
+                            "missing_required_param" | "invalid_param_value" | "invalid_enum_value"
+                        ))
+            })
         {
+            let code = match error.code.as_str() {
+                "permission_app_ref_required" => "permission_app_ref_required",
+                "missing_required_param" => "missing_required_param",
+                "invalid_param_value" => "invalid_param_value",
+                "invalid_enum_value" => "invalid_enum_value",
+                _ => unreachable!("only selected permission authority errors are retained"),
+            };
             return Err(UserConfigurationLoadError::with_code(
-                "permission_app_ref_required",
+                code,
                 format!(
                     "Selected Recipe '{}' has invalid permission authority: {}",
                     recipe.id, error.message
