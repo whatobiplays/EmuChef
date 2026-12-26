@@ -1,5 +1,7 @@
 # Phase 6C.1 Non-root Executor Qualification
 
+> GUI build, launch and qualification commands in this procedure are archived and unavailable while the clients are frozen.
+
 **Evidence scope.** Retain the procedures and results below for their
 original workflows. They cannot qualify [ADR 0015](../adr/0015-verified-direct-copy-over-ordinary-adb.md). For ordinary ROMs use
 the [planned operator procedure](../manual/device-qualification-operator.md)

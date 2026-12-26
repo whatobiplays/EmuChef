@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -160,6 +161,7 @@ async function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  refuseFrozenClient();
   main().catch((error) => {
     console.error(`smoke-macos-packaged-app: ${error.message}`);
     process.exit(1);

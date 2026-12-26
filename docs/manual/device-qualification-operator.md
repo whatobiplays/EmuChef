@@ -1,5 +1,9 @@
 # Device Qualification Operator Runbook
 
+GUI qualification is unavailable while the graphical clients are frozen.
+The launch and recording instructions below document the archived workflow.
+Use [repository validation](#repository-validation) to check existing evidence.
+
 ## Purpose
 
 This runbook describes the production-bound workflow for a future
@@ -373,7 +377,6 @@ execution, never finalizes a candidate, and never retries a trusted transition.
 Run the repository validation before committing or shipping evidence:
 
 ```sh
-npm --prefix apps/emuchef-app run device-qualification
 node --test tools/device-qualification.test.mjs
 node tools/device-qualification.mjs --check
 make device-qualification-check

@@ -1,5 +1,7 @@
 # KONKR Pocket Advance RetroArch configuration qualification plan
 
+> GUI build, launch and qualification commands in this procedure are archived and unavailable while the clients are frozen. The guarded release-state command remains available for recovery.
+
 ## 1. Scope and status
 
 This plan covers physical qualification of RetroArch configuration creation on the owner-confirmed KONKR Pocket Advance. The device uses the authored profile `konkr.pocket_advance` and the explicit qualification target `konkr-pocket-advance-retroarch-config-create`. Its status remains `pending_physical_qualification`, outside the four canonical device workflows.

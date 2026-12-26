@@ -2834,127 +2834,35 @@ test("a retroarch run cannot validate as valid when its required human checkpoin
   );
 });
 
-test(
-  "Rust-produced target and report-only candidates pass Node recorders",
-  { skip: process.env.EMUCHEF_SKIP_RUST_CANDIDATE_INTEROP === "1" },
-  recordRustProducedCandidatesWithNode,
-);
-function recordRustProducedCandidatesWithNode() {
+test("target and report-only envelopes record without ROM merge evidence", () => {
   const targetRepo = createTempQualificationRepo();
   const runRepo = createTempQualificationRepo();
-  const interopRoot = mkdtempSync(path.join(tmpdir(), "candidate-interop-"));
   try {
-    const targetCandidate = targetRegistrationCandidateForRepo(targetRepo);
-    const runCandidate = runCandidateForRepo(runRepo);
-    const reportPath = path.join(interopRoot, "execution-report.json");
-    const inputPath = path.join(interopRoot, "input.json");
-    const outputPath = path.join(interopRoot, "output.json");
-    writeFileSync(reportPath, REPORT_BYTES);
-    writeFileSync(
-      inputPath,
-      JSON.stringify([
-        {
-          key: "targetRegistration",
-          kind: "target_registration",
-          repoRoot: targetRepo,
-          payload: targetCandidate,
-        },
-        {
-          key: "reportOnlyRun",
-          kind: "qualification_run",
-          repoRoot: runRepo,
-          payload: runCandidate,
-          reportPath,
-        },
-      ]),
-    );
-  const inheritedTauriConfig = process.env.TAURI_CONFIG
-    ? JSON.parse(process.env.TAURI_CONFIG)
-    : {};
-
-    execFileSync(
-      process.env.CARGO ?? "cargo",
-      [
-        "test",
-        "--manifest-path",
-        path.join(REPO_ROOT, "apps/emuchef-app/src-tauri/Cargo.toml"),
-        "qualification_repository::tests::rust_candidate_interop_fixture",
-        "--",
-        "--ignored",
-      ],
-      {
-        cwd: REPO_ROOT,
-        env: {
-          ...process.env,
-        TAURI_CONFIG: JSON.stringify({
-          ...inheritedTauriConfig,
-        build: {
-          ...(inheritedTauriConfig.build ?? {}),
-          frontendDist: "https://example.invalid/",
-        },
-          bundle: {
-            ...(inheritedTauriConfig.bundle ?? {}),
-            externalBin: [],
-          },
-        }),
-          EMUCHEF_CANDIDATE_INTEROP_INPUT: inputPath,
-          EMUCHEF_CANDIDATE_INTEROP_OUTPUT: outputPath,
-        },
-        stdio: "pipe",
-      },
-    );
-
-    const handles = JSON.parse(readFileSync(outputPath, "utf8"));
-    const recorderFailures = [];
-    const targetEnvelopePath = path.join(
-      targetRepo,
-      ".emuchef_runtime/qualification-candidates",
-      handles.targetRegistration,
-      "candidate.json",
-    );
-    const targetEnvelope = JSON.parse(readFileSync(targetEnvelopePath, "utf8"));
-    let registeredTarget;
-    try {
-      registeredTarget = registerQualificationTargetCandidate(
-        handles.targetRegistration,
-        { repoRoot: targetRepo },
+    const target = targetRegistrationCandidateForRepo(targetRepo);
+    const run = runCandidateForRepo(runRepo);
+    writeCandidateFixture(targetRepo, target);
+    writeCandidateFixture(runRepo, run, REPORT_BYTES);
+    for (const [root, candidate] of [[targetRepo, target], [runRepo, run]]) {
+      const file = path.join(
+        root,
+        ".emuchef_runtime/qualification-candidates",
+        candidate.candidateId,
+        "candidate.json",
       );
-    } catch (error) {
-      recorderFailures.push(`target registration: ${error.message}`);
+      const envelope = JSON.parse(readFileSync(file, "utf8"));
+      assert.equal(envelope.payload.candidateSchemaVersion, 1);
+      assert.equal(Object.hasOwn(envelope, "romMergeEvidence"), false);
     }
-
-    const runEnvelopePath = path.join(
-      runRepo,
-      ".emuchef_runtime/qualification-candidates",
-      handles.reportOnlyRun,
-      "candidate.json",
-    );
-    const runEnvelope = JSON.parse(readFileSync(runEnvelopePath, "utf8"));
-    let record;
-    try {
-      record = recordQualificationRunCandidate(handles.reportOnlyRun, {
-        repoRoot: runRepo,
-      });
-    } catch (error) {
-      recorderFailures.push(`report-only recording: ${error.message}`);
-    }
-    assert.deepEqual(recorderFailures, []);
-    assert.equal(targetEnvelope.payload.candidateSchemaVersion, 1);
-    assert.equal(Object.hasOwn(targetEnvelope, "romMergeEvidence"), false);
-    assert.equal(runEnvelope.payload.candidateSchemaVersion, 1);
-    assert.equal(Object.hasOwn(runEnvelope, "romMergeEvidence"), false);
-    assert.equal(registeredTarget.id, deviceTargetId(targetCandidate.target));
+    const registered = registerQualificationTargetCandidate(target.candidateId, { repoRoot: targetRepo });
+    assert.equal(registered.id, deviceTargetId(target.target));
+    const record = recordQualificationRunCandidate(run.candidateId, { repoRoot: runRepo });
     assert.equal(record.qualificationOutcome, "passed");
-    assert.deepEqual(
-      record.artifacts.map(({ id }) => id),
-      ["execution-report"],
-    );
+    assert.deepEqual(record.artifacts.map(({ id }) => id), ["execution-report"]);
   } finally {
     removeTempTree(targetRepo);
     removeTempTree(runRepo);
-    removeTempTree(interopRoot);
   }
-}
+});
 
 test("report-only recording accepts a legacy null ROM Merge metadata field", () => {
   const repoRoot = createTempQualificationRepo();
@@ -4389,10 +4297,7 @@ test("operator runbook documents the evidence boundary without claiming physical
     runbook,
     /EMUCHEF_[A-Z0-9_]*(?:BUILD_IDENTITY|RUNTIME_CONTRACT)/,
   );
-  assert.match(
-    runbook,
-    /npm --prefix apps\/emuchef-app run device-qualification/,
-  );
+  assert.match(runbook, /GUI qualification is unavailable/i);
   assert.match(runbook, /Register device target/);
   assert.match(runbook, /canonical workflow/);
   assert.match(runbook, /Record qualification run/);
@@ -4428,7 +4333,7 @@ test("repository validation wires device qualification without claiming completi
   assert.doesNotMatch(makefile, /Validate Phase/);
   assert.match(makefile, /node --test tools\/device-qualification\.test\.mjs/);
   assert.match(makefile, /node tools\/device-qualification\.mjs --check/);
-  assert.match(makefile, /test: ensure-deps device-qualification-check/);
+  assert.match(makefile, /test: device-qualification-check/);
   assert.match(workflow, /tools\/device-qualification\*/);
   assert.match(workflow, /docs\/testing\/device-qualification\/\*\*/);
   assert.match(workflow, /node --test tools\/device-qualification\.test\.mjs/);

@@ -1,0 +1,121 @@
+test(
+  "Rust-produced target and report-only candidates pass Node recorders",
+  { skip: process.env.EMUCHEF_SKIP_RUST_CANDIDATE_INTEROP === "1" },
+  recordRustProducedCandidatesWithNode,
+);
+function recordRustProducedCandidatesWithNode() {
+  const targetRepo = createTempQualificationRepo();
+  const runRepo = createTempQualificationRepo();
+  const interopRoot = mkdtempSync(path.join(tmpdir(), "candidate-interop-"));
+  try {
+    const targetCandidate = targetRegistrationCandidateForRepo(targetRepo);
+    const runCandidate = runCandidateForRepo(runRepo);
+    const reportPath = path.join(interopRoot, "execution-report.json");
+    const inputPath = path.join(interopRoot, "input.json");
+    const outputPath = path.join(interopRoot, "output.json");
+    writeFileSync(reportPath, REPORT_BYTES);
+    writeFileSync(
+      inputPath,
+      JSON.stringify([
+        {
+          key: "targetRegistration",
+          kind: "target_registration",
+          repoRoot: targetRepo,
+          payload: targetCandidate,
+        },
+        {
+          key: "reportOnlyRun",
+          kind: "qualification_run",
+          repoRoot: runRepo,
+          payload: runCandidate,
+          reportPath,
+        },
+      ]),
+    );
+  const inheritedTauriConfig = process.env.TAURI_CONFIG
+    ? JSON.parse(process.env.TAURI_CONFIG)
+    : {};
+
+    execFileSync(
+      process.env.CARGO ?? "cargo",
+      [
+        "test",
+        "--manifest-path",
+        path.join(REPO_ROOT, "apps/emuchef-app/src-tauri/Cargo.toml"),
+        "qualification_repository::tests::rust_candidate_interop_fixture",
+        "--",
+        "--ignored",
+      ],
+      {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+        TAURI_CONFIG: JSON.stringify({
+          ...inheritedTauriConfig,
+        build: {
+          ...(inheritedTauriConfig.build ?? {}),
+          frontendDist: "https://example.invalid/",
+        },
+          bundle: {
+            ...(inheritedTauriConfig.bundle ?? {}),
+            externalBin: [],
+          },
+        }),
+          EMUCHEF_CANDIDATE_INTEROP_INPUT: inputPath,
+          EMUCHEF_CANDIDATE_INTEROP_OUTPUT: outputPath,
+        },
+        stdio: "pipe",
+      },
+    );
+
+    const handles = JSON.parse(readFileSync(outputPath, "utf8"));
+    const recorderFailures = [];
+    const targetEnvelopePath = path.join(
+      targetRepo,
+      ".emuchef_runtime/qualification-candidates",
+      handles.targetRegistration,
+      "candidate.json",
+    );
+    const targetEnvelope = JSON.parse(readFileSync(targetEnvelopePath, "utf8"));
+    let registeredTarget;
+    try {
+      registeredTarget = registerQualificationTargetCandidate(
+        handles.targetRegistration,
+        { repoRoot: targetRepo },
+      );
+    } catch (error) {
+      recorderFailures.push(`target registration: ${error.message}`);
+    }
+
+    const runEnvelopePath = path.join(
+      runRepo,
+      ".emuchef_runtime/qualification-candidates",
+      handles.reportOnlyRun,
+      "candidate.json",
+    );
+    const runEnvelope = JSON.parse(readFileSync(runEnvelopePath, "utf8"));
+    let record;
+    try {
+      record = recordQualificationRunCandidate(handles.reportOnlyRun, {
+        repoRoot: runRepo,
+      });
+    } catch (error) {
+      recorderFailures.push(`report-only recording: ${error.message}`);
+    }
+    assert.deepEqual(recorderFailures, []);
+    assert.equal(targetEnvelope.payload.candidateSchemaVersion, 1);
+    assert.equal(Object.hasOwn(targetEnvelope, "romMergeEvidence"), false);
+    assert.equal(runEnvelope.payload.candidateSchemaVersion, 1);
+    assert.equal(Object.hasOwn(runEnvelope, "romMergeEvidence"), false);
+    assert.equal(registeredTarget.id, deviceTargetId(targetCandidate.target));
+    assert.equal(record.qualificationOutcome, "passed");
+    assert.deepEqual(
+      record.artifacts.map(({ id }) => id),
+      ["execution-report"],
+    );
+  } finally {
+    removeTempTree(targetRepo);
+    removeTempTree(runRepo);
+    removeTempTree(interopRoot);
+  }
+}

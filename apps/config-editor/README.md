@@ -1,5 +1,9 @@
 # EmuChef Config Editor
 
+> This client is frozen. The development, qualification and packaging
+> procedures below are historical. For supported Engine and CLI commands,
+> see [Development](../../README.md#development).
+
 The config editor is a React/Tauri application backed exclusively by the Rust
 `emuchef --sidecar` runtime.
 

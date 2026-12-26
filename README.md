@@ -47,16 +47,16 @@ validation, planning, execution, real-ADB apply, the editor document protocol,
 and the JSONL sidecar used by Tauri. The retired Python implementation, tests,
 package metadata, and entrypoints are absent from the repository. Python is not
 a product, development, test, packaging, or release prerequisite.
-The accepted Engine and in-process Operator CLI target is not implemented yet;
-no pre-v1 CLI, schema, or sidecar compatibility is promised.
+The Engine and Operator CLI are under development. Pre-v1 command, schema
+and sidecar compatibility can change.
 The canonical repository policy and evidence checklist are documented in
 [Phase 4A Python runtime retirement](docs/product/phase-4a-python-runtime-retirement.md).
 
 Build and test the CLI:
 
 ```bash
-cargo build --manifest-path crates/emuchef-rust-backend/Cargo.toml
-cargo test --manifest-path crates/emuchef-rust-backend/Cargo.toml
+make build
+make test
 ./crates/emuchef-rust-backend/target/debug/emuchef --help
 ```
 
@@ -89,6 +89,15 @@ reports, ordered incremental events, and cooperative cancellation. Filesystem
 roots are configured when the sidecar starts. Execution has no rollback or
 device-state undo. See the
 [Phase 0 runtime contracts](docs/product/phase-0-runtime-contracts.md).
+
+## Development
+
+Run `make build` for the Rust Engine and Operator CLI. Run `make test` for
+the backend and repository checks. Neither command installs GUI dependencies.
+
+Both graphical clients are frozen. Their Make and npm commands for development,
+testing and packaging exit with an error. Keep the source, tests and evidence
+for future client evaluation. Publication remains disabled.
 
 ## Developer cleanup
 
@@ -127,14 +136,8 @@ names remain in place.
 Tracked files, `.gitignore` files, and unknown content remain in place under
 `dist` and sidecar output directories.
 
-Deep cleanup removes each app's exact `make ensure-deps` stamp:
-`apps/emuchef-app/node_modules/.emuchef-deps-stamp` and
-`apps/config-editor/node_modules/.emuchef-deps-stamp`. This makes the next
-`make ensure-deps` run `npm ci` for the missing dependency tree. The app `build`
-scripts regenerate `dist`. Regenerate a development sidecar with
-`npm --prefix apps/emuchef-app run sidecar:dev` or
-`npm --prefix apps/config-editor run sidecar:dev`. Release packaging uses the
-corresponding `sidecar:build` script. Default `make clean` retains
+Deep cleanup also removes the old dependency stamps in each app's
+`node_modules` directory. Default `make clean` retains
 `node_modules`, `dist`, sidecars, generated metadata, and dependency-install
 stamps.
 
@@ -162,11 +165,6 @@ currently fail-closed and unconfigured; hosting, reviewed endpoint/key pinning,
 credentialed release metadata, and clean-Mac manual replacement evidence are
 still required. This is not an in-place updater, and EmuChef never downloads,
 installs, replaces, or restarts itself.
-
-```bash
-npm --prefix apps/emuchef-app install
-npm --prefix apps/emuchef-app run tauri:dev
-```
 
 `apps/emuchef-app` launches and negotiates the Rust sidecar independently of
 ADB availability. The app provides Connect Device, Confirm Device, Choose
@@ -230,7 +228,7 @@ and [Platform-Tools import policy](docs/product/platform-tools-import.md).
 
 Rust authors the end-user app's execution-capability projection. Ordinary
 builds report real execution as not compiled, Platform-Tools as not applicable,
-and the executor as not compiled. The intentional `tauri:dev:real` command
+and the executor as not compiled. The archived real-execution build
 reports real execution as compiled and performs a fresh, bounded local
 validation of the resolved managed or development Platform-Tools installation
 before reporting typed Platform-Tools and executor readiness. This diagnostic
@@ -241,13 +239,6 @@ install, replacement, or removal without exposing executable paths or command
 output to React.
 
 ## Config Editor (frozen as-built implementation)
-
-```bash
-cd apps/config-editor
-npm install
-npm run check:rust-runtime
-npm run tauri dev
-```
 
 The editor launches the Rust `emuchef --sidecar` process. No alternate backend
 or backend selector exists.

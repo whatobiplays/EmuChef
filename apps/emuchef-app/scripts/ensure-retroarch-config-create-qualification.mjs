@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { selectConfigCreateQualificationTarget } from "./qualification-target.mjs";
@@ -28,6 +29,7 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
 ) {
+  refuseFrozenClient();
   const targetIndex = process.argv.indexOf("--target-id");
   const targetId = targetIndex >= 0 ? process.argv[targetIndex + 1] : undefined;
   try {

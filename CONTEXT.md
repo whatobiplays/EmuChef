@@ -1722,10 +1722,9 @@ default-disabled Cargo feature `real-execution`. Rust projects the immutable
 `platformToolsStatus`, and `executorReadiness`. Ordinary development and
 production commands report real execution as not compiled, Platform-Tools as
 not applicable, and the executor as not compiled; they remain simulation-only
-and do not perform readiness validation. The development-only
-`tauri:dev:real` npm command intentionally passes `--features real-execution`
-through the Tauri CLI and reports real execution as compiled; it does not alter
-Cargo defaults or any build, bundle, release, or packaging command.
+and do not perform readiness validation. The frozen GUI exposes readiness
+checks only in builds compiled with
+`--features real-execution`. The development launcher is disabled.
 
 ## Device storage
 
@@ -2092,13 +2091,17 @@ EmuChef's internal execution ordering remain required.
 
 ## Developer commands
 
-The repository root `Makefile` provides the standard developer workflow.
-`make build` builds the Rust backend and both frontend codebases. `make test`
-runs the full automated Rust, application, security, typecheck, and lint suite.
-`make emuchef-app` launches the end-user app, `make config-editor` launches the
-Config Editor, and `make dev` launches both apps concurrently. These Makefile
-targets use ordinary simulation-only development commands; they intentionally
-do not use the separate real-device `tauri:dev:real` command.
+The root `make build` command builds the Rust Engine and Operator CLI.
+`make test` runs the backend suite and repository checks. Both commands
+work without GUI dependencies. The GUI targets `install`, `ensure-deps`,
+`emuchef-app`, `config-editor` and `dev` exit with an error.
+
+CI retains native Engine behavior, fixture contracts and evidence validation.
+It does not build, test, package or launch the frozen clients. Client interaction,
+accessibility, sidecar handshake, live Tauri-to-Node interoperability and package
+qualification remain open for future client evaluation. The Node recorders
+still validate stored reports and fixture envelopes. Source identity still
+includes selected GUI files. Publication remains disabled.
 
 `make clean-preview` validates the invoking Git worktree and reports the
 eligible and skipped cleanup entries with approximate sizes without changing
@@ -2142,25 +2145,20 @@ packaging must not be running when any cleanup action starts. The tools use
 ordinary path and symlink checks and do not add process discovery, locks, or
 coordination for active work.
 
-The `EmuChef execution feature matrix` runs the full backend suite and the
-Rust-to-Node recorder contract, the Android fixture contract, execution policy
-and 14 native Engine configurations. Each native lane runs strict Clippy and
-behavioral tests. Execution policy keeps ordinary development, packaging and
-release scripts simulation-only. Two development commands opt in to the feature,
-`tauri:dev:real` and the gated `tauri:dev:phase6d6-ui-smoke`.
+The `EmuChef execution feature matrix` runs the full backend suite, the Android
+fixture contract, execution policy checks and 14 native Engine configurations.
+Each native job runs strict Clippy and behavioral tests. The fixture job
+checks the committed APK, rebuilds it and verifies its behavior against the
+fixture contract. The macOS qualification workflow runs cleanup and Python
+retirement checks on applicable pull requests and manual dispatches.
 
-On applicable pull requests, `EmuChef macOS qualification` verifies the shared
-operation fences and restricted startup in both Tauri feature configurations.
-It checks packaging policy, qualifies one local package and retains its
-sanitized manifest. A separate job exercises the real restricted sidecar
-handshake. These checks and the recorder fixture still compile Client code.
+## Frozen client behavior and qualification requirements
 
-Explicit dispatch of that macOS workflow also runs the full React and Tauri
-suites and qualifies a second package. Repeatability requires two valid
-manifests from the same clean commit and target, successful bundle and smoke
-checks and matching recomputed normalized digests. The workflow retains both
-manifests and the comparison result for 14 days. Both graphical Clients remain
-frozen.
+Future GUI qualification requires a restricted sidecar handshake, startup and
+operation safety checks in both Tauri configurations, React and Tauri tests,
+and package validation. Repeatability requires two valid manifests from the
+same clean commit and target, successful bundle and smoke checks and matching
+recomputed normalized digests.
 
 Feature-enabled capability refresh clones the resolved managed or development
 ADB state and its revision while holding the trusted mutex, releases the mutex,
@@ -2809,12 +2807,10 @@ identity, the validated workflow catalog, and the validated device-target
 registry. Active repository projection and validation no longer read
 `EMUCHEF_PHASE_6F_BUILD_IDENTITY` or `EMUCHEF_PHASE_6F_RUNTIME_CONTRACT`.
 
-Recordable qualification application builds use the pinned
-`apps/emuchef-app/scripts/run-device-qualification.mjs` launcher. It performs
-the frontend build, prepares the development Rust sidecar, and then starts the
-Tauri application with the `real-execution` Cargo feature and
-`EMUCHEF_DEVICE_QUALIFICATION=1`; it does not use Vite hot reload or `tauri
-dev`. When that opt-in is present, the Tauri build script obtains the build
+The archived GUI qualification procedure requires a frontend build,
+a development Rust sidecar and a Tauri build with `real-execution` and
+`EMUCHEF_DEVICE_QUALIFICATION=1`. The launcher is disabled.
+When that opt-in is present, the Tauri build script obtains the build
 identity only from `tools/device-qualification.mjs --build-identity
 --require-clean` and embeds the resulting strict camelCase JSON as
 `EMUCHEF_QUALIFICATION_BUILD_IDENTITY`. Rust qualification mode requires a
@@ -2836,12 +2832,10 @@ cannot replace current qualification state. The production target registry now
 contains the Pocket Air Mini target, but the generated matrix classifies it as
 unqualified and shows no current valid physical evidence for any declared
 workflow. Registration therefore establishes only the immutable target identity;
-it does not establish a user-facing support claim. The production-bound harness
-is implemented and available for physical runs, but harness implementation by
-itself does not qualify a workflow or device.
+it does not establish a user-facing support claim. The GUI qualification launcher is unavailable.
+The following procedure describes the archived workflow.
 
-The operator workflow begins with
-`npm --prefix apps/emuchef-app run device-qualification`. An unregistered
+An unregistered
 device is connected, probed, matched, attested as `usb2` or `usb3`, reviewed,
 and explicitly registered; registration requires stopping, committing the
 registry and matrix, and rebuilding before workflow qualification. The fresh

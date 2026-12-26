@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -105,6 +106,7 @@ export function verifyQualificationSidecar({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  refuseFrozenClient();
   try {
     const result = verifyQualificationSidecar();
     console.log(`Verified qualification sidecar: ${result.sidecarPath}`);
