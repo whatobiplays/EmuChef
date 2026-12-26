@@ -1642,8 +1642,9 @@ action. Disconnected, hidden, disabled, or inert invokers are skipped. Focus
 never silently falls to the document body, and generation checks prevent stale
 restoration from stealing focus from a newer modal or workflow transition.
 
-The app creates, previews, opens, edits, saves, renames, duplicates, imports,
-exports, and reuses named portable setup files. Schema V2 contains a generated
+The frozen app's historical V2 workflow let users create, preview, open, edit,
+save, rename, duplicate, import, export, and reuse named portable setup files.
+Schema V2 contained a generated
 configuration identity, presentation name, one authored device-plan reference,
 selected recipe IDs, explicitly nonsensitive user bindings, safe additive
 extensions, and authored-contract compatibility fingerprints. Fingerprints use
