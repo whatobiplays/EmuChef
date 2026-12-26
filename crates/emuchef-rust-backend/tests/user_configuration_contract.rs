@@ -715,6 +715,45 @@ fn save_rejects_legacy_bytes_replacing_an_open_v3_document() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn save_rejects_fifo_replacing_an_open_v3_document_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
+
+    let temp = TempDir::new().unwrap();
+    let authored_root = write_authored_root(&temp, false);
+    let path = temp.path().join("configuration.yaml");
+    let mut document = UserConfigurationDocument::create(
+        &path,
+        "test.default",
+        "Test Default",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        Default::default(),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .unwrap();
+    document
+        .set_binding("feature.test/value", Some(json!("saved")))
+        .unwrap();
+    let identity = document.configuration().id.clone();
+    let path_before = document.path().to_path_buf();
+    fs::remove_file(&path).unwrap();
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    let error = document
+        .save()
+        .expect_err("FIFO destination must refuse promptly");
+
+    assert_eq!(error.code, "user_configuration_destination_unclassifiable");
+    assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+    assert_eq!(document.path(), path_before);
+    assert_eq!(document.configuration().id, identity);
+    assert!(document.is_dirty());
+}
+
 #[test]
 fn save_rejects_an_unclassifiable_destination_without_changing_bytes_or_state() {
     let temp = TempDir::new().expect("temp root should be created");

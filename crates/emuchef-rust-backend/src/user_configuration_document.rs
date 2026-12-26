@@ -314,8 +314,15 @@ impl UserConfigurationDocument {
 }
 
 fn ensure_path_is_not_legacy(path: &Path) -> Result<(), UserConfigurationLoadError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(UserConfigurationLoadError {
@@ -325,6 +332,24 @@ fn ensure_path_is_not_legacy(path: &Path) -> Result<(), UserConfigurationLoadErr
             })
         }
     };
+    if !file
+        .metadata()
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return Err(UserConfigurationLoadError::with_code(
+            "user_configuration_destination_unclassifiable",
+            "Existing user configuration destination must be a regular file.",
+        ));
+    }
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    file.read_to_end(&mut bytes)
+        .map_err(|error| UserConfigurationLoadError {
+            kind: crate::user_configuration::UserConfigurationLoadErrorKind::Io,
+            code: "user_configuration_io",
+            message: format!("Failed to inspect existing user configuration: {error}"),
+        })?;
     let value = serde_yaml::from_slice::<serde_yaml::Value>(&bytes).map_err(|error| {
         UserConfigurationLoadError::with_code(
             "user_configuration_destination_unclassifiable",
