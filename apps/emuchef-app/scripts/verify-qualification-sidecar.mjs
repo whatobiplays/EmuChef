@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 
+import { isFrozenClientEntry, refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 import { buildMaterialIdentity } from "../../../tools/device-qualification.mjs";
 import { targetExecutableExtension } from "../../../scripts/sidecar-target-contract.mjs";
@@ -104,7 +105,8 @@ export function verifyQualificationSidecar({
   return { manifest, sidecarPath: expectedSidecarPath };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (isFrozenClientEntry(import.meta)) {
+  refuseFrozenClient();
   try {
     const result = verifyQualificationSidecar();
     console.log(`Verified qualification sidecar: ${result.sidecarPath}`);

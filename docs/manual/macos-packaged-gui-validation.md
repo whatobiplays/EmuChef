@@ -1,5 +1,7 @@
 # macOS Packaged Config Editor Validation
 
+> GUI build, launch and qualification commands in this procedure are archived and unavailable while the clients are frozen.
+
 This runbook records release-bundle, packaged-runtime, sidecar-protocol, and
 interactive editor evidence for one exact EmuChef commit. Automated checks do
 not establish visual or interactive success. GUI-triggered planning and apply

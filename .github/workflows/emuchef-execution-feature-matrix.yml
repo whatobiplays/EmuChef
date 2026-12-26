@@ -6,6 +6,12 @@ on:
       - ".github/workflows/emuchef-execution-feature-matrix.yml"
       - ".github/workflows/emuchef-macos-qualification.yml"
       - "tools/publication-admission*.mjs"
+      - "Makefile"
+      - "authored/**"
+      - "tools/execution-feature-policy.test.mjs"
+      - "scripts/frozen-client.mjs"
+      - "apps/config-editor/package.json"
+      - "apps/config-editor/scripts/**"
       - "apps/emuchef-app/**"
       - "crates/emuchef-rust-backend/**"
       - "crates/emuchef-rust-backend/src/engine.rs"
@@ -37,6 +43,12 @@ on:
       - ".github/workflows/emuchef-execution-feature-matrix.yml"
       - ".github/workflows/emuchef-macos-qualification.yml"
       - "tools/publication-admission*.mjs"
+      - "Makefile"
+      - "authored/**"
+      - "tools/execution-feature-policy.test.mjs"
+      - "scripts/frozen-client.mjs"
+      - "apps/config-editor/package.json"
+      - "apps/config-editor/scripts/**"
       - "apps/emuchef-app/**"
       - "crates/emuchef-rust-backend/**"
       - "crates/emuchef-rust-backend/src/engine.rs"
@@ -88,11 +100,6 @@ jobs:
           workspaces: crates/emuchef-rust-backend
       - name: Test backend behavior and protocol contracts
         run: cargo test --locked --manifest-path crates/emuchef-rust-backend/Cargo.toml
-      - name: Verify Rust candidate interoperability with Node recorders
-        run: >-
-          node --test
-          --test-name-pattern='Rust-produced target and report-only candidates pass Node recorders'
-          tools/device-qualification.test.mjs
 
   native-engine-matrix:
     name: Native Engine (${{ matrix.os }}, ${{ matrix.configuration }})
@@ -222,8 +229,6 @@ jobs:
       - name: Run Phase 6D.6 result contract tests
         run: node --test tools/phase-6d6-result.test.mjs
       - name: Validate device qualification foundation
-        env:
-          EMUCHEF_SKIP_RUST_CANDIDATE_INTEROP: "1"
         run: |
           node --test tools/device-qualification.test.mjs
           node tools/device-qualification.mjs --check
@@ -254,11 +259,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apps/emuchef-app/package-lock.json
-      - name: Install JavaScript dependencies
-        run: npm ci --prefix apps/emuchef-app
       - name: Verify execution feature policy
-        run: npm --prefix apps/emuchef-app run test:security
+        run: node --test tools/execution-feature-policy.test.mjs
       - name: Verify native Engine test runner failure handling
         run: node tools/run-native-engine-tests.test.mjs

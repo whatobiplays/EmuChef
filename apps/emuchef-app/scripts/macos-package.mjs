@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -272,6 +273,7 @@ async function main() {
   }
 }
 
+refuseFrozenClient();
 main().catch((error) => {
   console.error(`macos-package: ${error.message}`);
   process.exit(1);

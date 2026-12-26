@@ -1,5 +1,9 @@
 # EmuChef End-User App
 
+> This client is frozen. The development, qualification and packaging
+> procedures below are historical. For supported Engine and CLI commands,
+> see [Development](../../README.md#development).
+
 ## Secure manual updates
 
 The Updates dialog performs user-triggered signed release discovery. Rust owns
