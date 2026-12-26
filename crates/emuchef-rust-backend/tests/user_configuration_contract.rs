@@ -54,7 +54,7 @@ fn write_selected_app_authority_case(
     authored_root: &Path,
     error_code: &str,
     through_dependency: bool,
-    selected_step: bool,
+    invalid_step: bool,
     copy_policy: &str,
 ) {
     let inputs = if error_code != "app_context_required" {
@@ -63,7 +63,36 @@ fn write_selected_app_authority_case(
         ""
     };
     let dependency_inputs = if inputs.is_empty() { " {}" } else { inputs };
-    let step = if !selected_step {
+    let step = if matches!(
+        error_code,
+        "app_lifecycle_identity_override_forbidden" | "app_condition_package_parameter_forbidden"
+    ) {
+        fs::write(
+            authored_root.join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\npackage_id: com.example.test\nlauncher_activity: com.example.test.MainActivity\n",
+        )
+        .unwrap();
+        let operation = if through_dependency {
+            "force_stop_app"
+        } else {
+            "launch_app"
+        };
+        let condition = if through_dependency {
+            "verify"
+        } else {
+            "skip_if"
+        };
+        let (params, condition_params) = match (invalid_step, error_code) {
+            (true, "app_lifecycle_identity_override_forbidden") => {
+                ("{package: com.other.app}", "{}")
+            }
+            (true, _) => ("{}", "{package: com.other.app}"),
+            _ => ("{}", "{}"),
+        };
+        format!(
+            "\n  - id: lifecycle\n    type: {operation}\n    name: Lifecycle\n    user_toggleable: false\n    app_ref: test.app\n    params: {params}\n    {condition}: [{{type: package_installed, params: {condition_params}}}]"
+        )
+    } else if !invalid_step {
         "[]".to_string()
     } else if error_code == "app_context_required" {
         "\n  - id: launch\n    type: launch_app\n    name: Launch app\n    user_toggleable: false\n    params: {}".to_string()
@@ -769,6 +798,8 @@ fn selected_app_authority_errors_block_create_for_direct_and_dependency_recipes(
     for error_code in [
         "app_context_required",
         "app_condition_context_required",
+        "app_lifecycle_identity_override_forbidden",
+        "app_condition_package_parameter_forbidden",
         "app_target_sync_requires_directory",
     ] {
         for through_dependency in [false, true] {
@@ -811,6 +842,8 @@ fn selected_app_authority_errors_block_save_without_changing_bytes_or_dirty_stat
     for error_code in [
         "app_context_required",
         "app_condition_context_required",
+        "app_lifecycle_identity_override_forbidden",
+        "app_condition_package_parameter_forbidden",
         "app_target_sync_requires_directory",
     ] {
         for through_dependency in [false, true] {

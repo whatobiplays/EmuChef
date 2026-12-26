@@ -2352,10 +2352,19 @@ mod tests {
             "\n - id: launch\n   type: launch_app\n   name: Launch app\n   user_toggleable: false\n   params: {}\n"
         } else if error_code == "app_condition_context_required" {
             "\n - id: copy_config\n   type: copy_files\n   name: Copy config\n   user_toggleable: false\n   verify: [{type: package_installed, params: {}}]\n   params:\n    source: {ref: inputs.source}\n    dest: /sdcard/test.cfg\n    copy_policy: merge\n"
+        } else if error_code == "app_lifecycle_identity_override_forbidden" {
+            "\n - id: stop\n   type: force_stop_app\n   name: Stop app\n   user_toggleable: false\n   app_ref: test.app\n   params: {package: com.other.app}\n"
+        } else if error_code == "app_condition_package_parameter_forbidden" {
+            "\n - id: stop\n   type: force_stop_app\n   name: Stop app\n   user_toggleable: false\n   app_ref: test.app\n   params: {}\n   verify: [{type: package_installed, params: {package: com.other.app}}]\n"
         } else {
             "\n - id: copy_config\n   type: copy_files\n   name: Copy config\n   user_toggleable: false\n   app_ref: test.app\n   params:\n    source: {ref: inputs.source}\n    dest: {app_target: config}\n    copy_policy: sync\n"
         };
-        if error_code == "app_target_sync_requires_directory" {
+        if matches!(
+            error_code,
+            "app_target_sync_requires_directory"
+                | "app_lifecycle_identity_override_forbidden"
+                | "app_condition_package_parameter_forbidden"
+        ) {
             fs::create_dir_all(root.join("apps")).unwrap();
             fs::write(
                 root.join("apps/test.app.yaml"),
@@ -3061,6 +3070,8 @@ mod tests {
         for error_code in [
             "app_context_required",
             "app_condition_context_required",
+            "app_lifecycle_identity_override_forbidden",
+            "app_condition_package_parameter_forbidden",
             "app_target_sync_requires_directory",
         ] {
             for through_dependency in [false, true] {

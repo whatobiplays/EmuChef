@@ -1174,6 +1174,12 @@ fn validate_selected_app_contracts(
                 "app_context_required" => "app_context_required",
                 "app_condition_context_required" => "app_condition_context_required",
                 "app_launcher_activity_required" => "app_launcher_activity_required",
+                "app_condition_package_parameter_forbidden" => {
+                    "app_condition_package_parameter_forbidden"
+                }
+                "app_lifecycle_identity_override_forbidden" => {
+                    "app_lifecycle_identity_override_forbidden"
+                }
                 "app_target_kind_invalid" => "app_target_kind_invalid",
                 "app_target_sync_requires_directory" => "app_target_sync_requires_directory",
                 _ => continue,
