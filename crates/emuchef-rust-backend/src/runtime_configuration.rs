@@ -2452,9 +2452,9 @@ mod tests {
         let recipe = fs::read_to_string(&recipe_path).unwrap();
         fs::write(
             recipe_path,
-            recipe.replace(
+            recipe.replace("inputs:\n value:", "inputs:\n apk_file: {type: file, role: source, label: APK, required: true}\n value:").replace(
                 "artifacts: {}",
-                "artifacts:\n installer:\n  type: app_artifact\n  app_ref: test.app\n  artifact: apk",
+                "artifacts:\n installer:\n  type: app_artifact\n  app_ref: test.app\n  artifact: apk\n  input: {ref: inputs.apk_file}",
             ),
         )
         .unwrap();

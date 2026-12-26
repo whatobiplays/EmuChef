@@ -163,7 +163,7 @@ fn write_app_authority_recipe(authored_root: &Path, step_app: &str, cache: &str)
     fs::write(
         authored_root.join("recipes/feature.test.yaml"),
         format!(
-            "schema_version: 1\nkind: recipe\nid: feature.test\nname: Feature test\nrecipe_dependencies: []\nprovides:\n  features: []\ninputs: {{}}\nartifacts:\n  installer:\n    type: app_artifact\n    app_ref: test.app\n    artifact: apk\n    cache: {cache}\nsteps:\n  - id: install\n    type: install_apk\n    name: Install\n    user_toggleable: false\n    app_ref: {step_app}\n    params:\n      app:\n        ref: artifacts.installer.local_path\n"
+            "schema_version: 1\nkind: recipe\nid: feature.test\nname: Feature test\nrecipe_dependencies: []\nprovides:\n  features: []\ninputs:\n  apk_file: {{type: file, label: APK, role: source, required: true}}\nartifacts:\n  installer:\n    type: app_artifact\n    app_ref: test.app\n    artifact: apk\n    input: {{ref: inputs.apk_file}}\n    cache: {cache}\nsteps:\n  - id: resolve\n    type: resolve_artifacts\n    name: Resolve\n    user_toggleable: false\n    params: {{artifacts: [installer]}}\n  - id: install\n    dependencies: [resolve]\n    type: install_apk\n    name: Install\n    user_toggleable: false\n    app_ref: {step_app}\n    params:\n      app:\n        ref: artifacts.installer.local_path\n"
         ),
     )
     .expect("App authority Recipe should be written");
@@ -560,12 +560,13 @@ fn create_with_bindings_and_save_as_identity_preserve_portable_intent() {
 fn failed_save_as_keeps_the_current_document_identity_and_path() {
     let temp = TempDir::new().expect("temp root should be created");
     let path = write_configuration(&temp, valid_yaml());
+    let root = write_authored_root(&temp, false);
     let missing = temp.path().join("missing").join("copy.yaml");
     let requests = [
         json!({
             "id": "open",
             "type": "openUserConfiguration",
-            "payload": { "path": path }
+            "payload": { "path": path, "authoredRoot": root }
         }),
         json!({
             "id": "save-as",
@@ -598,6 +599,11 @@ fn failed_save_as_keeps_the_current_document_identity_and_path() {
 
     assert_eq!(responses[1]["ok"], false);
     assert_eq!(
+        responses[1]["error"]["details"]["reason"],
+        "user_configuration_io"
+    );
+    assert!(!missing.exists());
+    assert_eq!(
         responses[2]["result"]["document"]["configuration"]["id"],
         "test.default"
     );
@@ -618,12 +624,14 @@ fn save_as_collision_preserves_source_destination_and_live_identity() {
     let source_before = fs::read(&source).unwrap();
     let destination = temp.path().join("existing.yaml");
     fs::write(&destination, b"existing destination\n").unwrap();
-    let mut document = UserConfigurationDocument::open(&source, None).unwrap();
+    let root = write_authored_root(&temp, false);
+    let mut document = UserConfigurationDocument::open(&source, root.to_str()).unwrap();
 
-    document
+    let error = document
         .save_as_with_identity(&destination, Some("saved.copy"), Some("Copy"))
         .expect_err("an existing destination must not be overwritten");
 
+    assert_eq!(error.code, "user_configuration_io");
     assert_eq!(fs::read(&source).unwrap(), source_before);
     assert_eq!(fs::read(&destination).unwrap(), b"existing destination\n");
     assert_eq!(document.path(), source.canonicalize().unwrap());
@@ -1108,7 +1116,7 @@ fn missing_transitive_app_definition_fails_before_baseline_creation() {
         "test.app",
         "com.example.test",
         "Test app",
-        "user_provided",
+        "latest_release",
     );
     let root_recipe_path = authored_root.join("recipes/feature.test.yaml");
     fs::write(
@@ -1463,6 +1471,24 @@ fn authored_app_authority_and_recipe_cache_policy_change_compatibility_fingerpri
     write_app_authority_recipe(&authored_root, "test.app", "default");
     let original = build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
 
+    let recipe = authored_root.join("recipes/feature.test.yaml");
+    let valid_install = fs::read_to_string(&recipe).unwrap();
+    for (field, reason) in [
+        (
+            "    input: {ref: inputs.apk_file}\n",
+            "app_artifact_input_binding_required",
+        ),
+        (
+            "    dependencies: [resolve]\n",
+            "app_install_resolution_dependency_missing",
+        ),
+    ] {
+        fs::write(&recipe, valid_install.replace(field, "")).unwrap();
+        let error = build_compatibility_baseline(&configuration, &path, &authored_root)
+            .expect_err("the selected APK must have a declared source and resolver");
+        assert_eq!(error.code, reason);
+    }
+
     write_app_authority_recipe(&authored_root, "test.app", "none");
     let cache_changed =
         build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
@@ -1472,6 +1498,14 @@ fn authored_app_authority_and_recipe_cache_policy_change_compatibility_fingerpri
     );
 
     write_app_authority_recipe(&authored_root, "other.app", "default");
+    let mismatch = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("an install cannot use another app's APK");
+    assert_eq!(mismatch.code, "app_install_artifact_provenance_invalid");
+    fs::write(
+        &recipe,
+        valid_install.replace("app_ref: test.app", "app_ref: other.app"),
+    )
+    .unwrap();
     let step_app_changed =
         build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
     assert_ne!(
@@ -1515,6 +1549,16 @@ fn authored_app_authority_and_recipe_cache_policy_change_compatibility_fingerpri
         "Renamed presentation",
         "latest_release",
     );
+    let binding = build_compatibility_baseline(&configuration, &path, &authored_root)
+        .expect_err("a release artifact cannot bind a local file input");
+    assert_eq!(binding.code, "app_artifact_input_binding_unsupported");
+    fs::write(
+        &recipe,
+        fs::read_to_string(&recipe)
+            .unwrap()
+            .replace("    input: {ref: inputs.apk_file}\n", ""),
+    )
+    .unwrap();
     let source_changed =
         build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
     assert_ne!(

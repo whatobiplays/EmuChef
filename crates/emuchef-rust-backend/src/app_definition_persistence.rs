@@ -724,6 +724,32 @@ fn windows_child_directory_error(
     error: std::io::Error,
     path: &Path,
 ) -> AppDefinitionPersistenceError {
+    use windows_sys::Win32::Foundation::{
+        ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, ERROR_INVALID_NAME, ERROR_STOPPED_ON_SYMLINK,
+        ERROR_TOO_MANY_LINKS,
+    };
+
+    // The held-handle check returns InvalidInput. The no-follow open can
+    // reject a link or a non-directory before returning a handle.
+    if error.kind() != std::io::ErrorKind::InvalidInput
+        && !matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(
+                ERROR_DIRECTORY
+                    | ERROR_INVALID_NAME
+                    | ERROR_STOPPED_ON_SYMLINK
+                    | ERROR_TOO_MANY_LINKS
+                    | ERROR_CANT_RESOLVE_FILENAME
+            )
+        )
+    {
+        return AppDefinitionPersistenceError::io(
+            "app_definition_file_unavailable",
+            "A catalog directory component could not be opened",
+            path,
+            error,
+        );
+    }
     AppDefinitionPersistenceError::new(
         "app_definition_path_invalid",
         format!("A catalog directory component could not be opened safely: {error}"),

@@ -217,6 +217,14 @@ fn selected_template_capture_rejects_reparse_component_for_writer_and_comparison
     let selected_template_directory = authored_root.join("apps/test.app");
     fs::remove_dir_all(&selected_template_directory)
         .expect("remove selected template directory before junction creation");
+    let missing =
+        crate::app_definition_persistence::capture_opened_app_definition_file_bounded_under_root(
+            &authored_root,
+            Path::new("apps/test.app/default.cfg"),
+            1024,
+        )
+        .expect_err("a missing intermediate directory must not be treated as a reparse point");
+    assert_eq!(missing.code, "app_definition_file_unavailable");
     create_junction(&selected_template_directory, &external_template);
 
     let capture_error =

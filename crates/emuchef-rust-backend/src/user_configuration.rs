@@ -1182,7 +1182,34 @@ fn validate_selected_app_contracts(
                 }
                 "app_target_kind_invalid" => "app_target_kind_invalid",
                 "app_target_sync_requires_directory" => "app_target_sync_requires_directory",
-                _ => continue,
+                "app_context_inapplicable" => "app_context_inapplicable",
+                "app_reference_invalid" => "app_reference_invalid",
+                "app_definition_unknown" => "app_definition_unknown",
+                "app_definition_invalid" => "app_definition_invalid",
+                "app_artifact_unknown" => "app_artifact_unknown",
+                "app_artifact_source_unsupported" => "app_artifact_source_unsupported",
+                "app_artifact_cache_unsupported" => "app_artifact_cache_unsupported",
+                "app_install_authority_override" => "app_install_authority_override",
+                "app_install_artifact_provenance_invalid" => {
+                    "app_install_artifact_provenance_invalid"
+                }
+                "app_install_resolution_dependency_missing" => {
+                    "app_install_resolution_dependency_missing"
+                }
+                "app_artifact_input_binding_required" => "app_artifact_input_binding_required",
+                "app_artifact_input_binding_invalid" => "app_artifact_input_binding_invalid",
+                "app_artifact_input_binding_unsupported" => {
+                    "app_artifact_input_binding_unsupported"
+                }
+                "app_source_provenance_mismatch" => "app_source_provenance_mismatch",
+                "app_target_inapplicable" => "app_target_inapplicable",
+                "app_target_malformed" => "app_target_malformed",
+                "app_condition_context_inapplicable" => "app_condition_context_inapplicable",
+                "app_target_unknown" => "app_target_unknown",
+                // Destination overlap can involve two literal paths. Runtime binding
+                // resolution and write conflicts belong to planning.
+                "app_target_destination_overlap" | "app_target_copy_policy_unresolved" => continue,
+                _ => "app_authority_invalid",
             };
             return Err(UserConfigurationLoadError::with_code(
                 code,
