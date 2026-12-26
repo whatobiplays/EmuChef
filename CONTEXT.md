@@ -2532,14 +2532,15 @@ root.
 
 ## Testing and Compatibility
 
-Rust unit and integration tests are the product behavior authority. Frontend
-typechecking, linting, logic tests, and Tauri tests cover editor behavior and
-sidecar packaging.
-macOS packaging automation inspects a caller-supplied `.app` rather than a
+Rust unit and integration tests are the product behavior authority. The
+archived frontend and Tauri checks cover editor behavior and sidecar
+packaging. Their typecheck, lint and test commands are disabled.
+
+The macOS bundle inspector checks a caller-supplied `.app` rather than a
 developer-specific path. It verifies Info.plist identity, host architecture,
 the main executable and bundled `emuchef` sidecar, embedded frontend markers,
 local signing state, dynamic dependencies, and the absence of Python, shadow,
-legacy, and development-server remnants. Separate smoke commands exercise
+legacy, and development-server remnants. The disabled smoke commands tested
 direct JSONL hello/ping and application launch against that exact bundle.
 
 The network CLI integration test can target the exact packaged `emuchef`
@@ -2591,12 +2592,13 @@ command was issued.
 
 ## Release State
 
-Host-target Tauri builds and simulated bundled-sidecar tests are available.
-The canonical operator procedure for macOS release bundles is
-`docs/manual/macos-packaged-gui-validation.md`; it separates static bundle,
-packaged sidecar, packaged runtime, and interactive editor evidence. The editor
-exposes side-effect-free planning, but not apply, through its Tauri and JSONL
-command surfaces.
+The repository commands for host-target Tauri builds and simulated
+bundled-sidecar tests exit with an error while the clients are frozen.
+The archived procedure in `docs/manual/macos-packaged-gui-validation.md`
+separates static bundle, packaged sidecar, packaged runtime and interactive
+editor evidence. The editor exposes side-effect-free planning, but not apply,
+through its Tauri and JSONL command surfaces.
+
 No Engine or Operator CLI release target is approved. Both graphical applications
 are frozen and retired from active supported use. Historical Apple Silicon GUI
 package evidence applies only to its recorded build and cannot qualify the
@@ -2614,12 +2616,14 @@ Gatekeeper assessment, and installed-application assessment. Sensitive Apple
 identifiers and raw notarization output remain external. This is local-Mac
 evidence; separate clean-Mac validation remains pending.
 
-Release tooling validates the Apple environment without printing credential
-values, verifies Developer ID signatures, Gatekeeper notarization, and stapled
-tickets independently, and generates a path-safe SHA-256 manifest. The
-maintained macOS release verification command supports exact Tauri artifact
-discovery or explicit artifact paths, runs the existing bundle and packaged
-runtime smokes, and never submits, staples, uploads, or publishes artifacts.
+The archived macOS release procedure checked the Apple environment without
+printing credential values, verified Developer ID signatures, Gatekeeper
+notarization and stapled tickets independently, and generated a path-safe
+SHA-256 manifest. The verifier discovered exact Tauri artifacts or accepted
+explicit paths and ran bundle and packaged runtime smoke tests. It never
+submitted, stapled, uploaded or published artifacts. Both `npm run release:macos:verify`
+and direct invocation of `apps/config-editor/scripts/verify-macos-release.mjs`
+exit with an error before verification starts.
 
 ## Phase 6B device qualification contract
 
@@ -2649,8 +2653,8 @@ check is reserved, so it cannot leave a check permanently in flight.
 Real execution performs one lazy root preflight before any root-capable step,
 app-private skip check, app-private read/write, or app-private verification.
 The outcome is cached for the run; a failed preflight aborts later steps before
-any privileged operation. Ordinary simulation and ordinary development/build
-scripts remain unaffected. Automated tests cover the protocol, projection,
+any privileged operation. Ordinary simulation remains unaffected.
+Automated tests cover the protocol, projection,
 classification, single-flight/stale behavior, capability masking, and
 executor guard. Physical-device, packaged-GUI, signing, notarization, and
 release qualification are not implied by those tests.
