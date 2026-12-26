@@ -1500,7 +1500,17 @@ fn selected_managed_template_literals_are_validated_without_resolving_placeholde
 fn missing_selected_template_is_rejected_before_baseline_creation() {
     let (temp, root, configuration) = selected_template_fixture();
     let path = temp.path().join("configuration.yaml");
-    assert!(build_compatibility_baseline(&configuration, &path, &root).is_ok());
+    let original = build_compatibility_baseline(&configuration, &path, &root).unwrap();
+    let unused_definition = fs::read_to_string(root.join("apps/test.app.yaml")).unwrap();
+    assert!(
+        unused_definition.contains("unused:"),
+        "fixture must declare unused template"
+    );
+
+    fs::remove_file(root.join("apps/test.app/unused.cfg")).unwrap();
+    let without_unused = build_compatibility_baseline(&configuration, &path, &root)
+        .expect("missing unused template must not block the selected baseline");
+    assert_eq!(original, without_unused);
 
     fs::remove_file(root.join("apps/test.app/default.cfg")).unwrap();
     let error = build_compatibility_baseline(&configuration, &path, &root).unwrap_err();
