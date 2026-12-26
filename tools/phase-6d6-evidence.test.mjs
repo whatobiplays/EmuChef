@@ -627,6 +627,17 @@ test("gate validation requires one exact scenario and all safety bindings", () =
   );
 });
 
+test("the manual interruption harness requires authorization and one selected online device", () => {
+  const source = readFileSync(new URL(
+    "../crates/emuchef-rust-backend/src/executor_real_adb_tests/physical_interruption_qualification.rs",
+    import.meta.url,
+  ), "utf8");
+  assert.match(source, /#\[ignore = "[^"]+"\]\s*fn manual_phase_6d6_physical_interruption_qualification\(/);
+  assert.match(source, /const PHASE_OPT_IN: &str = "EMUCHEF_RUN_PHASE_6D6_PHYSICAL_TESTS";/);
+  assert.match(source, /fn validate_invocation\(\)[^{]*\{\s*require_exact\("EMUCHEF_RUN_REAL_ADB_TESTS", "1"\)\?;\s*require_exact\(PHASE_OPT_IN, "1"\)\?;/);
+  assert.match(source, /if online != \[invocation\.serial\.clone\(\)\] \{\s*return Err\(/);
+});
+
 test("valid evidence is strict, sanitized, and schema-shaped", () => {
   const valid = recordForScenario("cancellation_active", 1);
   assert.doesNotThrow(() => validateEvidenceRecord(valid));
@@ -637,6 +648,10 @@ test("valid evidence is strict, sanitized, and schema-shaped", () => {
   assert.throws(
     () => validateEvidenceRecord({ ...valid, command: "adb -s raw-device-serial shell" }),
     /raw serial|private payload/,
+  );
+  assert.throws(
+    () => validateEvidenceRecord({ ...valid, command: "cat /data/data/private" }),
+    /raw private payload/,
   );
 });
 

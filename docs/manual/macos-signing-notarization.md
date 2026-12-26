@@ -1,5 +1,7 @@
 # macOS Signing and Notarization
 
+> GUI build, launch and qualification commands in this procedure are archived and unavailable while the clients are frozen.
+
 This runbook produces and validates a Developer-ID-signed, notarized macOS
 application and disk image. It keeps signing credentials and Apple submission
 records outside the repository. Commands assume macOS and zsh.

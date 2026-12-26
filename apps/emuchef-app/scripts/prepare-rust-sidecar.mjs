@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 
+import { isFrozenClientEntry, refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 import {
   targetExecutableExtension,
@@ -674,10 +675,8 @@ export function prepareRustSidecar(
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
-) {
+if (isFrozenClientEntry(import.meta)) {
+  refuseFrozenClient();
   const repoRoot = path.resolve(DEFAULT_APP_DIR, "../..");
   if (process.argv.includes("--require-release-package-lock")) {
     assertReleasePackageLock({ repoRoot });

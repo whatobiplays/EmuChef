@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
+import { isFrozenClientEntry, refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import { spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
 
 const DEV_CONFIG_PATH = "src-tauri/tauri.dev.conf.json";
 
@@ -31,6 +31,7 @@ function main() {
   process.exit(result.status ?? 1);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isFrozenClientEntry(import.meta)) {
+  refuseFrozenClient();
   main();
 }

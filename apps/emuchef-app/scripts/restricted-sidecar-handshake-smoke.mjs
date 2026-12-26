@@ -2,6 +2,7 @@
 
 /** Runs the built host sidecar handshake without connecting to a device. */
 
+import { refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -278,6 +279,7 @@ function main() {
   );
 }
 
+refuseFrozenClient();
 try {
   main();
 } catch (error) {
