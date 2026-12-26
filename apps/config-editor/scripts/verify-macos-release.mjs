@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
-import { refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
+import { isFrozenClientEntry, refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 import {
   assertNoRepositoryCredentialFiles,
@@ -226,7 +226,7 @@ function main() {
   console.log(JSON.stringify(verifyMacosRelease(options), null, 2));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isFrozenClientEntry(import.meta)) {
   refuseFrozenClient();
   try {
     main();

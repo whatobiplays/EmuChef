@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -82,5 +84,28 @@ test("GUI package commands refuse execution and leave recovery and retirement ac
       if (name === "check:python-runtime-retirement" || (app === "emuchef-app" && name === recovery)) continue;
       assert.equal(command, "node ../../scripts/frozen-client.mjs", name);
     }
+  }
+});
+
+test("frozen launchers refuse direct and symlink execution but allow imports", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "frozen-client-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const importer = join(directory, "importer.mjs");
+  writeFileSync(importer, "await import(process.argv[2]);");
+  for (const file of [
+    "scripts/frozen-client.mjs",
+    "apps/emuchef-app/scripts/run-device-qualification.mjs",
+    "apps/emuchef-app/scripts/verify-qualification-sidecar.mjs",
+    "apps/config-editor/scripts/verify-macos-release.mjs",
+  ]) {
+    const url = new URL(file, root);
+    const link = join(directory, file.split("/").at(-1));
+    symlinkSync(fileURLToPath(url), link, "file");
+    for (const entry of [fileURLToPath(url), link]) {
+      const result = spawnSync(process.execPath, [entry], { encoding: "utf8" });
+      assert.equal(result.status, 1, entry);
+      assert.match(result.stderr, /GUI command unavailable/, entry);
+    }
+    execFileSync(process.execPath, [importer, url.href]);
   }
 });

@@ -5,10 +5,10 @@
  * application workflow. The build and sidecar preparation complete before
  * the Tauri application starts with real execution explicitly compiled in.
  */
-import { refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
+import { isFrozenClientEntry, refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import { spawnSync as nodeSpawnSync } from "node:child_process";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 export const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -135,7 +135,7 @@ export function runQualificationCli(
   return runQualification({ ...dependencies, restrictPrivilegedExecution });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (isFrozenClientEntry(import.meta)) {
   refuseFrozenClient();
   try {
     runQualificationCli();

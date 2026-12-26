@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
-import { refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
+import { isFrozenClientEntry, refuseFrozenClient } from "../../../scripts/frozen-client.mjs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 import { selectConfigCreateQualificationTarget } from "./qualification-target.mjs";
 import {
@@ -128,10 +128,7 @@ export function runQualifiedTauri(
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
-) {
+if (isFrozenClientEntry(import.meta)) {
   refuseFrozenClient();
   try {
     const status = runQualifiedTauri(process.argv[2]);

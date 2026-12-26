@@ -2148,9 +2148,11 @@ coordination for active work.
 The `EmuChef execution feature matrix` runs the full backend suite, the Android
 fixture contract, execution policy checks and 14 native Engine configurations.
 Each native job runs strict Clippy and behavioral tests. The fixture job
-checks the committed APK, rebuilds it and verifies its behavior against the
-fixture contract. The macOS qualification workflow runs cleanup and Python
-retirement checks on applicable pull requests and manual dispatches.
+checks the SHA-256 checksum of the committed APK. For both the committed and
+rebuilt APKs, it verifies the signature and compares package metadata and the
+signing certificate fingerprint with the fixture contract. The macOS
+qualification workflow runs cleanup and Python retirement checks on
+applicable pull requests and manual dispatches.
 
 ## Frozen client behavior and qualification requirements
 
