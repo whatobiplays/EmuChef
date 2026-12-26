@@ -1497,6 +1497,20 @@ fn selected_managed_template_literals_are_validated_without_resolving_placeholde
 }
 
 #[test]
+fn missing_selected_template_is_rejected_before_baseline_creation() {
+    let (temp, root, configuration) = selected_template_fixture();
+    let path = temp.path().join("configuration.yaml");
+    assert!(build_compatibility_baseline(&configuration, &path, &root).is_ok());
+
+    fs::remove_file(root.join("apps/test.app/default.cfg")).unwrap();
+    let error = build_compatibility_baseline(&configuration, &path, &root).unwrap_err();
+    assert!(
+        error.message.contains("render_template_unavailable"),
+        "{error}"
+    );
+}
+
+#[test]
 fn changing_only_one_step_owner_changes_the_recipe_fingerprint() {
     let temp = TempDir::new().unwrap();
     let root = write_authored_root(&temp, false);
