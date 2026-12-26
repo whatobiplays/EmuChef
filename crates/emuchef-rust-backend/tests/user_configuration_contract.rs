@@ -1340,91 +1340,160 @@ fn transitive_dependency_order_is_preserved_in_the_compatibility_snapshot() {
     );
 }
 
-#[test]
-fn selected_template_placeholders_are_checked_before_hashing_and_unused_templates_are_ignored() {
-    let temp = TempDir::new().expect("temp root should be created");
-    let authored_root = write_authored_root(&temp, false);
+fn selected_template_fixture() -> (
+    TempDir,
+    PathBuf,
+    emuchef_rust_backend::user_configuration::UserConfiguration,
+) {
+    let temp = TempDir::new().unwrap();
+    let root = write_authored_root(&temp, false);
     let path = write_configuration(&temp, valid_yaml());
     let configuration = load_user_configuration(&path).unwrap();
     write_app_configuration_fixture(
-        &authored_root,
+        &root,
         "default",
         "video_threaded={{emuchef:threaded}}\n",
         "unused_value={{emuchef:undeclared}}\n",
     );
-    let original = build_compatibility_baseline(&configuration, &path, &authored_root)
-        .expect("a selected template with declared and bound placeholders is valid");
+    (temp, root, configuration)
+}
 
-    let app_definition_path = authored_root.join("apps/test.app.yaml");
-    let managed_definition = fs::read_to_string(&app_definition_path).unwrap().replace(
-        "managed_properties: {}",
-        "managed_properties:\n      threaded:\n        path: [video_threaded]\n        type: boolean",
-    );
-    fs::write(&app_definition_path, managed_definition).unwrap();
+#[test]
+fn selected_template_projection_preserves_independent_compatibility_controls() {
+    let (temp, root, configuration) = selected_template_fixture();
+    let path = temp.path().join("configuration.yaml");
+    let original = build_compatibility_baseline(&configuration, &path, &root).unwrap();
+    let app_path = root.join("apps/test.app.yaml");
+    let app = fs::read_to_string(&app_path).unwrap();
     fs::write(
-        authored_root.join("apps/test.app/default.cfg"),
-        "video_threaded=not-a-boolean\n",
+        &app_path,
+        app.replace(
+            "{threaded: boolean, alternate: boolean}",
+            "{alternate: boolean, threaded: boolean}",
+        ),
     )
     .unwrap();
-    let invalid_managed = build_compatibility_baseline(&configuration, &path, &authored_root);
-    assert!(
-        invalid_managed.is_err(),
-        "selected managed literals must satisfy the authored property contract"
-    );
+    let recipe_path = root.join("recipes/feature.test.yaml");
+    let recipe = fs::read_to_string(&recipe_path).unwrap();
     fs::write(
-        authored_root.join("apps/test.app/default.cfg"),
+        &recipe_path,
+        recipe.replace(
+            "threaded: threaded\n    alternate: alternate",
+            "alternate: alternate\n    threaded: threaded",
+        ),
+    )
+    .unwrap();
+    let reordered = build_compatibility_baseline(&configuration, &path, &root).unwrap();
+    assert_eq!(
+        original.recipes[0].fingerprint,
+        reordered.recipes[0].fingerprint
+    );
+
+    fs::write(
+        root.join("apps/test.app/unused.cfg"),
+        "changed unused bytes\n",
+    )
+    .unwrap();
+    let unused_changed = build_compatibility_baseline(&configuration, &path, &root).unwrap();
+    assert_eq!(
+        original.recipes[0].fingerprint,
+        unused_changed.recipes[0].fingerprint
+    );
+
+    fs::write(
+        root.join("apps/test.app/default.cfg"),
+        "video_threaded=false\n",
+    )
+    .unwrap();
+    let selected_changed = build_compatibility_baseline(&configuration, &path, &root).unwrap();
+    assert_ne!(
+        original.recipes[0].fingerprint,
+        selected_changed.recipes[0].fingerprint
+    );
+
+    fs::write(
+        root.join("apps/test.app/default.cfg"),
         "video_threaded={{emuchef:threaded}}\n",
     )
     .unwrap();
-    let json_app = fs::read_to_string(&app_definition_path)
+    fs::write(
+        &recipe_path,
+        fs::read_to_string(&recipe_path)
+            .unwrap()
+            .replace("threaded: threaded", "threaded: alternate"),
+    )
+    .unwrap();
+    let binding_changed = build_compatibility_baseline(&configuration, &path, &root).unwrap();
+    assert_ne!(
+        original.recipes[0].fingerprint,
+        binding_changed.recipes[0].fingerprint
+    );
+}
+
+#[test]
+fn selected_managed_template_literals_are_validated_without_resolving_placeholders() {
+    let (temp, root, configuration) = selected_template_fixture();
+    let path = temp.path().join("configuration.yaml");
+    let app_path = root.join("apps/test.app.yaml");
+    let app = fs::read_to_string(&app_path).unwrap().replace(
+        "managed_properties: {}",
+        "managed_properties:\n      threaded:\n        path: [video_threaded]\n        type: boolean",
+    );
+    fs::write(&app_path, app).unwrap();
+
+    fs::write(
+        root.join("apps/test.app/default.cfg"),
+        "video_threaded=not-a-boolean\n",
+    )
+    .unwrap();
+    let key_value_error = build_compatibility_baseline(&configuration, &path, &root).unwrap_err();
+    assert!(
+        key_value_error
+            .message
+            .contains("render_managed_value_invalid"),
+        "{key_value_error}"
+    );
+
+    fs::write(
+        root.join("apps/test.app/default.cfg"),
+        "video_threaded={{emuchef:threaded}}\n",
+    )
+    .unwrap();
+    assert!(build_compatibility_baseline(&configuration, &path, &root).is_ok());
+
+    let app = fs::read_to_string(&app_path)
         .unwrap()
         .replace("key_value/v1", "json/v1");
-    fs::write(&app_definition_path, json_app).unwrap();
+    fs::write(&app_path, app).unwrap();
     fs::write(
-        authored_root.join("apps/test.app/default.cfg"),
+        root.join("apps/test.app/default.cfg"),
         r#"{"video_threaded":"not-a-boolean"}"#,
     )
     .unwrap();
+    let json_error = build_compatibility_baseline(&configuration, &path, &root).unwrap_err();
     assert!(
-        build_compatibility_baseline(&configuration, &path, &authored_root).is_err(),
-        "JSON managed literals must satisfy the authored property contract"
+        json_error.message.contains("render_managed_value_invalid"),
+        "{json_error}"
     );
+
     fs::write(
-        authored_root.join("apps/test.app/default.cfg"),
+        root.join("apps/test.app/default.cfg"),
         r#"{"video_threaded":"{{emuchef:threaded}}"}"#,
     )
     .unwrap();
+    assert!(build_compatibility_baseline(&configuration, &path, &root).is_ok());
+    fs::write(
+        root.join("apps/test.app/default.cfg"),
+        r#"{"video_threaded":"{{emuchef:undeclared}}"}"#,
+    )
+    .unwrap();
+    let placeholder_error = build_compatibility_baseline(&configuration, &path, &root).unwrap_err();
     assert!(
-        build_compatibility_baseline(&configuration, &path, &authored_root).is_ok(),
-        "valid JSON variable placeholders remain unresolved until rendering"
+        placeholder_error
+            .message
+            .contains("render_variable_undeclared"),
+        "{placeholder_error}"
     );
-    let variable_binding_changed =
-        build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
-    assert_ne!(
-        original.recipes[0].fingerprint,
-        variable_binding_changed.recipes[0].fingerprint
-    );
-
-    fs::write(
-        authored_root.join("apps/test.app/default.cfg"),
-        "video_threaded={{emuchef:undeclared}}\n",
-    )
-    .unwrap();
-    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
-        .expect_err("an unbound selected placeholder must fail before hashing");
-    assert!(error.message.contains("template"), "{error}");
-
-    fs::remove_file(authored_root.join("apps/test.app/unused.cfg")).unwrap();
-    fs::write(
-        authored_root.join("recipes/feature.test.yaml"),
-        fs::read_to_string(authored_root.join("recipes/feature.test.yaml"))
-            .unwrap()
-            .replace("template: default", "template: unused"),
-    )
-    .unwrap();
-    let error = build_compatibility_baseline(&configuration, &path, &authored_root)
-        .expect_err("a missing selected template must fail before hashing");
-    assert!(error.message.contains("template"), "{error}");
 }
 
 #[test]
