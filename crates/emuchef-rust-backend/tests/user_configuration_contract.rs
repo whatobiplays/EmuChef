@@ -719,7 +719,10 @@ fn save_rejects_legacy_bytes_replacing_an_open_v3_document() {
 #[test]
 fn save_rejects_fifo_replacing_an_open_v3_document_without_blocking() {
     use std::ffi::CString;
-    use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{FileTypeExt, OpenOptionsExt},
+    };
 
     let temp = TempDir::new().unwrap();
     let authored_root = write_authored_root(&temp, false);
@@ -739,13 +742,27 @@ fn save_rejects_fifo_replacing_an_open_v3_document_without_blocking() {
         .unwrap();
     let identity = document.configuration().id.clone();
     let path_before = document.path().to_path_buf();
+    let original_bytes = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
     let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
 
-    let error = document
-        .save()
-        .expect_err("FIFO destination must refuse promptly");
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK);
+        let mut fifo = options.open(writer_path).expect("FIFO rescue writer opens");
+        use std::io::Write;
+        fifo.write_all(&original_bytes)
+            .expect("write valid V3 rescue bytes");
+    });
+    let result = document.save();
+    writer.join().expect("bounded FIFO rescue writer completes");
+    let error = result.expect_err("FIFO destination must be refused before rescue bytes arrive");
 
     assert_eq!(error.code, "user_configuration_destination_unclassifiable");
     assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
