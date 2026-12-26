@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use emuchef_rust_backend::run_with_args_and_input;
+use emuchef_rust_backend::user_configuration_document::UserConfigurationDocument;
+use indexmap::IndexMap;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -33,32 +35,45 @@ fn write_authored_root(temp: &TempDir) -> PathBuf {
     root
 }
 
-fn write_configuration(temp: &TempDir, value: &str) -> PathBuf {
+fn configuration_bindings(value: &str) -> IndexMap<String, Value> {
+    IndexMap::from([
+        ("feature.test/value".to_string(), json!(value)),
+        (
+            "feature.test/required_missing".to_string(),
+            json!("complete"),
+        ),
+    ])
+}
+
+fn write_configuration(temp: &TempDir, value: &str, authored_root: &Path) -> PathBuf {
     let root = temp.path().join("configurations");
     fs::create_dir_all(&root).unwrap();
-    fs::write(
+    UserConfigurationDocument::create(
         root.join("saved.default.yaml"),
-        format!(
-            "schema_version: 1\nkind: user_configuration\nid: saved.default\nname: Saved default\ndevice_plan: test.plan\nselected_recipes: [feature.test]\nbindings:\n  feature.test/value:\n    value: {value}\n"
-        ),
+        "saved.default",
+        "Saved default",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        configuration_bindings(value),
+        Some(authored_root.to_str().unwrap()),
     )
-    .unwrap();
+    .expect("saved V3 fixture should be written by the current writer");
     root
 }
 
-fn inline_configuration(value: &str) -> Value {
-    json!({
-        "schema_version": 1,
-        "kind": "user_configuration",
-        "id": "inline.default",
-        "name": "Inline default",
-        "device_plan": "test.plan",
-        "selected_recipes": ["feature.test"],
-        "bindings": {
-            "feature.test/value": { "value": value },
-            "feature.test/required_missing": { "value": "complete" },
-        },
-    })
+fn inline_configuration(value: &str, authored_root: &Path) -> Value {
+    let temp = TempDir::new().unwrap();
+    let document = UserConfigurationDocument::create(
+        temp.path().join("inline.yaml"),
+        "inline.default",
+        "Inline default",
+        "test.plan",
+        vec!["feature.test".to_string()],
+        configuration_bindings(value),
+        Some(authored_root.to_str().unwrap()),
+    )
+    .expect("inline V3 fixture should be written by the current writer");
+    serde_yaml::from_str(document.yaml()).expect("writer output should parse as JSON-shaped YAML")
 }
 
 fn describe(payload: Value) -> Value {
@@ -150,7 +165,7 @@ fn describes_defaults_dependencies_metadata_and_missing_values_without_side_effe
 fn explicit_values_shadow_invalid_saved_values_and_keep_provenance() {
     let temp = TempDir::new().unwrap();
     let authored_root = write_authored_root(&temp);
-    let configuration_root = write_configuration(&temp, "DO_NOT_LEAK");
+    let configuration_root = write_configuration(&temp, "DO_NOT_LEAK", &authored_root);
     let response = describe(json!({
         "authoredRoot": authored_root,
         "configurationRoot": configuration_root,
@@ -177,7 +192,7 @@ fn inline_configuration_is_shared_by_discovery_and_planning() {
     let temp = TempDir::new().unwrap();
     let authored_root = write_authored_root(&temp);
     let missing_configuration_root = temp.path().join("must-not-be-read");
-    let inline = inline_configuration("saved");
+    let inline = inline_configuration("saved", &authored_root);
 
     let description = describe(json!({
         "authoredRoot": authored_root,
@@ -195,7 +210,7 @@ fn inline_configuration_is_shared_by_discovery_and_planning() {
         "planConfiguration",
         json!({
             "authoredRoot": authored_root,
-            "userConfiguration": inline_configuration("saved"),
+            "userConfiguration": inline_configuration("saved", &authored_root),
         }),
     );
     assert_eq!(planning["ok"], true, "{planning:#}");
@@ -207,7 +222,7 @@ fn inline_configuration_is_shared_by_discovery_and_planning() {
 fn inline_configuration_honors_explicit_device_plan_replacement() {
     let temp = TempDir::new().unwrap();
     let authored_root = write_authored_root(&temp);
-    let mut inline = inline_configuration("saved");
+    let mut inline = inline_configuration("saved", &authored_root);
     inline["device_plan"] = json!("missing.saved.plan");
 
     let response = describe(json!({
@@ -228,7 +243,7 @@ fn inline_configuration_honors_explicit_device_plan_replacement() {
 fn inline_configuration_honors_explicit_recipe_replacement() {
     let temp = TempDir::new().unwrap();
     let authored_root = write_authored_root(&temp);
-    let mut inline = inline_configuration("saved");
+    let mut inline = inline_configuration("saved", &authored_root);
     inline["selected_recipes"] = json!(["missing.saved.recipe"]);
 
     let response = describe(json!({
@@ -252,7 +267,7 @@ fn inline_configuration_honors_explicit_recipe_replacement() {
 fn inline_configuration_rejects_invalid_structure_and_camel_case_aliases() {
     let temp = TempDir::new().unwrap();
     let authored_root = write_authored_root(&temp);
-    let mut inline = inline_configuration("saved");
+    let mut inline = inline_configuration("saved", &authored_root);
     inline.as_object_mut().unwrap().remove("device_plan");
     inline["devicePlan"] = json!("test.plan");
 
@@ -264,7 +279,10 @@ fn inline_configuration_rejects_invalid_structure_and_camel_case_aliases() {
     assert_eq!(response["error"]["code"], "load_failed");
     assert_eq!(
         response["error"]["details"],
-        json!({ "field": "userConfiguration" })
+        json!({
+            "field": "userConfiguration",
+            "reason": "user_configuration_structural_invalid"
+        })
     );
     assert!(response["error"]["message"]
         .as_str()
@@ -273,12 +291,57 @@ fn inline_configuration_rejects_invalid_structure_and_camel_case_aliases() {
 }
 
 #[test]
+fn legacy_file_and_inline_runtime_inputs_return_typed_v3_errors() {
+    let temp = TempDir::new().unwrap();
+    let authored_root = write_authored_root(&temp);
+    let configuration_root = temp.path().join("legacy-configurations");
+    fs::create_dir_all(&configuration_root).unwrap();
+    for version in [1, 2] {
+        let legacy = format!(
+            "schema_version: {version}\nkind: user_configuration\nid: legacy.default\nname: Legacy default\ndevice_plan: test.plan\nselected_recipes: [feature.test]\nbindings: {{}}\n"
+        );
+        let path = configuration_root.join("legacy.default.yaml");
+        fs::write(&path, &legacy).unwrap();
+        let response = describe(json!({
+            "authoredRoot": &authored_root,
+            "configurationRoot": &configuration_root,
+            "userConfiguration": "legacy.default",
+        }));
+        assert_eq!(response["ok"], false, "{response:#}");
+        assert_eq!(
+            response["error"]["details"]["reason"],
+            "user_configuration_legacy_format"
+        );
+        assert_eq!(fs::read(&path).unwrap(), legacy.as_bytes());
+
+        let inline = json!({
+            "schema_version": version,
+            "kind": "user_configuration",
+            "id": "legacy.inline",
+            "name": "Legacy inline",
+            "device_plan": "test.plan",
+            "selected_recipes": ["feature.test"],
+            "bindings": {},
+        });
+        let inline_response = describe(json!({
+            "authoredRoot": &authored_root,
+            "userConfiguration": inline,
+        }));
+        assert_eq!(inline_response["ok"], false, "{inline_response:#}");
+        assert_eq!(
+            inline_response["error"]["details"]["reason"],
+            "user_configuration_legacy_format"
+        );
+    }
+}
+
+#[test]
 fn inline_sensitive_invalid_saved_value_can_be_shadowed_without_leaking() {
     let temp = TempDir::new().unwrap();
     let authored_root = write_authored_root(&temp);
     let response = describe(json!({
         "authoredRoot": authored_root,
-        "userConfiguration": inline_configuration("DO_NOT_LEAK"),
+        "userConfiguration": inline_configuration("DO_NOT_LEAK", &authored_root),
         "bindings": { "feature.test/value": "explicit" },
     }));
 
@@ -296,7 +359,7 @@ fn inline_semantic_errors_remain_diagnostics_in_a_success_envelope() {
     let authored_root = write_authored_root(&temp);
     let response = describe(json!({
         "authoredRoot": authored_root,
-        "userConfiguration": inline_configuration("not-an-option"),
+        "userConfiguration": inline_configuration("not-an-option", &authored_root),
     }));
 
     assert_eq!(response["ok"], true, "{response:#}");
@@ -317,7 +380,7 @@ fn inline_semantic_errors_remain_diagnostics_in_a_success_envelope() {
 fn request_device_plan_and_explicit_empty_selection_replace_saved_values() {
     let temp = TempDir::new().unwrap();
     let authored_root = write_authored_root(&temp);
-    let configuration_root = write_configuration(&temp, "saved");
+    let configuration_root = write_configuration(&temp, "saved", &authored_root);
     let response = describe(json!({
         "authoredRoot": authored_root,
         "configurationRoot": configuration_root,
@@ -344,7 +407,7 @@ fn request_device_plan_and_explicit_empty_selection_replace_saved_values() {
 fn plan_configuration_returns_a_structured_plan_without_writing_a_plan_file() {
     let temp = TempDir::new().unwrap();
     let authored_root = write_authored_root(&temp);
-    let configuration_root = write_configuration(&temp, "DO_NOT_LEAK");
+    let configuration_root = write_configuration(&temp, "DO_NOT_LEAK", &authored_root);
     let plan_path = temp.path().join("must-not-be-written.yaml");
     let response = runtime_request(
         "planConfiguration",

@@ -2931,15 +2931,21 @@ mod tests {
         let temp = TempDir::new().expect("configuration root should be created");
         let configuration_root = temp.path().join("configurations");
         fs::create_dir_all(&configuration_root).unwrap();
-        fs::write(
+        let authored_root = repo_authored_root();
+        crate::user_configuration_document::UserConfigurationDocument::create(
             configuration_root.join("saved.default.yaml"),
-            "schema_version: 1\nkind: user_configuration\nid: saved.default\nname: Saved default\ndevice_plan: missing.saved.plan\nselected_recipes: [feature.copy_roms]\nbindings: {}\n",
+            "saved.default",
+            "Saved default",
+            "ayaneo.pocket_s_mini.base",
+            vec!["feature.copy_roms".to_string()],
+            Default::default(),
+            Some(&authored_root),
         )
-        .unwrap();
+        .expect("current saved setup should be authored through the V3 writer");
         let output = run_plan_with_adb_runner(
             &[
                 "--authored-root".to_string(),
-                repo_authored_root(),
+                authored_root,
                 "--configuration-root".to_string(),
                 configuration_root.to_string_lossy().to_string(),
                 "--user-configuration".to_string(),

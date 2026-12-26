@@ -1107,8 +1107,13 @@ expanded or rewritten as host paths. The authored `feature.copy_roms` recipe
 demonstrates a host directory, constrained device destination, and enum policy
 consumed through recipe-local input refs.
 
-Schema-v1 user configurations persist recipe selection and direct runtime input
-bindings independently from authored recipes. A document requires a non-empty
+Schema-v3 user configurations persist recipe selection and direct runtime input
+bindings independently from authored recipes. Every saved document includes a
+catalog-derived compatibility baseline. New, Save, and Save As operations need
+an authored catalog root and reject missing or invalid selected references
+before publication. V1 and V2 documents are rejected explicitly, with their
+source bytes left intact; no migration or historical compatibility inference
+occurs. A document requires a non-empty
 `device_plan`, keeps fully qualified `<recipe-id>/<input-id>` binding keys, and
 preserves unknown top-level extension fields deterministically. Structural
 loading is catalog-independent: malformed YAML, unsupported schema identity,
@@ -1164,7 +1169,7 @@ It does not require a complete valid plan and performs no ADB, network,
 extraction, copy, device-write, or persistence operations.
 
 For both discovery and planning, the camelCase protocol field
-`userConfiguration` accepts either an ID/path string or an inline schema-v1
+`userConfiguration` accepts either an ID/path string or an inline schema-v3
 document object. Inline documents use the persisted schema's snake_case fields,
 including `schema_version`, `device_plan`, and `selected_recipes`; camelCase
 aliases inside the document are not accepted. Inline objects use the same
@@ -1637,8 +1642,9 @@ action. Disconnected, hidden, disabled, or inert invokers are skipped. Focus
 never silently falls to the document body, and generation checks prevent stale
 restoration from stealing focus from a newer modal or workflow transition.
 
-The app creates, previews, opens, edits, saves, renames, duplicates, imports,
-exports, and reuses named portable setup files. Schema V2 contains a generated
+The frozen app's historical V2 workflow let users create, preview, open, edit,
+save, rename, duplicate, import, export, and reuse named portable setup files.
+Schema V2 contained a generated
 configuration identity, presentation name, one authored device-plan reference,
 selected recipe IDs, explicitly nonsensitive user bindings, safe additive
 extensions, and authored-contract compatibility fingerprints. Fingerprints use
@@ -1652,16 +1658,30 @@ bytes, resolved values or artifacts, generated plans, catalog load order, host
 paths, device facts, runtime state, review, or execution state. Recipes with
 no authored app authority retain their existing fingerprint semantics.
 Configuration identity changes do not change fingerprints.
+Selected `launch_app` steps require their App Definition to declare
+`launcher_activity`; unused App Definitions do not affect the projection.
+Condition-only App Target references must use a target kind accepted by the
+consuming condition.
 
-Schema V1 remains readable through an in-memory migration. Because V1 has no
-historical contract fingerprints, inspection can establish only whether the
-intent validates against the current catalog; it never claims historical
-compatibility. The V1 source is not rewritten during inspection or preview.
-Its first explicit V2 save establishes the durable compatibility baseline.
-Unsupported future schemas and malformed or authority-bearing fields fail
-closed without changing the source. Additive V2 `x-*` extensions are preserved.
-Other structurally safe unknown fields remain visible as pending sanitation
-until an explicit save removes them and reports that consequence.
+Schema V3 is the only saved user-configuration format. V1 and V2 are rejected
+explicitly at read and write boundaries; there is no migration or dual reader.
+Existing authored bytes remain untouched when a document is rejected. The Rust
+writer records a complete current compatibility baseline from the selected
+plan, recipes, referenced app definitions and app configuration inputs. The
+projection validates selected references before hashing and keeps dependency
+order. Guarded reuse also retains fresh same-profile and same-plan confirmation
+checks. A valid V3 baseline does not establish historical equality or execute a
+plan by itself. Unsupported future schemas and malformed or authority-bearing
+fields fail closed. Additive V3 `x-*` extensions are preserved; other
+structurally safe unknown fields remain visible pending sanitation until an
+explicit save removes them and reports that consequence.
+
+The frozen Config Editor still declares its inline user-configuration type as
+schema V1. Rust rejects that shape at the live request boundary, so the editor
+cannot currently construct an inline V3 saved document. Callers can use a V3
+document produced by the Rust writer or the existing transient request fields
+for device plan, selected recipes, and bindings. ADR 0014 keeps client
+adaptation outside this backend contract.
 
 Tauri owns native setup dialogs, absolute paths, sidecar document identifiers,
 opaque document and preview handles, compatibility and comparison decisions,

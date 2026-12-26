@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use indexmap::IndexMap;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Number, Value};
+use serde_json::{json, Map, Number, Value};
 use sha2::{Digest, Sha256};
 
 use crate::authored_models::{
@@ -1048,6 +1048,103 @@ fn parse_document(
         AppConfigurationFormatV1::KeyValueV1 => parse_key_value_document(bytes),
         AppConfigurationFormatV1::JsonV1 => parse_json_document(bytes),
     }
+}
+
+/// Return the selected app-owned template's static authored contract.
+///
+/// The projection uses the same bounded capture, parser, and placeholder checks
+/// as rendering without resolving inputs or producing output bytes.
+pub(crate) fn selected_template_contract(
+    app: &crate::authored_models::AppDefinitionV1,
+    recipe: &Recipe,
+    authored_root: &Path,
+) -> Result<Value, ConfigurationRenderError> {
+    let config = recipe
+        .config
+        .as_ref()
+        .ok_or_else(|| ConfigurationRenderError::new("render_configuration_missing", "config"))?;
+    let RecipeConfigurationBaseV1::Template(template_id) = &config.base else {
+        return Ok(json!({"kind":"recipe_input"}));
+    };
+    let configuration = app
+        .configurations
+        .get(&config.configuration)
+        .ok_or_else(|| {
+            ConfigurationRenderError::new("render_configuration_unknown", "config.configuration")
+        })?;
+    let template = configuration.templates.get(template_id).ok_or_else(|| {
+        ConfigurationRenderError::new("render_template_unknown", "config.base.template")
+    })?;
+    resolve_catalog_template_path(authored_root, &app.id, &template.path)?;
+    let captured =
+        crate::app_definition_persistence::capture_opened_app_definition_file_bounded_under_root(
+            authored_root,
+            PathBuf::from("apps").join(&template.path),
+            MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT,
+        )
+        .map_err(|error| {
+            ConfigurationRenderError::new(
+                if error.code == "app_definition_file_too_large" {
+                    "render_template_too_large"
+                } else {
+                    "render_template_unavailable"
+                },
+                "config.base",
+            )
+        })?;
+    let document = parse_document(configuration.format, captured.raw_bytes())?;
+    let references = document.variable_references()?;
+    for variable_id in references {
+        if !template.variables.contains_key(&variable_id) {
+            return Err(ConfigurationRenderError::new(
+                "render_variable_undeclared",
+                format!("config.variables[{variable_id}]"),
+            ));
+        }
+        if !config.variables.contains_key(&variable_id) {
+            return Err(ConfigurationRenderError::new(
+                "render_variable_binding_missing",
+                format!("config.variables[{variable_id}]"),
+            ));
+        }
+    }
+    for (property_id, property) in &configuration.managed_properties {
+        let value = match &document {
+            ConfigurationDocument::KeyValue(document) => {
+                let [key] = property.path.as_slice() else {
+                    return Err(ConfigurationRenderError::new(
+                        "render_managed_path_invalid",
+                        format!("managed_properties[{property_id}].path"),
+                    ));
+                };
+                document.entries.get(key)
+            }
+            ConfigurationDocument::Json(value) => json_path_get(value, &property.path),
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        let contains_template_placeholder = value
+            .as_str()
+            .is_some_and(|value| value.contains("{{emuchef:"));
+        if !contains_template_placeholder
+            && !authored_models::managed_property_value_is_valid(property, value)
+        {
+            return Err(ConfigurationRenderError::new(
+                "render_managed_value_invalid",
+                format!("managed_properties[{property_id}]"),
+            ));
+        }
+    }
+    let contents = match document {
+        ConfigurationDocument::KeyValue(document) => {
+            json!({"comments":document.comments,"entries":document.entries})
+        }
+        ConfigurationDocument::Json(value) => json!({"document":value}),
+    };
+    Ok(
+        json!({"kind":"app_definition_template","id":template_id,"path":template.path,"variables":template.variables,"contents":contents}),
+    )
 }
 
 #[derive(Clone, Debug)]
