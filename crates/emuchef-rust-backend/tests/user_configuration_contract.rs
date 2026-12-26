@@ -1448,6 +1448,47 @@ fn selected_template_placeholders_are_checked_before_hashing_and_unused_template
 }
 
 #[test]
+fn changing_only_one_step_owner_changes_the_recipe_fingerprint() {
+    let temp = TempDir::new().unwrap();
+    let root = write_authored_root(&temp, false);
+    let path = write_configuration(&temp, valid_yaml());
+    let configuration = load_user_configuration(&path).unwrap();
+    for (app, package) in [
+        ("test.app", "com.example.test"),
+        ("other.app", "com.example.other"),
+    ] {
+        write_test_app_definition(&root, app, package, app, "user_provided");
+    }
+
+    // Keep both app contracts in the projection regardless of the final step's owner.
+    let recipe = root.join("recipes/feature.test.yaml");
+    let original = fs::read_to_string(&recipe).unwrap();
+    let fingerprint = |owner: &str| {
+        let mut steps = String::new();
+        for (id, app) in [
+            ("first", "test.app"),
+            ("second", "other.app"),
+            ("last", owner),
+        ] {
+            steps.push_str(&format!(
+                "\n  - id: {id}\n    type: force_stop_app\n    name: Stop app\n    user_toggleable: false\n    app_ref: {app}\n    params: {{}}"
+            ));
+        }
+        fs::write(
+            &recipe,
+            original.replace("steps: []", &format!("steps:{steps}")),
+        )
+        .unwrap();
+        build_compatibility_baseline(&configuration, &path, &root)
+            .unwrap()
+            .recipes[0]
+            .fingerprint
+            .clone()
+    };
+    assert_ne!(fingerprint("test.app"), fingerprint("other.app"));
+}
+
+#[test]
 fn authored_app_authority_and_recipe_cache_policy_change_compatibility_fingerprint() {
     let temp = TempDir::new().expect("temp root should be created");
     let authored_root = write_authored_root(&temp, false);
@@ -1506,11 +1547,11 @@ fn authored_app_authority_and_recipe_cache_policy_change_compatibility_fingerpri
         valid_install.replace("app_ref: test.app", "app_ref: other.app"),
     )
     .unwrap();
-    let step_app_changed =
+    let install_and_artifact_owner_changed =
         build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
     assert_ne!(
         original.recipes[0].fingerprint,
-        step_app_changed.recipes[0].fingerprint
+        install_and_artifact_owner_changed.recipes[0].fingerprint
     );
 
     write_app_authority_recipe(&authored_root, "test.app", "default");
