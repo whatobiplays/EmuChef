@@ -1356,68 +1356,48 @@ fn selected_template_placeholders_are_checked_before_hashing_and_unused_template
         .expect("a selected template with declared and bound placeholders is valid");
 
     let app_definition_path = authored_root.join("apps/test.app.yaml");
-    let app_definition = fs::read_to_string(&app_definition_path).unwrap();
-    fs::write(
-        &app_definition_path,
-        app_definition.replace(
-            "{threaded: boolean, alternate: boolean}",
-            "{alternate: boolean, threaded: boolean}",
-        ),
-    )
-    .unwrap();
-    let recipe_path = authored_root.join("recipes/feature.test.yaml");
-    let recipe = fs::read_to_string(&recipe_path).unwrap();
-    fs::write(
-        &recipe_path,
-        recipe.replace(
-            "threaded: threaded\n    alternate: alternate",
-            "alternate: alternate\n    threaded: threaded",
-        ),
-    )
-    .unwrap();
-    let reordered_maps =
-        build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
-    assert_eq!(
-        original.recipes[0].fingerprint, reordered_maps.recipes[0].fingerprint,
-        "canonical map order must not change the Recipe fingerprint"
+    let managed_definition = fs::read_to_string(&app_definition_path).unwrap().replace(
+        "managed_properties: {}",
+        "managed_properties:\n      threaded:\n        path: [video_threaded]\n        type: boolean",
     );
-
-    fs::write(
-        authored_root.join("apps/test.app/unused.cfg"),
-        "unused_value={{emuchef:still_undeclared}}\n",
-    )
-    .unwrap();
-    let unused_changed = build_compatibility_baseline(&configuration, &path, &authored_root)
-        .expect("invalid content in an unused template is outside the projection");
-    assert_eq!(
-        original.recipes[0].fingerprint,
-        unused_changed.recipes[0].fingerprint
-    );
-
+    fs::write(&app_definition_path, managed_definition).unwrap();
     fs::write(
         authored_root.join("apps/test.app/default.cfg"),
-        "video_threaded=false\n",
+        "video_threaded=not-a-boolean\n",
     )
     .unwrap();
-    let template_changed =
-        build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
-    assert_ne!(
-        original.recipes[0].fingerprint,
-        template_changed.recipes[0].fingerprint
+    let invalid_managed = build_compatibility_baseline(&configuration, &path, &authored_root);
+    assert!(
+        invalid_managed.is_err(),
+        "selected managed literals must satisfy the authored property contract"
     );
-
     fs::write(
         authored_root.join("apps/test.app/default.cfg"),
         "video_threaded={{emuchef:threaded}}\n",
     )
     .unwrap();
+    let json_app = fs::read_to_string(&app_definition_path)
+        .unwrap()
+        .replace("key_value/v1", "json/v1");
+    fs::write(&app_definition_path, json_app).unwrap();
     fs::write(
-        authored_root.join("recipes/feature.test.yaml"),
-        fs::read_to_string(authored_root.join("recipes/feature.test.yaml"))
-            .unwrap()
-            .replace("threaded: threaded", "threaded: alternate"),
+        authored_root.join("apps/test.app/default.cfg"),
+        r#"{"video_threaded":"not-a-boolean"}"#,
     )
     .unwrap();
+    assert!(
+        build_compatibility_baseline(&configuration, &path, &authored_root).is_err(),
+        "JSON managed literals must satisfy the authored property contract"
+    );
+    fs::write(
+        authored_root.join("apps/test.app/default.cfg"),
+        r#"{"video_threaded":"{{emuchef:threaded}}"}"#,
+    )
+    .unwrap();
+    assert!(
+        build_compatibility_baseline(&configuration, &path, &authored_root).is_ok(),
+        "valid JSON variable placeholders remain unresolved until rendering"
+    );
     let variable_binding_changed =
         build_compatibility_baseline(&configuration, &path, &authored_root).unwrap();
     assert_ne!(

@@ -1108,6 +1108,34 @@ pub(crate) fn selected_template_contract(
             ));
         }
     }
+    for (property_id, property) in &configuration.managed_properties {
+        let value = match &document {
+            ConfigurationDocument::KeyValue(document) => {
+                let [key] = property.path.as_slice() else {
+                    return Err(ConfigurationRenderError::new(
+                        "render_managed_path_invalid",
+                        format!("managed_properties[{property_id}].path"),
+                    ));
+                };
+                document.entries.get(key)
+            }
+            ConfigurationDocument::Json(value) => json_path_get(value, &property.path),
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        let contains_template_placeholder = value
+            .as_str()
+            .is_some_and(|value| value.contains("{{emuchef:"));
+        if !contains_template_placeholder
+            && !authored_models::managed_property_value_is_valid(property, value)
+        {
+            return Err(ConfigurationRenderError::new(
+                "render_managed_value_invalid",
+                format!("managed_properties[{property_id}]"),
+            ));
+        }
+    }
     let contents = match document {
         ConfigurationDocument::KeyValue(document) => {
             json!({"comments":document.comments,"entries":document.entries})
