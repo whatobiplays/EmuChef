@@ -311,10 +311,11 @@ where
             session
                 .revalidate_before_result_after_observation((observations.session)())
                 .map_err(setup_session_error)?;
+            let identity = sanitized_selection_identity(&selection, facts.serial.as_deref());
             return Ok(json!({
                 "status": "blank_setup",
-                "profileId": selection.profile_id,
-                "devicePlan": selection.plan_id,
+                "profileId": identity["profileId"],
+                "devicePlan": identity["devicePlan"],
                 "selectedRecipes": [],
                 "currentDevice": safe_device_facts(&facts),
             }));
@@ -333,13 +334,20 @@ where
             session.offer.offer_id.0,
             input,
             output,
-        )?;
+        )
+        .map_err(|(code, message, mut details)| {
+            sanitize_typed_projection(&mut details, facts.serial.as_deref());
+            (code, message, details)
+        })?;
         session
             .revalidate_before_result_after_observation((observations.session)())
             .map_err(setup_session_error)?;
         let selected_volumes = (observations.storage)().map_err(setup_session_error)?;
         if !selected_locations_match_volumes(&locations, &selected_volumes) {
-            return Err(storage_reselection_required(&locations));
+            return Err(storage_reselection_required(
+                &locations,
+                facts.serial.as_deref(),
+            ));
         }
         for location in &locations {
             request.explicit_bindings.insert(
@@ -359,10 +367,11 @@ where
                 session
                     .revalidate_before_result_after_observation((observations.session)())
                     .map_err(setup_session_error)?;
+                let identity = sanitized_selection_identity(&selection, facts.serial.as_deref());
                 return Ok(json!({
                     "status": "blank_setup",
-                    "profileId": selection.profile_id,
-                    "devicePlan": selection.plan_id,
+                    "profileId": identity["profileId"],
+                    "devicePlan": identity["devicePlan"],
                     "selectedRecipes": [],
                     "currentDevice": safe_device_facts(&facts),
                 }));
@@ -376,14 +385,20 @@ where
     if !setup_locations.is_empty() {
         let current_volumes = (observations.storage)().map_err(setup_session_error)?;
         if !selected_locations_match_volumes(&setup_locations, &current_volumes) {
-            return Err(storage_reselection_required(&setup_locations));
+            return Err(storage_reselection_required(
+                &setup_locations,
+                facts.serial.as_deref(),
+            ));
         }
         session
             .revalidate_before_result_after_observation((observations.session)())
             .map_err(setup_session_error)?;
         let final_volumes = (observations.storage)().map_err(setup_session_error)?;
         if !selected_locations_match_volumes(&setup_locations, &final_volumes) {
-            return Err(storage_reselection_required(&setup_locations));
+            return Err(storage_reselection_required(
+                &setup_locations,
+                facts.serial.as_deref(),
+            ));
         }
         session
             .revalidate_before_result_after_observation((observations.session)())
@@ -417,7 +432,7 @@ fn read_offer_choice<R: BufRead, W: Write>(
     input: &mut R,
     output: &mut W,
 ) -> Result<SetupChoice, (&'static str, String, Value)> {
-    let details = offer_details(session.offer());
+    let details = offer_details(session.offer(), session.facts().serial.as_deref());
     writeln!(output, "Choose a profile and plan from this offer:")
         .and_then(|_| {
             for choice in session.offer().choices() {
@@ -486,11 +501,8 @@ fn read_offer_choice<R: BufRead, W: Write>(
         })
 }
 
-fn offer_details(offer: &SetupOffer) -> Value {
-    json!({
-        "resolutionStatus": offer.resolution_status,
-        "requiresExplicitChoice": offer.resolver_requires_explicit_choice,
-        "requiresPlanSelection": offer.requires_plan_selection,
+fn offer_details(offer: &SetupOffer, serial: Option<&str>) -> Value {
+    let mut dynamic_details = json!({
         "incompleteProfileIds": offer.incomplete_profile_ids,
         "choices": offer.choices().iter().map(|choice| json!({
             "profileId": choice.profile_id,
@@ -499,7 +511,24 @@ fn offer_details(offer: &SetupOffer) -> Value {
             "planName": choice.plan_name,
             "generic": choice.generic,
         })).collect::<Vec<_>>(),
+    });
+    sanitize_typed_projection(&mut dynamic_details, serial);
+    json!({
+        "resolutionStatus": offer.resolution_status,
+        "requiresExplicitChoice": offer.resolver_requires_explicit_choice,
+        "requiresPlanSelection": offer.requires_plan_selection,
+        "incompleteProfileIds": dynamic_details["incompleteProfileIds"],
+        "choices": dynamic_details["choices"],
     })
+}
+
+fn sanitized_selection_identity(selection: &SetupSelection, serial: Option<&str>) -> Value {
+    let mut identity = json!({
+        "profileId": selection.profile_id,
+        "devicePlan": selection.plan_id,
+    });
+    sanitize_typed_projection(&mut identity, serial);
+    identity
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -780,16 +809,19 @@ fn selected_locations_match_volumes(
 
 fn storage_reselection_required(
     selected: &[SelectedSetupLocation],
+    serial: Option<&str>,
 ) -> (&'static str, String, Value) {
+    let mut details = json!({
+        "inputKeys": selected
+            .iter()
+            .map(|location| location.input.key.clone())
+            .collect::<Vec<_>>()
+    });
+    sanitize_typed_projection(&mut details, serial);
     (
         "setup_storage_reselection_required",
         "Selected storage changed; choose current storage again.".to_string(),
-        json!({
-            "inputKeys": selected
-                .iter()
-                .map(|location| location.input.key.clone())
-                .collect::<Vec<_>>()
-        }),
+        details,
     )
 }
 
@@ -865,23 +897,40 @@ fn sanitized_description(
         .map_err(|_| "Description could not be serialized.".to_string())?;
     let serial = facts.serial.as_deref().filter(|value| !value.is_empty());
     let mut recipe_options = json!(description.recipe_options);
-    sanitize_typed_projection(&mut recipe_options, serial);
+    sanitize_projection_rows(
+        &mut recipe_options,
+        serial,
+        &["value"],
+        &["contentRequirements", "unavailableCapabilities"],
+    );
     let mut inputs = json!(description.inputs);
     sanitize_input_projection(&mut inputs, serial);
     redact_sensitive_values(&mut inputs, &["value", "default"]);
     let mut managed_property_recommendations = json!(description.managed_property_recommendations);
-    sanitize_typed_projection(&mut managed_property_recommendations, serial);
     redact_sensitive_values(
         &mut managed_property_recommendations,
         &["value", "overrideValue"],
     );
-    Ok(json!({
-        "status": "ready",
-        "catalog": sanitize_json(value.get("catalog").cloned().unwrap_or(Value::Null), serial),
+    sanitize_projection_rows(
+        &mut managed_property_recommendations,
+        serial,
+        &["value", "overrideValue"],
+        &["tier"],
+    );
+    let mut identity = json!({
         "profileId": selection.profile_id,
         "devicePlan": description.device_plan,
         "selectedRecipes": description.selected_recipes,
         "expandedRecipes": description.expanded_recipes,
+    });
+    sanitize_typed_projection(&mut identity, serial);
+    Ok(json!({
+        "status": "ready",
+        "catalog": sanitize_json(value.get("catalog").cloned().unwrap_or(Value::Null), serial),
+        "profileId": identity["profileId"],
+        "devicePlan": identity["devicePlan"],
+        "selectedRecipes": identity["selectedRecipes"],
+        "expandedRecipes": identity["expandedRecipes"],
         "recipeOptions": recipe_options,
         "inputs": inputs,
         "managedPropertyRecommendations": managed_property_recommendations,
@@ -889,14 +938,19 @@ fn sanitized_description(
         "setupLocations": setup_locations
             .iter()
             .map(|location| {
-                let mut folder = Value::String(location.relative_path.clone());
-                sanitize_typed_projection(&mut folder, serial);
-                json!({
+                let mut fields = json!({
                     "key": location.input.key,
                     "reference": location.id,
                     "name": location.name,
+                    "folder": location.relative_path,
+                });
+                sanitize_typed_projection(&mut fields, serial);
+                json!({
+                    "key": fields["key"],
+                    "reference": fields["reference"],
+                    "name": fields["name"],
                     "volumeKind": storage_volume_kind_name(location.volume_kind),
-                    "folder": folder,
+                    "folder": fields["folder"],
                     "scope": "currentInvocationOnly",
                 })
             })
@@ -923,7 +977,7 @@ fn redact_sensitive_values(value: &mut Value, fields: &[&str]) {
     }
 }
 
-/// Keep authored input values intact while omitting embedded paths and device identifiers.
+/// Keep fixed input fields while sanitizing authored values and diagnostic payloads.
 fn sanitize_input_projection(value: &mut Value, serial: Option<&str>) {
     let Some(inputs) = value.as_array_mut() else {
         return;
@@ -933,22 +987,23 @@ fn sanitize_input_projection(value: &mut Value, serial: Option<&str>) {
             continue;
         };
         for (field, value) in object {
-            if field == "diagnostics" {
-                *value = sanitize_json(value.clone(), serial);
-            } else {
-                sanitize_typed_projection(value, serial);
+            match field.as_str() {
+                "diagnostics" => *value = sanitize_json(value.clone(), serial),
+                "value" | "default" | "metadata" => {
+                    sanitize_authored_value_projection(value, serial)
+                }
+                "options" => sanitize_projection_rows(value, serial, &["value"], &[]),
+                "valueSource" | "effectiveConfigurationSource" => {}
+                _ => sanitize_typed_projection(value, serial),
             }
         }
     }
 }
 
-/// Remove host-specific strings from typed values without filtering ordinary field names.
+/// Sanitize typed values while retaining every fixed field name.
 fn sanitize_typed_projection(value: &mut Value, serial: Option<&str>) {
     match value {
         Value::Object(object) => {
-            object.retain(|key, _| {
-                !serial.is_some_and(|serial| key.contains(serial)) && !contains_absolute_path(key)
-            });
             for value in object.values_mut() {
                 sanitize_typed_projection(value, serial);
             }
@@ -965,6 +1020,60 @@ fn sanitize_typed_projection(value: &mut Value, serial: Option<&str>) {
             *text = "[omitted]".to_string();
         }
         Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Filter host-specific keys only inside authored maps, where keys are user data.
+fn sanitize_authored_value_projection(value: &mut Value, serial: Option<&str>) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|key, _| {
+                !serial.is_some_and(|serial| key.contains(serial)) && !contains_absolute_path(key)
+            });
+            for value in object.values_mut() {
+                sanitize_authored_value_projection(value, serial);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                sanitize_authored_value_projection(value, serial);
+            }
+        }
+        Value::String(text)
+            if serial.is_some_and(|serial| text.contains(serial))
+                || contains_absolute_path(text) =>
+        {
+            *text = "[omitted]".to_string();
+        }
+        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Sanitize fixed rows by value, with authored map filtering for designated value fields.
+fn sanitize_projection_rows(
+    value: &mut Value,
+    serial: Option<&str>,
+    authored_fields: &[&str],
+    preserved_fields: &[&str],
+) {
+    let Some(rows) = value.as_array_mut() else {
+        sanitize_typed_projection(value, serial);
+        return;
+    };
+    for row in rows {
+        let Some(fields) = row.as_object_mut() else {
+            sanitize_typed_projection(row, serial);
+            continue;
+        };
+        for (field, value) in fields {
+            if preserved_fields.contains(&field.as_str()) {
+                continue;
+            } else if authored_fields.contains(&field.as_str()) {
+                sanitize_authored_value_projection(value, serial);
+            } else {
+                sanitize_typed_projection(value, serial);
+            }
+        }
     }
 }
 
@@ -2388,7 +2497,7 @@ mod tests {
 
     #[test]
     fn cli_description_projection_omits_serial_and_filesystem_paths() {
-        let serial = "private-device-serial";
+        let serial = "plan";
         let description = crate::runtime_configuration::ConfigurationDescription {
             catalog: None,
             target_device: Some(crate::runtime_configuration::ConfigurationTargetDevice {
@@ -2397,13 +2506,26 @@ mod tests {
                 model: Some("AlphaDevice".to_string()),
                 android_api_level: Some(35),
             }),
-            device_plan: "plan.alpha".to_string(),
-            selected_recipes: vec!["shared.recipe".to_string()],
-            expanded_recipes: vec!["shared.recipe".to_string()],
-            recipe_options: Vec::new(),
+            device_plan: format!("plan.{serial}.private"),
+            selected_recipes: vec![
+                format!("recipe.{serial}.private"),
+                "shared.recipe".to_string(),
+            ],
+            expanded_recipes: vec![
+                format!("recipe.{serial}.private"),
+                "shared.recipe".to_string(),
+            ],
+            recipe_options: vec![json!({
+                "planId": "plan.option",
+                "label": "Ordinary option",
+                "value": {"plan-private": "plan-value", "ordinary": "kept"},
+                "contentRequirements": ["rom_content"],
+                "unavailableCapabilities": ["root_shell"],
+            })],
             inputs: vec![
                 json!({"key":"sensitive-token","sensitive":true,"value":"actual-secret","default":"secret-default"}),
-                json!({"key":"ordinary-mode","sensitive":false,"value":"safe","default":"safe-default"}),
+                json!({"key":"ordinary-mode","sensitive":false,"value":"safe","default":"safe-default","valueSource":"explicit","effectiveConfigurationSource":"explicit"}),
+                json!({"key":"ordinary-map","sensitive":false,"value":{"plan-private":"omitted","ordinary":"kept"},"default":{},"metadata":{"plan-private":"omitted","ordinary":"kept"}}),
             ],
             diagnostics: vec![
                 crate::runtime_configuration::RuntimeConfigurationDiagnostic {
@@ -2426,21 +2548,21 @@ mod tests {
             managed_property_recommendations: Vec::new(),
         };
         let selection = SetupSelection {
-            profile_id: "profile.alpha".to_string(),
-            plan_id: "plan.alpha".to_string(),
+            profile_id: format!("profile.{serial}.private"),
+            plan_id: format!("plan.{serial}.private"),
             generic_limitations_acknowledged: false,
         };
-        let mut facts = facts();
-        facts.serial = Some(serial.to_string());
+        let mut projection_facts = facts();
+        projection_facts.serial = Some(serial.to_string());
 
         let setup_locations = [
             SelectedSetupLocation {
                 input: SetupLocationInput {
-                    key: "serial-folder".into(),
-                    label: "Serial folder".into(),
+                    key: format!("destination-{serial}"),
+                    label: format!("Storage {serial}"),
                 },
-                id: "session-1".into(),
-                name: "Internal shared storage".into(),
+                id: format!("session-{serial}"),
+                name: format!("Volume {serial}"),
                 volume_kind: StorageTargetVolumeKind::InternalShared,
                 relative_path: format!("folder-{serial}"),
                 observed_volume: available_internal_volume('a', 'b'),
@@ -2457,20 +2579,149 @@ mod tests {
                 observed_volume: available_internal_volume('c', 'd'),
             },
         ];
-        let projected =
-            sanitized_description(&description, &selection, &facts, &setup_locations).unwrap();
+        let projected = sanitized_description(
+            &description,
+            &selection,
+            &projection_facts,
+            &setup_locations,
+        )
+        .unwrap();
         let output = projected.to_string();
-        assert!(!output.contains(serial));
+        for private_value in [
+            "profile.plan.private",
+            "plan.plan.private",
+            "recipe.plan.private",
+            "destination-plan",
+            "session-plan",
+            "plan-choice",
+        ] {
+            assert!(!output.contains(private_value));
+        }
         assert!(!output.contains("/private"));
         assert!(!output.contains("recipes/shared.yaml"));
         assert!(projected.get("targetDevice").is_none());
         assert_eq!(projected["diagnostics"][1]["message"], "[omitted]");
         assert_eq!(projected["status"], "ready");
+        assert_eq!(projected["profileId"], "[omitted]");
+        assert_eq!(projected["devicePlan"], "[omitted]");
+        assert_eq!(projected["selectedRecipes"][0], "[omitted]");
+        assert_eq!(projected["selectedRecipes"][1], "shared.recipe");
+        assert_eq!(projected["expandedRecipes"][0], "[omitted]");
+        assert_eq!(projected["expandedRecipes"][1], "shared.recipe");
+        assert_eq!(projected["recipeOptions"][0]["planId"], "[omitted]");
+        assert_eq!(projected["recipeOptions"][0]["label"], "Ordinary option");
+        assert_eq!(
+            projected["recipeOptions"][0]["value"],
+            json!({"ordinary": "kept"})
+        );
+        assert_eq!(
+            projected["recipeOptions"][0]["contentRequirements"],
+            json!(["rom_content"])
+        );
+        assert_eq!(
+            projected["recipeOptions"][0]["unavailableCapabilities"],
+            json!(["root_shell"])
+        );
+        assert_eq!(projected["setupLocations"][0]["key"], "[omitted]");
+        assert_eq!(projected["setupLocations"][0]["reference"], "[omitted]");
+        assert_eq!(projected["setupLocations"][0]["name"], "[omitted]");
         assert_eq!(projected["setupLocations"][0]["folder"], "[omitted]");
+        assert_eq!(projected["setupLocations"][1]["key"], "ordinary-folder");
+        assert_eq!(projected["setupLocations"][1]["reference"], "session-2");
+        assert_eq!(
+            projected["setupLocations"][1]["name"],
+            "Internal shared storage"
+        );
         assert_eq!(projected["setupLocations"][1]["folder"], "Savegames");
+        assert_eq!(
+            projected["setupLocations"][1]["scope"],
+            "currentInvocationOnly"
+        );
+        assert!(projected["setupLocations"][0].get("volumeKind").is_some());
         assert_eq!(projected["inputs"][0]["value"], Value::Null);
         assert_eq!(projected["inputs"][0]["default"], Value::Null);
         assert_eq!(projected["inputs"][1]["default"], "safe-default");
+        assert_eq!(projected["inputs"][2]["value"], json!({"ordinary": "kept"}));
+        assert_eq!(
+            projected["inputs"][2]["metadata"],
+            json!({"ordinary": "kept"})
+        );
+
+        let mut explicit_facts = facts();
+        explicit_facts.serial = Some("explicit".to_string());
+        let explicit_projection =
+            sanitized_description(&description, &selection, &explicit_facts, &setup_locations)
+                .unwrap();
+        assert_eq!(explicit_projection["inputs"][1]["valueSource"], "explicit");
+        assert_eq!(
+            explicit_projection["inputs"][1]["effectiveConfigurationSource"],
+            "explicit"
+        );
+
+        let mut sensitive_description = description.clone();
+        sensitive_description.managed_property_recommendations = vec![
+            crate::runtime_configuration::ManagedPropertyRecommendationDescription {
+                profile_id: "profile.alpha".to_string(),
+                plan_id: "plan.alpha".to_string(),
+                recipe_id: "shared.recipe".to_string(),
+                app_id: "test.app".to_string(),
+                configuration_id: "main".to_string(),
+                property_id: "sensitive.mode".to_string(),
+                value: json!("private-value"),
+                tier: "exact_model",
+                explicit: true,
+                override_recipe_id: Some("shared.recipe".to_string()),
+                override_value: Some(json!("private-override")),
+                sensitive: true,
+            },
+            crate::runtime_configuration::ManagedPropertyRecommendationDescription {
+                profile_id: "profile.alpha".to_string(),
+                plan_id: "plan.alpha".to_string(),
+                recipe_id: "shared.recipe".to_string(),
+                app_id: "test.app".to_string(),
+                configuration_id: "main".to_string(),
+                property_id: "display_mode".to_string(),
+                value: json!("safe-value"),
+                tier: "brand",
+                explicit: false,
+                override_recipe_id: None,
+                override_value: Some(json!("safe-override")),
+                sensitive: false,
+            },
+        ];
+        let mut sensitive_facts = facts();
+        sensitive_facts.serial = Some("sensitive".to_string());
+        let sensitive_projection = sanitized_description(
+            &sensitive_description,
+            &selection,
+            &sensitive_facts,
+            &setup_locations,
+        )
+        .unwrap();
+        let sensitive_recommendation = &sensitive_projection["managedPropertyRecommendations"][0];
+        assert_eq!(sensitive_recommendation["sensitive"], true);
+        assert_eq!(sensitive_recommendation["tier"], "exact_model");
+        assert!(sensitive_recommendation["value"].is_null());
+        assert!(sensitive_recommendation["overrideValue"].is_null());
+        let ordinary_recommendation = &sensitive_projection["managedPropertyRecommendations"][1];
+        assert_eq!(ordinary_recommendation["sensitive"], false);
+        assert_eq!(ordinary_recommendation["tier"], "brand");
+        assert_eq!(ordinary_recommendation["value"], "safe-value");
+        assert_eq!(ordinary_recommendation["overrideValue"], "safe-override");
+
+        let mut brand_facts = facts();
+        brand_facts.serial = Some("brand".to_string());
+        let brand_projection = sanitized_description(
+            &sensitive_description,
+            &selection,
+            &brand_facts,
+            &setup_locations,
+        )
+        .unwrap();
+        assert_eq!(
+            brand_projection["managedPropertyRecommendations"][1]["tier"],
+            "brand"
+        );
     }
 
     #[test]
@@ -3065,12 +3316,20 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = root();
         let (saved_path, saved_bytes) = write_saved_v3_setup(&temp, root.path(), false);
+        write_profile(
+            root.path(),
+            "profile.plan.beta",
+            "  manufacturer_contains: [ARBOR]\n",
+            "",
+        );
+        write_plan(root.path(), "plan.beta.private", "profile.plan.beta");
         let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
         let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
         let admitted =
             crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
                 .unwrap();
         let mut beta_facts = facts();
+        beta_facts.serial = Some("plan".to_string());
         beta_facts.model = Some("BetaDevice".to_string());
         let initial = session_observation_from_capture(beta_facts.clone(), &captured);
         let session =
@@ -3080,9 +3339,9 @@ mod tests {
             configuration_root: Some(temp.path().join("user-configurations")),
             saved_reference: "saved.alpha".to_string(),
             adb_path: None,
-            serial: "device-1".to_string(),
+            serial: "plan".to_string(),
         };
-        let mut input = io::Cursor::new(b"profile.beta plan.beta\n".to_vec());
+        let mut input = io::Cursor::new(b"profile.plan.beta plan.beta.private\n".to_vec());
         let mut prompt = Vec::new();
         let mut observe_current = || {
             Ok(session_observation_from_capture(
@@ -3108,9 +3367,110 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blank["status"], "blank_setup");
-        assert_eq!(blank["profileId"], "profile.beta");
+        assert_eq!(blank["profileId"], "[omitted]");
+        assert_eq!(blank["devicePlan"], "[omitted]");
         assert_eq!(blank["selectedRecipes"], json!([]));
+        assert!(!blank.to_string().contains("plan"));
         assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+        let prompt_text = String::from_utf8(prompt).unwrap();
+        assert!(prompt_text.contains("profile.plan.beta"));
+        assert!(prompt_text.contains("plan.beta.private"));
+    }
+
+    #[test]
+    fn joined_cli_offer_error_sanitizes_dynamic_values_and_keeps_prompt_selectable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let _ = write_saved_v3_setup(&temp, root.path(), false);
+        write_profile(
+            root.path(),
+            "profile.plan.generic",
+            "  manufacturer_contains: [ARBOR]\n",
+            "metadata:\n  safe_generic: true\n",
+        );
+        write_plan(root.path(), "plan.plan.generic", "profile.plan.generic");
+        write_profile(
+            root.path(),
+            "profile.ordinary.generic",
+            "  manufacturer_contains: [ARBOR]\n",
+            "metadata:\n  safe_generic: true\n",
+        );
+        write_plan(root.path(), "safe.generic", "profile.ordinary.generic");
+        write_profile(
+            root.path(),
+            "profile.plan.incomplete",
+            "  manufacturer_contains: [ARBOR]\n  brand_contains: [ARBOR]\n",
+            "",
+        );
+
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut current_facts = facts();
+        current_facts.serial = Some("plan".to_string());
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), initial).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "plan".to_string(),
+        };
+        let mut input = io::Cursor::new(Vec::new());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || -> Result<Vec<DeviceVolume>, SessionError> {
+            panic!("an unanswered profile choice must stop before storage observation")
+        };
+
+        let (code, _, details) = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(code, "setup_selection_required");
+        assert_eq!(details["incompleteProfileIds"], json!(["[omitted]"]));
+        assert!(details["requiresExplicitChoice"].as_bool().unwrap());
+        assert!(details["resolutionStatus"].is_string());
+        let choices = details["choices"].as_array().unwrap();
+        let private_choice = choices
+            .iter()
+            .find(|choice| choice["profileId"] == "[omitted]")
+            .unwrap();
+        assert_eq!(private_choice["profileName"], "[omitted]");
+        assert_eq!(private_choice["planId"], "[omitted]");
+        assert_eq!(private_choice["planName"], "[omitted]");
+        assert_eq!(private_choice["generic"], true);
+        let ordinary_choice = choices
+            .iter()
+            .find(|choice| choice["profileId"] == "profile.ordinary.generic")
+            .unwrap();
+        assert_eq!(ordinary_choice["profileName"], "profile.ordinary.generic");
+        assert_eq!(ordinary_choice["planId"], "safe.generic");
+        assert_eq!(ordinary_choice["planName"], "safe.generic");
+        assert!(!details.to_string().contains("profile.plan.generic"));
+        assert!(!details.to_string().contains("plan.plan.generic"));
+        let prompt_text = String::from_utf8(prompt).unwrap();
+        assert!(prompt_text.contains("profile.plan.generic"));
+        assert!(prompt_text.contains("plan.plan.generic"));
     }
 
     #[test]
@@ -3677,21 +4037,42 @@ mod tests {
     fn joined_cli_session_requires_and_revalidates_current_setup_storage() {
         let temp = tempfile::tempdir().unwrap();
         let root = root();
-        let (saved_path, saved_bytes) = write_saved_v3_setup(&temp, root.path(), true);
+        let (saved_path, _) = write_saved_v3_setup(&temp, root.path(), true);
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let recipe = fs::read_to_string(&recipe_path)
+            .unwrap()
+            .replace(" destination:", " destination-Key:")
+            .replace("label: ROM destination", "label: ROM Key destination");
+        fs::write(&recipe_path, recipe).unwrap();
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        let saved_bytes = crate::user_configuration::emit_user_configuration_yaml(&saved)
+            .unwrap()
+            .into_bytes();
+        fs::write(&saved_path, &saved_bytes).unwrap();
         let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
         let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
         let admitted =
             crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
                 .unwrap();
         let inventory = admitted.inventory().clone();
-        let current_facts = facts();
+        let mut current_facts = facts();
+        current_facts.serial = Some("Key".to_string());
         let initial = session_observation_from_capture(current_facts.clone(), &captured);
         let options = SetupCliOptions {
             catalog_root: root.path().to_path_buf(),
             configuration_root: Some(temp.path().join("user-configurations")),
             saved_reference: "saved.alpha".to_string(),
             adb_path: None,
-            serial: "device-1".to_string(),
+            serial: "Key".to_string(),
         };
 
         let mut no_storage_choice = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
@@ -3715,10 +4096,16 @@ mod tests {
                 storage: &mut observe_storage,
             },
         );
+        let (no_choice_code, _, no_choice_details) = no_choice.unwrap_err();
+        assert_eq!(no_choice_code, "setup_storage_reselection_required");
+        assert_eq!(no_choice_details["inputKey"], "[omitted]");
         assert_eq!(
-            no_choice.unwrap_err().0,
-            "setup_storage_reselection_required"
+            no_choice_details["choices"],
+            json!(["Internal shared storage"])
         );
+        assert!(String::from_utf8(prompt)
+            .unwrap()
+            .contains("ROM Key destination"));
         assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
 
         let mut selected = io::Cursor::new(b"profile.alpha plan.alpha\n1\nEmuChef\n".to_vec());
@@ -3751,9 +4138,11 @@ mod tests {
         assert_eq!(ready["setupLocations"][0]["volumeKind"], "internalShared");
         assert_eq!(ready["setupLocations"][0]["folder"], "EmuChef");
         let selected_reference = ready["setupLocations"][0]["reference"].as_str().unwrap();
-        assert!(ready["inputs"].as_array().unwrap().iter().any(|input| {
-            input["key"] == "shared.recipe/destination" && input["value"] == selected_reference
-        }));
+        assert!(ready["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|input| { input["key"] == "[omitted]" && input["value"] == selected_reference }));
         assert_eq!(
             observed, 4,
             "storage must be checked after choice and before publishing"
@@ -3828,10 +4217,9 @@ mod tests {
                 storage: &mut observe_storage,
             },
         );
-        assert_eq!(
-            changed_result.unwrap_err().0,
-            "setup_storage_reselection_required"
-        );
+        let (changed_code, _, changed_details) = changed_result.unwrap_err();
+        assert_eq!(changed_code, "setup_storage_reselection_required");
+        assert_eq!(changed_details["inputKeys"], json!(["[omitted]"]));
         assert_eq!(observations, 3);
         assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
 
@@ -3905,6 +4293,92 @@ mod tests {
         );
         assert_eq!(storage_calls.get(), 3);
         assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn joined_cli_storage_error_sanitizes_dynamic_details_and_keeps_prompt_raw() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) = write_saved_v3_setup(&temp, root.path(), true);
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let recipe = fs::read_to_string(&recipe_path)
+            .unwrap()
+            .replace(" destination:", " destination-choices:")
+            .replace("label: ROM destination", "label: ROM choices destination");
+        fs::write(&recipe_path, recipe).unwrap();
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        fs::write(
+            &saved_path,
+            crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap(),
+        )
+        .unwrap();
+
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut current_facts = facts();
+        current_facts.serial = Some("choices".to_string());
+        current_facts.model = Some("AlphaDevice".to_string());
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), initial).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "choices".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let volumes = vec![
+            available_internal_volume('a', 'b'),
+            available_removable_volume('c', 'd', "/storage/0000-0000/choices"),
+        ];
+        let mut observe_storage = || Ok(volumes.clone());
+
+        let (code, _, details) = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(code, "setup_storage_reselection_required");
+        assert_eq!(details["inputKey"], "[omitted]");
+        assert!(details["choices"].is_array());
+        assert_eq!(details["choices"][0], "Internal shared storage");
+        assert_eq!(details["choices"][1], "[omitted]");
+        assert!(!details
+            .to_string()
+            .contains("shared.recipe/destination-choices"));
+        let prompt_text = String::from_utf8(prompt).unwrap();
+        assert!(prompt_text.contains("ROM choices destination"));
+        assert!(prompt_text.contains("choices"));
     }
 
     #[test]
