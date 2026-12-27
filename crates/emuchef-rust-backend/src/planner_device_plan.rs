@@ -53,6 +53,7 @@ pub(crate) struct PlannerInputParts {
     pub device_profile_ref: String,
     pub recipe_refs: Vec<String>,
     pub selected_recipe_refs: Vec<String>,
+    pub recommendations: Vec<DevicePlanRecommendationYaml>,
     pub device_plan_input_bindings: OrderedMap<JsonValue>,
     pub device_context: DeviceContext,
     pub runtime_capabilities: RuntimeCapabilities,
@@ -83,6 +84,7 @@ struct DevicePlanRecord {
 
 /// Matching needs metadata the planner ignores. Keep each validated document
 /// with its planner record so both views use the same catalog contents.
+#[derive(Clone)]
 pub(crate) struct DevicePlanInventory {
     profiles: Vec<DeviceProfileRecord>,
     plans: Vec<DevicePlanRecord>,
@@ -93,6 +95,21 @@ impl DevicePlanInventory {
         Ok(Self {
             profiles: load_device_profiles(root)?,
             plans: load_device_plans(root)?,
+        })
+    }
+
+    pub(crate) fn from_captured_catalog(
+        captured: &crate::catalog_source::CapturedCatalog,
+    ) -> Result<Self, PlannerLoadError> {
+        Ok(Self {
+            profiles: load_device_profiles_from_sources(captured_yaml_sources(
+                captured,
+                "device_profiles",
+            )?)?,
+            plans: load_device_plans_from_sources(captured_yaml_sources(
+                captured,
+                "device_plans",
+            )?)?,
         })
     }
 
@@ -415,6 +432,7 @@ pub(crate) fn planner_input_parts_from_inventory(
             .map(|selection| selection.recipe_ref.clone())
             .collect(),
         selected_recipe_refs: selected_recipe_refs(&plan.plan),
+        recommendations: plan.plan.recommendations.clone(),
         device_plan_input_bindings: device_plan_input_bindings(&plan.plan, recipes)?,
         device_context: synthetic_device_context(&profile.profile),
         runtime_capabilities: runtime_capabilities(&profile.profile.capability_defaults),
@@ -448,12 +466,43 @@ impl From<DevicePlanRecord> for DevicePlanInventoryEntry {
 fn load_device_profiles(
     authored_root: &Path,
 ) -> Result<Vec<DeviceProfileRecord>, PlannerLoadError> {
-    let mut seen_ids = HashSet::new();
-    top_level_yaml_files(&authored_root.join("device_profiles"))?
+    let sources = top_level_yaml_files(&authored_root.join("device_profiles"))?
         .into_iter()
         .map(|path| {
-            let (profile, source) =
-                parse_authored_yaml_with_source::<DeviceProfileYaml>(&path, "device_profile")?;
+            let source = fs::read_to_string(&path).map_err(|error| {
+                PlannerLoadError::new("io", format!("Failed to read {}: {error}", path.display()))
+            })?;
+            Ok((path, source))
+        })
+        .collect::<Result<Vec<_>, PlannerLoadError>>()?;
+    load_device_profiles_from_sources(sources)
+}
+
+fn load_device_plans(authored_root: &Path) -> Result<Vec<DevicePlanRecord>, PlannerLoadError> {
+    let sources = top_level_yaml_files(&authored_root.join("device_plans"))?
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(&path).map_err(|error| {
+                PlannerLoadError::new("io", format!("Failed to read {}: {error}", path.display()))
+            })?;
+            Ok((path, source))
+        })
+        .collect::<Result<Vec<_>, PlannerLoadError>>()?;
+    load_device_plans_from_sources(sources)
+}
+
+fn load_device_profiles_from_sources(
+    sources: Vec<(PathBuf, String)>,
+) -> Result<Vec<DeviceProfileRecord>, PlannerLoadError> {
+    let mut seen_ids = HashSet::new();
+    sources
+        .into_iter()
+        .map(|(path, source)| {
+            let profile = parse_authored_yaml_from_source::<DeviceProfileYaml>(
+                &path,
+                "device_profile",
+                &source,
+            )?;
             if !seen_ids.insert(profile.id.clone()) {
                 return Err(PlannerLoadError::new(
                     "device_profile_id_conflict",
@@ -470,13 +519,15 @@ fn load_device_profiles(
         .collect()
 }
 
-fn load_device_plans(authored_root: &Path) -> Result<Vec<DevicePlanRecord>, PlannerLoadError> {
+fn load_device_plans_from_sources(
+    sources: Vec<(PathBuf, String)>,
+) -> Result<Vec<DevicePlanRecord>, PlannerLoadError> {
     let mut seen_ids = HashSet::new();
-    top_level_yaml_files(&authored_root.join("device_plans"))?
+    sources
         .into_iter()
-        .map(|path| {
-            let (plan, source) =
-                parse_authored_yaml_with_source::<DevicePlanYaml>(&path, "device_plan")?;
+        .map(|(path, source)| {
+            let plan =
+                parse_authored_yaml_from_source::<DevicePlanYaml>(&path, "device_plan", &source)?;
             if !seen_ids.insert(plan.id.clone()) {
                 return Err(PlannerLoadError::new(
                     "device_plan_id_conflict",
@@ -489,6 +540,40 @@ fn load_device_plans(authored_root: &Path) -> Result<Vec<DevicePlanRecord>, Plan
                 plan,
                 source,
             })
+        })
+        .collect()
+}
+
+fn captured_yaml_sources(
+    captured: &crate::catalog_source::CapturedCatalog,
+    directory: &str,
+) -> Result<Vec<(PathBuf, String)>, PlannerLoadError> {
+    captured
+        .files()
+        .iter()
+        .filter(|file| {
+            let Some(name) = file.relative_path().strip_prefix(&format!("{directory}/")) else {
+                return false;
+            };
+            !name.is_empty()
+                && !name.contains('/')
+                && matches!(
+                    Path::new(name).extension().and_then(|ext| ext.to_str()),
+                    Some("yaml" | "yml")
+                )
+        })
+        .map(|file| {
+            let path = file.source_path().to_path_buf();
+            let source = String::from_utf8(file.bytes().to_vec()).map_err(|error| {
+                PlannerLoadError::new(
+                    "authored_data_invalid",
+                    format!(
+                        "File '{}' is not valid UTF-8: {error}.",
+                        path_file_name(&path)
+                    ),
+                )
+            })?;
+            Ok((path, source))
         })
         .collect()
 }
@@ -769,7 +854,19 @@ where
     let text = fs::read_to_string(path).map_err(|error| {
         PlannerLoadError::new("io", format!("Failed to read {}: {error}", path.display()))
     })?;
-    let value = serde_yaml::from_str::<YamlValue>(&text).map_err(|error| {
+    let record = parse_authored_yaml_from_source(path, expected_kind, &text)?;
+    Ok((record, text))
+}
+
+fn parse_authored_yaml_from_source<T>(
+    path: &Path,
+    expected_kind: &str,
+    text: &str,
+) -> Result<T, PlannerLoadError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let value = serde_yaml::from_str::<YamlValue>(text).map_err(|error| {
         PlannerLoadError::new(
             "authored_data_invalid",
             format!(
@@ -813,7 +910,7 @@ where
         ));
     }
 
-    let record = serde_yaml::from_value(value).map_err(|error| {
+    serde_yaml::from_value(value).map_err(|error| {
         PlannerLoadError::new(
             "authored_data_invalid",
             format!(
@@ -821,8 +918,7 @@ where
                 path_file_name(path)
             ),
         )
-    })?;
-    Ok((record, text))
+    })
 }
 
 fn selected_recipe_refs(plan: &DevicePlanYaml) -> Vec<String> {

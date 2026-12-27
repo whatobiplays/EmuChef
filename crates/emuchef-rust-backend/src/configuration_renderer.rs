@@ -1092,7 +1092,64 @@ pub(crate) fn selected_template_contract(
                 "config.base",
             )
         })?;
-    let document = parse_document(configuration.format, captured.raw_bytes())?;
+    selected_template_contract_from_captured_bytes(app, recipe, captured.raw_bytes())
+}
+
+/// Validate and project the selected template retained by catalog admission.
+pub(crate) fn selected_template_contract_from_captured_catalog(
+    app: &crate::authored_models::AppDefinitionV1,
+    recipe: &Recipe,
+    captured: &crate::catalog_source::CapturedCatalog,
+) -> Result<Value, ConfigurationRenderError> {
+    let config = recipe
+        .config
+        .as_ref()
+        .ok_or_else(|| ConfigurationRenderError::new("render_configuration_missing", "config"))?;
+    let RecipeConfigurationBaseV1::Template(template_id) = &config.base else {
+        return Ok(json!({"kind":"recipe_input"}));
+    };
+    let configuration = app
+        .configurations
+        .get(&config.configuration)
+        .ok_or_else(|| {
+            ConfigurationRenderError::new("render_configuration_unknown", "config.configuration")
+        })?;
+    let template = configuration.templates.get(template_id).ok_or_else(|| {
+        ConfigurationRenderError::new("render_template_unknown", "config.base.template")
+    })?;
+    let bytes = captured_catalog_template_bytes(captured, &app.id, &template.path)?;
+    selected_template_contract_from_captured_bytes(app, recipe, bytes)
+}
+
+/// Validate and project retained bytes after the caller has established ownership.
+pub(crate) fn selected_template_contract_from_captured_bytes(
+    app: &crate::authored_models::AppDefinitionV1,
+    recipe: &Recipe,
+    bytes: &[u8],
+) -> Result<Value, ConfigurationRenderError> {
+    let config = recipe
+        .config
+        .as_ref()
+        .ok_or_else(|| ConfigurationRenderError::new("render_configuration_missing", "config"))?;
+    let RecipeConfigurationBaseV1::Template(template_id) = &config.base else {
+        return Ok(json!({"kind":"recipe_input"}));
+    };
+    let configuration = app
+        .configurations
+        .get(&config.configuration)
+        .ok_or_else(|| {
+            ConfigurationRenderError::new("render_configuration_unknown", "config.configuration")
+        })?;
+    let template = configuration.templates.get(template_id).ok_or_else(|| {
+        ConfigurationRenderError::new("render_template_unknown", "config.base.template")
+    })?;
+    if bytes.len() > MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT {
+        return Err(ConfigurationRenderError::new(
+            "render_template_too_large",
+            "config.base",
+        ));
+    }
+    let document = parse_document(configuration.format, bytes)?;
     let references = document.variable_references()?;
     for variable_id in references {
         if !template.variables.contains_key(&variable_id) {
@@ -1147,6 +1204,104 @@ pub(crate) fn selected_template_contract(
     )
 }
 
+/// Finds the Recipe input rendered directly at one managed property's authored path.
+pub(crate) fn selected_template_binding_for_managed_property_from_captured_catalog(
+    app: &AppDefinitionV1,
+    recipe: &Recipe,
+    property_id: &str,
+    captured: &crate::catalog_source::CapturedCatalog,
+) -> Result<Option<String>, ConfigurationRenderError> {
+    let config = recipe
+        .config
+        .as_ref()
+        .ok_or_else(|| ConfigurationRenderError::new("render_configuration_missing", "config"))?;
+    let RecipeConfigurationBaseV1::Template(template_id) = &config.base else {
+        return Ok(None);
+    };
+    let configuration = app
+        .configurations
+        .get(&config.configuration)
+        .ok_or_else(|| {
+            ConfigurationRenderError::new("render_configuration_unknown", "config.configuration")
+        })?;
+    let template = configuration.templates.get(template_id).ok_or_else(|| {
+        ConfigurationRenderError::new("render_template_unknown", "config.base.template")
+    })?;
+    let property = configuration
+        .managed_properties
+        .get(property_id)
+        .ok_or_else(|| {
+            ConfigurationRenderError::new(
+                "render_managed_property_unknown",
+                format!("managed_properties[{property_id}]"),
+            )
+        })?;
+    let bytes = captured_catalog_template_bytes(captured, &app.id, &template.path)?;
+    if bytes.len() > MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT {
+        return Err(ConfigurationRenderError::new(
+            "render_template_too_large",
+            "config.base",
+        ));
+    }
+    let document = parse_document(configuration.format, bytes)?;
+    let Some(Value::String(value)) =
+        document.value_at_path(configuration.format, &property.path)?
+    else {
+        return Ok(None);
+    };
+    let Some(variable_id) = placeholder(value)? else {
+        return Ok(None);
+    };
+    if !template.variables.contains_key(&variable_id) {
+        return Err(ConfigurationRenderError::new(
+            "render_variable_undeclared",
+            format!("config.variables[{variable_id}]"),
+        ));
+    }
+    let input_id = config.variables.get(&variable_id).ok_or_else(|| {
+        ConfigurationRenderError::new(
+            "render_variable_binding_missing",
+            format!("config.variables[{variable_id}]"),
+        )
+    })?;
+    Ok(Some(input_id.clone()))
+}
+
+fn captured_catalog_template_bytes<'a>(
+    captured: &'a crate::catalog_source::CapturedCatalog,
+    app_id: &str,
+    template_path: &str,
+) -> Result<&'a [u8], ConfigurationRenderError> {
+    let unavailable =
+        || ConfigurationRenderError::new("render_template_unavailable", "config.base.template");
+    let mut components = Path::new(template_path).components();
+    match components.next() {
+        Some(Component::Normal(component)) if component == std::ffi::OsStr::new(app_id) => {}
+        _ => return Err(unavailable()),
+    }
+    let mut relative_components = vec!["apps".to_string(), app_id.to_string()];
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(unavailable());
+        };
+        let Some(name) = name.to_str() else {
+            return Err(unavailable());
+        };
+        relative_components.push(name.to_string());
+    }
+    if relative_components.len() == 2 {
+        return Err(unavailable());
+    }
+    let relative_path = relative_components.join("/");
+    let expected_source = captured.root().join(&relative_path);
+    captured
+        .files()
+        .iter()
+        .find(|file| file.relative_path() == relative_path && file.source_path() == expected_source)
+        .map(|file| file.bytes())
+        .ok_or_else(unavailable)
+}
+
 #[derive(Clone, Debug)]
 enum ConfigurationDocument {
     KeyValue(KeyValueDocument),
@@ -1160,6 +1315,29 @@ struct KeyValueDocument {
 }
 
 impl ConfigurationDocument {
+    fn value_at_path(
+        &self,
+        format: AppConfigurationFormatV1,
+        path: &[String],
+    ) -> Result<Option<&Value>, ConfigurationRenderError> {
+        match (self, format) {
+            (Self::KeyValue(document), AppConfigurationFormatV1::KeyValueV1) => {
+                let [key] = path else {
+                    return Err(ConfigurationRenderError::new(
+                        "render_managed_path_invalid",
+                        "managed_property.path",
+                    ));
+                };
+                Ok(document.entries.get(key))
+            }
+            (Self::Json(value), AppConfigurationFormatV1::JsonV1) => Ok(json_path_get(value, path)),
+            _ => Err(ConfigurationRenderError::new(
+                "render_format_mismatch",
+                "config.format",
+            )),
+        }
+    }
+
     fn variable_references(&self) -> Result<HashSet<String>, ConfigurationRenderError> {
         let mut references = HashSet::new();
         match self {

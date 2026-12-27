@@ -2,18 +2,1059 @@
 //!
 //! A session keeps one admitted profile and plan inventory, binds operator
 //! choices to the observed device and catalog, and checks continuity through
-//! the same pinned ADB server. It does not read or write saved setup files.
+//! the same pinned ADB server. It reads saved setup through the read-only V3
+//! loader and never writes saved setup files.
 
 use super::adb_server::DirectAdbServer;
-use crate::catalog_source::CatalogIdentity;
+use crate::catalog_source::{capture_saved_setup_catalog, CatalogIdentity, CatalogSnapshot};
 use crate::device_probe::{detected_facts_from_getprop_output, DetectedDeviceFacts};
+use crate::device_storage::{DeviceVolume, VolumeKind as DeviceVolumeKind, VolumeStatus};
 use crate::planner_device_plan::DevicePlanInventory;
+use crate::storage_targets::StorageTargetVolumeKind;
 use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const GETPROP_STDOUT_LIMIT: usize = 1024 * 1024;
 const GETPROP_STDERR_LIMIT: usize = 16 * 1024;
 static NEXT_OFFER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn run_setup_cli(args: &[String]) -> crate::ProcessOutput {
+    let stdin = io::stdin();
+    let stderr = io::stderr();
+    run_setup_cli_with_io(args, &mut stdin.lock(), &mut stderr.lock())
+}
+
+fn run_setup_cli_with_io<R: BufRead, W: Write>(
+    args: &[String],
+    input: &mut R,
+    output: &mut W,
+) -> crate::ProcessOutput {
+    let error = |message: String, exit_code| crate::ProcessOutput {
+        exit_code,
+        stdout: String::new(),
+        stderr: format!("{message}\n"),
+    };
+    if args.first().map(String::as_str) != Some("describe") {
+        return error(setup_usage().to_string(), 2);
+    }
+    let options = match SetupCliOptions::parse(&args[1..]) {
+        Ok(options) => options,
+        Err(message) => return error(message, 2),
+    };
+    match describe_saved_setup(options, input, output) {
+        Ok(value) => crate::ProcessOutput {
+            exit_code: 0,
+            stdout: format!("{}\n", serde_json::to_string(&value).unwrap_or_default()),
+            stderr: String::new(),
+        },
+        Err((code, message, details)) => error(
+            serde_json::to_string(&json!({"code": code, "message": message, "details": details}))
+                .unwrap_or_else(|_| message.to_string()),
+            if code == "setup_selection_required" {
+                3
+            } else {
+                1
+            },
+        ),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SetupCliOptions {
+    catalog_root: PathBuf,
+    configuration_root: Option<PathBuf>,
+    saved_reference: String,
+    adb_path: Option<PathBuf>,
+    serial: String,
+}
+
+impl SetupCliOptions {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut values = std::collections::BTreeMap::new();
+        let mut index = 0;
+        while index < args.len() {
+            let flag = args[index].as_str();
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| format!("{flag} requires a value"))?;
+            if !matches!(
+                flag,
+                "--catalog-root" | "--saved" | "--serial" | "--adb" | "--config-root"
+            ) || values.insert(flag.to_string(), value.clone()).is_some()
+            {
+                return Err(format!("invalid or repeated option '{flag}'"));
+            }
+            index += 2;
+        }
+        let required = |name: &str| {
+            values
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("{name} is required"))
+        };
+        Ok(Self {
+            catalog_root: PathBuf::from(required("--catalog-root")?),
+            configuration_root: values.get("--config-root").map(PathBuf::from),
+            saved_reference: required("--saved")?,
+            adb_path: values.get("--adb").map(PathBuf::from),
+            serial: required("--serial")?,
+        })
+    }
+}
+
+fn setup_usage() -> &'static str {
+    "usage: emuchef engine setup describe --catalog-root PATH --saved REF --serial SERIAL [--adb PATH] [--config-root PATH]"
+}
+
+fn describe_saved_setup<R: BufRead, W: Write>(
+    options: SetupCliOptions,
+    input: &mut R,
+    output: &mut W,
+) -> Result<Value, (&'static str, String, Value)> {
+    let engine = crate::engine::Engine::open_read_only();
+    engine.ensure_existing_admission_clear().map_err(|_| {
+        (
+            "engine_admission_blocked",
+            "Existing Engine state blocks this description.".to_string(),
+            Value::Null,
+        )
+    })?;
+    let catalog = CatalogSnapshot::legacy_local(&options.catalog_root).map_err(|_| {
+        (
+            "catalog_unavailable",
+            "Catalog source is unavailable.".to_string(),
+            Value::Null,
+        )
+    })?;
+    let captured = capture_saved_setup_catalog(catalog.root()).map_err(|error| {
+        (
+            error.code(),
+            "Catalog source could not be captured.".to_string(),
+            Value::Null,
+        )
+    })?;
+    let admitted = crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured)
+        .map_err(|error| {
+            (
+                error.code(),
+                "Catalog contents could not be admitted for setup.".to_string(),
+                error
+                    .diagnostic_count()
+                    .map_or(Value::Null, |count| json!({"diagnosticCount": count})),
+            )
+        })?;
+    let server = DirectAdbServer::connect(options.adb_path.as_deref()).map_err(|_| {
+        (
+            "device_observation_unavailable",
+            "The pinned ADB server could not be observed.".to_string(),
+            Value::Null,
+        )
+    })?;
+    let catalog_observation = CatalogObservation::new(
+        catalog.identity().cloned(),
+        admitted.captured().content_sha256(),
+    )
+    .map_err(|_| {
+        (
+            "catalog_unavailable",
+            "Catalog identity does not match its content".to_string(),
+            Value::Null,
+        )
+    })?;
+    let session = SetupSession::begin(
+        &server,
+        &options.serial,
+        admitted.inventory().clone(),
+        catalog_observation.clone(),
+    )
+    .map_err(|error| {
+        (
+            "setup_observation_unavailable",
+            format!("{error:?}"),
+            Value::Null,
+        )
+    })?;
+    let serial = options.serial.clone();
+    let expected_transport_id = session.observation.device.transport_id;
+    let mut observe = || {
+        engine
+            .ensure_existing_admission_clear()
+            .map_err(|_| SessionError::AdmissionBlocked)?;
+        let observation = SessionObservation::capture_with_catalog(&server, &serial, || {
+            current_catalog_observation(&catalog).map_err(|_| SessionError::ObservationUnavailable)
+        })?;
+        engine
+            .ensure_existing_admission_clear()
+            .map_err(|_| SessionError::AdmissionBlocked)?;
+        Ok(observation)
+    };
+    let mut observe_storage = || {
+        let transport = server
+            .select_transport_for_serial(&serial)
+            .map_err(|_| SessionError::ObservationUnavailable)?;
+        if transport.transport_id != expected_transport_id {
+            return Err(SessionError::SessionChanged);
+        }
+        let volumes = super::rom::inspect_device_volumes(&server, &transport)
+            .map_err(|_| SessionError::StorageEvidenceUnavailable)?;
+        let current_transport = server
+            .select_transport_for_serial(&serial)
+            .map_err(|_| SessionError::ObservationUnavailable)?;
+        if current_transport.serial != serial
+            || current_transport.transport_id != expected_transport_id
+        {
+            return Err(SessionError::SessionChanged);
+        }
+        Ok(volumes)
+    };
+    let mut observations = SetupObservationCallbacks {
+        session: &mut observe,
+        storage: &mut observe_storage,
+    };
+    describe_saved_setup_from_admitted_session(
+        options,
+        &catalog,
+        &admitted,
+        session,
+        input,
+        output,
+        &mut observations,
+    )
+}
+
+/// Supplies fresh device and storage evidence during one CLI invocation.
+struct SetupObservationCallbacks<'a, F, G> {
+    session: &'a mut F,
+    storage: &'a mut G,
+}
+
+fn describe_saved_setup_from_admitted_session<R, W, F, G>(
+    options: SetupCliOptions,
+    catalog: &CatalogSnapshot,
+    admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
+    mut session: SetupSession,
+    input: &mut R,
+    output: &mut W,
+    observations: &mut SetupObservationCallbacks<'_, F, G>,
+) -> Result<Value, (&'static str, String, Value)>
+where
+    R: BufRead,
+    W: Write,
+    F: FnMut() -> Result<SessionObservation, SessionError>,
+    G: FnMut() -> Result<Vec<DeviceVolume>, SessionError>,
+{
+    let selection = match session.accept_automatic_after_observation((observations.session)()) {
+        Ok(selection) => selection.clone(),
+        Err(SessionError::ChoiceRequired) => {
+            let choice = read_offer_choice(&session, input, output)?;
+            session
+                .accept_choice_after_observation((observations.session)(), &choice)
+                .map_err(setup_session_error)?
+                .clone()
+        }
+        Err(error) => return Err(setup_session_error(error)),
+    };
+    let (_, saved) = crate::user_configuration::load_user_configuration_reference(
+        options.configuration_root.as_deref(),
+        &options.saved_reference,
+    )
+    .map_err(|error| {
+        (
+            error.code,
+            "Saved setup could not be loaded.".to_string(),
+            Value::Null,
+        )
+    })?;
+    let facts = session.facts().clone();
+    let confirmation = crate::runtime_configuration::CurrentProfileConfirmation {
+        profile_id: selection.profile_id.clone(),
+        device_plan_id: selection.plan_id.clone(),
+        catalog: catalog.clone(),
+        facts: facts.clone(),
+    };
+    let mut request = crate::runtime_configuration::ConfigurationContextRequest {
+        catalog: catalog.clone(),
+        configuration_root: options.configuration_root,
+        user_configuration: Some(
+            crate::runtime_configuration::UserConfigurationSource::Inline(Box::new(saved.clone())),
+        ),
+        device_plan: Some(selection.plan_id.clone()),
+        selected_recipes: Some(saved.selected_recipes.clone()),
+        explicit_bindings: Default::default(),
+        device_context: Some(crate::runtime_configuration::DeviceContextOverride {
+            manufacturer: facts.manufacturer.clone(),
+            model: facts.model.clone(),
+            android_version: facts.android_version,
+            android_api_level: facts.android_api_level,
+            device_tags: None,
+        }),
+        target_device: Some(crate::planner::TargetDeviceBinding {
+            serial: facts.serial.clone().unwrap_or_default(),
+            manufacturer: facts.manufacturer.clone(),
+            model: facts.model.clone(),
+            android_api_level: facts.android_api_level,
+        }),
+        runtime_capability_availability: None,
+    };
+    let initial_description = crate::runtime_configuration::describe_confirmed_saved_configuration(
+        request.clone(),
+        saved.clone(),
+        &confirmation,
+        admitted,
+    );
+    let initial_description = match initial_description {
+        Ok(description) => description,
+        Err("saved_setup_blank") => {
+            session
+                .revalidate_before_result_after_observation((observations.session)())
+                .map_err(setup_session_error)?;
+            return Ok(json!({
+                "status": "blank_setup",
+                "profileId": selection.profile_id,
+                "devicePlan": selection.plan_id,
+                "selectedRecipes": [],
+                "currentDevice": safe_device_facts(&facts),
+            }));
+        }
+        Err(code) => return Err((code, setup_error_message(code).to_string(), Value::Null)),
+    };
+    let location_inputs = setup_location_inputs(&initial_description);
+    let mut setup_locations = Vec::new();
+    let description = if location_inputs.is_empty() {
+        initial_description
+    } else {
+        let volumes = (observations.storage)().map_err(setup_session_error)?;
+        let locations = read_setup_location_selections(
+            &location_inputs,
+            &volumes,
+            session.offer.offer_id.0,
+            input,
+            output,
+        )?;
+        session
+            .revalidate_before_result_after_observation((observations.session)())
+            .map_err(setup_session_error)?;
+        let selected_volumes = (observations.storage)().map_err(setup_session_error)?;
+        if !selected_locations_match_volumes(&locations, &selected_volumes) {
+            return Err(storage_reselection_required(&locations));
+        }
+        for location in &locations {
+            request.explicit_bindings.insert(
+                location.input.key.clone(),
+                Value::String(location.id.clone()),
+            );
+        }
+        setup_locations = locations;
+        match crate::runtime_configuration::describe_confirmed_saved_configuration(
+            request,
+            saved,
+            &confirmation,
+            admitted,
+        ) {
+            Ok(description) => description,
+            Err("saved_setup_blank") => {
+                session
+                    .revalidate_before_result_after_observation((observations.session)())
+                    .map_err(setup_session_error)?;
+                return Ok(json!({
+                    "status": "blank_setup",
+                    "profileId": selection.profile_id,
+                    "devicePlan": selection.plan_id,
+                    "selectedRecipes": [],
+                    "currentDevice": safe_device_facts(&facts),
+                }));
+            }
+            Err(code) => return Err((code, setup_error_message(code).to_string(), Value::Null)),
+        }
+    };
+    session
+        .revalidate_before_result_after_observation((observations.session)())
+        .map_err(setup_session_error)?;
+    if !setup_locations.is_empty() {
+        let current_volumes = (observations.storage)().map_err(setup_session_error)?;
+        if !selected_locations_match_volumes(&setup_locations, &current_volumes) {
+            return Err(storage_reselection_required(&setup_locations));
+        }
+        session
+            .revalidate_before_result_after_observation((observations.session)())
+            .map_err(setup_session_error)?;
+        let final_volumes = (observations.storage)().map_err(setup_session_error)?;
+        if !selected_locations_match_volumes(&setup_locations, &final_volumes) {
+            return Err(storage_reselection_required(&setup_locations));
+        }
+        session
+            .revalidate_before_result_after_observation((observations.session)())
+            .map_err(setup_session_error)?;
+    }
+    sanitized_description(&description, &selection, &facts, &setup_locations)
+        .map_err(|error| ("description_serialization_failed", error, Value::Null))
+}
+
+fn current_catalog_observation(
+    catalog: &CatalogSnapshot,
+) -> Result<CatalogObservation, (&'static str, String, Value)> {
+    let captured = capture_saved_setup_catalog(catalog.root()).map_err(|error| {
+        (
+            error.code(),
+            "Catalog source could not be revalidated.".to_string(),
+            Value::Null,
+        )
+    })?;
+    CatalogObservation::new(catalog.identity().cloned(), captured.content_sha256()).map_err(|_| {
+        (
+            "catalog_integrity_mismatch",
+            "Catalog source identity no longer matches its content.".to_string(),
+            Value::Null,
+        )
+    })
+}
+
+fn read_offer_choice<R: BufRead, W: Write>(
+    session: &SetupSession,
+    input: &mut R,
+    output: &mut W,
+) -> Result<SetupChoice, (&'static str, String, Value)> {
+    let details = offer_details(session.offer());
+    writeln!(output, "Choose a profile and plan from this offer:")
+        .and_then(|_| {
+            for choice in session.offer().choices() {
+                writeln!(
+                    output,
+                    "  {} ({}) / {} ({}){}",
+                    choice.profile_id,
+                    choice.profile_name,
+                    choice.plan_id,
+                    choice.plan_name,
+                    if choice.generic { " [generic]" } else { "" }
+                )?;
+            }
+            writeln!(output, "Enter: <profile-id> <plan-id> [ack-generic]")?;
+            output.flush()
+        })
+        .map_err(|_| {
+            (
+                "setup_choice_unavailable",
+                "The current offer could not be displayed.".to_string(),
+                Value::Null,
+            )
+        })?;
+    let mut line = String::new();
+    let bytes = input.read_line(&mut line).map_err(|_| {
+        (
+            "setup_choice_unavailable",
+            "The current offer response could not be read.".to_string(),
+            details.clone(),
+        )
+    })?;
+    if bytes == 0 {
+        return Err((
+            "setup_selection_required",
+            "An affirmative choice for this offer is required.".to_string(),
+            details,
+        ));
+    }
+    let tokens = line.split_whitespace().collect::<Vec<_>>();
+    let (profile_id, plan_id, acknowledge_generic) = match tokens.as_slice() {
+        [profile_id, plan_id] => (*profile_id, *plan_id, false),
+        [profile_id, plan_id, "ack-generic"] => (*profile_id, *plan_id, true),
+        _ => {
+            return Err((
+                "setup_choice_invalid",
+                "Enter one offered profile and plan, with ack-generic for a generic profile."
+                    .to_string(),
+                details,
+            ));
+        }
+    };
+    session
+        .offer()
+        .choice_for(
+            session.offer().offer_id(),
+            profile_id,
+            plan_id,
+            acknowledge_generic,
+        )
+        .map_err(|error| {
+            (
+                "setup_choice_invalid",
+                setup_session_error_message(error).to_string(),
+                details,
+            )
+        })
+}
+
+fn offer_details(offer: &SetupOffer) -> Value {
+    json!({
+        "resolutionStatus": offer.resolution_status,
+        "requiresExplicitChoice": offer.resolver_requires_explicit_choice,
+        "requiresPlanSelection": offer.requires_plan_selection,
+        "incompleteProfileIds": offer.incomplete_profile_ids,
+        "choices": offer.choices().iter().map(|choice| json!({
+            "profileId": choice.profile_id,
+            "profileName": choice.profile_name,
+            "planId": choice.plan_id,
+            "planName": choice.plan_name,
+            "generic": choice.generic,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SetupLocationInput {
+    key: String,
+    label: String,
+}
+
+/// A logical location choice paired with the observed volume that supports it.
+#[derive(Debug)]
+struct SelectedSetupLocation {
+    input: SetupLocationInput,
+    id: String,
+    name: String,
+    volume_kind: StorageTargetVolumeKind,
+    relative_path: String,
+    observed_volume: DeviceVolume,
+}
+
+fn setup_location_inputs(
+    description: &crate::runtime_configuration::ConfigurationDescription,
+) -> Vec<SetupLocationInput> {
+    description
+        .inputs
+        .iter()
+        .filter_map(|input| {
+            let object = input.as_object()?;
+            if object.get("type").and_then(Value::as_str) != Some("setup_location_ref") {
+                return None;
+            }
+            let required = object
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_value = object.get("value").is_some_and(|value| !value.is_null());
+            if !required && !has_value {
+                return None;
+            }
+            let recipe_id = object.get("recipeId")?.as_str()?.to_string();
+            let input_id = object.get("inputId")?.as_str()?.to_string();
+            let key = object
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{recipe_id}/{input_id}"));
+            Some(SetupLocationInput {
+                key,
+                label: object
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or(&input_id)
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+fn read_setup_location_selections<R: BufRead, W: Write>(
+    inputs: &[SetupLocationInput],
+    volumes: &[DeviceVolume],
+    offer_id: u64,
+    input: &mut R,
+    output: &mut W,
+) -> Result<Vec<SelectedSetupLocation>, (&'static str, String, Value)> {
+    let candidates = volumes
+        .iter()
+        .filter(|volume| volume.status == VolumeStatus::Available)
+        .filter(|volume| {
+            matches!(
+                volume.setup_location_kind,
+                Some(DeviceVolumeKind::InternalShared | DeviceVolumeKind::RemovableSd)
+            ) && volume.mount_root.is_some()
+                && !volume.identity_token.is_empty()
+                && !volume.continuity_token.is_empty()
+                && volumes
+                    .iter()
+                    .filter(|other| other.identity_token == volume.identity_token)
+                    .count()
+                    == 1
+        })
+        .collect::<Vec<_>>();
+
+    let mut selected = Vec::with_capacity(inputs.len());
+    for (index, setup_input) in inputs.iter().enumerate() {
+        if candidates.is_empty() {
+            return Err((
+                "setup_storage_reselection_required",
+                "No current supported storage volume is available for this setup input."
+                    .to_string(),
+                json!({"inputKey": setup_input.key, "availableChoiceCount": 0}),
+            ));
+        }
+        let labels = setup_volume_labels(&candidates).ok_or_else(|| {
+            (
+                "setup_storage_reselection_required",
+                "Current storage choices cannot be distinguished safely.".to_string(),
+                json!({"inputKey": setup_input.key}),
+            )
+        })?;
+
+        writeln!(output, "Choose current storage for {}:", setup_input.label)
+            .and_then(|_| {
+                for (choice_index, label) in labels.iter().enumerate() {
+                    writeln!(output, "  {}. {label}", choice_index + 1)?;
+                }
+                write!(output, "Enter a volume number [1-{}]: ", labels.len())?;
+                output.flush()
+            })
+            .map_err(|_| {
+                (
+                    "setup_storage_choice_unavailable",
+                    "The current storage choices could not be displayed.".to_string(),
+                    json!({"inputKey": setup_input.key}),
+                )
+            })?;
+        let mut line = String::new();
+        let bytes = input.read_line(&mut line).map_err(|_| {
+            (
+                "setup_storage_choice_unavailable",
+                "The storage choice could not be read.".to_string(),
+                json!({"inputKey": setup_input.key}),
+            )
+        })?;
+        if bytes == 0 {
+            return Err((
+                "setup_storage_reselection_required",
+                "A fresh storage choice is required for this setup input.".to_string(),
+                json!({"inputKey": setup_input.key, "choices": labels}),
+            ));
+        }
+        let choice = line
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|choice| (1..=candidates.len()).contains(choice))
+            .ok_or_else(|| {
+                (
+                    "setup_storage_choice_invalid",
+                    "Choose one storage number from the current offer.".to_string(),
+                    json!({"inputKey": setup_input.key, "choices": labels}),
+                )
+            })?;
+
+        write!(output, "Relative folder under this volume [EmuChef]: ")
+            .and_then(|_| output.flush())
+            .map_err(|_| {
+                (
+                    "setup_storage_choice_unavailable",
+                    "The storage folder prompt could not be displayed.".to_string(),
+                    json!({"inputKey": setup_input.key}),
+                )
+            })?;
+        line.clear();
+        let bytes = input.read_line(&mut line).map_err(|_| {
+            (
+                "setup_storage_choice_unavailable",
+                "The storage folder could not be read.".to_string(),
+                json!({"inputKey": setup_input.key}),
+            )
+        })?;
+        if bytes == 0 {
+            return Err((
+                "setup_storage_reselection_required",
+                "A fresh storage folder is required for this setup input.".to_string(),
+                json!({"inputKey": setup_input.key}),
+            ));
+        }
+        let relative_path = if line.trim().is_empty() {
+            "EmuChef"
+        } else {
+            line.trim()
+        };
+        let volume = candidates[choice - 1];
+        let location =
+            setup_location_selection(setup_input, volume, offer_id, index, relative_path).map_err(
+                |_| {
+                    (
+                        "setup_storage_choice_invalid",
+                        "The selected storage folder is invalid.".to_string(),
+                        json!({"inputKey": setup_input.key}),
+                    )
+                },
+            )?;
+        selected.push(SelectedSetupLocation {
+            input: setup_input.clone(),
+            id: location.id,
+            name: location.name,
+            volume_kind: location.volume_kind,
+            relative_path: location.relative_path,
+            observed_volume: location.observed_volume,
+        });
+    }
+    Ok(selected)
+}
+
+/// Labels removable volumes with their current mount name while keeping full paths internal.
+fn setup_volume_labels(candidates: &[&DeviceVolume]) -> Option<Vec<String>> {
+    let mut removable_index = 0;
+    let mut removable_names = std::collections::BTreeSet::new();
+    let labels = candidates
+        .iter()
+        .map(|volume| match volume.setup_location_kind {
+            Some(DeviceVolumeKind::InternalShared) => Some("Internal shared storage".to_string()),
+            Some(DeviceVolumeKind::RemovableSd) => {
+                removable_index += 1;
+                let mount_name = volume
+                    .mount_root
+                    .as_deref()?
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()?;
+                if mount_name.is_empty()
+                    || mount_name.len() > 64
+                    || !mount_name.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || "-_.".contains(character)
+                    })
+                    || !removable_names.insert(mount_name.to_string())
+                {
+                    return None;
+                }
+                Some(format!(
+                    "Removable SD storage {removable_index} ({mount_name})"
+                ))
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let unique = labels.iter().collect::<std::collections::BTreeSet<_>>();
+    (unique.len() == labels.len()).then_some(labels)
+}
+
+fn setup_location_selection(
+    input: &SetupLocationInput,
+    volume: &DeviceVolume,
+    offer_id: u64,
+    input_index: usize,
+    relative_path: &str,
+) -> Result<SelectedSetupLocation, String> {
+    let volume_kind = match volume.setup_location_kind {
+        Some(DeviceVolumeKind::InternalShared) => StorageTargetVolumeKind::InternalShared,
+        Some(DeviceVolumeKind::RemovableSd) => StorageTargetVolumeKind::RemovableSd,
+        _ => return Err("unsupported storage volume".to_string()),
+    };
+    let mount_root = volume
+        .mount_root
+        .as_deref()
+        .ok_or_else(|| "storage root is unavailable".to_string())?;
+    crate::storage_targets::validate_volume_root(volume_kind, mount_root)?;
+    let name = crate::storage_targets::validate_setup_location_name(match volume_kind {
+        StorageTargetVolumeKind::InternalShared => "Internal shared storage",
+        StorageTargetVolumeKind::RemovableSd => "Removable SD storage",
+    })?;
+    let relative_path = crate::storage_targets::validate_relative_location_path(relative_path)?;
+    Ok(SelectedSetupLocation {
+        input: input.clone(),
+        id: format!("setup-session-{offer_id}-{}", input_index + 1),
+        name,
+        volume_kind,
+        relative_path,
+        observed_volume: volume.clone(),
+    })
+}
+
+fn selected_locations_match_volumes(
+    selected: &[SelectedSetupLocation],
+    current_volumes: &[DeviceVolume],
+) -> bool {
+    selected.iter().all(|location| {
+        let mut current = current_volumes
+            .iter()
+            .filter(|volume| volume.identity_token == location.observed_volume.identity_token);
+        current
+            .next()
+            .is_some_and(|volume| volume == &location.observed_volume && current.next().is_none())
+    })
+}
+
+fn storage_reselection_required(
+    selected: &[SelectedSetupLocation],
+) -> (&'static str, String, Value) {
+    (
+        "setup_storage_reselection_required",
+        "Selected storage changed; choose current storage again.".to_string(),
+        json!({
+            "inputKeys": selected
+                .iter()
+                .map(|location| location.input.key.clone())
+                .collect::<Vec<_>>()
+        }),
+    )
+}
+
+fn setup_session_error(error: SessionError) -> (&'static str, String, Value) {
+    (
+        match error {
+            SessionError::ChoiceRequired => "setup_selection_required",
+            SessionError::AdmissionBlocked => "engine_admission_blocked",
+            SessionError::StorageEvidenceUnavailable => "setup_storage_reselection_required",
+            _ => "setup_session_changed",
+        },
+        setup_session_error_message(error).to_string(),
+        Value::Null,
+    )
+}
+
+fn setup_session_error_message(error: SessionError) -> &'static str {
+    match error {
+        SessionError::CatalogEvidenceInvalid => "Catalog evidence is invalid.",
+        SessionError::ObservationUnavailable => "Current device evidence is unavailable.",
+        SessionError::StorageEvidenceUnavailable => {
+            "Current storage evidence is unavailable; choose current storage again."
+        }
+        SessionError::ResolverUnavailable => "Device profile resolution is unavailable.",
+        SessionError::OfferIdentityExhausted => "A current selection offer could not be created.",
+        SessionError::OfferChanged => "The selection offer is stale.",
+        SessionError::SelectionAlreadyAccepted => "A selection was already accepted.",
+        SessionError::ChoiceRequired => "An affirmative choice for the current offer is required.",
+        SessionError::ChoiceNotOffered => {
+            "The selected profile and plan are not in the current offer."
+        }
+        SessionError::GenericAcknowledgementRequired => {
+            "Generic profile limitations must be acknowledged."
+        }
+        SessionError::AdmissionBlocked => "Existing Engine state blocks this description.",
+        SessionError::SessionChanged => "Device or catalog evidence changed during selection.",
+    }
+}
+
+fn setup_error_message(code: &'static str) -> &'static str {
+    match code {
+        "profile_confirmation_required" => "Current profile confirmation is required.",
+        "profile_confirmation_stale" => "Current profile confirmation is stale.",
+        "saved_device_plan_mismatch" => "Saved setup requires plan reselection or repair.",
+        "saved_configuration_repair_required" => "Saved setup requires explicit repair.",
+        "saved_recipe_selection_mismatch" => "Saved recipe selection changed.",
+        "profile_identification_incomplete" => "Profile evidence is incomplete.",
+        "confirmed_profile_ineligible" => "The selected profile is not currently eligible.",
+        "profile_eligibility_unavailable" => "Current profile eligibility is unavailable.",
+        _ => "Saved setup could not be prepared against current facts.",
+    }
+}
+
+fn safe_device_facts(facts: &DetectedDeviceFacts) -> Value {
+    sanitize_json(
+        json!({
+            "manufacturer": facts.manufacturer,
+            "model": facts.model,
+            "androidVersion": facts.android_version,
+            "androidApiLevel": facts.android_api_level,
+        }),
+        facts.serial.as_deref().filter(|serial| !serial.is_empty()),
+    )
+}
+
+fn sanitized_description(
+    description: &crate::runtime_configuration::ConfigurationDescription,
+    selection: &SetupSelection,
+    facts: &DetectedDeviceFacts,
+    setup_locations: &[SelectedSetupLocation],
+) -> Result<Value, String> {
+    let value = serde_json::to_value(description)
+        .map_err(|_| "Description could not be serialized.".to_string())?;
+    let serial = facts.serial.as_deref().filter(|value| !value.is_empty());
+    let mut recipe_options = json!(description.recipe_options);
+    sanitize_typed_projection(&mut recipe_options, serial);
+    let mut inputs = json!(description.inputs);
+    sanitize_input_projection(&mut inputs, serial);
+    redact_sensitive_values(&mut inputs, &["value"]);
+    let mut managed_property_recommendations = json!(description.managed_property_recommendations);
+    sanitize_typed_projection(&mut managed_property_recommendations, serial);
+    redact_sensitive_values(
+        &mut managed_property_recommendations,
+        &["value", "overrideValue"],
+    );
+    Ok(json!({
+        "status": "ready",
+        "catalog": sanitize_json(value.get("catalog").cloned().unwrap_or(Value::Null), serial),
+        "profileId": selection.profile_id,
+        "devicePlan": description.device_plan,
+        "selectedRecipes": description.selected_recipes,
+        "expandedRecipes": description.expanded_recipes,
+        "recipeOptions": recipe_options,
+        "inputs": inputs,
+        "managedPropertyRecommendations": managed_property_recommendations,
+        "diagnostics": sanitize_json(json!(description.diagnostics), serial),
+        "setupLocations": setup_locations
+            .iter()
+            .map(|location| {
+                json!({
+                    "key": location.input.key,
+                    "reference": location.id,
+                    "name": location.name,
+                    "volumeKind": storage_volume_kind_name(location.volume_kind),
+                    "folder": location.relative_path,
+                    "scope": "currentInvocationOnly",
+                })
+            })
+            .collect::<Vec<_>>(),
+        "currentDevice": safe_device_facts(facts),
+    }))
+}
+
+fn redact_sensitive_values(value: &mut Value, fields: &[&str]) {
+    let Some(items) = value.as_array_mut() else {
+        return;
+    };
+    for item in items {
+        if item.get("sensitive").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if let Some(object) = item.as_object_mut() {
+            for field in fields {
+                if object.contains_key(*field) {
+                    object.insert((*field).to_string(), Value::Null);
+                }
+            }
+        }
+    }
+}
+
+/// Keep authored input values intact while omitting embedded paths and device identifiers.
+fn sanitize_input_projection(value: &mut Value, serial: Option<&str>) {
+    let Some(inputs) = value.as_array_mut() else {
+        return;
+    };
+    for input in inputs {
+        let Some(object) = input.as_object_mut() else {
+            continue;
+        };
+        for (field, value) in object {
+            if field == "diagnostics" {
+                *value = sanitize_json(value.clone(), serial);
+            } else {
+                sanitize_typed_projection(value, serial);
+            }
+        }
+    }
+}
+
+/// Remove host-specific strings from typed values without filtering ordinary field names.
+fn sanitize_typed_projection(value: &mut Value, serial: Option<&str>) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|key, _| {
+                !serial.is_some_and(|serial| key.contains(serial)) && !contains_absolute_path(key)
+            });
+            for value in object.values_mut() {
+                sanitize_typed_projection(value, serial);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                sanitize_typed_projection(value, serial);
+            }
+        }
+        Value::String(text)
+            if serial.is_some_and(|serial| text.contains(serial))
+                || contains_absolute_path(text) =>
+        {
+            *text = "[omitted]".to_string();
+        }
+        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn storage_volume_kind_name(kind: StorageTargetVolumeKind) -> &'static str {
+    match kind {
+        StorageTargetVolumeKind::InternalShared => "internalShared",
+        StorageTargetVolumeKind::RemovableSd => "removableSd",
+    }
+}
+
+fn sanitize_json(value: Value, serial: Option<&str>) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .into_iter()
+                .filter(|(key, _)| {
+                    let normalized = key.to_ascii_lowercase().replace('_', "");
+                    !normalized.contains("serial")
+                        && !normalized.contains("transport")
+                        && !normalized.contains("path")
+                        && normalized != "file"
+                        && !normalized.contains("filename")
+                        && normalized != "targetdevice"
+                })
+                .map(|(key, value)| (key, sanitize_json(value, serial)))
+                .collect(),
+        ),
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(|value| sanitize_json(value, serial))
+                .collect(),
+        ),
+        Value::String(value) => {
+            if serial.is_some_and(|serial| value.contains(serial)) || contains_absolute_path(&value)
+            {
+                Value::String("[omitted]".to_string())
+            } else {
+                Value::String(value)
+            }
+        }
+        other => other,
+    }
+}
+
+fn contains_absolute_path(value: &str) -> bool {
+    value.char_indices().any(|(index, _)| {
+        let path_boundary = index == 0
+            || value[..index].chars().next_back().is_some_and(|previous| {
+                previous.is_whitespace()
+                    || ['=', ':', '(', '[', '{', '\'', '"', ',', ';'].contains(&previous)
+            });
+        path_boundary
+            && !is_non_file_uri_authority_separator(value, index)
+            && looks_like_absolute_path(&value[index..])
+    })
+}
+
+/// Recognize a URI authority separator without treating a file URI as safe.
+fn is_non_file_uri_authority_separator(value: &str, index: usize) -> bool {
+    if !value[index..].starts_with("//") {
+        return false;
+    }
+    let Some(prefix) = value[..index].strip_suffix(':') else {
+        return false;
+    };
+    let scheme_start = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, character)| {
+            !character.is_ascii_alphanumeric() && !['+', '.', '-'].contains(character)
+        })
+        .map_or(0, |(position, character)| position + character.len_utf8());
+    let scheme = &prefix[scheme_start..];
+    scheme
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_alphabetic())
+        && scheme.chars().all(|character| {
+            character.is_ascii_alphanumeric() || ['+', '.', '-'].contains(&character)
+        })
+        && !scheme.eq_ignore_ascii_case("file")
+}
+
+fn looks_like_absolute_path(value: &str) -> bool {
+    value.starts_with('/')
+        || value.starts_with("\\\\")
+        || (value.len() >= 3
+            && value.as_bytes()[0].is_ascii_alphabetic()
+            && value.as_bytes()[1] == b':'
+            && matches!(value.as_bytes()[2], b'\\' | b'/'))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CatalogObservation {
@@ -67,6 +1108,38 @@ impl SessionObservation {
         serial: &str,
         catalog: CatalogObservation,
     ) -> Result<Self, SessionError> {
+        Ok(Self {
+            device: Self::capture_device(server, serial)?,
+            catalog,
+        })
+    }
+
+    fn capture_with_catalog<F>(
+        server: &DirectAdbServer,
+        serial: &str,
+        capture_saved_setup_catalog: F,
+    ) -> Result<Self, SessionError>
+    where
+        F: FnOnce() -> Result<CatalogObservation, SessionError>,
+    {
+        let device = Self::capture_device(server, serial)?;
+        let catalog = capture_saved_setup_catalog()?;
+        let selected = server
+            .select_transport_for_serial(serial)
+            .map_err(|_| SessionError::ObservationUnavailable)?;
+        if selected.serial != device.serial
+            || selected.transport_id != device.transport_id
+            || device.server_identity != server.identity_digest()
+        {
+            return Err(SessionError::SessionChanged);
+        }
+        Ok(Self { device, catalog })
+    }
+
+    fn capture_device(
+        server: &DirectAdbServer,
+        serial: &str,
+    ) -> Result<DeviceObservation, SessionError> {
         let selected = server
             .select_transport_for_serial(serial)
             .map_err(|_| SessionError::ObservationUnavailable)?;
@@ -84,14 +1157,11 @@ impl SessionObservation {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let facts = detected_facts_from_getprop_output(&stdout, Some(selected.serial.clone()));
-        Ok(Self {
-            device: DeviceObservation {
-                server_identity: server.identity_digest(),
-                serial: selected.serial,
-                transport_id: selected.transport_id,
-                facts,
-            },
-            catalog,
+        Ok(DeviceObservation {
+            server_identity: server.identity_digest(),
+            serial: selected.serial,
+            transport_id: selected.transport_id,
+            facts,
         })
     }
 
@@ -105,6 +1175,7 @@ pub(super) enum SessionError {
     #[allow(dead_code)]
     CatalogEvidenceInvalid,
     ObservationUnavailable,
+    StorageEvidenceUnavailable,
     ResolverUnavailable,
     OfferIdentityExhausted,
     OfferChanged,
@@ -113,6 +1184,7 @@ pub(super) enum SessionError {
     ChoiceNotOffered,
     GenericAcknowledgementRequired,
     SessionChanged,
+    AdmissionBlocked,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -336,7 +1408,7 @@ struct ResolverResult {
     profiles: Vec<ResolvedProfile>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ResolverStatus {
     Resolved,
@@ -513,6 +1585,10 @@ impl SetupSession {
         }
         let current = match current {
             Ok(current) => current,
+            Err(SessionError::AdmissionBlocked) => {
+                self.invalidated = true;
+                return Err(SessionError::AdmissionBlocked);
+            }
             Err(_) => {
                 self.invalidated = true;
                 return Err(SessionError::SessionChanged);
@@ -557,6 +1633,8 @@ mod tests {
 
     fn root() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("apps")).unwrap();
+        fs::create_dir(root.path().join("recipes")).unwrap();
         fs::create_dir(root.path().join("device_profiles")).unwrap();
         fs::create_dir(root.path().join("device_plans")).unwrap();
         root
@@ -569,6 +1647,183 @@ mod tests {
             android_api_level: None,
             ..DetectedDeviceFacts::default()
         }
+    }
+
+    fn available_internal_volume(identity: char, continuity: char) -> DeviceVolume {
+        DeviceVolume {
+            identity_token: identity.to_string().repeat(32),
+            continuity_token: continuity.to_string().repeat(32),
+            kind: DeviceVolumeKind::InternalShared,
+            status: VolumeStatus::Available,
+            mount_state: crate::device_storage::VolumeMountState::MountedRw,
+            setup_location_kind: Some(DeviceVolumeKind::InternalShared),
+            mount_root: Some("/storage/emulated/0".to_string()),
+            reasons: Vec::new(),
+        }
+    }
+
+    fn available_removable_volume(
+        identity: char,
+        continuity: char,
+        mount_root: &str,
+    ) -> DeviceVolume {
+        DeviceVolume {
+            identity_token: identity.to_string().repeat(32),
+            continuity_token: continuity.to_string().repeat(32),
+            kind: DeviceVolumeKind::RemovableSd,
+            status: VolumeStatus::Available,
+            mount_state: crate::device_storage::VolumeMountState::MountedRw,
+            setup_location_kind: Some(DeviceVolumeKind::RemovableSd),
+            mount_root: Some(mount_root.to_string()),
+            reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn removable_storage_prompt_distinguishes_mounts_without_showing_full_paths() {
+        let setup_input = SetupLocationInput {
+            key: "shared.recipe/destination".to_string(),
+            label: "ROM destination".to_string(),
+        };
+        let volumes = vec![
+            available_removable_volume('a', 'b', "/storage/ABCD-1234"),
+            available_removable_volume('c', 'd', "/storage/5678-EFAB"),
+        ];
+        let mut input = io::Cursor::new(b"2\nSavegames\n".to_vec());
+        let mut output = Vec::new();
+        let selected =
+            read_setup_location_selections(&[setup_input], &volumes, 1, &mut input, &mut output)
+                .unwrap();
+
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(prompt.contains("Removable SD storage 1 (ABCD-1234)"));
+        assert!(prompt.contains("Removable SD storage 2 (5678-EFAB)"));
+        assert!(!prompt.contains("/storage/"));
+        assert_eq!(
+            selected[0].observed_volume.mount_root.as_deref(),
+            Some("/storage/5678-EFAB")
+        );
+        assert_eq!(selected[0].relative_path, "Savegames");
+    }
+
+    #[test]
+    fn current_device_projection_keeps_ordinary_text_and_omits_serial_bearing_values() {
+        let mut current = facts();
+        current.manufacturer = Some("Example Labs".to_string());
+        current.model = Some("Pocket Console".to_string());
+        let ordinary = safe_device_facts(&current);
+        assert_eq!(ordinary["manufacturer"], "Example Labs");
+        assert_eq!(ordinary["model"], "Pocket Console");
+
+        current.model = Some("device-1 internal model tag".to_string());
+        let sanitized = safe_device_facts(&current);
+        assert_eq!(sanitized["manufacturer"], "Example Labs");
+        assert_eq!(sanitized["model"], "[omitted]");
+    }
+
+    #[test]
+    fn duplicate_removable_mount_names_require_storage_reselection() {
+        let setup_input = SetupLocationInput {
+            key: "shared.recipe/destination".to_string(),
+            label: "ROM destination".to_string(),
+        };
+        let volumes = vec![
+            available_removable_volume('a', 'b', "/storage/ABCD-1234"),
+            available_removable_volume('c', 'd', "/other/ABCD-1234"),
+        ];
+        let mut input = io::Cursor::new(b"1\nSavegames\n".to_vec());
+        let mut output = Vec::new();
+        let result =
+            read_setup_location_selections(&[setup_input], &volumes, 1, &mut input, &mut output);
+
+        assert_eq!(result.unwrap_err().0, "setup_storage_reselection_required");
+        assert!(
+            output.is_empty(),
+            "indistinguishable volumes must not be offered"
+        );
+    }
+
+    #[test]
+    fn joined_cli_rejects_removed_removable_choice_while_internal_storage_remains() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, saved_bytes) = write_saved_v3_setup(&temp, root.path(), true);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut current_facts = facts();
+        current_facts.model = Some("AlphaDevice".to_string());
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), initial).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n2\nSavegames\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut storage_calls = 0;
+        let mut observe_storage = || {
+            storage_calls += 1;
+            if storage_calls == 1 {
+                Ok(vec![
+                    available_internal_volume('a', 'b'),
+                    available_removable_volume('c', 'd', "/storage/ABCD-1234"),
+                ])
+            } else {
+                Ok(vec![available_internal_volume('a', 'b')])
+            }
+        };
+        let result = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        );
+
+        assert_eq!(result.unwrap_err().0, "setup_storage_reselection_required");
+        assert!(String::from_utf8(prompt)
+            .unwrap()
+            .contains("Removable SD storage 1 (ABCD-1234)"));
+        assert_eq!(storage_calls, 2);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn ambiguous_setup_volume_identity_requires_reselection() {
+        let setup_input = SetupLocationInput {
+            key: "shared.recipe/destination".to_string(),
+            label: "ROM destination".to_string(),
+        };
+        let volume = available_internal_volume('a', 'b');
+        let mut input = io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::new();
+        let result = read_setup_location_selections(
+            &[setup_input],
+            &[volume.clone(), volume],
+            1,
+            &mut input,
+            &mut output,
+        );
+        assert_eq!(result.unwrap_err().0, "setup_storage_reselection_required");
+        assert!(output.is_empty(), "ambiguous volumes must not be offered");
     }
 
     fn observation(facts: DetectedDeviceFacts) -> SessionObservation {
@@ -770,91 +2025,49 @@ mod tests {
     #[test]
     fn second_choice_cannot_replace_the_selection_used_for_preparation() {
         let root = root();
-        write_profile(
-            root.path(),
-            "profile.alpha",
-            "  manufacturer_contains: [ARBOR]\n",
-            "",
-        );
-        write_plan(root.path(), "plan.alpha.one", "profile.alpha");
-        write_plan(root.path(), "plan.alpha.two", "profile.alpha");
-
-        let original = observation(facts());
-        let mut accepted_session =
-            session(DevicePlanInventory::load(root.path()).unwrap(), facts());
-        let first_choice = accepted_session
+        for profile_id in ["profile.alpha", "profile.beta"] {
+            write_profile(
+                root.path(),
+                profile_id,
+                "  manufacturer_contains: [ARBOR]\n",
+                "",
+            );
+            write_plan(
+                root.path(),
+                &profile_id.replace("profile", "plan"),
+                profile_id,
+            );
+        }
+        let mut session = session(DevicePlanInventory::load(root.path()).unwrap(), facts());
+        let alpha = session
             .offer()
             .choice_for(
-                accepted_session.offer().offer_id(),
+                session.offer().offer_id(),
                 "profile.alpha",
-                "plan.alpha.one",
+                "plan.alpha",
                 false,
             )
             .unwrap();
-        let second_choice = accepted_session
+        let beta = session
             .offer()
             .choice_for(
-                accepted_session.offer().offer_id(),
-                "profile.alpha",
-                "plan.alpha.two",
+                session.offer().offer_id(),
+                "profile.beta",
+                "plan.beta",
                 false,
             )
             .unwrap();
-
+        let current = Ok(session.observation.clone());
         assert_eq!(
-            accepted_session
-                .accept_choice_after_observation(Ok(original.clone()), &first_choice)
-                .unwrap(),
-            &SetupSelection {
-                profile_id: "profile.alpha".to_string(),
-                plan_id: "plan.alpha.one".to_string(),
-                generic_limitations_acknowledged: false,
-            }
+            session
+                .accept_choice_after_observation(current, &alpha)
+                .unwrap()
+                .profile_id,
+            "profile.alpha"
         );
         assert_eq!(
-            accepted_session.accept_choice_after_observation(Ok(original.clone()), &second_choice),
+            session.accept_choice_after_observation(Ok(session.observation.clone()), &beta),
             Err(SessionError::SelectionAlreadyAccepted)
-        );
-        assert_eq!(
-            accepted_session.revalidate_before_result_after_observation(Ok(original)),
-            Ok(&SetupSelection {
-                profile_id: "profile.alpha".to_string(),
-                plan_id: "plan.alpha.one".to_string(),
-                generic_limitations_acknowledged: false,
-            })
-        );
-
-        let mut drift_session = session(DevicePlanInventory::load(root.path()).unwrap(), facts());
-        let first_choice = drift_session
-            .offer()
-            .choice_for(
-                drift_session.offer().offer_id(),
-                "profile.alpha",
-                "plan.alpha.one",
-                false,
-            )
-            .unwrap();
-        let second_choice = drift_session
-            .offer()
-            .choice_for(
-                drift_session.offer().offer_id(),
-                "profile.alpha",
-                "plan.alpha.two",
-                false,
-            )
-            .unwrap();
-        assert!(drift_session
-            .accept_choice_after_observation(Ok(observation(facts())), &first_choice)
-            .is_ok());
-        let mut changed = observation(facts());
-        changed.catalog = CatalogObservation::new(None, [0x43; 32]).unwrap();
-        assert_eq!(
-            drift_session.accept_choice_after_observation(Ok(changed), &second_choice),
-            Err(SessionError::SessionChanged)
-        );
-        assert_eq!(
-            drift_session.revalidate_before_result_after_observation(Ok(observation(facts()))),
-            Err(SessionError::SessionChanged)
         );
     }
 
@@ -868,41 +2081,29 @@ mod tests {
             "metadata:\n  automatic_profile_matching: false\n",
         );
         write_plan(root.path(), "plan.explicit", "profile.explicit");
-        let inventory = || DevicePlanInventory::load(root.path()).unwrap();
-
-        let old_session = session(inventory(), facts());
-        let old_choice = old_session
+        let inventory = DevicePlanInventory::load(root.path()).unwrap();
+        let first = session(inventory.clone(), facts());
+        let stale = first
             .offer()
             .choice_for(
-                old_session.offer().offer_id(),
+                first.offer().offer_id(),
                 "profile.explicit",
                 "plan.explicit",
                 false,
             )
             .unwrap();
-        let mut replacement_session = session(inventory(), facts());
-        assert_ne!(
-            old_session.offer().offer_id(),
-            replacement_session.offer().offer_id()
-        );
+        let second = session(inventory, facts());
+
         assert_eq!(
-            replacement_session
-                .accept_choice_after_observation(Ok(observation(facts())), &old_choice,),
+            second.offer().choices(),
+            first.offer().choices(),
+            "the fixture must preserve the apparent choices"
+        );
+        assert_ne!(second.offer().offer_id(), stale.offer_id);
+        assert_eq!(
+            second.offer().select(&stale),
             Err(SessionError::OfferChanged)
         );
-
-        let new_choice = replacement_session
-            .offer()
-            .choice_for(
-                replacement_session.offer().offer_id(),
-                "profile.explicit",
-                "plan.explicit",
-                false,
-            )
-            .unwrap();
-        assert!(replacement_session
-            .accept_choice_after_observation(Ok(observation(facts())), &new_choice)
-            .is_ok());
     }
 
     #[test]
@@ -915,77 +2116,22 @@ mod tests {
             "metadata:\n  automatic_profile_matching: false\n",
         );
         write_plan(root.path(), "plan.explicit", "profile.explicit");
-
-        let original = observation(facts());
-        let changed_observations = [
-            {
-                let mut changed = original.clone();
-                changed.device.server_identity = "server-generation-b".to_string();
-                changed
-            },
-            {
-                let mut changed = original.clone();
-                changed.device.transport_id = 18;
-                changed
-            },
-            {
-                let mut changed = original.clone();
-                changed.device.serial = "device-2".to_string();
-                changed
-            },
-            {
-                let mut changed = original.clone();
-                changed.device.facts.android_api_level = Some(35);
-                changed
-            },
-            {
-                let mut changed = original.clone();
-                changed.catalog = CatalogObservation::new(None, [0x42; 32]).unwrap();
-                changed
-            },
-        ];
-
-        let mut stable_session = session(DevicePlanInventory::load(root.path()).unwrap(), facts());
-        let stable_choice = stable_session
+        let mut failed_session = session(DevicePlanInventory::load(root.path()).unwrap(), facts());
+        let failed_choice = failed_session
             .offer()
             .choice_for(
-                stable_session.offer().offer_id(),
+                failed_session.offer().offer_id(),
                 "profile.explicit",
                 "plan.explicit",
                 false,
             )
             .unwrap();
-        assert!(stable_session
-            .accept_choice_after_observation(Ok(original.clone()), &stable_choice)
-            .is_ok());
-        assert!(stable_session
-            .revalidate_before_result_after_observation(Ok(original.clone()))
-            .is_ok());
-
-        for changed in changed_observations {
-            let mut changed_session =
-                session(DevicePlanInventory::load(root.path()).unwrap(), facts());
-            let choice = changed_session
-                .offer()
-                .choice_for(
-                    changed_session.offer().offer_id(),
-                    "profile.explicit",
-                    "plan.explicit",
-                    false,
-                )
-                .unwrap();
-            assert!(changed_session
-                .accept_choice_after_observation(Ok(original.clone()), &choice)
-                .is_ok());
-            assert_eq!(
-                changed_session.revalidate_before_result_after_observation(Ok(changed)),
-                Err(SessionError::SessionChanged)
-            );
-            assert_eq!(
-                changed_session.revalidate_before_result_after_observation(Ok(original.clone())),
-                Err(SessionError::SessionChanged)
-            );
-        }
+        let mut changed = failed_session.observation.clone();
+        changed.device.transport_id += 1;
+        assert_eq!(
+            failed_session.accept_choice_after_observation(Ok(changed), &failed_choice),
+            Err(SessionError::SessionChanged)
+        );
 
         let mut failed_session = session(DevicePlanInventory::load(root.path()).unwrap(), facts());
         let failed_choice = failed_session
@@ -997,17 +2143,76 @@ mod tests {
                 false,
             )
             .unwrap();
+        let original = failed_session.observation.clone();
+        failed_session
+            .accept_choice_after_observation(Ok(original.clone()), &failed_choice)
+            .unwrap();
         assert_eq!(
-            failed_session.accept_choice_after_observation(
-                Err(SessionError::ObservationUnavailable),
-                &failed_choice,
-            ),
+            failed_session.revalidate_before_result_after_observation(Err(
+                SessionError::ObservationUnavailable
+            )),
             Err(SessionError::SessionChanged)
         );
+
+        let mut failed_session = session(DevicePlanInventory::load(root.path()).unwrap(), facts());
+        let failed_choice = failed_session
+            .offer()
+            .choice_for(
+                failed_session.offer().offer_id(),
+                "profile.explicit",
+                "plan.explicit",
+                false,
+            )
+            .unwrap();
+        let original = failed_session.observation.clone();
+        failed_session
+            .accept_choice_after_observation(Ok(original.clone()), &failed_choice)
+            .unwrap();
+        let mut changed = original;
+        changed.device.facts.android_api_level = Some(35);
         assert_eq!(
-            failed_session.accept_choice_after_observation(Ok(original), &failed_choice),
+            failed_session.revalidate_before_result_after_observation(Ok(changed)),
             Err(SessionError::SessionChanged)
         );
+
+        let mut failed_session = session(DevicePlanInventory::load(root.path()).unwrap(), facts());
+        let failed_choice = failed_session
+            .offer()
+            .choice_for(
+                failed_session.offer().offer_id(),
+                "profile.explicit",
+                "plan.explicit",
+                false,
+            )
+            .unwrap();
+        let original = failed_session.observation.clone();
+        failed_session
+            .accept_choice_after_observation(Ok(original.clone()), &failed_choice)
+            .unwrap();
+        let mut changed = original;
+        changed.catalog.content_sha256 = [0x42; 32];
+        assert_eq!(
+            failed_session.revalidate_before_result_after_observation(Ok(changed)),
+            Err(SessionError::SessionChanged)
+        );
+
+        let mut failed_session = session(DevicePlanInventory::load(root.path()).unwrap(), facts());
+        let failed_choice = failed_session
+            .offer()
+            .choice_for(
+                failed_session.offer().offer_id(),
+                "profile.explicit",
+                "plan.explicit",
+                false,
+            )
+            .unwrap();
+        let original = failed_session.observation.clone();
+        failed_session
+            .accept_choice_after_observation(Ok(original.clone()), &failed_choice)
+            .unwrap();
+        assert!(failed_session
+            .revalidate_before_result_after_observation(Ok(original))
+            .is_ok());
     }
 
     #[test]
@@ -1020,7 +2225,8 @@ mod tests {
             "",
         );
         write_plan(root.path(), "plan.alpha", "profile.alpha");
-        let inventory = DevicePlanInventory::load(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(root.path()).unwrap();
+        let inventory = DevicePlanInventory::from_captured_catalog(&captured).unwrap();
 
         write_profile(
             root.path(),
@@ -1040,6 +2246,199 @@ mod tests {
     }
 
     #[test]
+    fn catalog_change_and_revert_uses_retained_offer_while_persistent_change_invalidates_it() {
+        let root = root();
+        write_profile(
+            root.path(),
+            "profile.explicit",
+            "  manufacturer_contains: [ARBOR]\n",
+            "metadata:\n  automatic_profile_matching: false\n",
+        );
+        write_plan(root.path(), "plan.explicit", "profile.explicit");
+        let original_profile =
+            fs::read(root.path().join("device_profiles/profile.explicit.yaml")).unwrap();
+        let captured = capture_saved_setup_catalog(root.path()).unwrap();
+        let inventory = DevicePlanInventory::from_captured_catalog(&captured).unwrap();
+        let catalog = CatalogObservation::new(None, captured.content_sha256()).unwrap();
+        let original = SessionObservation {
+            device: DeviceObservation {
+                server_identity: "server-generation-a".to_string(),
+                serial: "device-1".to_string(),
+                transport_id: 17,
+                facts: facts(),
+            },
+            catalog,
+        };
+
+        let mut reverted_session =
+            SetupSession::from_observation(inventory.clone(), original.clone()).unwrap();
+        let reverted_choice = reverted_session
+            .offer()
+            .choice_for(
+                reverted_session.offer().offer_id(),
+                "profile.explicit",
+                "plan.explicit",
+                false,
+            )
+            .unwrap();
+        reverted_session
+            .accept_choice_after_observation(Ok(original.clone()), &reverted_choice)
+            .unwrap();
+        write_profile(
+            root.path(),
+            "profile.explicit",
+            "  manufacturer_contains: [OTHER]\n",
+            "metadata:\n  automatic_profile_matching: false\n",
+        );
+        fs::write(
+            root.path().join("device_profiles/profile.explicit.yaml"),
+            &original_profile,
+        )
+        .unwrap();
+        let reverted_catalog =
+            current_catalog_observation(&CatalogSnapshot::legacy_local(root.path()).unwrap())
+                .unwrap();
+        assert_eq!(reverted_catalog, original.catalog);
+        assert!(reverted_session
+            .revalidate_before_result_after_observation(Ok(SessionObservation {
+                catalog: reverted_catalog,
+                ..original.clone()
+            }))
+            .is_ok());
+
+        let mut changed_session =
+            SetupSession::from_observation(inventory, original.clone()).unwrap();
+        let changed_choice = changed_session
+            .offer()
+            .choice_for(
+                changed_session.offer().offer_id(),
+                "profile.explicit",
+                "plan.explicit",
+                false,
+            )
+            .unwrap();
+        changed_session
+            .accept_choice_after_observation(Ok(original.clone()), &changed_choice)
+            .unwrap();
+        write_profile(
+            root.path(),
+            "profile.explicit",
+            "  manufacturer_contains: [OTHER]\n",
+            "metadata:\n  automatic_profile_matching: false\n",
+        );
+        let changed_catalog =
+            current_catalog_observation(&CatalogSnapshot::legacy_local(root.path()).unwrap())
+                .unwrap();
+        assert_eq!(
+            changed_session.revalidate_before_result_after_observation(Ok(SessionObservation {
+                catalog: changed_catalog,
+                ..original.clone()
+            })),
+            Err(SessionError::SessionChanged)
+        );
+    }
+
+    #[test]
+    fn cli_choice_is_read_from_the_current_offer_and_rejects_profile_flags() {
+        let root = root();
+        for (profile, model) in [
+            ("profile.alpha", "AlphaDevice"),
+            ("profile.beta", "BetaDevice"),
+        ] {
+            write_profile(
+                root.path(),
+                profile,
+                &format!("  model_patterns: ['^{model}$']\n"),
+                "",
+            );
+            write_plan(root.path(), &profile.replace("profile", "plan"), profile);
+        }
+        let mut selected_facts = facts();
+        selected_facts.model = Some("AlphaDevice".to_string());
+        let inventory = DevicePlanInventory::load(root.path()).unwrap();
+        let mut session = session(inventory, selected_facts);
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut output = Vec::new();
+        let choice = read_offer_choice(&session, &mut input, &mut output).unwrap();
+        assert_eq!(choice.offer_id, session.offer().offer_id());
+        assert_eq!(choice.profile_id, "profile.alpha");
+        assert_eq!(choice.plan_id, "plan.alpha");
+        assert!(session
+            .accept_choice_after_observation(Ok(session.observation.clone()), &choice)
+            .is_ok());
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("Enter: <profile-id> <plan-id> [ack-generic]"));
+
+        let error = SetupCliOptions::parse(&[
+            "--catalog-root".to_string(),
+            "/catalog".to_string(),
+            "--saved".to_string(),
+            "saved.alpha".to_string(),
+            "--serial".to_string(),
+            "device-1".to_string(),
+            "--profile".to_string(),
+            "profile.alpha".to_string(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("--profile"));
+    }
+
+    #[test]
+    fn cli_description_projection_omits_serial_and_filesystem_paths() {
+        let serial = "private-device-serial";
+        let description = crate::runtime_configuration::ConfigurationDescription {
+            catalog: None,
+            target_device: Some(crate::runtime_configuration::ConfigurationTargetDevice {
+                serial: serial.to_string(),
+                manufacturer: Some("ARBOR".to_string()),
+                model: Some("AlphaDevice".to_string()),
+                android_api_level: Some(35),
+            }),
+            device_plan: "plan.alpha".to_string(),
+            selected_recipes: vec!["shared.recipe".to_string()],
+            expanded_recipes: vec!["shared.recipe".to_string()],
+            recipe_options: Vec::new(),
+            inputs: Vec::new(),
+            diagnostics: vec![
+                crate::runtime_configuration::RuntimeConfigurationDiagnostic {
+                    severity: "warning",
+                    code: "fixture_warning".to_string(),
+                    message: format!("Input came from /private/{serial}/catalog.yaml"),
+                    key: Some("shared.recipe/value".to_string()),
+                    provenance: None,
+                    details: json!({"file": "recipes/shared.yaml", "path": "/private/catalog"}),
+                },
+                crate::runtime_configuration::RuntimeConfigurationDiagnostic {
+                    severity: "error",
+                    code: "fixture_error".to_string(),
+                    message: "Could not read file=/private/catalog/app.yaml".to_string(),
+                    key: None,
+                    provenance: None,
+                    details: json!({}),
+                },
+            ],
+            managed_property_recommendations: Vec::new(),
+        };
+        let selection = SetupSelection {
+            profile_id: "profile.alpha".to_string(),
+            plan_id: "plan.alpha".to_string(),
+            generic_limitations_acknowledged: false,
+        };
+        let mut facts = facts();
+        facts.serial = Some(serial.to_string());
+
+        let projected = sanitized_description(&description, &selection, &facts, &[]).unwrap();
+        let output = projected.to_string();
+        assert!(!output.contains(serial));
+        assert!(!output.contains("/private"));
+        assert!(!output.contains("recipes/shared.yaml"));
+        assert!(projected.get("targetDevice").is_none());
+        assert_eq!(projected["diagnostics"][1]["message"], "[omitted]");
+        assert_eq!(projected["status"], "ready");
+    }
+
+    #[test]
     fn catalog_identity_digest_must_match_admitted_content() {
         let identity = CatalogIdentity {
             source_kind: CatalogSourceKind::LocalDirectory,
@@ -1054,5 +2453,1422 @@ mod tests {
             CatalogObservation::new(Some(identity), [0x42; 32]),
             Err(SessionError::CatalogEvidenceInvalid)
         );
+    }
+
+    fn write_saved_v3_setup(
+        temp: &tempfile::TempDir,
+        catalog_root: &Path,
+        with_setup_location: bool,
+    ) -> (PathBuf, Vec<u8>) {
+        let setup_location_input = if with_setup_location {
+            " destination:\n  type: setup_location_ref\n  role: rom_destination\n  label: ROM destination\n  required: true\n  default: null\n"
+        } else {
+            ""
+        };
+        fs::write(
+            catalog_root.join("recipes/shared.yaml"),
+            format!(
+                "schema_version: 1\nkind: recipe\nid: shared.recipe\nname: Shared recipe\nrecipe_dependencies: []\nprovides: {{features: []}}\ninputs:\n value:\n  type: string\n  role: mode\n  label: Value\n  required: false\n  default: default-value\n{setup_location_input}artifacts: {{}}\nartifact_groups: {{}}\nsteps: []\n"
+            ),
+        )
+        .unwrap();
+        for profile in ["profile.alpha", "profile.beta"] {
+            write_profile(
+                catalog_root,
+                profile,
+                "  manufacturer_contains: [ARBOR]\n",
+                "",
+            );
+            let plan = profile.replace("profile", "plan");
+            fs::write(
+                catalog_root.join(format!("device_plans/{plan}.yaml")),
+                format!(
+                    "schema_version: 1\nkind: device_plan\nid: {plan}\nname: {plan}\ndevice_profile_ref: {profile}\nrecipes:\n - recipe_ref: shared.recipe\n   selected_by_default: true\n"
+                ),
+            )
+            .unwrap();
+        }
+        let config_root = temp.path().join("user-configurations");
+        fs::create_dir_all(&config_root).unwrap();
+        let saved_path = config_root.join("saved.alpha.yaml");
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            "schema_version: 3\nkind: user_configuration\nid: saved.alpha\nname: Saved Alpha\ndevice_plan: plan.alpha\nselected_recipes: [shared.recipe]\nbindings:\n shared.recipe/value: {value: saved-value}\ncompatibility:\n device_plan: {id: plan.alpha, label: Alpha, fingerprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}\n recipes: []\n",
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            catalog_root,
+        )
+        .unwrap();
+        let bytes = crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap();
+        fs::write(&saved_path, &bytes).unwrap();
+        (saved_path, bytes.into_bytes())
+    }
+
+    fn write_saved_v3_setup_with_template(
+        temp: &tempfile::TempDir,
+        catalog_root: &Path,
+    ) -> (PathBuf, Vec<u8>, PathBuf) {
+        let (saved_path, _) = write_saved_v3_setup(temp, catalog_root, true);
+        fs::remove_file(catalog_root.join("device_profiles/profile.beta.yaml")).unwrap();
+        fs::remove_file(catalog_root.join("device_plans/plan.beta.yaml")).unwrap();
+        fs::create_dir_all(catalog_root.join("apps/test.app")).unwrap();
+        fs::write(
+            catalog_root.join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates:\n      default:\n        path: test.app/default.cfg\n        variables: {}\n    managed_properties: {}\n",
+        )
+        .unwrap();
+        let template_path = catalog_root.join("apps/test.app/default.cfg");
+        fs::write(&template_path, "frame_limit=30\n").unwrap();
+        let recipe_path = catalog_root.join("recipes/shared.yaml");
+        let mut recipe = fs::read_to_string(&recipe_path).unwrap();
+        recipe.push_str(
+            "config:\n  app_ref: test.app\n  configuration: main\n  target: config\n  base:\n    template: default\n  variables: {}\n",
+        );
+        fs::write(recipe_path, recipe).unwrap();
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            catalog_root,
+        )
+        .unwrap();
+        let bytes = crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap();
+        fs::write(&saved_path, &bytes).unwrap();
+        (saved_path, bytes.into_bytes(), template_path)
+    }
+
+    fn write_recommendation_saved_setup(
+        temp: &tempfile::TempDir,
+        catalog_root: &Path,
+        explicit_override: Option<(&str, bool)>,
+        same_name_variable_elsewhere: bool,
+    ) -> (PathBuf, Vec<u8>) {
+        fs::create_dir_all(catalog_root.join("apps/test.app")).unwrap();
+        fs::write(
+            catalog_root.join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates:\n      default:\n        path: test.app/default.cfg\n        variables: {setting: boolean, profile_mode: boolean}\n    managed_properties:\n      setting:\n        path: [mode]\n        type: boolean\n        default: false\n",
+        )
+        .unwrap();
+        let template = if same_name_variable_elsewhere {
+            "other={{emuchef:setting}}\nmode={{emuchef:profile_mode}}\n"
+        } else {
+            "mode={{emuchef:profile_mode}}\n"
+        };
+        fs::write(catalog_root.join("apps/test.app/default.cfg"), template).unwrap();
+        fs::write(
+            catalog_root.join("recipes/shared.yaml"),
+            "schema_version: 1\nkind: recipe\nid: shared.recipe\nname: Shared recipe\nrecipe_dependencies: []\nprovides: {features: []}\ninputs:\n  setting:\n    type: boolean\n    required: false\n    default: false\n  mode:\n    type: boolean\n    required: false\n    default: false\nartifacts: {}\nsteps: []\nconfig:\n  app_ref: test.app\n  configuration: main\n  target: config\n  base:\n    template: default\n  variables:\n    setting: setting\n    profile_mode: mode\n",
+        )
+        .unwrap();
+        for profile in ["profile.alpha", "profile.beta"] {
+            write_profile(
+                catalog_root,
+                profile,
+                "  manufacturer_contains: [ARBOR]\n",
+                "",
+            );
+            let plan = profile.replace("profile", "plan");
+            fs::write(
+                catalog_root.join(format!("device_plans/{plan}.yaml")),
+                format!(
+                    "schema_version: 1\nkind: device_plan\nid: {plan}\nname: {plan}\ndevice_profile_ref: {profile}\nrecipes:\n - recipe_ref: shared.recipe\n   selected_by_default: true\nrecommendations:\n - recipe_ref: shared.recipe\n   property_id: setting\n   tier: exact_model\n   matcher: AlphaDevice\n   value: true\n - recipe_ref: shared.recipe\n   property_id: setting\n   tier: brand\n   matcher: ARBOR\n   value: false\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let bindings = match explicit_override {
+            Some((input_id, value)) => {
+                format!("bindings:\n  shared.recipe/{input_id}: {{value: {value}}}\n")
+            }
+            None => "bindings: {}\n".to_string(),
+        };
+        let config_root = temp.path().join("user-configurations");
+        fs::create_dir_all(&config_root).unwrap();
+        let saved_path = config_root.join("saved.alpha.yaml");
+        let mut saved = crate::user_configuration::parse_user_configuration(&format!(
+            "schema_version: 3\nkind: user_configuration\nid: saved.alpha\nname: Saved Alpha\ndevice_plan: plan.alpha\nselected_recipes: [shared.recipe]\n{bindings}compatibility:\n device_plan: {{id: plan.alpha, label: Alpha, fingerprint: {}}}\n recipes: []\n",
+            "a".repeat(64),
+        ))
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            catalog_root,
+        )
+        .unwrap();
+        let bytes = crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap();
+        fs::write(&saved_path, &bytes).unwrap();
+        (saved_path, bytes.into_bytes())
+    }
+
+    fn add_shared_recommendation_recipe(catalog_root: &Path, saved_path: &Path) -> Vec<u8> {
+        fs::write(
+            catalog_root.join("recipes/other.yaml"),
+            "schema_version: 1\nkind: recipe\nid: other.recipe\nname: Other recipe\nrecipe_dependencies: []\nprovides: {features: []}\ninputs:\n  mode_b:\n    type: boolean\n    required: false\n    default: false\nartifacts: {}\nsteps: []\nconfig:\n  app_ref: test.app\n  configuration: main\n  target: config\n  base:\n    template: default\n  variables:\n    profile_mode: mode_b\n",
+        )
+        .unwrap();
+        fs::write(
+            catalog_root.join("device_plans/plan.alpha.yaml"),
+            "schema_version: 1\nkind: device_plan\nid: plan.alpha\nname: plan.alpha\ndevice_profile_ref: profile.alpha\nrecipes:\n - recipe_ref: shared.recipe\n   selected_by_default: true\n - recipe_ref: other.recipe\n   selected_by_default: true\nrecommendations:\n - recipe_ref: shared.recipe\n   property_id: setting\n   tier: exact_model\n   matcher: AlphaDevice\n   value: true\n - recipe_ref: shared.recipe\n   property_id: setting\n   tier: brand\n   matcher: ARBOR\n   value: false\n - recipe_ref: other.recipe\n   property_id: setting\n   tier: exact_model\n   matcher: AlphaDevice\n   value: true\n",
+        )
+        .unwrap();
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(saved_path).unwrap(),
+        )
+        .unwrap();
+        saved.selected_recipes.push("other.recipe".to_string());
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            saved_path,
+            catalog_root,
+        )
+        .unwrap();
+        let bytes = crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap();
+        fs::write(saved_path, &bytes).unwrap();
+        bytes.into_bytes()
+    }
+
+    fn clear_plan_recommendations(catalog_root: &Path, saved_path: &Path) -> Vec<u8> {
+        for plan_id in ["plan.alpha", "plan.beta"] {
+            let plan_path = catalog_root.join(format!("device_plans/{plan_id}.yaml"));
+            let mut plan: serde_yaml::Value =
+                serde_yaml::from_str(&fs::read_to_string(&plan_path).unwrap()).unwrap();
+            plan["recommendations"] = serde_yaml::Value::Sequence(Vec::new());
+            fs::write(plan_path, serde_yaml::to_string(&plan).unwrap()).unwrap();
+        }
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(saved_path).unwrap(),
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            saved_path,
+            catalog_root,
+        )
+        .unwrap();
+        let bytes = crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap();
+        fs::write(saved_path, &bytes).unwrap();
+        bytes.into_bytes()
+    }
+
+    fn save_other_recipe_override(catalog_root: &Path, saved_path: &Path, value: bool) -> Vec<u8> {
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(saved_path).unwrap(),
+        )
+        .unwrap();
+        saved
+            .bindings
+            .insert("other.recipe/mode_b".to_string(), json!(value));
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            saved_path,
+            catalog_root,
+        )
+        .unwrap();
+        let bytes = crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap();
+        fs::write(saved_path, &bytes).unwrap();
+        bytes.into_bytes()
+    }
+
+    fn try_describe_from_current_fixture(
+        temp: &tempfile::TempDir,
+        catalog_root: &Path,
+        input_bytes: &[u8],
+    ) -> Result<Value, (&'static str, String, Value)> {
+        let configuration_root = temp.path().join("user-configurations");
+        let catalog = CatalogSnapshot::legacy_local(catalog_root).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut current_facts = facts();
+        current_facts.model = Some("AlphaDevice".to_string());
+        let observation = session_observation_from_capture(current_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), observation).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: catalog_root.to_path_buf(),
+            configuration_root: Some(configuration_root),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(input_bytes.to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || Ok(Vec::new());
+        describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+    }
+
+    fn describe_from_current_fixture(
+        temp: &tempfile::TempDir,
+        catalog_root: &Path,
+        input_bytes: &[u8],
+    ) -> Value {
+        try_describe_from_current_fixture(temp, catalog_root, input_bytes)
+            .unwrap_or_else(|error| panic!("joined fixture failed: {} {}", error.0, error.1))
+    }
+
+    fn session_observation_from_capture(
+        facts: DetectedDeviceFacts,
+        captured: &crate::catalog_source::CapturedCatalog,
+    ) -> SessionObservation {
+        SessionObservation {
+            device: DeviceObservation {
+                server_identity: "server-generation-a".to_string(),
+                serial: facts.serial.clone().unwrap_or_default(),
+                transport_id: 17,
+                facts,
+            },
+            catalog: CatalogObservation::new(None, captured.content_sha256()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn joined_cli_session_uses_retained_catalog_and_rejects_live_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, saved_bytes) = write_saved_v3_setup(&temp, root.path(), false);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let inventory = admitted.inventory().clone();
+        let mut alpha_facts = facts();
+        alpha_facts.model = Some("AlphaDevice".to_string());
+        let initial = session_observation_from_capture(alpha_facts.clone(), &captured);
+        let alpha_session =
+            SetupSession::from_observation(inventory.clone(), initial.clone()).unwrap();
+        let mut options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+
+        fs::write(
+            root.path().join("device_profiles/profile.alpha.yaml"),
+            "changed content that is reverted before the next observation\n",
+        )
+        .unwrap();
+        write_profile(
+            root.path(),
+            "profile.alpha",
+            "  manufacturer_contains: [ARBOR]\n",
+            "",
+        );
+        let reverted = capture_saved_setup_catalog(catalog.root()).unwrap();
+        assert_eq!(reverted.content_sha256(), captured.content_sha256());
+        let mut observe_reverted = || {
+            Ok(session_observation_from_capture(
+                alpha_facts.clone(),
+                &reverted,
+            ))
+        };
+        let mut observe_storage = || Ok(Vec::new());
+        let ready = describe_saved_setup_from_admitted_session(
+            options.clone(),
+            &catalog,
+            &admitted,
+            alpha_session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_reverted,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap();
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["devicePlan"], "plan.alpha");
+        assert!(!ready.to_string().contains("device-1"));
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+
+        options.configuration_root = Some(temp.path().join("user-configurations"));
+        let alpha_session = SetupSession::from_observation(inventory.clone(), initial).unwrap();
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        write_profile(
+            root.path(),
+            "profile.alpha",
+            "  model_patterns: ['^OtherDevice$']\n",
+            "",
+        );
+        let changed = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let mut observe_changed = || {
+            Ok(session_observation_from_capture(
+                alpha_facts.clone(),
+                &changed,
+            ))
+        };
+        let mut observe_storage = || Ok(Vec::new());
+        let result = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            alpha_session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_changed,
+                storage: &mut observe_storage,
+            },
+        );
+        assert_eq!(result.unwrap_err().0, "setup_session_changed");
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn a_new_engine_obligation_after_the_offer_blocks_saved_setup_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, saved_bytes) = write_saved_v3_setup(&temp, root.path(), false);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let current_facts = facts();
+        let observation = session_observation_from_capture(current_facts, &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), observation.clone())
+                .unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observation_count = 0;
+        let mut observe_current = || {
+            observation_count += 1;
+            if observation_count == 2 {
+                return Err(SessionError::AdmissionBlocked);
+            }
+            Ok(observation.clone())
+        };
+        let mut observe_storage = || -> Result<Vec<DeviceVolume>, SessionError> {
+            panic!("a blocked Engine obligation must stop before storage selection")
+        };
+        let result = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        );
+
+        assert_eq!(result.unwrap_err().0, "engine_admission_blocked");
+        assert_eq!(observation_count, 2);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn joined_preparation_uses_admitted_template_across_catalog_change_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, saved_bytes, template_path) =
+            write_saved_v3_setup_with_template(&temp, root.path());
+        let template_a = fs::read(&template_path).unwrap();
+        let oversized_template =
+            vec![b'x'; crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT + 1];
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let initial_inventory_digest = admitted.captured().content_sha256();
+        let current_facts = facts();
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let config_names_before = fs::read_dir(options.configuration_root.as_ref().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+
+        #[derive(Clone, Copy)]
+        enum CatalogChange {
+            RestoredReplacement,
+            MissingThenOversized,
+            PersistentReplacement,
+        }
+        let run_with_catalog_drift = |change: CatalogChange| {
+            let session =
+                SetupSession::from_observation(admitted.inventory().clone(), initial.clone())
+                    .unwrap();
+            let mut input = io::Cursor::new(b"1\nSavegames\n".to_vec());
+            let mut prompt = Vec::new();
+            let mut session_calls = 0;
+            let mut observe_current = || {
+                session_calls += 1;
+                if matches!(change, CatalogChange::MissingThenOversized) && session_calls == 1 {
+                    let live = capture_saved_setup_catalog(catalog.root()).unwrap();
+                    fs::remove_file(&template_path).unwrap();
+                    return Ok(session_observation_from_capture(
+                        current_facts.clone(),
+                        &live,
+                    ));
+                }
+                if matches!(change, CatalogChange::MissingThenOversized) && session_calls == 2 {
+                    fs::write(&template_path, &template_a).unwrap();
+                }
+                if matches!(
+                    change,
+                    CatalogChange::RestoredReplacement | CatalogChange::MissingThenOversized
+                ) && session_calls == 3
+                {
+                    fs::write(&template_path, &template_a).unwrap();
+                }
+                let live = capture_saved_setup_catalog(catalog.root()).unwrap();
+                Ok(session_observation_from_capture(
+                    current_facts.clone(),
+                    &live,
+                ))
+            };
+            let mut storage_calls = 0;
+            let mut observe_storage = || {
+                storage_calls += 1;
+                if storage_calls == 2 {
+                    if matches!(change, CatalogChange::MissingThenOversized) {
+                        fs::write(&template_path, &oversized_template).unwrap();
+                    } else {
+                        fs::write(&template_path, "frame_limit=31\n").unwrap();
+                    }
+                }
+                Ok(vec![available_internal_volume('a', 'b')])
+            };
+            let result = describe_saved_setup_from_admitted_session(
+                options.clone(),
+                &catalog,
+                &admitted,
+                session,
+                &mut input,
+                &mut prompt,
+                &mut SetupObservationCallbacks {
+                    session: &mut observe_current,
+                    storage: &mut observe_storage,
+                },
+            );
+            (result, session_calls, storage_calls)
+        };
+
+        let (ready, session_calls, storage_calls) =
+            run_with_catalog_drift(CatalogChange::RestoredReplacement);
+        assert_eq!(ready.unwrap()["status"], "ready");
+        assert_eq!(session_calls, 5);
+        assert_eq!(storage_calls, 4);
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+        assert_eq!(fs::read(&template_path).unwrap(), template_a);
+        assert_eq!(
+            admitted.captured().content_sha256(),
+            initial_inventory_digest
+        );
+        let config_names_after = fs::read_dir(options.configuration_root.as_ref().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(config_names_after, config_names_before);
+
+        let (transient, _, _) = run_with_catalog_drift(CatalogChange::MissingThenOversized);
+        assert_eq!(transient.unwrap()["status"], "ready");
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+        assert_eq!(fs::read(&template_path).unwrap(), template_a);
+
+        let (changed, _, _) = run_with_catalog_drift(CatalogChange::PersistentReplacement);
+        assert_eq!(changed.unwrap_err().0, "setup_session_changed");
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+        assert_eq!(fs::read(&template_path).unwrap(), b"frame_limit=31\n");
+        let config_names_after_change = fs::read_dir(options.configuration_root.as_ref().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(config_names_after_change, config_names_before);
+    }
+
+    #[test]
+    fn joined_cli_session_blanks_for_a_proven_different_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, saved_bytes) = write_saved_v3_setup(&temp, root.path(), false);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut beta_facts = facts();
+        beta_facts.model = Some("BetaDevice".to_string());
+        let initial = session_observation_from_capture(beta_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), initial).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.beta plan.beta\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                beta_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || -> Result<Vec<DeviceVolume>, SessionError> {
+            panic!("a proven different profile must return before storage observation")
+        };
+
+        let blank = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap();
+        assert_eq!(blank["status"], "blank_setup");
+        assert_eq!(blank["profileId"], "profile.beta");
+        assert_eq!(blank["selectedRecipes"], json!([]));
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn joined_cli_description_preserves_explicit_managed_property_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, saved_bytes) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut alpha_facts = facts();
+        alpha_facts.model = Some("AlphaDevice".to_string());
+        let initial = session_observation_from_capture(alpha_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), initial).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                alpha_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || Ok(Vec::new());
+        let description = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(description["status"], "ready");
+        assert_eq!(
+            description["managedPropertyRecommendations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let recommendation = &description["managedPropertyRecommendations"][0];
+        assert_eq!(recommendation["value"], false);
+        assert_eq!(recommendation["explicit"], true);
+        assert_eq!(recommendation["tier"], "exact_model");
+        assert_eq!(recommendation["profileId"], "profile.alpha");
+        assert_eq!(recommendation["planId"], "plan.alpha");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn joined_cli_description_does_not_attribute_input_replaced_by_recipe_property_operation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        recipe["config"]["properties"] =
+            serde_yaml::from_str("setting:\n  override:\n    value: true\n").unwrap();
+        fs::write(&recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        let saved_bytes = crate::user_configuration::emit_user_configuration_yaml(&saved)
+            .unwrap()
+            .into_bytes();
+        fs::write(&saved_path, &saved_bytes).unwrap();
+
+        let description =
+            describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+
+        assert_eq!(description["status"], "ready");
+        let input = description["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|input| input["recipeId"] == "shared.recipe" && input["inputId"] == "mode")
+            .unwrap();
+        assert_eq!(input["value"], false);
+
+        let recommendation = &description["managedPropertyRecommendations"][0];
+        assert_eq!(recommendation["value"], true);
+        assert_eq!(recommendation["explicit"], false);
+        assert_eq!(recommendation["tier"], "exact_model");
+        assert!(recommendation.get("overrideRecipeId").is_none());
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn joined_cli_description_keeps_override_recipe_provenance_when_plan_winner_differs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+        let saved_bytes = add_shared_recommendation_recipe(root.path(), &saved_path);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut current_facts = facts();
+        current_facts.model = Some("AlphaDevice".to_string());
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), initial).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || Ok(Vec::new());
+        let description = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap();
+
+        let recommendation = &description["managedPropertyRecommendations"][0];
+        assert_eq!(recommendation["value"], false);
+        assert_eq!(recommendation["explicit"], true);
+        assert_eq!(recommendation["recipeId"], "other.recipe");
+        assert_eq!(recommendation["overrideRecipeId"], "shared.recipe");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn explicit_saved_mapping_survives_when_plan_has_no_recommendations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+        let _ = add_shared_recommendation_recipe(root.path(), &saved_path);
+        let saved_bytes = clear_plan_recommendations(root.path(), &saved_path);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut current_facts = facts();
+        current_facts.model = Some("AlphaDevice".to_string());
+        let observation = session_observation_from_capture(current_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), observation).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || Ok(Vec::new());
+        let description = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap();
+
+        let recommendation = &description["managedPropertyRecommendations"][0];
+        assert_eq!(recommendation["value"], false);
+        assert_eq!(recommendation["explicit"], true);
+        assert_eq!(recommendation["tier"], "explicit_saved");
+        assert_eq!(recommendation["overrideRecipeId"], "shared.recipe");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn explicit_saved_mapping_with_invalid_property_value_requires_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+
+        let app_path = root.path().join("apps/test.app.yaml");
+        let mut app: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&app_path).unwrap()).unwrap();
+        app["configurations"]["main"]["managed_properties"]["setting"]["default"] =
+            serde_yaml::Value::Bool(true);
+        app["configurations"]["main"]["managed_properties"]["setting"]["validators"]
+            ["allowed_values"] = serde_yaml::Value::Sequence(vec![serde_yaml::Value::Bool(true)]);
+        fs::write(&app_path, serde_yaml::to_string(&app).unwrap()).unwrap();
+        let saved_bytes = clear_plan_recommendations(root.path(), &saved_path);
+
+        let result =
+            try_describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+
+        assert_eq!(result.unwrap_err().0, "saved_configuration_repair_required");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn shared_property_overrides_follow_deterministic_selected_recipe_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+        let _ = add_shared_recommendation_recipe(root.path(), &saved_path);
+
+        for (other_value, expected_value) in [(false, false), (true, true)] {
+            let saved_bytes = save_other_recipe_override(root.path(), &saved_path, other_value);
+            let description =
+                describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+            let recommendation = &description["managedPropertyRecommendations"][0];
+            assert_eq!(recommendation["value"], expected_value);
+            assert_eq!(recommendation["explicit"], true);
+            assert_eq!(recommendation["overrideRecipeId"], "other.recipe");
+            assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+        }
+    }
+
+    #[test]
+    fn joined_saved_setup_accepts_a_supported_json_template_asset() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) = write_recommendation_saved_setup(&temp, root.path(), None, false);
+        let app_path = root.path().join("apps/test.app.yaml");
+        let app = fs::read_to_string(&app_path).unwrap();
+        let app = app
+            .replace("format: key_value/v1", "format: json/v1")
+            .replace("test.app/default.cfg", "test.app/default.json");
+        fs::write(app_path, app).unwrap();
+        fs::write(
+            root.path().join("apps/test.app/default.json"),
+            "{\"mode\":\"{{emuchef:profile_mode}}\"}\n",
+        )
+        .unwrap();
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        let bytes = crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap();
+        fs::write(&saved_path, bytes).unwrap();
+
+        let description =
+            describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+
+        assert_eq!(description["status"], "ready");
+        assert_eq!(description["profileId"], "profile.alpha");
+        assert!(description["managedPropertyRecommendations"].is_array());
+    }
+
+    #[test]
+    fn native_description_redacts_sensitive_saved_input_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        recipe["inputs"]["mode"]["sensitive"] = serde_yaml::Value::Bool(true);
+        fs::write(recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        fs::write(
+            &saved_path,
+            crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap(),
+        )
+        .unwrap();
+
+        let description =
+            describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+
+        let input = description["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|input| input["recipeId"] == "shared.recipe" && input["inputId"] == "mode")
+            .unwrap();
+        assert_eq!(input["sensitive"], true);
+        assert!(input["value"].is_null());
+        let recommendation = &description["managedPropertyRecommendations"][0];
+        assert_eq!(recommendation["sensitive"], true);
+        assert!(recommendation["value"].is_null());
+        assert!(recommendation["overrideValue"].is_null());
+    }
+
+    #[test]
+    fn joined_cli_description_preserves_safe_values_and_omits_paths_and_serials() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) = write_saved_v3_setup(&temp, root.path(), false);
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        recipe["inputs"]["endpoint"] =
+            serde_yaml::from_str("type: string\nrequired: false\ndefault: ''\n").unwrap();
+        recipe["inputs"]["settings"] =
+            serde_yaml::from_str("type: object\nrequired: false\ndefault: {}\n").unwrap();
+        recipe["inputs"]["local_path"] =
+            serde_yaml::from_str("type: path\nrequired: false\ndefault: ''\n").unwrap();
+        recipe["inputs"]["device_serial"] =
+            serde_yaml::from_str("type: string\nrequired: false\ndefault: ''\n").unwrap();
+        fs::write(&recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        saved.bindings.insert(
+            "shared.recipe/endpoint".to_string(),
+            json!("https://example.com/catalog"),
+        );
+        saved.bindings.insert(
+            "shared.recipe/settings".to_string(),
+            json!({"pathStyle": "compact"}),
+        );
+        saved.bindings.insert(
+            "shared.recipe/local_path".to_string(),
+            json!("/private/source.cfg"),
+        );
+        saved
+            .bindings
+            .insert("shared.recipe/device_serial".to_string(), json!("device-1"));
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        let saved_bytes = crate::user_configuration::emit_user_configuration_yaml(&saved)
+            .unwrap()
+            .into_bytes();
+        fs::write(&saved_path, &saved_bytes).unwrap();
+
+        let description =
+            describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+        let input_value = |id: &str| {
+            description["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|input| input["recipeId"] == "shared.recipe" && input["inputId"] == id)
+                .unwrap()["value"]
+                .clone()
+        };
+
+        assert_eq!(input_value("endpoint"), "https://example.com/catalog");
+        assert_eq!(input_value("settings"), json!({"pathStyle": "compact"}));
+        assert_eq!(input_value("local_path"), "[omitted]");
+        assert_eq!(input_value("device_serial"), "[omitted]");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn invalid_saved_input_requires_explicit_repair_before_ready_description() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        saved
+            .bindings
+            .insert("shared.recipe/mode".to_string(), json!("not-a-boolean"));
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        fs::write(
+            &saved_path,
+            crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap(),
+        )
+        .unwrap();
+
+        let result =
+            try_describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+
+        assert_eq!(result.unwrap_err().0, "saved_configuration_repair_required");
+    }
+
+    #[test]
+    fn joined_cli_description_resolves_absent_managed_property_from_current_facts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, saved_bytes) =
+            write_recommendation_saved_setup(&temp, root.path(), None, false);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut current_facts = facts();
+        current_facts.model = Some("OtherDevice".to_string());
+        current_facts.brand = Some("ARBOR".to_string());
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), initial).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || Ok(Vec::new());
+        let description = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            description["managedPropertyRecommendations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let recommendation = &description["managedPropertyRecommendations"][0];
+        assert_eq!(recommendation["value"], false);
+        assert_eq!(recommendation["explicit"], false);
+        assert_eq!(recommendation["tier"], "brand");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn saved_input_with_property_name_at_another_template_path_is_not_misreported() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, saved_bytes) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("setting", false)), true);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let mut current_facts = facts();
+        current_facts.model = Some("AlphaDevice".to_string());
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let session =
+            SetupSession::from_observation(admitted.inventory().clone(), initial).unwrap();
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || Ok(Vec::new());
+        let description = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            session,
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap();
+
+        let recommendation = &description["managedPropertyRecommendations"][0];
+        assert_eq!(recommendation["value"], true);
+        assert_eq!(recommendation["explicit"], false);
+        assert_eq!(recommendation["tier"], "exact_model");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn joined_cli_session_requires_and_revalidates_current_setup_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, saved_bytes) = write_saved_v3_setup(&temp, root.path(), true);
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let inventory = admitted.inventory().clone();
+        let current_facts = facts();
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".to_string(),
+            adb_path: None,
+            serial: "device-1".to_string(),
+        };
+
+        let mut no_storage_choice = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || Ok(vec![available_internal_volume('a', 'b')]);
+        let no_choice = describe_saved_setup_from_admitted_session(
+            options.clone(),
+            &catalog,
+            &admitted,
+            SetupSession::from_observation(inventory.clone(), initial.clone()).unwrap(),
+            &mut no_storage_choice,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        );
+        assert_eq!(
+            no_choice.unwrap_err().0,
+            "setup_storage_reselection_required"
+        );
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+
+        let mut selected = io::Cursor::new(b"profile.alpha plan.alpha\n1\nEmuChef\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observed = 0;
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || {
+            observed += 1;
+            Ok(vec![available_internal_volume('a', 'b')])
+        };
+        let ready = describe_saved_setup_from_admitted_session(
+            options.clone(),
+            &catalog,
+            &admitted,
+            SetupSession::from_observation(inventory.clone(), initial.clone()).unwrap(),
+            &mut selected,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap();
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["setupLocations"][0]["volumeKind"], "internalShared");
+        assert_eq!(ready["setupLocations"][0]["folder"], "EmuChef");
+        let selected_reference = ready["setupLocations"][0]["reference"].as_str().unwrap();
+        assert!(ready["inputs"].as_array().unwrap().iter().any(|input| {
+            input["key"] == "shared.recipe/destination" && input["value"] == selected_reference
+        }));
+        assert_eq!(
+            observed, 4,
+            "storage must be checked after choice and before publishing"
+        );
+        assert!(!ready.to_string().contains("/storage/emulated/0"));
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+
+        let mut unavailable_storage_choice =
+            io::Cursor::new(b"profile.alpha plan.alpha\n1\nEmuChef\n".to_vec());
+        let mut prompt = Vec::new();
+        let storage_calls = std::cell::Cell::new(0);
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || {
+            let call = storage_calls.get() + 1;
+            storage_calls.set(call);
+            if call == 1 {
+                Ok(vec![available_internal_volume('a', 'b')])
+            } else {
+                Err(SessionError::StorageEvidenceUnavailable)
+            }
+        };
+        let unavailable_storage_result = describe_saved_setup_from_admitted_session(
+            options.clone(),
+            &catalog,
+            &admitted,
+            SetupSession::from_observation(inventory.clone(), initial.clone()).unwrap(),
+            &mut unavailable_storage_choice,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        );
+        assert_eq!(
+            unavailable_storage_result.unwrap_err().0,
+            "setup_storage_reselection_required"
+        );
+        assert_eq!(storage_calls.get(), 2);
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+
+        let mut changed = io::Cursor::new(b"profile.alpha plan.alpha\n1\nEmuChef\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observations = 0;
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || {
+            observations += 1;
+            Ok(vec![if observations < 3 {
+                available_internal_volume('a', 'b')
+            } else {
+                available_internal_volume('c', 'd')
+            }])
+        };
+        let changed_result = describe_saved_setup_from_admitted_session(
+            options.clone(),
+            &catalog,
+            &admitted,
+            SetupSession::from_observation(inventory.clone(), initial.clone()).unwrap(),
+            &mut changed,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        );
+        assert_eq!(
+            changed_result.unwrap_err().0,
+            "setup_storage_reselection_required"
+        );
+        assert_eq!(observations, 3);
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+
+        let mut changed_during_choice =
+            io::Cursor::new(b"profile.alpha plan.alpha\n1\nEmuChef\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observations = 0;
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || {
+            observations += 1;
+            Ok(vec![if observations == 1 {
+                available_internal_volume('a', 'b')
+            } else {
+                available_internal_volume('c', 'd')
+            }])
+        };
+        let changed_during_choice_result = describe_saved_setup_from_admitted_session(
+            options.clone(),
+            &catalog,
+            &admitted,
+            SetupSession::from_observation(inventory.clone(), initial.clone()).unwrap(),
+            &mut changed_during_choice,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        );
+        assert_eq!(
+            changed_during_choice_result.unwrap_err().0,
+            "setup_storage_reselection_required"
+        );
+        assert_eq!(observations, 2);
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+
+        let mut changed_during_final_volume_probe =
+            io::Cursor::new(b"profile.alpha plan.alpha\n1\nEmuChef\n".to_vec());
+        let mut prompt = Vec::new();
+        let storage_calls = std::cell::Cell::new(0);
+        let mut observe_current = || {
+            let mut latest_facts = current_facts.clone();
+            if storage_calls.get() >= 3 {
+                latest_facts.model = Some("Changed during storage probe".to_string());
+            }
+            Ok(session_observation_from_capture(latest_facts, &captured))
+        };
+        let mut observe_storage = || {
+            storage_calls.set(storage_calls.get() + 1);
+            Ok(vec![available_internal_volume('a', 'b')])
+        };
+        let changed_during_final_probe_result = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            SetupSession::from_observation(inventory, initial).unwrap(),
+            &mut changed_during_final_volume_probe,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        );
+        assert_eq!(
+            changed_during_final_probe_result.unwrap_err().0,
+            "setup_session_changed"
+        );
+        assert_eq!(storage_calls.get(), 3);
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
     }
 }

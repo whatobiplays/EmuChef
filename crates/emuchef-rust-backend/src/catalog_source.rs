@@ -6,12 +6,15 @@
 //! no networking or update checks.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const CATALOG_DIRECTORIES: &[&str] = &["apps", "recipes", "device_profiles", "device_plans"];
+type NormalizedCatalogPath = (String, PathBuf);
+type RetainedCatalogDocuments = std::collections::BTreeMap<String, Vec<u8>>;
 
 /// Stable source classifications exposed by the additive product protocol.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -75,6 +78,59 @@ impl CatalogSnapshot {
             root,
             identity: None,
         })
+    }
+}
+
+/// The file bytes and digest captured for one guarded planning invocation.
+///
+/// Consumers parse these retained bytes instead of reopening authored files.
+/// A later capture is used only to check whether the source has changed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CapturedCatalog {
+    root: PathBuf,
+    files: Vec<CapturedCatalogFile>,
+    content_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CapturedCatalogFile {
+    relative_path: String,
+    source_path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl CapturedCatalog {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn files(&self) -> &[CapturedCatalogFile] {
+        &self.files
+    }
+
+    pub(crate) fn content_sha256(&self) -> [u8; 32] {
+        self.content_sha256
+    }
+
+    pub(crate) fn file(&self, relative_path: &str) -> Option<&[u8]> {
+        self.files
+            .iter()
+            .find(|file| file.relative_path == relative_path)
+            .map(|file| file.bytes.as_slice())
+    }
+}
+
+impl CapturedCatalogFile {
+    pub(crate) fn relative_path(&self) -> &str {
+        &self.relative_path
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn source_path(&self) -> &Path {
+        &self.source_path
     }
 }
 
@@ -189,6 +245,191 @@ fn validate_expected_digest(digest: &CatalogContentDigest) -> Result<(), Catalog
 /// Length framing prevents path/content boundary ambiguity while preserving raw
 /// file bytes as the integrity input.
 pub fn compute_catalog_sha256(root: &Path) -> Result<String, CatalogSourceError> {
+    capture_catalog(root).map(|captured| hex::encode(captured.content_sha256()))
+}
+
+/// Capture catalog files once and compute the digest from the retained bytes.
+pub(crate) fn capture_catalog(root: &Path) -> Result<CapturedCatalog, CatalogSourceError> {
+    capture_catalog_with_saved_setup_template_assets(root, false)
+}
+
+/// Capture the catalog inputs admitted by one saved-setup description.
+pub(crate) fn capture_saved_setup_catalog(
+    root: &Path,
+) -> Result<CapturedCatalog, CatalogSourceError> {
+    capture_catalog_with_saved_setup_template_assets(root, true)
+}
+
+fn capture_catalog_with_saved_setup_template_assets(
+    root: &Path,
+    include_saved_setup_template_assets: bool,
+) -> Result<CapturedCatalog, CatalogSourceError> {
+    let paths = normalized_catalog_files_with_saved_setup_template_assets(
+        root,
+        include_saved_setup_template_assets,
+    )?;
+    let (paths, mut retained_documents) = if include_saved_setup_template_assets {
+        saved_setup_capture_paths(root, paths)?
+    } else {
+        (paths, std::collections::BTreeMap::new())
+    };
+    let mut hasher = Sha256::new();
+    let mut captured_files = Vec::with_capacity(paths.len());
+    for (relative, path) in paths {
+        let content = if is_app_configuration_template_asset(
+            root,
+            &path,
+            include_saved_setup_template_assets,
+        ) {
+            capture_template_file(&mut hasher, &relative, &path)?
+        } else {
+            let content = retained_documents
+                .remove(&relative)
+                .map(Ok)
+                .unwrap_or_else(|| read_catalog_file(&path))?;
+            update_catalog_digest(&mut hasher, &relative, &content);
+            content
+        };
+        captured_files.push(CapturedCatalogFile {
+            relative_path: relative,
+            source_path: path,
+            bytes: content,
+        });
+    }
+    Ok(CapturedCatalog {
+        root: root.to_path_buf(),
+        files: captured_files,
+        content_sha256: hasher.finalize().into(),
+    })
+}
+
+fn saved_setup_capture_paths(
+    root: &Path,
+    available: Vec<NormalizedCatalogPath>,
+) -> Result<(Vec<NormalizedCatalogPath>, RetainedCatalogDocuments), CatalogSourceError> {
+    let available_by_path = available
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut selected = std::collections::BTreeMap::<String, PathBuf>::new();
+    let mut app_definitions = Vec::new();
+    let mut retained_documents = RetainedCatalogDocuments::new();
+    for (relative, path) in &available_by_path {
+        if is_app_configuration_template_asset(root, path, true) {
+            continue;
+        }
+        if !is_yaml(path) {
+            continue;
+        }
+        selected.insert(relative.clone(), path.clone());
+        let Some(app_file_name) = relative.strip_prefix("apps/") else {
+            continue;
+        };
+        if app_file_name.contains('/') {
+            continue;
+        }
+        let bytes = read_catalog_file(path)?;
+        if let Ok(source) = std::str::from_utf8(&bytes) {
+            if let Ok(app) = crate::authored_models::parse_app_definition_yaml(source) {
+                app_definitions.push(app);
+            }
+        }
+        retained_documents.insert(relative.clone(), bytes);
+    }
+    for app in app_definitions {
+        for configuration in app.configurations.values() {
+            for template in configuration.templates.values() {
+                if !crate::authored_models::is_valid_app_configuration_template_path(
+                    &app.id,
+                    &template.path,
+                ) {
+                    continue;
+                }
+                let relative = format!("apps/{}", template.path);
+                if let Some(path) = available_by_path.get(&relative) {
+                    selected.insert(relative, path.clone());
+                }
+            }
+        }
+    }
+    Ok((selected.into_iter().collect(), retained_documents))
+}
+
+fn read_catalog_file(path: &Path) -> Result<Vec<u8>, CatalogSourceError> {
+    fs::read(path).map_err(|_| {
+        CatalogSourceError::new(
+            "catalog_integrity_failed",
+            "Catalog file could not be read for integrity verification.",
+        )
+    })
+}
+
+/// Retain bounded template bytes while hashing the entire file for freshness.
+///
+/// Selected templates are parsed later from these retained bytes. An oversized
+/// template keeps only one byte beyond the render limit, which is enough to
+/// reject it when selected without making an unused asset block catalog capture.
+fn capture_template_file(
+    hasher: &mut Sha256,
+    relative: &str,
+    path: &Path,
+) -> Result<Vec<u8>, CatalogSourceError> {
+    let mut file = fs::File::open(path).map_err(|_| {
+        CatalogSourceError::new(
+            "catalog_integrity_failed",
+            "Catalog file could not be read for integrity verification.",
+        )
+    })?;
+    let expected_length = file
+        .metadata()
+        .map_err(|_| {
+            CatalogSourceError::new(
+                "catalog_integrity_failed",
+                "Catalog file could not be read for integrity verification.",
+            )
+        })?
+        .len();
+    let maximum = crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT;
+    let retained_limit = maximum.saturating_add(1);
+    update_catalog_digest_prefix(hasher, relative, expected_length);
+    let expected_capacity = usize::try_from(expected_length)
+        .unwrap_or(retained_limit)
+        .min(retained_limit);
+    let mut retained = Vec::with_capacity(expected_capacity);
+    let mut actual_length = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|_| {
+            CatalogSourceError::new(
+                "catalog_integrity_failed",
+                "Catalog file could not be read for integrity verification.",
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        actual_length = actual_length.checked_add(read as u64).ok_or_else(|| {
+            CatalogSourceError::new(
+                "catalog_integrity_failed",
+                "Catalog file length changed during integrity verification.",
+            )
+        })?;
+        let retained_count = retained_limit.saturating_sub(retained.len()).min(read);
+        retained.extend_from_slice(&buffer[..retained_count]);
+    }
+    if actual_length != expected_length {
+        return Err(CatalogSourceError::new(
+            "catalog_integrity_failed",
+            "Catalog file length changed during integrity verification.",
+        ));
+    }
+    Ok(retained)
+}
+
+fn normalized_catalog_files_with_saved_setup_template_assets(
+    root: &Path,
+    include_saved_setup_template_assets: bool,
+) -> Result<Vec<(String, PathBuf)>, CatalogSourceError> {
     let mut files = Vec::new();
     for directory in CATALOG_DIRECTORIES {
         let path = root.join(directory);
@@ -204,9 +445,9 @@ pub fn compute_catalog_sha256(root: &Path) -> Result<String, CatalogSourceError>
                 "Catalog snapshot is missing a required authored directory.",
             ));
         }
-        collect_catalog_files(root, &path, &mut files)?;
+        collect_catalog_files(root, &path, &mut files, include_saved_setup_template_assets)?;
     }
-    let mut files = files
+    let mut paths = files
         .into_iter()
         .map(|path| {
             let relative = path.strip_prefix(root).map_err(|_| {
@@ -219,28 +460,21 @@ pub fn compute_catalog_sha256(root: &Path) -> Result<String, CatalogSourceError>
             Ok((relative, path))
         })
         .collect::<Result<Vec<_>, CatalogSourceError>>()?;
-    files.sort_by(|left, right| left.0.cmp(&right.0));
+    paths.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(paths)
+}
 
-    let mut hasher = Sha256::new();
-    for (relative, path) in files {
-        let content = fs::read(&path).map_err(|_| {
-            CatalogSourceError::new(
-                "catalog_integrity_failed",
-                "Catalog file could not be read for integrity verification.",
-            )
-        })?;
-        hasher.update(relative.len().to_string().as_bytes());
-        hasher.update(b":");
-        hasher.update(relative.as_bytes());
-        hasher.update(content.len().to_string().as_bytes());
-        hasher.update(b":");
-        hasher.update(&content);
-    }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+fn update_catalog_digest(hasher: &mut Sha256, relative: &str, content: &[u8]) {
+    update_catalog_digest_prefix(hasher, relative, content.len() as u64);
+    hasher.update(content);
+}
+
+fn update_catalog_digest_prefix(hasher: &mut Sha256, relative: &str, content_length: u64) {
+    hasher.update(relative.len().to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(relative.as_bytes());
+    hasher.update(content_length.to_string().as_bytes());
+    hasher.update(b":");
 }
 
 fn is_yaml(path: &Path) -> bool {
@@ -254,6 +488,7 @@ fn collect_catalog_files(
     root: &Path,
     directory: &Path,
     files: &mut Vec<PathBuf>,
+    include_saved_setup_template_assets: bool,
 ) -> Result<(), CatalogSourceError> {
     let entries = fs::read_dir(directory).map_err(|_| {
         CatalogSourceError::new(
@@ -282,11 +517,16 @@ fn collect_catalog_files(
             ));
         }
         if file_type.is_dir() {
-            collect_catalog_files(root, &path, files)?;
+            collect_catalog_files(root, &path, files, include_saved_setup_template_assets)?;
         } else if file_type.is_file() && entry.file_name() == ".gitkeep" {
             continue;
         } else if file_type.is_file()
-            && (is_yaml(&path) || is_app_configuration_template_asset(root, &path))
+            && (is_yaml(&path)
+                || is_app_configuration_template_asset(
+                    root,
+                    &path,
+                    include_saved_setup_template_assets,
+                ))
         {
             files.push(path);
         } else {
@@ -299,8 +539,12 @@ fn collect_catalog_files(
     Ok(())
 }
 
-/// Recognizes app-owned `.cfg` templates using host-native path components.
-fn is_app_configuration_template_asset(root: &Path, path: &Path) -> bool {
+/// Recognizes app-owned assets that a validated template path may reference.
+fn is_app_configuration_template_asset(
+    root: &Path,
+    path: &Path,
+    include_saved_setup_template_assets: bool,
+) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
@@ -319,7 +563,11 @@ fn is_app_configuration_template_asset(root: &Path, path: &Path) -> bool {
         && app_id
             .bytes()
             .any(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        && path.extension().and_then(|value| value.to_str()) == Some("cfg")
+        && (include_saved_setup_template_assets
+            || matches!(
+                path.extension().and_then(|value| value.to_str()),
+                Some("cfg" | "yaml" | "yml")
+            ))
 }
 
 #[cfg(test)]
@@ -368,6 +616,126 @@ mod tests {
         assert_ne!(
             first, second,
             "template bytes must be bound by the catalog digest"
+        );
+    }
+
+    #[test]
+    fn saved_setup_capture_accepts_template_assets_without_widening_catalog_hashes() {
+        let root = root();
+        let app_root = root.path().join("apps/test.app");
+        fs::create_dir_all(&app_root).unwrap();
+        fs::write(app_root.join("default.json"), "{\"mode\":\"balanced\"}").unwrap();
+        fs::write(app_root.join("default.txt"), "mode=balanced\n").unwrap();
+        fs::write(app_root.join("unused.bin"), b"not a selected template").unwrap();
+        fs::write(
+            root.path().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\nartifacts: {}\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates:\n      json-template:\n        path: test.app/default.json\n        variables: {}\n      text-template:\n        path: test.app/default.txt\n        variables: {}\n    managed_properties: {}\nmetadata: {}\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            capture_catalog(root.path()).unwrap_err().code(),
+            "catalog_integrity_failed"
+        );
+        assert_eq!(
+            compute_catalog_sha256(root.path()).unwrap_err().code(),
+            "catalog_integrity_failed"
+        );
+        let captured = capture_saved_setup_catalog(root.path()).unwrap();
+
+        assert_eq!(
+            captured.file("apps/test.app/default.json"),
+            Some(b"{\"mode\":\"balanced\"}".as_slice())
+        );
+        assert_eq!(
+            captured.file("apps/test.app/default.txt"),
+            Some(b"mode=balanced\n".as_slice())
+        );
+        assert!(captured.file("apps/test.app/unused.bin").is_none());
+    }
+
+    #[test]
+    fn captured_catalog_hashes_oversized_templates_and_retains_a_size_sentinel() {
+        let root = root();
+        let app_root = root.path().join("apps/test.app");
+        fs::create_dir_all(&app_root).unwrap();
+        fs::create_dir_all(root.path().join("recipes")).unwrap();
+        fs::write(
+            root.path().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates:\n      default:\n        path: test.app/default.yaml\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("recipes/selected.yaml"),
+            "schema_version: 1\nkind: recipe\nid: selected.recipe\nname: Selected recipe\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts: {}\nsteps: []\nconfig:\n  app_ref: test.app\n  configuration: main\n  target: config\n  base:\n    template: default\n",
+        )
+        .unwrap();
+        let template = app_root.join("default.yaml");
+        fs::create_dir_all(template.parent().unwrap()).unwrap();
+        let mut oversized =
+            vec![b'x'; crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT + 257];
+        fs::write(&template, &oversized).unwrap();
+
+        let captured = capture_catalog(root.path()).unwrap();
+        let maximum = crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT;
+
+        assert_eq!(
+            captured.file("apps/test.app/default.yaml").unwrap().len(),
+            maximum + 1
+        );
+        assert_eq!(
+            hex::encode(captured.content_sha256()),
+            compute_catalog_sha256(root.path()).unwrap()
+        );
+
+        let last_byte = oversized.len() - 1;
+        oversized[last_byte] = b'y';
+        fs::write(&template, &oversized).unwrap();
+        assert_ne!(
+            capture_catalog(root.path()).unwrap().content_sha256(),
+            captured.content_sha256()
+        );
+    }
+
+    #[test]
+    fn captured_catalog_keeps_the_first_bytes_across_change_and_revert() {
+        let root = root();
+        let path = root.path().join("recipes/example.yaml");
+        let captured = capture_catalog(root.path()).unwrap();
+        let captured_digest = captured.content_sha256();
+
+        fs::write(&path, "changed during preparation\n").unwrap();
+        assert_eq!(
+            captured.file("recipes/example.yaml"),
+            Some(b"example\n".as_slice())
+        );
+        fs::write(&path, "example\n").unwrap();
+
+        assert_eq!(
+            capture_catalog(root.path()).unwrap().content_sha256(),
+            captured_digest
+        );
+        assert_eq!(
+            captured.file("recipes/example.yaml"),
+            Some(b"example\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn retained_catalog_bytes_do_not_admit_a_source_that_stays_changed() {
+        let root = root();
+        let path = root.path().join("recipes/example.yaml");
+        let captured = capture_catalog(root.path()).unwrap();
+
+        fs::write(&path, "changed and still present\n").unwrap();
+
+        assert_ne!(
+            capture_catalog(root.path()).unwrap().content_sha256(),
+            captured.content_sha256()
+        );
+        assert_eq!(
+            captured.file("recipes/example.yaml"),
+            Some(b"example\n".as_slice())
         );
     }
 

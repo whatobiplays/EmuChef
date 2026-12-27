@@ -1676,6 +1676,38 @@ fields fail closed. Additive V3 `x-*` extensions are preserved; other
 structurally safe unknown fields remain visible pending sanitation until an
 explicit save removes them and reports that consequence.
 
+The Rust Engine Operator CLI supports `engine setup describe` for a saved V3
+setup. The Engine builds profile and plan offers from current device facts and
+one retained catalog capture. Any required profile or generic choice must come
+from the offer shown during that invocation. The Engine checks live catalog
+content after accepting a choice and before returning the description. Planning
+uses the retained capture, so a source change followed by reversion cannot
+replace the admitted bytes. Saved setup is compared with current plan and
+recipe contracts only after its originating profile is verified. A verified
+different profile starts a blank setup; an unverified origin or changed
+same-profile contract requires repair or reselection.
+The description includes current managed-property recommendation values and
+provenance. Recommendation provenance names the current winning recipe. When an
+explicit saved input supplies the value through another recipe,
+`overrideRecipeId` identifies that source. If more than one selected recipe
+supplies an explicit value for a managed property, the last recipe in selection
+order wins. The description keeps that saved value and source even when no
+current recommendation row matches it.
+Absent or reset inputs resolve from the current plan and observed device facts.
+Sensitive saved inputs are redacted in the CLI result. Description does not
+write saved setup intent.
+
+When a selected recipe requires a `setup_location_ref`, the CLI asks for a
+current supported storage volume and relative folder. Removable volume choices
+show the current mount-name component so an operator can distinguish cards;
+full mount paths stay in the invocation and are omitted from the result. The
+Engine checks the selected volume after the prompt and before returning the
+description. A missing, ambiguous, replaced, or changed volume stops the
+description and requires a fresh selection. Storage references and volume
+evidence remain in the current invocation. The CLI omits the device serial and
+internal transport evidence from its result. Physical reconnect and storage
+behavior remain unqualified.
+
 The frozen Config Editor still declares its inline user-configuration type as
 schema V1. Rust rejects that shape at the live request boundary, so the editor
 cannot currently construct an inline V3 saved document. Callers can use a V3

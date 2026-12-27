@@ -76,7 +76,32 @@ fn run_rom_cli_child() {
         super::adb_server::install_test_server(endpoint, server_pid, &server_executable)
             .expect("install isolated ROM ADB server identity");
     }
-    let output = super::rom::run_cli(&args);
+    let state_before = if args.first().map(String::as_str) == Some("setup") {
+        let engine = Engine::open_read_only();
+        engine
+            .ensure_admission_clear()
+            .expect("fixture Engine state should be clear");
+        drop(engine);
+        Some(engine_state_snapshot())
+    } else {
+        None
+    };
+    let output = Engine::run_rom_cli(&args);
+    if let Some(state_before) = state_before {
+        assert_eq!(
+            engine_state_snapshot(),
+            state_before,
+            "read-only setup description must preserve Engine state"
+        );
+    }
+    if args.first().map(String::as_str) == Some("setup") {
+        if !output.stdout.is_empty() {
+            print!("{}", output.stdout);
+        }
+        if !output.stderr.is_empty() {
+            eprint!("{}", output.stderr);
+        }
+    }
     let value = serde_json::json!({
         "exitCode": output.exit_code,
         "stdout": output.stdout,
@@ -87,6 +112,35 @@ fn run_rom_cli_child() {
         serde_json::to_vec(&value).expect("serialize ROM CLI result"),
     )
     .expect("write ROM CLI result");
+}
+
+fn engine_state_snapshot() -> Vec<(PathBuf, Vec<u8>)> {
+    fn collect(root: &Path, directory: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for entry in fs::read_dir(directory).expect("read Engine state directory") {
+            let entry = entry.expect("read Engine state entry");
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).expect("inspect Engine state entry");
+            assert!(!metadata.file_type().is_symlink());
+            if metadata.is_dir() {
+                collect(root, &path, files);
+            } else {
+                files.push((
+                    path.strip_prefix(root)
+                        .expect("normalize Engine state path")
+                        .to_path_buf(),
+                    fs::read(path).expect("read Engine state file"),
+                ));
+            }
+        }
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+
+    let root = super::root::resolve_existing_engine_root()
+        .expect("resolve Engine state root")
+        .expect("fixture Engine state should exist");
+    let mut files = Vec::new();
+    collect(root.state_root(), root.state_root(), &mut files);
+    files
 }
 
 pub(super) fn result_path() -> PathBuf {

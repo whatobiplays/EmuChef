@@ -50,6 +50,29 @@ fn test_server_endpoint_requires_ephemeral_ipv4_loopback() {
 }
 
 #[test]
+fn verified_connection_rejects_a_different_pinned_process_identity() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let executable_path = std::env::current_exe().unwrap();
+    super::install_test_server(endpoint, std::process::id(), &executable_path).unwrap();
+
+    let installed = super::TEST_SERVER.get().unwrap().1.clone();
+    let mut expected = installed;
+    expected.pid = expected.pid.saturating_add(1);
+    let server = super::DirectAdbServer {
+        executable: super::ExecutableIdentity::read(&executable_path).unwrap(),
+        process: expected,
+        protocol_version: 0x29,
+        endpoint,
+    };
+
+    assert!(matches!(
+        server.open_verified_connection(),
+        Err(AdbProtocolError::ServerIdentityUnavailable)
+    ));
+}
+
+#[test]
 fn server_protocol_version_is_parsed_as_hexadecimal() {
     assert_eq!(parse_server_version(b"0029").unwrap(), 0x29);
     assert!(matches!(

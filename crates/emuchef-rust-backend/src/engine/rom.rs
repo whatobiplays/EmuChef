@@ -2120,6 +2120,1073 @@ fn parse_remote_journal_status(
     }))
 }
 
+#[cfg(test)]
+mod setup_session_engine_entry_tests {
+    use super::cli_test_server::{
+        FakeAdbServer, ServerBehavior, TEST_STORAGE_MOUNT_REPORT,
+        TEST_STORAGE_MOUNT_REPORT_WITH_REMOVABLE, TEST_STORAGE_VOLUME_REPORT,
+        TEST_STORAGE_VOLUME_REPORT_WITH_REMOVABLE,
+    };
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Read, Write},
+        path::{Path, PathBuf},
+        process::Stdio,
+    };
+
+    fn write_profile(root: &Path, profile_id: &str) {
+        fs::write(
+            root.join("device_profiles").join(format!("{profile_id}.yaml")),
+            format!(
+                "schema_version: 1\nkind: device_profile\nid: {profile_id}\nname: {profile_id}\nmatch:\n  manufacturer_contains: [AYANEO]\ncapability_defaults:\n  adb_available: true\n  apk_install: true\n  shared_storage_write: true\n  app_launch: true\n  shell_command: true\n  package_remove_for_user: false\n  root_shell: false\n  app_data_write: false\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn write_plan(root: &Path, plan_id: &str, profile_id: &str) {
+        fs::write(
+            root.join("device_plans").join(format!("{plan_id}.yaml")),
+            format!(
+                "schema_version: 1\nkind: device_plan\nid: {plan_id}\nname: {plan_id}\ndevice_profile_ref: {profile_id}\nrecipes:\n  - recipe_ref: shared.recipe\n    selected_by_default: true\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn write_setup_catalog(catalog_root: &Path, configuration_root: &Path) -> (PathBuf, Vec<u8>) {
+        for directory in ["apps", "recipes", "device_profiles", "device_plans"] {
+            fs::create_dir_all(catalog_root.join(directory)).unwrap();
+        }
+        fs::write(
+            catalog_root.join("recipes/shared.yaml"),
+            "schema_version: 1\nkind: recipe\nid: shared.recipe\nname: Shared recipe\nrecipe_dependencies: []\nprovides: {features: []}\ninputs:\n  value:\n    type: string\n    required: false\n    default: current\nartifacts: {}\nsteps: []\n",
+        )
+        .unwrap();
+        write_profile(catalog_root, "profile.alpha");
+        write_profile(catalog_root, "profile.beta");
+        write_plan(catalog_root, "plan.alpha", "profile.alpha");
+        write_plan(catalog_root, "plan.beta", "profile.beta");
+
+        fs::create_dir_all(configuration_root).unwrap();
+        let saved_path = configuration_root.join("saved.alpha.yaml");
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            "schema_version: 3\nkind: user_configuration\nid: saved.alpha\nname: Saved Alpha\ndevice_plan: plan.alpha\nselected_recipes: [shared.recipe]\nbindings:\n  shared.recipe/value: {value: saved-value}\ncompatibility:\n  device_plan: {id: plan.alpha, label: Alpha, fingerprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}\n  recipes: []\n",
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            catalog_root,
+        )
+        .unwrap();
+        let bytes = crate::user_configuration::emit_user_configuration_yaml(&saved)
+            .unwrap()
+            .into_bytes();
+        fs::write(&saved_path, &bytes).unwrap();
+        (saved_path, bytes)
+    }
+
+    fn write_setup_location_fixture(
+        catalog_root: &Path,
+        configuration_root: &Path,
+    ) -> (PathBuf, Vec<u8>, PathBuf, Vec<u8>) {
+        let (saved_path, _) = write_setup_catalog(catalog_root, configuration_root);
+        let recipe_path = catalog_root.join("recipes/shared.yaml");
+        let recipe = fs::read_to_string(&recipe_path).unwrap();
+        let recipe = recipe.replace(
+            "  value:\n    type: string\n    required: false\n    default: current\n",
+            "  save_location:\n    type: setup_location_ref\n    required: true\n  value:\n    type: string\n    required: false\n    default: current\n",
+        );
+        assert_ne!(recipe, fs::read_to_string(&recipe_path).unwrap());
+        fs::write(&recipe_path, recipe).unwrap();
+        let saved_bytes = refresh_saved_setup_baseline(&saved_path, catalog_root);
+        let recipe_a = fs::read(&recipe_path).unwrap();
+        let recipe_b = String::from_utf8(recipe_a)
+            .unwrap()
+            .replace("name: Shared recipe", "name: Changed recipe")
+            .into_bytes();
+        assert_ne!(fs::read(&recipe_path).unwrap(), recipe_b);
+        (saved_path, saved_bytes, recipe_path, recipe_b)
+    }
+
+    fn add_api_bounded_permission_step(catalog_root: &Path, saved_path: &Path) -> Vec<u8> {
+        fs::write(
+            catalog_root.join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\nartifacts: {}\npermission_sets:\n  baseline:\n    runtime:\n      - permission: android.permission.POST_NOTIFICATIONS\n        android_api_min: 30\ntargets: {}\nconfigurations: {}\nmetadata: {}\n",
+        )
+        .unwrap();
+        let recipe_path = catalog_root.join("recipes/shared.yaml");
+        let recipe = fs::read_to_string(&recipe_path).unwrap();
+        let recipe = recipe.replace(
+            "steps: []",
+            "steps:\n  - id: grant\n    type: grant_permissions\n    app_ref: test.app\n    name: Grant app permissions\n    user_toggleable: false\n    dependencies: []\n    constraints:\n      capabilities: []\n      conflicts_with: []\n    skip_if: []\n    params:\n      permission_set: baseline\n      policy:\n        on_failure: warn\n    verify: []",
+        );
+        assert_ne!(recipe, fs::read_to_string(&recipe_path).unwrap());
+        fs::write(recipe_path, recipe).unwrap();
+        refresh_saved_setup_baseline(saved_path, catalog_root)
+    }
+
+    fn add_template_configuration(
+        catalog_root: &Path,
+        saved_path: &Path,
+        template_filename: &str,
+    ) -> (PathBuf, Vec<u8>) {
+        let authored_template_path = format!("test.app/{template_filename}");
+        let template_path = catalog_root.join("apps").join(&authored_template_path);
+        fs::create_dir_all(template_path.parent().unwrap()).unwrap();
+        let app_definition = "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\nartifacts: {}\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates:\n      default:\n        path: test.app/default.cfg\n        variables: {}\n    managed_properties: {}\nmetadata: {}\n"
+            .replace("test.app/default.cfg", &authored_template_path);
+        fs::write(catalog_root.join("apps/test.app.yaml"), app_definition).unwrap();
+        fs::write(&template_path, "frame_limit=30\n").unwrap();
+        let recipe_path = catalog_root.join("recipes/shared.yaml");
+        let recipe = fs::read_to_string(&recipe_path).unwrap();
+        let recipe = format!(
+            "{recipe}\nconfig:\n  app_ref: test.app\n  configuration: main\n  target: config\n  base:\n    template: default\n  variables: {{}}\n"
+        );
+        fs::write(recipe_path, recipe).unwrap();
+        let saved_bytes = refresh_saved_setup_baseline(saved_path, catalog_root);
+        (template_path, saved_bytes)
+    }
+
+    fn refresh_saved_setup_baseline(saved_path: &Path, catalog_root: &Path) -> Vec<u8> {
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(saved_path).unwrap(),
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            saved_path,
+            catalog_root,
+        )
+        .unwrap();
+        let bytes = crate::user_configuration::emit_user_configuration_yaml(&saved)
+            .unwrap()
+            .into_bytes();
+        fs::write(saved_path, &bytes).unwrap();
+        bytes
+    }
+
+    fn keep_only_alpha_profile(catalog_root: &Path, saved_path: &Path, explicit: bool) -> Vec<u8> {
+        fs::remove_file(catalog_root.join("device_profiles/profile.beta.yaml")).unwrap();
+        fs::remove_file(catalog_root.join("device_plans/plan.beta.yaml")).unwrap();
+        if explicit {
+            let profile_path = catalog_root.join("device_profiles/profile.alpha.yaml");
+            let profile = fs::read_to_string(&profile_path).unwrap();
+            let profile = profile.replace(
+                "capability_defaults:",
+                "metadata:\n  selection_policy: explicit_operator_selection\ncapability_defaults:",
+            );
+            fs::write(profile_path, profile).unwrap();
+        }
+        refresh_saved_setup_baseline(saved_path, catalog_root)
+    }
+
+    fn reassign_saved_plan(saved_path: &Path, catalog_root: &Path, plan_id: &str) -> Vec<u8> {
+        let saved = fs::read_to_string(saved_path).unwrap();
+        fs::write(saved_path, saved.replace("plan.alpha", plan_id)).unwrap();
+        refresh_saved_setup_baseline(saved_path, catalog_root)
+    }
+
+    fn run_setup_cli_in_child(
+        server: &FakeAdbServer,
+        temp: &tempfile::TempDir,
+        catalog_root: &Path,
+        configuration_root: &Path,
+        input: &[u8],
+    ) -> serde_json::Value {
+        let (mut child, result_path) =
+            spawn_setup_cli_child(server, temp, catalog_root, configuration_root);
+        child
+            .stdin
+            .take()
+            .expect("pipe current setup choice into CLI")
+            .write_all(input)
+            .expect("send current setup choice");
+        super::super::test_support::wait_for_exit(&mut child);
+        let actual = child
+            .wait_with_output()
+            .expect("capture Engine CLI streams");
+        let mut result: serde_json::Value =
+            serde_json::from_slice(&fs::read(result_path).unwrap()).unwrap();
+        result["actualStdout"] = serde_json::json!(String::from_utf8_lossy(&actual.stdout));
+        result["actualStderr"] = serde_json::json!(String::from_utf8_lossy(&actual.stderr));
+        result
+    }
+
+    fn spawn_setup_cli_child(
+        server: &FakeAdbServer,
+        temp: &tempfile::TempDir,
+        catalog_root: &Path,
+        configuration_root: &Path,
+    ) -> (std::process::Child, PathBuf) {
+        let home = temp.path().join("home");
+        let local_app_data = temp.path().join("local-app-data");
+        let state_home = temp.path().join("state-home");
+        let result_path = temp.path().join("result.json");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&local_app_data).unwrap();
+        fs::create_dir_all(&state_home).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let args = vec![
+            "setup".to_string(),
+            "describe".to_string(),
+            "--catalog-root".to_string(),
+            catalog_root.display().to_string(),
+            "--saved".to_string(),
+            "saved.alpha".to_string(),
+            "--serial".to_string(),
+            "device-1".to_string(),
+            "--adb".to_string(),
+            executable.display().to_string(),
+            "--config-root".to_string(),
+            configuration_root.display().to_string(),
+        ];
+        let mut command =
+            super::super::test_support::make_child_command(&home, &local_app_data, &state_home);
+        command
+            .env(super::super::test_support::CHILD_MODE, "rom-cli")
+            .env(
+                super::super::test_support::ROM_CLI_ARGS,
+                serde_json::to_string(&args).unwrap(),
+            )
+            .env(super::super::test_support::RESULT_PATH, &result_path)
+            .env(
+                super::super::test_support::ROM_CLI_TEST_ADB_ENDPOINT,
+                server.endpoint().to_string(),
+            )
+            .env(
+                super::super::test_support::ROM_CLI_TEST_ADB_SERVER_PID,
+                std::process::id().to_string(),
+            )
+            .env(
+                super::super::test_support::ROM_CLI_TEST_ADB_SERVER_EXECUTABLE,
+                executable,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        (
+            command.spawn().expect("spawn isolated Engine CLI fixture"),
+            result_path,
+        )
+    }
+
+    #[test]
+    fn engine_entry_describes_saved_setup_without_device_or_state_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes) = write_setup_catalog(&catalog_root, &configuration_root);
+        let catalog_before = crate::catalog_source::capture_catalog(&catalog_root).unwrap();
+        let config_names_before = fs::read_dir(&configuration_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 0);
+        let description: serde_json::Value =
+            serde_json::from_str(process["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(description["status"], "ready");
+        assert_eq!(description["profileId"], "profile.alpha");
+        assert!(!description.to_string().contains("device-1"));
+        assert!(snapshot
+            .shell_commands
+            .iter()
+            .all(|command| command == "getprop"));
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+        assert_eq!(
+            crate::catalog_source::capture_catalog(&catalog_root)
+                .unwrap()
+                .content_sha256(),
+            catalog_before.content_sha256()
+        );
+        let config_names_after = fs::read_dir(&configuration_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(config_names_after, config_names_before);
+    }
+
+    #[test]
+    fn engine_entry_rejects_transport_change_after_current_profile_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes) = write_setup_catalog(&catalog_root, &configuration_root);
+        let catalog_before = crate::catalog_source::capture_catalog(&catalog_root).unwrap();
+        let config_names_before = fs::read_dir(&configuration_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        let server = FakeAdbServer::start(
+            "device-1",
+            ServerBehavior::ChangeTransportAfterChoice,
+            Vec::new(),
+        );
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 1);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("setup_session_changed"));
+        assert!(snapshot
+            .shell_commands
+            .iter()
+            .all(|command| command == "getprop"));
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+        assert_eq!(
+            crate::catalog_source::capture_catalog(&catalog_root)
+                .unwrap()
+                .content_sha256(),
+            catalog_before.content_sha256()
+        );
+        let config_names_after = fs::read_dir(&configuration_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(config_names_after, config_names_before);
+    }
+
+    #[test]
+    fn engine_entry_requires_choice_for_a_single_profile_that_disables_automatic_matching() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, _) = write_setup_catalog(&catalog_root, &configuration_root);
+        let saved_bytes = keep_only_alpha_profile(&catalog_root, &saved_path, true);
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+
+        let process =
+            run_setup_cli_in_child(&server, &temp, &catalog_root, &configuration_root, b"");
+
+        assert_eq!(process["exitCode"], 3);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("affirmative choice"));
+        assert!(!process["actualStdout"].as_str().unwrap().contains("status"));
+        assert!(process["actualStderr"]
+            .as_str()
+            .unwrap()
+            .contains("Choose a profile and plan from this offer:"));
+
+        let confirmed = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n",
+        );
+        assert_eq!(confirmed["exitCode"], 0, "error: {}", confirmed["stderr"]);
+        let description: serde_json::Value =
+            serde_json::from_str(confirmed["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(description["status"], "ready");
+        assert_eq!(description["profileId"], "profile.alpha");
+        assert!(confirmed["actualStdout"]
+            .as_str()
+            .unwrap()
+            .contains(confirmed["stdout"].as_str().unwrap()));
+        assert!(!confirmed["actualStdout"]
+            .as_str()
+            .unwrap()
+            .contains("Choose a profile and plan from this offer:"));
+        assert!(confirmed["actualStderr"]
+            .as_str()
+            .unwrap()
+            .contains("Choose a profile and plan from this offer:"));
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_entry_exits_on_ctrl_c_while_waiting_for_a_profile_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes) = write_setup_catalog(&catalog_root, &configuration_root);
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let (mut child, result_path) =
+            spawn_setup_cli_child(&server, &temp, &catalog_root, &configuration_root);
+        let _stdin = child.stdin.take().expect("keep the choice prompt open");
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut prompt = String::new();
+        while !prompt.contains("Enter: <profile-id> <plan-id>") {
+            let mut line = String::new();
+            let bytes = stderr.read_line(&mut line).unwrap();
+            assert_ne!(
+                bytes, 0,
+                "the child exited before showing its choice prompt"
+            );
+            prompt.push_str(&line);
+        }
+
+        let signal = std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .expect("send Ctrl+C to the isolated Engine child");
+        assert!(signal.success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().expect("stop a child that ignored Ctrl+C");
+                let _ = child.wait();
+                panic!("setup description did not exit after Ctrl+C");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        drop(_stdin);
+
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(2), "child did not receive SIGINT");
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        assert!(
+            !stdout.contains("\"status\""),
+            "cancelled CLI emitted a description"
+        );
+        assert!(!result_path.exists());
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn engine_entry_automatically_selects_an_ordinary_single_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, _) = write_setup_catalog(&catalog_root, &configuration_root);
+        let saved_bytes = keep_only_alpha_profile(&catalog_root, &saved_path, false);
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+
+        let process =
+            run_setup_cli_in_child(&server, &temp, &catalog_root, &configuration_root, b"");
+
+        assert_eq!(process["exitCode"], 0);
+        let description: serde_json::Value =
+            serde_json::from_str(process["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(description["status"], "ready");
+        assert_eq!(description["profileId"], "profile.alpha");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn engine_entry_requires_generic_ack_before_describing_a_saved_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, _) = write_setup_catalog(&catalog_root, &configuration_root);
+        for relative in [
+            "device_profiles/profile.alpha.yaml",
+            "device_profiles/profile.beta.yaml",
+            "device_plans/plan.alpha.yaml",
+            "device_plans/plan.beta.yaml",
+        ] {
+            fs::remove_file(catalog_root.join(relative)).unwrap();
+        }
+        fs::write(
+            catalog_root.join("device_profiles/profile.generic.yaml"),
+            "schema_version: 1\nkind: device_profile\nid: profile.generic\nname: Generic profile\nmatch:\n  manufacturer_contains: [AYANEO]\nmetadata:\n  safe_generic: true\ncapability_defaults:\n  adb_available: true\n  apk_install: true\n  shared_storage_write: true\n  app_launch: true\n  shell_command: true\n  package_remove_for_user: false\n  root_shell: false\n  app_data_write: false\n",
+        )
+        .unwrap();
+        write_plan(&catalog_root, "plan.generic", "profile.generic");
+        let saved_bytes = reassign_saved_plan(&saved_path, &catalog_root, "plan.generic");
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+
+        let no_choice =
+            run_setup_cli_in_child(&server, &temp, &catalog_root, &configuration_root, b"");
+        assert_eq!(no_choice["exitCode"], 3, "error: {}", no_choice["stderr"]);
+        assert!(no_choice["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("affirmative choice"));
+
+        let missing_ack = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.generic plan.generic\n",
+        );
+        assert_ne!(missing_ack["exitCode"], 0);
+        assert!(missing_ack["stdout"].as_str().unwrap().is_empty());
+
+        let acknowledged = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.generic plan.generic ack-generic\n",
+        );
+        assert_eq!(acknowledged["exitCode"], 0);
+        let description: serde_json::Value =
+            serde_json::from_str(acknowledged["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(description["status"], "ready");
+        assert_eq!(description["profileId"], "profile.generic");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn engine_entry_with_an_incomplete_competitor_does_not_offer_a_complete_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, _) = write_setup_catalog(&catalog_root, &configuration_root);
+        let profile_path = catalog_root.join("device_profiles/profile.beta.yaml");
+        let profile = fs::read_to_string(&profile_path).unwrap();
+        fs::write(
+            profile_path,
+            profile.replace(
+                "manufacturer_contains: [AYANEO]",
+                "model_patterns: [\"AYANEO.*\"]",
+            ),
+        )
+        .unwrap();
+        let saved_bytes = refresh_saved_setup_baseline(&saved_path, &catalog_root);
+        let server =
+            FakeAdbServer::start("device-1", ServerBehavior::MissingProductModel, Vec::new());
+
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n",
+        );
+
+        assert_ne!(process["exitCode"], 0);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn engine_entry_keeps_unknown_api_level_unknown_while_describing_an_eligible_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, _) = write_setup_catalog(&catalog_root, &configuration_root);
+        keep_only_alpha_profile(&catalog_root, &saved_path, false);
+        let saved_bytes = add_api_bounded_permission_step(&catalog_root, &saved_path);
+        let missing_api =
+            FakeAdbServer::start("device-1", ServerBehavior::MissingApiLevel, Vec::new());
+
+        let process =
+            run_setup_cli_in_child(&missing_api, &temp, &catalog_root, &configuration_root, b"");
+
+        assert_eq!(process["exitCode"], 0);
+        let description: serde_json::Value =
+            serde_json::from_str(process["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(description["status"], "ready");
+        assert_eq!(description["profileId"], "profile.alpha");
+        assert!(description["currentDevice"]["androidApiLevel"].is_null());
+        assert!(description["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| { diagnostic["code"] == "permission_api_level_unknown" }));
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+
+        let known_api = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let process =
+            run_setup_cli_in_child(&known_api, &temp, &catalog_root, &configuration_root, b"");
+        assert_eq!(process["exitCode"], 0, "error: {}", process["stderr"]);
+        let description: serde_json::Value =
+            serde_json::from_str(process["stdout"].as_str().unwrap()).unwrap();
+        assert!(description["currentDevice"]["androidApiLevel"].is_number());
+        assert!(!description["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| { diagnostic["code"] == "permission_api_level_unknown" }));
+        assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn engine_entry_rejects_selected_oversized_template_after_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, _) = write_setup_catalog(&catalog_root, &configuration_root);
+        let (template_path, saved_bytes) =
+            add_template_configuration(&catalog_root, &saved_path, "default.cfg");
+        let oversized =
+            vec![b'x'; crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT + 1];
+        fs::write(&template_path, oversized).unwrap();
+
+        let captured = crate::catalog_source::capture_saved_setup_catalog(&catalog_root).unwrap();
+        assert_eq!(
+            captured.file("apps/test.app/default.cfg").unwrap().len(),
+            crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT + 1
+        );
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 1);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("Saved setup requires explicit repair."));
+        assert!(!process["actualStdout"].as_str().unwrap().contains("status"));
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert!(snapshot
+            .shell_commands
+            .iter()
+            .all(|command| command == "getprop"));
+    }
+
+    #[test]
+    fn engine_entry_describes_a_valid_extensionless_template() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, _) = write_setup_catalog(&catalog_root, &configuration_root);
+        let (template_path, saved_bytes) =
+            add_template_configuration(&catalog_root, &saved_path, "default");
+
+        assert_eq!(
+            crate::catalog_source::capture_catalog(&catalog_root)
+                .unwrap_err()
+                .code(),
+            "catalog_integrity_failed"
+        );
+        assert_eq!(
+            crate::catalog_source::compute_catalog_sha256(&catalog_root)
+                .unwrap_err()
+                .code(),
+            "catalog_integrity_failed"
+        );
+        assert_eq!(fs::read(&template_path).unwrap(), b"frame_limit=30\n");
+
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 0, "error: {}", process["stderr"]);
+        let description: serde_json::Value =
+            serde_json::from_str(process["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(description["status"], "ready");
+        assert_eq!(description["profileId"], "profile.alpha");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert!(snapshot
+            .shell_commands
+            .iter()
+            .all(|command| command == "getprop"));
+    }
+
+    #[test]
+    fn engine_entry_blanks_for_a_different_profile_with_unused_oversized_template() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, _) = write_setup_catalog(&catalog_root, &configuration_root);
+        let (template_path, saved_bytes) =
+            add_template_configuration(&catalog_root, &saved_path, "default.cfg");
+        let oversized =
+            vec![b'x'; crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT + 1];
+        fs::write(&template_path, oversized).unwrap();
+
+        let captured = crate::catalog_source::capture_saved_setup_catalog(&catalog_root).unwrap();
+        assert_eq!(
+            captured.file("apps/test.app/default.cfg").unwrap().len(),
+            crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT + 1
+        );
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.beta plan.beta\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 0, "error: {}", process["stderr"]);
+        let description: serde_json::Value =
+            serde_json::from_str(process["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(description["status"], "blank_setup");
+        assert_eq!(description["profileId"], "profile.beta");
+        assert_eq!(description["selectedRecipes"], serde_json::json!([]));
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert!(snapshot
+            .shell_commands
+            .iter()
+            .all(|command| command == "getprop"));
+    }
+
+    #[test]
+    fn engine_entry_rejects_catalog_change_after_storage_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes, recipe_path, recipe_b) =
+            write_setup_location_fixture(&catalog_root, &configuration_root);
+        let config_names_before = fs::read_dir(&configuration_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        let state_home = temp.path().join("state-home");
+        fs::create_dir_all(&state_home).unwrap();
+        let state_names_before = fs::read_dir(&state_home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        server.change_catalog_on_storage_probe(2, recipe_path.clone(), recipe_b.clone());
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n1\nSavegames\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 1);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("setup_session_changed"));
+        assert!(!process["actualStdout"].as_str().unwrap().contains("status"));
+        assert!(process["actualStderr"]
+            .as_str()
+            .unwrap()
+            .contains("setup_session_changed"));
+        assert!(snapshot
+            .shell_commands
+            .contains(&"dumpsys mount".to_string()));
+        assert!(snapshot.shell_commands.iter().all(|command| matches!(
+            command.as_str(),
+            "getprop" | "dumpsys mount" | "sm list-volumes all"
+        )));
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+        assert_eq!(fs::read(recipe_path).unwrap(), recipe_b);
+        let config_names_after = fs::read_dir(&configuration_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(config_names_after, config_names_before);
+        let state_names_after = fs::read_dir(&state_home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(state_names_after, state_names_before);
+    }
+
+    #[test]
+    fn engine_entry_rejects_catalog_change_during_final_device_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes, recipe_path, recipe_b) =
+            write_setup_location_fixture(&catalog_root, &configuration_root);
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        server.change_catalog_on_getprop(5, recipe_path.clone(), recipe_b.clone());
+
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n1\nSavegames\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 1);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("setup_session_changed"));
+        assert_eq!(
+            snapshot
+                .shell_commands
+                .iter()
+                .filter(|command| command.as_str() == "getprop")
+                .count(),
+            5
+        );
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+        assert_eq!(fs::read(recipe_path).unwrap(), recipe_b);
+    }
+
+    #[test]
+    fn engine_entry_rejects_transport_change_during_final_catalog_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes) = write_setup_catalog(&catalog_root, &configuration_root);
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        server.return_transient_device_listing_on_transport_listing_request(
+            5,
+            b"List of devices attached\ndevice-1\tdevice transport_id:2\n".to_vec(),
+        );
+
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 1);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["actualStderr"]
+            .as_str()
+            .unwrap()
+            .contains("setup_session_changed"));
+        assert_eq!(
+            snapshot
+                .shell_commands
+                .iter()
+                .filter(|command| command.as_str() == "getprop")
+                .count(),
+            3
+        );
+        assert_eq!(snapshot.transport_listing_requests, 5);
+        assert!(!snapshot
+            .shell_commands
+            .iter()
+            .any(|command| command == "dumpsys mount"));
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn engine_entry_reports_storage_transport_loss_as_session_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes, _, _) =
+            write_setup_location_fixture(&catalog_root, &configuration_root);
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        server.change_device_listing_on_transport_listing_request(
+            18,
+            b"List of devices attached\n".to_vec(),
+        );
+
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n1\nSavegames\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 1);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["actualStderr"]
+            .as_str()
+            .unwrap()
+            .contains("setup_session_changed"));
+        assert!(snapshot
+            .shell_commands
+            .contains(&"dumpsys mount".to_string()));
+        assert_eq!(snapshot.transport_listing_requests, 18);
+        assert_eq!(
+            snapshot
+                .shell_commands
+                .iter()
+                .filter(|command| command.as_str() == "dumpsys mount")
+                .count(),
+            3
+        );
+        assert_eq!(
+            snapshot
+                .shell_commands
+                .iter()
+                .filter(|command| command.as_str() == "getprop")
+                .count(),
+            6
+        );
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn engine_entry_reports_storage_probe_failure_as_reselection_with_live_transport() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes, _, _) =
+            write_setup_location_fixture(&catalog_root, &configuration_root);
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        server.fail_storage_probe_on(1);
+
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 1);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("setup_storage_reselection_required"));
+        assert!(snapshot
+            .shell_commands
+            .contains(&"dumpsys mount".to_string()));
+        assert_eq!(snapshot.transport_listing_requests, 6);
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn engine_entry_rejects_removed_sd_after_final_catalog_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes, _, _) =
+            write_setup_location_fixture(&catalog_root, &configuration_root);
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        server.set_storage_reports(
+            TEST_STORAGE_MOUNT_REPORT_WITH_REMOVABLE.as_bytes().to_vec(),
+            TEST_STORAGE_VOLUME_REPORT_WITH_REMOVABLE
+                .as_bytes()
+                .to_vec(),
+        );
+        server.change_storage_reports_on_transport_listing_request(
+            17,
+            TEST_STORAGE_MOUNT_REPORT.as_bytes().to_vec(),
+            TEST_STORAGE_VOLUME_REPORT.as_bytes().to_vec(),
+        );
+
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n2\nSavegames\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 1);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["actualStderr"]
+            .as_str()
+            .unwrap()
+            .contains("setup_storage_reselection_required"));
+        assert!(process["actualStderr"]
+            .as_str()
+            .unwrap()
+            .contains("Removable SD storage"));
+        assert_eq!(snapshot.transport_listing_requests, 19);
+        assert_eq!(
+            snapshot
+                .shell_commands
+                .iter()
+                .filter(|command| command.as_str() == "dumpsys mount")
+                .count(),
+            4
+        );
+        assert_eq!(
+            snapshot
+                .shell_commands
+                .iter()
+                .filter(|command| command.as_str() == "getprop")
+                .count(),
+            6
+        );
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn engine_entry_rejects_catalog_change_during_final_storage_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let (saved_path, saved_bytes, recipe_path, recipe_b) =
+            write_setup_location_fixture(&catalog_root, &configuration_root);
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        server.change_catalog_on_storage_probe(4, recipe_path.clone(), recipe_b.clone());
+
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n1\nSavegames\n",
+        );
+        let snapshot = server.snapshot();
+
+        assert_eq!(process["exitCode"], 1);
+        assert!(process["stdout"].as_str().unwrap().is_empty());
+        assert!(process["actualStderr"]
+            .as_str()
+            .unwrap()
+            .contains("setup_session_changed"));
+        assert_eq!(snapshot.transport_listing_requests, 21);
+        assert_eq!(
+            snapshot
+                .shell_commands
+                .iter()
+                .filter(|command| command.as_str() == "dumpsys mount")
+                .count(),
+            4
+        );
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+        assert_eq!(fs::read(recipe_path).unwrap(), recipe_b);
+    }
+}
+
 fn parse_remote_publish_evidence_records(
     records: &[&str],
     operation_id: &str,
@@ -7572,7 +8639,8 @@ fn run_read_only_shell_bytes_cancellable(
     Ok(output.stdout)
 }
 
-fn inspect_device_volumes(
+/// Reads the current volume inventory through the selected, verified transport.
+pub(super) fn inspect_device_volumes(
     server: &DirectAdbServer,
     transport: &SelectedTransport,
 ) -> Result<Vec<crate::device_storage::DeviceVolume>, String> {

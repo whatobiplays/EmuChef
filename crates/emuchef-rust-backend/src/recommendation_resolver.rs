@@ -172,6 +172,33 @@ pub(crate) fn managed_property_identity(
     })
 }
 
+pub(crate) fn managed_property_identity_for_recipe(
+    recipe: &Recipe,
+    app: &AppDefinitionV1,
+    property_id: &str,
+) -> Result<ManagedPropertyIdentity, RecommendationError> {
+    let config = recipe
+        .config
+        .as_ref()
+        .ok_or(RecommendationError::UnknownManagedProperty)?;
+    if config.app_ref != app.id {
+        return Err(RecommendationError::UnknownManagedProperty);
+    }
+    let configuration = app
+        .configurations
+        .get(&config.configuration)
+        .ok_or(RecommendationError::UnknownManagedProperty)?;
+    let property = configuration
+        .managed_properties
+        .get(property_id)
+        .ok_or(RecommendationError::UnknownManagedProperty)?;
+    Ok(ManagedPropertyIdentity {
+        app_id: config.app_ref.clone(),
+        target_id: configuration.target.clone(),
+        path: property.path.clone(),
+    })
+}
+
 fn validate_recommendation(
     entry: &DevicePlanRecommendationYaml,
     recipes: &[Recipe],
