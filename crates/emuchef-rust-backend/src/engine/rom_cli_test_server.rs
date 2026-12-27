@@ -307,7 +307,6 @@ pub(super) struct ServerSnapshot {
     pub(super) shell_commands: Vec<String>,
     #[cfg(all(test, restricted_execution_copy_commit_helper))]
     pub(super) shell_service_commands: Vec<String>,
-    #[cfg(unix)]
     pub(super) transport_listing_requests: usize,
     pub(super) publish_dispatches: usize,
     #[cfg(unix)]
@@ -624,7 +623,6 @@ impl FakeAdbServer {
             shell_commands: state.shell_commands.clone(),
             #[cfg(all(test, restricted_execution_copy_commit_helper))]
             shell_service_commands: state.shell_service_commands.clone(),
-            #[cfg(unix)]
             transport_listing_requests: state.transport_listing_requests,
             publish_dispatches: state.publish_dispatches,
             #[cfg(unix)]

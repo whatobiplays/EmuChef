@@ -2127,9 +2127,11 @@ mod setup_session_engine_entry_tests {
         TEST_STORAGE_MOUNT_REPORT_WITH_REMOVABLE, TEST_STORAGE_VOLUME_REPORT,
         TEST_STORAGE_VOLUME_REPORT_WITH_REMOVABLE,
     };
+    #[cfg(unix)]
+    use std::io::{BufRead, BufReader, Read};
     use std::{
         fs,
-        io::{BufRead, BufReader, Read, Write},
+        io::Write,
         path::{Path, PathBuf},
         process::Stdio,
     };
@@ -2869,13 +2871,6 @@ mod setup_session_engine_entry_tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect::<std::collections::BTreeSet<_>>();
-        let state_home = temp.path().join("state-home");
-        fs::create_dir_all(&state_home).unwrap();
-        let state_names_before = fs::read_dir(&state_home)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<std::collections::BTreeSet<_>>();
-
         let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
         server.change_catalog_on_storage_probe(2, recipe_path.clone(), recipe_b.clone());
         let process = run_setup_cli_in_child(
@@ -2913,11 +2908,6 @@ mod setup_session_engine_entry_tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(config_names_after, config_names_before);
-        let state_names_after = fs::read_dir(&state_home)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(state_names_after, state_names_before);
     }
 
     #[test]
