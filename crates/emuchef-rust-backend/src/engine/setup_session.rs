@@ -868,7 +868,7 @@ fn sanitized_description(
     sanitize_typed_projection(&mut recipe_options, serial);
     let mut inputs = json!(description.inputs);
     sanitize_input_projection(&mut inputs, serial);
-    redact_sensitive_values(&mut inputs, &["value"]);
+    redact_sensitive_values(&mut inputs, &["value", "default"]);
     let mut managed_property_recommendations = json!(description.managed_property_recommendations);
     sanitize_typed_projection(&mut managed_property_recommendations, serial);
     redact_sensitive_values(
@@ -2401,7 +2401,10 @@ mod tests {
             selected_recipes: vec!["shared.recipe".to_string()],
             expanded_recipes: vec!["shared.recipe".to_string()],
             recipe_options: Vec::new(),
-            inputs: Vec::new(),
+            inputs: vec![
+                json!({"key":"sensitive-token","sensitive":true,"value":"actual-secret","default":"secret-default"}),
+                json!({"key":"ordinary-mode","sensitive":false,"value":"safe","default":"safe-default"}),
+            ],
             diagnostics: vec![
                 crate::runtime_configuration::RuntimeConfigurationDiagnostic {
                     severity: "warning",
@@ -2465,6 +2468,9 @@ mod tests {
         assert_eq!(projected["status"], "ready");
         assert_eq!(projected["setupLocations"][0]["folder"], "[omitted]");
         assert_eq!(projected["setupLocations"][1]["folder"], "Savegames");
+        assert_eq!(projected["inputs"][0]["value"], Value::Null);
+        assert_eq!(projected["inputs"][0]["default"], Value::Null);
+        assert_eq!(projected["inputs"][1]["default"], "safe-default");
     }
 
     #[test]
@@ -3899,5 +3905,102 @@ mod tests {
         );
         assert_eq!(storage_calls.get(), 3);
         assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn joined_cli_description_accepts_setup_location_reference_for_managed_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _, template_path) = write_saved_v3_setup_with_template(&temp, root.path());
+        fs::write(&template_path, "install_path={{emuchef:destination}}\n").unwrap();
+        fs::write(
+            root.path().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates:\n      default:\n        path: test.app/default.cfg\n        variables: {destination: device_path}\n    managed_properties:\n      install_path:\n        path: [install_path]\n        type: string\n        default: /storage/emulated/0/Savegames\n        validators: {min_length: 20}\n",
+        )
+        .unwrap();
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        recipe["config"]["variables"] = serde_yaml::from_str("destination: destination\n").unwrap();
+        fs::write(&recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        saved
+            .bindings
+            .insert("shared.recipe/destination".into(), json!("old-location"));
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        let saved_bytes = crate::user_configuration::emit_user_configuration_yaml(&saved)
+            .unwrap()
+            .into_bytes();
+        fs::write(&saved_path, &saved_bytes).unwrap();
+
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let current_facts = facts();
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".into(),
+            adb_path: None,
+            serial: "device-1".into(),
+        };
+        let mut input = io::Cursor::new(b"1\nSavegames\n".to_vec());
+        let mut prompt = Vec::new();
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || Ok(vec![available_internal_volume('a', 'b')]);
+        let description = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            SetupSession::from_observation(admitted.inventory().clone(), initial).unwrap(),
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "joined setup fixture failed: {error:?}; prompt={}",
+                String::from_utf8_lossy(&prompt)
+            )
+        });
+        assert_eq!(description["status"], "ready");
+        assert_eq!(description["setupLocations"][0]["folder"], "Savegames");
+        let reference = description["setupLocations"][0]["reference"]
+            .as_str()
+            .unwrap();
+        assert!(description["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|input| {
+                input["key"] == "shared.recipe/destination"
+                    && input["value"] == reference
+                    && input["valueSource"] == "explicit"
+            }));
+        assert!(description["managedPropertyRecommendations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["propertyId"] != "install_path"));
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
     }
 }

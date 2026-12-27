@@ -1693,7 +1693,11 @@ explicit saved input supplies the value through another recipe,
 supplies an explicit value for a managed property, the last recipe in
 dependency-expanded order wins. The description keeps that saved value and source even when no
 current recommendation row matches it.
-Absent or reset inputs resolve from the current plan and observed device facts.
+Managed-property recommendations are distinct from ordinary Recipe input
+bindings. Ordinary input bindings resolve in this order: explicit input, saved
+user-configuration binding, Device Plan input binding, Recipe default, then
+unbound. Absent or reset managed-property inputs follow the applicable current
+recommendation independently.
 Sensitive saved inputs are redacted in the CLI result. Description does not
 write saved setup intent.
 

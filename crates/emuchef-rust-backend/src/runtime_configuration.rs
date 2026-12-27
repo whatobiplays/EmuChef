@@ -1084,6 +1084,13 @@ fn resolve_confirmed_managed_property_recommendations(
             let Some(value) = binding.value.as_ref() else {
                 continue;
             };
+            if recipe
+                .inputs
+                .get(&input_id)
+                .is_some_and(|declaration| declaration.type_name == "setup_location_ref")
+            {
+                continue;
+            }
             if !crate::authored_models::managed_property_value_is_valid(property, value) {
                 return Err("saved_configuration_repair_required");
             }
