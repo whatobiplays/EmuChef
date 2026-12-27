@@ -269,6 +269,7 @@ pub(super) enum ServerBehavior {
     MissingApiLevel,
     MissingProductModel,
     IdentityObservationIncomplete,
+    #[cfg(not(target_os = "windows"))]
     ChangeTransportAfterFirstListing,
     ChangeTransportAfterChoice,
     DeviceIdentityChangesBeforeMutation,
@@ -900,6 +901,7 @@ fn handle_connection(
                         listing.clone()
                     } else {
                         let transport_changed = match state.behavior {
+                            #[cfg(not(target_os = "windows"))]
                             ServerBehavior::ChangeTransportAfterFirstListing => {
                                 state.transport_listing_requests > 1
                             }
