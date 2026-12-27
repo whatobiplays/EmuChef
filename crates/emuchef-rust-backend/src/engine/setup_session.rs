@@ -889,12 +889,14 @@ fn sanitized_description(
         "setupLocations": setup_locations
             .iter()
             .map(|location| {
+                let mut folder = Value::String(location.relative_path.clone());
+                sanitize_typed_projection(&mut folder, serial);
                 json!({
                     "key": location.input.key,
                     "reference": location.id,
                     "name": location.name,
                     "volumeKind": storage_volume_kind_name(location.volume_kind),
-                    "folder": location.relative_path,
+                    "folder": folder,
                     "scope": "currentInvocationOnly",
                 })
             })
@@ -2428,7 +2430,32 @@ mod tests {
         let mut facts = facts();
         facts.serial = Some(serial.to_string());
 
-        let projected = sanitized_description(&description, &selection, &facts, &[]).unwrap();
+        let setup_locations = [
+            SelectedSetupLocation {
+                input: SetupLocationInput {
+                    key: "serial-folder".into(),
+                    label: "Serial folder".into(),
+                },
+                id: "session-1".into(),
+                name: "Internal shared storage".into(),
+                volume_kind: StorageTargetVolumeKind::InternalShared,
+                relative_path: format!("folder-{serial}"),
+                observed_volume: available_internal_volume('a', 'b'),
+            },
+            SelectedSetupLocation {
+                input: SetupLocationInput {
+                    key: "ordinary-folder".into(),
+                    label: "Ordinary folder".into(),
+                },
+                id: "session-2".into(),
+                name: "Internal shared storage".into(),
+                volume_kind: StorageTargetVolumeKind::InternalShared,
+                relative_path: "Savegames".into(),
+                observed_volume: available_internal_volume('c', 'd'),
+            },
+        ];
+        let projected =
+            sanitized_description(&description, &selection, &facts, &setup_locations).unwrap();
         let output = projected.to_string();
         assert!(!output.contains(serial));
         assert!(!output.contains("/private"));
@@ -2436,6 +2463,8 @@ mod tests {
         assert!(projected.get("targetDevice").is_none());
         assert_eq!(projected["diagnostics"][1]["message"], "[omitted]");
         assert_eq!(projected["status"], "ready");
+        assert_eq!(projected["setupLocations"][0]["folder"], "[omitted]");
+        assert_eq!(projected["setupLocations"][1]["folder"], "Savegames");
     }
 
     #[test]

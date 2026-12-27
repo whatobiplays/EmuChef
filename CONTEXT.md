@@ -1690,8 +1690,8 @@ The description includes current managed-property recommendation values and
 provenance. Recommendation provenance names the current winning recipe. When an
 explicit saved input supplies the value through another recipe,
 `overrideRecipeId` identifies that source. If more than one selected recipe
-supplies an explicit value for a managed property, the last recipe in selection
-order wins. The description keeps that saved value and source even when no
+supplies an explicit value for a managed property, the last recipe in
+dependency-expanded order wins. The description keeps that saved value and source even when no
 current recommendation row matches it.
 Absent or reset inputs resolve from the current plan and observed device facts.
 Sensitive saved inputs are redacted in the CLI result. Description does not
