@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::user_configuration::{
     build_compatibility_baseline, compatibility_baseline_state, emit_user_configuration_yaml,
-    load_user_configuration, prepare_configuration_for_v2_write, validate_binding_key,
+    load_user_configuration, prepare_configuration_for_v3_write, validate_binding_key,
     validate_configuration_identifier, validate_user_configuration_with_catalog,
     CompatibilityBaselineState, UserConfiguration, UserConfigurationLoadError,
 };
@@ -56,6 +56,12 @@ impl UserConfigurationDocument {
         bindings: IndexMap<String, Value>,
         authored_root: Option<&str>,
     ) -> Result<Self, UserConfigurationLoadError> {
+        let authored_root = authored_root.ok_or_else(|| {
+            UserConfigurationLoadError::with_code(
+                "user_configuration_catalog_root_required",
+                "A new user configuration requires an authored catalog root to establish its V3 compatibility baseline.",
+            )
+        })?;
         validate_configuration_identifier(id, "user-configuration id")?;
         if name.trim().is_empty() {
             return Err(structural_error(
@@ -73,7 +79,7 @@ impl UserConfigurationDocument {
         }
         let path = path.as_ref().to_path_buf();
         let mut configuration = UserConfiguration {
-            schema_version: 1,
+            schema_version: 3,
             kind: "user_configuration".to_string(),
             id: id.to_string(),
             name: name.to_string(),
@@ -84,12 +90,10 @@ impl UserConfigurationDocument {
             extensions: BTreeMap::new(),
             unsupported_extensions: Vec::new(),
         };
-        if let Some(root) = authored_root.map(Path::new) {
-            prepare_configuration_for_v2_write(&mut configuration, &path, root)?;
-        }
+        prepare_configuration_for_v3_write(&mut configuration, &path, Path::new(authored_root))?;
         let current_yaml = emit_user_configuration_yaml(&configuration)?;
         atomic_write_new(&path, current_yaml.as_bytes())?;
-        Self::open(path, authored_root)
+        Self::open(path, Some(authored_root))
     }
 
     pub fn set_binding(
@@ -150,12 +154,24 @@ impl UserConfigurationDocument {
     }
 
     pub fn save(&mut self) -> Result<(), UserConfigurationLoadError> {
+        self.save_with_parent_sync(sync_parent)
+    }
+
+    pub(crate) fn save_with_parent_sync(
+        &mut self,
+        parent_sync: impl FnOnce(&Path) -> Result<(), UserConfigurationLoadError>,
+    ) -> Result<(), UserConfigurationLoadError> {
+        ensure_path_is_not_legacy(&self.path)?;
         let mut proposed = self.configuration.clone();
-        if let Some(root) = self.authored_root.as_deref() {
-            prepare_configuration_for_v2_write(&mut proposed, &self.path, root)?;
-        }
+        let root = self.authored_root.as_deref().ok_or_else(|| {
+            UserConfigurationLoadError::with_code(
+                "user_configuration_catalog_root_required",
+                "Saving a user configuration requires an authored catalog root to validate and refresh its V3 compatibility baseline.",
+            )
+        })?;
+        prepare_configuration_for_v3_write(&mut proposed, &self.path, root)?;
         let yaml = emit_user_configuration_yaml(&proposed)?;
-        atomic_write_replace(&self.path, yaml.as_bytes())?;
+        atomic_write_replace_with_parent_sync(&self.path, yaml.as_bytes(), parent_sync)?;
         self.configuration = proposed;
         self.current_yaml = yaml.clone();
         self.saved_yaml = yaml;
@@ -177,8 +193,24 @@ impl UserConfigurationDocument {
         id: Option<&str>,
         name: Option<&str>,
     ) -> Result<(), UserConfigurationLoadError> {
+        self.save_as_with_identity_and_parent_sync(path, id, name, sync_parent)
+    }
+
+    pub(crate) fn save_as_with_identity_and_parent_sync(
+        &mut self,
+        path: impl AsRef<Path>,
+        id: Option<&str>,
+        name: Option<&str>,
+        parent_sync: impl FnOnce(&Path) -> Result<(), UserConfigurationLoadError>,
+    ) -> Result<(), UserConfigurationLoadError> {
         let path = path.as_ref().to_path_buf();
         let mut configuration = self.configuration.clone();
+        let root = self.authored_root.as_deref().ok_or_else(|| {
+            UserConfigurationLoadError::with_code(
+                "user_configuration_catalog_root_required",
+                "Saving a user configuration requires an authored catalog root to validate and refresh its V3 compatibility baseline.",
+            )
+        })?;
         if let Some(id) = id {
             validate_configuration_identifier(id, "user-configuration id")?;
             configuration.id = id.to_string();
@@ -191,11 +223,9 @@ impl UserConfigurationDocument {
             }
             configuration.name = name.to_string();
         }
-        if let Some(root) = self.authored_root.as_deref() {
-            prepare_configuration_for_v2_write(&mut configuration, &path, root)?;
-        }
+        prepare_configuration_for_v3_write(&mut configuration, &path, root)?;
         let yaml = emit_user_configuration_yaml(&configuration)?;
-        atomic_write_new(&path, yaml.as_bytes())?;
+        atomic_write_new_with_parent_sync(&path, yaml.as_bytes(), parent_sync)?;
         self.path = path;
         self.configuration = configuration;
         self.current_yaml = yaml.clone();
@@ -267,7 +297,7 @@ pub fn document_to_dto(document: &UserConfigurationDocument, document_id: &str) 
 impl UserConfigurationDocument {
     fn compatibility_baseline_state(&self) -> &'static str {
         if self.configuration.compatibility.is_none() {
-            return "pending_first_v2_save";
+            return "repair_required";
         }
         let Some(root) = self.authored_root.as_deref() else {
             return "unavailable";
@@ -277,10 +307,91 @@ impl UserConfigurationDocument {
             return "repair_required";
         };
         match compatibility_baseline_state(&self.configuration, &current) {
-            CompatibilityBaselineState::PendingFirstV2Save => "pending_first_v2_save",
             CompatibilityBaselineState::Unchanged => "unchanged",
             CompatibilityBaselineState::MateriallyChanged => "materially_changed",
         }
+    }
+}
+
+fn ensure_path_is_not_legacy(path: &Path) -> Result<(), UserConfigurationLoadError> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(UserConfigurationLoadError {
+                kind: crate::user_configuration::UserConfigurationLoadErrorKind::Io,
+                code: "user_configuration_io",
+                message: format!("Failed to inspect existing user configuration: {error}"),
+            })
+        }
+    };
+    if !file
+        .metadata()
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return Err(UserConfigurationLoadError::with_code(
+            "user_configuration_destination_unclassifiable",
+            "Existing user configuration destination must be a regular file.",
+        ));
+    }
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    file.read_to_end(&mut bytes)
+        .map_err(|error| UserConfigurationLoadError {
+            kind: crate::user_configuration::UserConfigurationLoadErrorKind::Io,
+            code: "user_configuration_io",
+            message: format!("Failed to inspect existing user configuration: {error}"),
+        })?;
+    let value = serde_yaml::from_slice::<serde_yaml::Value>(&bytes).map_err(|error| {
+        UserConfigurationLoadError::with_code(
+            "user_configuration_destination_unclassifiable",
+            format!("Existing user configuration cannot be classified safely: {error}"),
+        )
+    })?;
+    let Some(mapping) = value.as_mapping() else {
+        return Err(UserConfigurationLoadError::with_code(
+            "user_configuration_destination_unclassifiable",
+            "Existing user configuration must be a mapping with a recognized kind and schema version.",
+        ));
+    };
+    let kind = mapping
+        .get(serde_yaml::Value::String("kind".to_string()))
+        .and_then(serde_yaml::Value::as_str);
+    if kind != Some("user_configuration") {
+        return Err(UserConfigurationLoadError::with_code(
+            "user_configuration_destination_unclassifiable",
+            "Existing destination is not a user configuration with a recognized V3 header.",
+        ));
+    }
+    let schema_version = mapping
+        .get(serde_yaml::Value::String("schema_version".to_string()))
+        .and_then(serde_yaml::Value::as_i64)
+        .ok_or_else(|| {
+            UserConfigurationLoadError::with_code(
+                "user_configuration_destination_unclassifiable",
+                "Existing user configuration has no classifiable integer schema_version.",
+            )
+        })?;
+    match schema_version {
+        1 | 2 => Err(UserConfigurationLoadError::with_code(
+            "user_configuration_legacy_format",
+            format!(
+                "User configuration schema version {schema_version} is no longer supported. Create a new setup in schema version 3."
+            ),
+        )),
+        3 => Ok(()),
+        version => Err(UserConfigurationLoadError::with_code(
+            "user_configuration_unsupported_format",
+            format!("Unsupported user-configuration schema_version {version}."),
+        )),
     }
 }
 
@@ -308,6 +419,14 @@ fn compatibility_to_dto(
 }
 
 fn atomic_write_new(path: &Path, bytes: &[u8]) -> Result<(), UserConfigurationLoadError> {
+    atomic_write_new_with_parent_sync(path, bytes, sync_parent)
+}
+
+fn atomic_write_new_with_parent_sync(
+    path: &Path,
+    bytes: &[u8],
+    parent_sync: impl FnOnce(&Path) -> Result<(), UserConfigurationLoadError>,
+) -> Result<(), UserConfigurationLoadError> {
     let parent = path
         .parent()
         .ok_or_else(|| io_error("Destination directory is unavailable."))?;
@@ -323,11 +442,15 @@ fn atomic_write_new(path: &Path, bytes: &[u8]) -> Result<(), UserConfigurationLo
             error.error
         ))
     })?;
-    sync_parent(parent)?;
+    parent_sync(parent)?;
     Ok(())
 }
 
-fn atomic_write_replace(path: &Path, bytes: &[u8]) -> Result<(), UserConfigurationLoadError> {
+fn atomic_write_replace_with_parent_sync(
+    path: &Path,
+    bytes: &[u8],
+    parent_sync: impl FnOnce(&Path) -> Result<(), UserConfigurationLoadError>,
+) -> Result<(), UserConfigurationLoadError> {
     let parent = path
         .parent()
         .ok_or_else(|| io_error("Destination directory is unavailable."))?;
@@ -343,7 +466,7 @@ fn atomic_write_replace(path: &Path, bytes: &[u8]) -> Result<(), UserConfigurati
             error.error
         ))
     })?;
-    sync_parent(parent)?;
+    parent_sync(parent)?;
     Ok(())
 }
 
@@ -363,13 +486,28 @@ fn write_and_sync(
 }
 
 fn sync_parent(parent: &Path) -> Result<(), UserConfigurationLoadError> {
-    fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
+    #[cfg(windows)]
+    {
+        crate::engine::platform_sync::sync_windows_directory(
+            parent,
+            crate::engine::platform_sync::DirectoryFlushMode::Standard,
+        )
         .map_err(|error| {
             io_error(format!(
                 "Configuration directory could not be synchronized: {error}"
             ))
         })
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| {
+                io_error(format!(
+                    "Configuration directory could not be synchronized: {error}"
+                ))
+            })
+    }
 }
 
 fn io_error(message: impl Into<String>) -> UserConfigurationLoadError {

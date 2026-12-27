@@ -247,7 +247,7 @@ plan. Execution has no undo, rollback, inverse-step, backup, or restoration
 contract. The complete product protocol is documented in
 [Phase 0 End-User Runtime Contracts](../product/phase-0-runtime-contracts.md).
 
-Portable schema-v1 configurations store the authored device-plan reference,
+Portable schema-v3 configurations store the authored device-plan reference,
 recipe selection, and reusable user bindings. They exclude `setup_location_ref`
 values because each named location belongs to one device session and plan.
 Saved-configuration validation permits a required location value to be absent;

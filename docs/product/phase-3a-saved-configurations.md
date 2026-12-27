@@ -1,5 +1,9 @@
 # Phase 3A Saved Configurations
 
+> **Historical contract.** This document describes the frozen app’s V1 workflow.
+> The Engine and CLI accept only [V3 saved configurations](../architecture/runtime-recipe-configuration.md).
+> They reject V1 and V2 documents without migrating them.
+
 ## 1. Product boundary
 
 Phase 3A adds named portable configurations to the end-user application. A

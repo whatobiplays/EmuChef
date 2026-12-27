@@ -510,8 +510,13 @@ fn saved_configuration_source(
 ) -> super::UserConfigurationSource {
     let mut bindings = IndexMap::new();
     bindings.insert(format!("{recipe_id}/{input_id}"), value);
-    super::UserConfigurationSource::Inline(Box::new(UserConfiguration {
-        schema_version: 1,
+    let authored_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("authored")
+        .canonicalize()
+        .expect("repo authored root should resolve");
+    let mut configuration = UserConfiguration {
+        schema_version: 3,
         kind: "user_configuration".to_string(),
         id: "saved-retroarch-source".to_string(),
         name: "Saved RetroArch setup".to_string(),
@@ -521,7 +526,14 @@ fn saved_configuration_source(
         compatibility: None,
         extensions: std::collections::BTreeMap::new(),
         unsupported_extensions: Vec::new(),
-    }))
+    };
+    crate::user_configuration::prepare_configuration_for_v3_write(
+        &mut configuration,
+        &authored_root.join("saved-retroarch-source.yaml"),
+        &authored_root,
+    )
+    .expect("saved V3 source should be written from the current catalog");
+    super::UserConfigurationSource::Inline(Box::new(configuration))
 }
 
 fn generated_create_plan() -> ExecutionPlan {

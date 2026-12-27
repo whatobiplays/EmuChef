@@ -87,7 +87,7 @@ sidecar; it belongs solely to the Tauri action-handle store.
 
 ## Phase 3A saved-configuration boundary
 
-The sidecar owns schema-v1 configuration documents and persistence. Tauri owns
+The sidecar owns schema-v3 configuration documents and persistence. Tauri owns
 native file dialogs, configuration paths, sidecar document IDs, opaque document
 handles, and the private recent-file index. React receives only safe document
 names, portable intent, dirty state, validation status, and sanitized

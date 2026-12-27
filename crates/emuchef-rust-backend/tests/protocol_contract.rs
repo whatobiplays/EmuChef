@@ -362,7 +362,7 @@ fn one_shot_runtime_configuration_rejects_duplicate_raw_binding_keys() {
 
 #[test]
 fn one_shot_runtime_configuration_rejects_duplicate_raw_inline_binding_keys() {
-    let request = r#"{"type":"planConfiguration","payload":{"authoredRoot":"/tmp/authored","userConfiguration":{"schema_version":1,"kind":"user_configuration","id":"inline.default","name":"Inline default","device_plan":"example.plan","selected_recipes":["feature.copy_roms"],"bindings":{"feature.copy_roms/policy":{"value":"merge"},"feature.copy_roms/policy":{"value":"sync"}}}}}"#;
+    let request = r#"{"type":"planConfiguration","payload":{"authoredRoot":"/tmp/authored","userConfiguration":{"schema_version":3,"kind":"user_configuration","id":"inline.default","name":"Inline default","device_plan":"example.plan","selected_recipes":["feature.copy_roms"],"bindings":{"feature.copy_roms/policy":{"value":"merge"},"feature.copy_roms/policy":{"value":"sync"}},"compatibility":{"device_plan":{"id":"example.plan","label":"Example","fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"recipes":[]}}}}"#;
     let response = one_shot_response(request);
     assert_duplicate_binding_error(&response, "feature.copy_roms/policy");
 }

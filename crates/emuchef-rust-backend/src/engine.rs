@@ -353,7 +353,7 @@ mod direct_copy;
 mod direct_copy_windows_tests;
 mod legacy_state;
 #[cfg(windows)]
-mod platform_sync;
+pub(crate) mod platform_sync;
 mod reviewed;
 mod rom;
 mod rom_approval;

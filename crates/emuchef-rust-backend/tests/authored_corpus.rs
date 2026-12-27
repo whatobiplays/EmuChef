@@ -5,7 +5,9 @@ use emuchef_rust_backend::user_configuration::{
     emit_user_configuration_yaml, load_user_configuration, parse_user_configuration,
     validate_user_configuration_with_catalog,
 };
+use emuchef_rust_backend::user_configuration_document::UserConfigurationDocument;
 use emuchef_rust_backend::{request, session::DocumentSessionManager};
+use indexmap::IndexMap;
 use serde_json::{json, Value};
 
 mod common;
@@ -243,9 +245,33 @@ fn real_authored_recipes_open_validate_emit_and_index_through_editor_sessions() 
 
 #[test]
 fn documented_user_configuration_loads_emits_and_validates_against_the_real_catalog() {
-    let path = documented_user_configuration_path();
+    let legacy_path = documented_user_configuration_path();
+    let legacy_bytes = fs::read(&legacy_path).unwrap();
+    let error = load_user_configuration(&legacy_path)
+        .expect_err("the checked-in V1 document is retained as a legacy refusal fixture");
+    assert_eq!(error.code, "user_configuration_legacy_format");
+    assert_eq!(fs::read(&legacy_path).unwrap(), legacy_bytes);
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("example.pocket-s-mini.roms.yaml");
+    let mut bindings = IndexMap::new();
+    bindings.insert("feature.copy_roms/policy".to_string(), json!("sync"));
+    bindings.insert(
+        "feature.copy_roms/source".to_string(),
+        json!("/Users/example/Emulation/ROMs"),
+    );
+    UserConfigurationDocument::create(
+        &path,
+        "example.pocket-s-mini.roms",
+        "Pocket S Mini ROM Setup",
+        "ayaneo.pocket_s_mini.base",
+        vec!["feature.copy_roms".to_string()],
+        bindings,
+        Some(repo_authored_root().to_str().unwrap()),
+    )
+    .expect("the current writer should create a catalog-backed V3 document");
     let configuration = load_user_configuration(&path)
-        .expect("documented user configuration should load structurally");
+        .expect("writer-produced V3 user configuration should load structurally");
     let emitted = emit_user_configuration_yaml(&configuration)
         .expect("documented user configuration should emit canonically");
     let reparsed = parse_user_configuration(&emitted)

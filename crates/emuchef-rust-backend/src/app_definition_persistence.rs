@@ -13,6 +13,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::path::Component;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -515,7 +517,269 @@ fn open_child_at(
     Ok(unsafe { File::from_raw_fd(descriptor) })
 }
 
-#[cfg(not(unix))]
+/// Capture a catalog file through held, no-follow Windows directory handles.
+/// The byte limit, opened file identity, and current path binding are checked
+/// before the captured contents are returned to a caller.
+/// The supplied root is observed before canonicalization, and the later
+/// no-follow root walk must resolve to that same directory identity.
+#[cfg(windows)]
+pub(crate) fn capture_opened_app_definition_file_bounded_under_root(
+    root: impl AsRef<Path>,
+    relative_path: impl AsRef<Path>,
+    maximum_bytes: usize,
+) -> Result<OpenedAppDefinitionFile, AppDefinitionPersistenceError> {
+    use crate::executor::copy_commit::{
+        open_absolute_directory_nofollow_windows, open_child_directory_windows,
+        open_child_file_windows, windows_file_identity,
+    };
+
+    let root = root.as_ref();
+    let relative_path = relative_path.as_ref();
+    let candidate_path = root.join(relative_path);
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let mut root_options = fs::OpenOptions::new();
+    root_options
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    let observed_root = root_options.open(root).map_err(|error| {
+        AppDefinitionPersistenceError::io(
+            "app_definition_file_unavailable",
+            "An authored catalog root could not be inspected",
+            root,
+            error,
+        )
+    })?;
+    let root_metadata = observed_root.metadata().map_err(|error| {
+        AppDefinitionPersistenceError::io(
+            "app_definition_file_unavailable",
+            "An authored catalog root identity could not be read",
+            root,
+            error,
+        )
+    })?;
+    if !root_metadata.is_dir() {
+        return Err(AppDefinitionPersistenceError::new(
+            "app_definition_path_invalid",
+            "An authored catalog root must be directory.",
+            Some(root),
+        ));
+    }
+    let root_identity = windows_file_identity(&observed_root)
+        .map_err(|error| windows_capture_error(error, root))?;
+    let canonical_root = fs::canonicalize(root).map_err(|error| {
+        AppDefinitionPersistenceError::io(
+            "app_definition_file_unavailable",
+            "An authored catalog root could not be canonicalized",
+            root,
+            error,
+        )
+    })?;
+    let mut parent = open_absolute_directory_nofollow_windows(&canonical_root)
+        .map_err(|error| windows_capture_error(error, &candidate_path))?;
+    if windows_file_identity(&parent)
+        .map_err(|error| windows_capture_error(error, &canonical_root))?
+        != root_identity
+    {
+        return Err(stale_file(&canonical_root));
+    }
+
+    let mut components = relative_path.components().peekable();
+    let mut final_name = None;
+    let mut intermediate_directories = Vec::new();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(AppDefinitionPersistenceError::new(
+                "app_definition_path_invalid",
+                "A catalog file path must remain beneath its authored root.",
+                Some(&candidate_path),
+            ));
+        };
+        if components.peek().is_some() {
+            let child = open_child_directory_windows(&parent, name)
+                .map_err(|error| windows_child_directory_error(error, &candidate_path))?;
+            let identity = windows_file_identity(&child)
+                .map_err(|error| windows_capture_error(error, &candidate_path))?;
+            intermediate_directories.push((name.to_os_string(), identity));
+            parent = child;
+        } else {
+            final_name = Some(name.to_os_string());
+        }
+    }
+    let final_name = final_name.ok_or_else(|| {
+        AppDefinitionPersistenceError::new(
+            "app_definition_path_invalid",
+            "A catalog file path must name a file beneath its authored root.",
+            Some(&candidate_path),
+        )
+    })?;
+    let mut file = open_child_file_windows(&parent, &final_name)
+        .map_err(|error| windows_capture_error(error, &candidate_path))?;
+    let before = file.metadata().map_err(|error| {
+        AppDefinitionPersistenceError::io(
+            "app_definition_file_unavailable",
+            "A catalog file identity could not be read",
+            &candidate_path,
+            error,
+        )
+    })?;
+    if !before.is_file() {
+        return Err(AppDefinitionPersistenceError::new(
+            "app_definition_path_invalid",
+            "A catalog template path must identify a regular file.",
+            Some(&candidate_path),
+        ));
+    }
+    if before.len() > maximum_bytes as u64 {
+        return Err(file_too_large(&candidate_path));
+    }
+    let before_object_identity = windows_file_identity(&file)
+        .map_err(|error| windows_capture_error(error, &candidate_path))?;
+    let before_identity = FileIdentity::from_metadata(&before);
+    let (bytes, exceeded_limit) = match read_bounded(&mut file, maximum_bytes) {
+        Ok(bytes) => (bytes, false),
+        Err(BoundedReadError::TooLarge) => (Vec::new(), true),
+        Err(BoundedReadError::Io(error)) => {
+            return Err(AppDefinitionPersistenceError::io(
+                "app_definition_file_unavailable",
+                "A catalog file could not be read",
+                &candidate_path,
+                error,
+            ));
+        }
+    };
+    let after = file.metadata().map_err(|error| {
+        AppDefinitionPersistenceError::io(
+            "app_definition_file_unavailable",
+            "A catalog file identity could not be rechecked",
+            &candidate_path,
+            error,
+        )
+    })?;
+    if exceeded_limit || after.len() > maximum_bytes as u64 {
+        return Err(file_too_large(&candidate_path));
+    }
+    if FileIdentity::from_metadata(&after) != before_identity
+        || windows_file_identity(&file)
+            .map_err(|error| windows_capture_error(error, &candidate_path))?
+            != before_object_identity
+    {
+        return Err(stale_file(&candidate_path));
+    }
+
+    let mut current_parent = open_absolute_directory_nofollow_windows(&canonical_root)
+        .map_err(|error| windows_capture_error(error, &canonical_root))?;
+    if windows_file_identity(&current_parent)
+        .map_err(|error| windows_capture_error(error, &canonical_root))?
+        != root_identity
+    {
+        return Err(stale_file(&canonical_root));
+    }
+    for (name, admitted_identity) in &intermediate_directories {
+        let child = open_child_directory_windows(&current_parent, name)
+            .map_err(|_| stale_file(&candidate_path))?;
+        if windows_file_identity(&child)
+            .map_err(|error| windows_capture_error(error, &candidate_path))?
+            != *admitted_identity
+        {
+            return Err(stale_file(&candidate_path));
+        }
+        current_parent = child;
+    }
+    let current_file = open_child_file_windows(&current_parent, &final_name)
+        .map_err(|error| windows_capture_error(error, &candidate_path))?;
+    let current_metadata = current_file.metadata().map_err(|error| {
+        AppDefinitionPersistenceError::io(
+            "app_definition_file_unavailable",
+            "A catalog file identity could not be rechecked",
+            &candidate_path,
+            error,
+        )
+    })?;
+    if current_metadata.len() > maximum_bytes as u64 {
+        return Err(file_too_large(&candidate_path));
+    }
+    if FileIdentity::from_metadata(&current_metadata) != before_identity
+        || windows_file_identity(&current_file)
+            .map_err(|error| windows_capture_error(error, &candidate_path))?
+            != before_object_identity
+    {
+        return Err(stale_file(&candidate_path));
+    }
+
+    Ok(OpenedAppDefinitionFile {
+        path: canonical_root.join(relative_path),
+        bytes,
+        identity: FileIdentity::from_metadata(&before),
+    })
+}
+
+#[cfg(windows)]
+fn windows_child_directory_error(
+    error: std::io::Error,
+    path: &Path,
+) -> AppDefinitionPersistenceError {
+    use windows_sys::Win32::Foundation::{
+        ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, ERROR_INVALID_NAME, ERROR_STOPPED_ON_SYMLINK,
+        ERROR_TOO_MANY_LINKS,
+    };
+
+    // The held-handle check returns InvalidInput. The no-follow open can
+    // reject a link or a non-directory before returning a handle.
+    if error.kind() != std::io::ErrorKind::InvalidInput
+        && !matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(
+                ERROR_DIRECTORY
+                    | ERROR_INVALID_NAME
+                    | ERROR_STOPPED_ON_SYMLINK
+                    | ERROR_TOO_MANY_LINKS
+                    | ERROR_CANT_RESOLVE_FILENAME
+            )
+        )
+    {
+        return AppDefinitionPersistenceError::io(
+            "app_definition_file_unavailable",
+            "A catalog directory component could not be opened",
+            path,
+            error,
+        );
+    }
+    AppDefinitionPersistenceError::new(
+        "app_definition_path_invalid",
+        format!("A catalog directory component could not be opened safely: {error}"),
+        Some(path),
+    )
+}
+
+#[cfg(windows)]
+fn windows_capture_error(
+    error: crate::executor::copy_commit::CopyCommitError,
+    path: &Path,
+) -> AppDefinitionPersistenceError {
+    match error {
+        crate::executor::copy_commit::CopyCommitError::Rejected(message) => {
+            AppDefinitionPersistenceError::new(
+                "app_definition_path_invalid",
+                format!("A catalog path cannot be opened safely: {message}"),
+                Some(path),
+            )
+        }
+        crate::executor::copy_commit::CopyCommitError::Stale(_) => stale_file(path),
+        other => AppDefinitionPersistenceError::new(
+            "app_definition_file_unavailable",
+            format!("A catalog path could not be opened safely: {other}"),
+            Some(path),
+        ),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn capture_opened_app_definition_file_bounded_under_root(
     root: impl AsRef<Path>,
     relative_path: impl AsRef<Path>,
