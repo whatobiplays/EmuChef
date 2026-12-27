@@ -89,6 +89,7 @@ impl CatalogSnapshot {
 pub(crate) struct CapturedCatalog {
     root: PathBuf,
     files: Vec<CapturedCatalogFile>,
+    template_references: std::collections::BTreeMap<String, String>,
     content_sha256: [u8; 32],
 }
 
@@ -97,6 +98,12 @@ pub(crate) struct CapturedCatalogFile {
     relative_path: String,
     source_path: PathBuf,
     bytes: Vec<u8>,
+}
+
+struct SavedSetupCapturePaths {
+    paths: Vec<NormalizedCatalogPath>,
+    retained_documents: RetainedCatalogDocuments,
+    template_references: std::collections::BTreeMap<String, String>,
 }
 
 impl CapturedCatalog {
@@ -112,11 +119,26 @@ impl CapturedCatalog {
         self.content_sha256
     }
 
+    #[cfg(test)]
     pub(crate) fn file(&self, relative_path: &str) -> Option<&[u8]> {
         self.files
             .iter()
             .find(|file| file.relative_path == relative_path)
             .map(|file| file.bytes.as_slice())
+    }
+
+    pub(crate) fn template_file(
+        &self,
+        authored_relative_path: &str,
+    ) -> Option<&CapturedCatalogFile> {
+        let relative_path = self
+            .template_references
+            .get(authored_relative_path)
+            .map(String::as_str)
+            .unwrap_or(authored_relative_path);
+        self.files
+            .iter()
+            .find(|file| file.relative_path == relative_path)
     }
 }
 
@@ -268,10 +290,18 @@ fn capture_catalog_with_saved_setup_template_assets(
         root,
         include_saved_setup_template_assets,
     )?;
-    let (paths, mut retained_documents) = if include_saved_setup_template_assets {
+    let SavedSetupCapturePaths {
+        paths,
+        mut retained_documents,
+        template_references,
+    } = if include_saved_setup_template_assets {
         saved_setup_capture_paths(root, paths)?
     } else {
-        (paths, std::collections::BTreeMap::new())
+        SavedSetupCapturePaths {
+            paths,
+            retained_documents: std::collections::BTreeMap::new(),
+            template_references: std::collections::BTreeMap::new(),
+        }
     };
     let mut hasher = Sha256::new();
     let mut captured_files = Vec::with_capacity(paths.len());
@@ -299,6 +329,7 @@ fn capture_catalog_with_saved_setup_template_assets(
     Ok(CapturedCatalog {
         root: root.to_path_buf(),
         files: captured_files,
+        template_references,
         content_sha256: hasher.finalize().into(),
     })
 }
@@ -306,11 +337,22 @@ fn capture_catalog_with_saved_setup_template_assets(
 fn saved_setup_capture_paths(
     root: &Path,
     available: Vec<NormalizedCatalogPath>,
-) -> Result<(Vec<NormalizedCatalogPath>, RetainedCatalogDocuments), CatalogSourceError> {
+) -> Result<SavedSetupCapturePaths, CatalogSourceError> {
     let available_by_path = available
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>();
     let mut selected = std::collections::BTreeMap::<String, PathBuf>::new();
+    let mut available_by_canonical_path = std::collections::BTreeMap::new();
+    for (relative, path) in &available_by_path {
+        let canonical = fs::canonicalize(path).map_err(|_| {
+            CatalogSourceError::new(
+                "catalog_integrity_failed",
+                "Catalog file could not be resolved during template admission.",
+            )
+        })?;
+        available_by_canonical_path.insert(canonical, relative.clone());
+    }
+    let mut template_references = std::collections::BTreeMap::new();
     let mut app_definitions = Vec::new();
     let mut retained_documents = RetainedCatalogDocuments::new();
     for (relative, path) in &available_by_path {
@@ -344,14 +386,60 @@ fn saved_setup_capture_paths(
                 ) {
                     continue;
                 }
-                let relative = format!("apps/{}", template.path);
-                if let Some(path) = available_by_path.get(&relative) {
-                    selected.insert(relative, path.clone());
+                if let Some(relative) = resolve_enumerated_template_path(
+                    root,
+                    &app.id,
+                    &template.path,
+                    &available_by_canonical_path,
+                ) {
+                    let authored_relative = format!("apps/{}", template.path);
+                    let path = available_by_path.get(&relative).expect("indexed path");
+                    selected.insert(relative.clone(), path.clone());
+                    template_references.insert(authored_relative, relative);
                 }
             }
         }
     }
-    Ok((selected.into_iter().collect(), retained_documents))
+    Ok(SavedSetupCapturePaths {
+        paths: selected.into_iter().collect(),
+        retained_documents,
+        template_references,
+    })
+}
+
+fn resolve_enumerated_template_path(
+    root: &Path,
+    app_id: &str,
+    authored_path: &str,
+    available_by_canonical_path: &std::collections::BTreeMap<PathBuf, String>,
+) -> Option<String> {
+    let app_directory = root.join("apps").join(app_id);
+    let mut candidate = app_directory.clone();
+    let components = authored_path.split('/').skip(1).collect::<Vec<_>>();
+    if components.is_empty() {
+        return None;
+    }
+    for (index, component) in components.iter().enumerate() {
+        candidate.push(component);
+        let metadata = fs::symlink_metadata(&candidate).ok()?;
+        if metadata.file_type().is_symlink()
+            || if index + 1 == components.len() {
+                !metadata.is_file()
+            } else {
+                !metadata.is_dir()
+            }
+        {
+            return None;
+        }
+    }
+    let canonical_app = fs::canonicalize(app_directory).ok()?;
+    let canonical_template = fs::canonicalize(candidate).ok()?;
+    if !canonical_template.starts_with(canonical_app) {
+        return None;
+    }
+    available_by_canonical_path
+        .get(&canonical_template)
+        .cloned()
 }
 
 fn read_catalog_file(path: &Path) -> Result<Vec<u8>, CatalogSourceError> {

@@ -906,6 +906,7 @@ fn sanitized_description(
     let mut inputs = json!(description.inputs);
     sanitize_input_projection(&mut inputs, serial);
     redact_sensitive_values(&mut inputs, &["value", "default"]);
+    redact_sensitive_input_options(&mut inputs);
     let mut managed_property_recommendations = json!(description.managed_property_recommendations);
     redact_sensitive_values(
         &mut managed_property_recommendations,
@@ -971,6 +972,31 @@ fn redact_sensitive_values(value: &mut Value, fields: &[&str]) {
             for field in fields {
                 if object.contains_key(*field) {
                     object.insert((*field).to_string(), Value::Null);
+                }
+            }
+        }
+    }
+}
+
+/// Omit option values and labels for sensitive inputs because labels can repeat the secret.
+fn redact_sensitive_input_options(value: &mut Value) {
+    let Some(inputs) = value.as_array_mut() else {
+        return;
+    };
+    for input in inputs {
+        if input.get("sensitive").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(options) = input.get_mut("options").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for option in options {
+            let Some(fields) = option.as_object_mut() else {
+                continue;
+            };
+            for field in ["value", "label"] {
+                if fields.contains_key(field) {
+                    fields.insert(field.to_string(), Value::Null);
                 }
             }
         }
@@ -2801,12 +2827,16 @@ mod tests {
         fs::remove_file(catalog_root.join("device_plans/plan.beta.yaml")).unwrap();
         fs::create_dir_all(catalog_root.join("apps/test.app")).unwrap();
         fs::write(
+            catalog_root.join("apps/test.app/default.cfg"),
+            "frame_limit=30\n",
+        )
+        .unwrap();
+        fs::write(
             catalog_root.join("apps/test.app.yaml"),
             "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates:\n      default:\n        path: test.app/default.cfg\n        variables: {}\n    managed_properties: {}\n",
         )
         .unwrap();
         let template_path = catalog_root.join("apps/test.app/default.cfg");
-        fs::write(&template_path, "frame_limit=30\n").unwrap();
         let recipe_path = catalog_root.join("recipes/shared.yaml");
         let mut recipe = fs::read_to_string(&recipe_path).unwrap();
         recipe.push_str(
@@ -3309,6 +3339,119 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(config_names_after_change, config_names_before);
+    }
+
+    #[test]
+    fn joined_saved_setup_resolves_template_case_using_catalog_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (_saved_path, _, physical_template) =
+            write_saved_v3_setup_with_template(&temp, root.path());
+        let app_path = root.path().join("apps/test.app.yaml");
+        let app_source = fs::read_to_string(&app_path)
+            .unwrap()
+            .replace("test.app/default.cfg", "test.app/DeFaUlT.cfg");
+        fs::write(&app_path, &app_source).unwrap();
+        let captured = capture_saved_setup_catalog(root.path()).unwrap();
+        let app = crate::authored_models::parse_app_definition_yaml(
+            std::str::from_utf8(captured.file("apps/test.app.yaml").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let template_path_in_app = app.configurations["main"].templates["default"].path.clone();
+        let authored_template = root.path().join("apps").join(&template_path_in_app);
+        let mixed_case_path_exists = authored_template.exists();
+        let alias_resolves_to_template = mixed_case_path_exists
+            && fs::canonicalize(&authored_template)
+                .ok()
+                .zip(fs::canonicalize(&physical_template).ok())
+                .is_some_and(|(authored, physical)| authored == physical);
+        if alias_resolves_to_template {
+            let mut saved = crate::user_configuration::parse_user_configuration(
+                &fs::read_to_string(&_saved_path).unwrap(),
+            )
+            .unwrap();
+            crate::user_configuration::prepare_configuration_for_v3_write(
+                &mut saved,
+                &_saved_path,
+                root.path(),
+            )
+            .unwrap();
+            fs::write(
+                &_saved_path,
+                crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap(),
+            )
+            .unwrap();
+        }
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let recipe_yaml: serde_yaml::Value =
+            serde_yaml::from_slice(captured.file("recipes/shared.yaml").unwrap()).unwrap();
+        let recipe =
+            crate::yaml::parse_recipe_mapping(recipe_yaml.as_mapping().unwrap(), &recipe_path)
+                .unwrap();
+        let contract =
+            crate::configuration_renderer::selected_template_contract_from_captured_catalog(
+                &app, &recipe, &captured,
+            );
+
+        if alias_resolves_to_template {
+            let contract = contract.unwrap();
+            assert_eq!(contract["contents"]["entries"]["frame_limit"], 30);
+        } else {
+            assert_eq!(contract.unwrap_err().code(), "render_template_unavailable");
+            assert!(!mixed_case_path_exists);
+            fs::write(
+                root.path().join("apps/test.app/DeFaUlT.cfg"),
+                "frame_limit=31\n",
+            )
+            .unwrap();
+            let distinct_app_source = app_source.replace(
+                "    templates:\n      default:\n        path: test.app/DeFaUlT.cfg",
+                "    templates:\n      default:\n        path: test.app/DeFaUlT.cfg\n        variables: {}\n      lower:\n        path: test.app/default.cfg",
+            );
+            fs::write(&app_path, distinct_app_source).unwrap();
+            let mut saved = crate::user_configuration::parse_user_configuration(
+                &fs::read_to_string(&_saved_path).unwrap(),
+            )
+            .unwrap();
+            crate::user_configuration::prepare_configuration_for_v3_write(
+                &mut saved,
+                &_saved_path,
+                root.path(),
+            )
+            .unwrap();
+            fs::write(
+                &_saved_path,
+                crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap(),
+            )
+            .unwrap();
+            let distinct_capture = capture_saved_setup_catalog(root.path()).unwrap();
+            assert_eq!(
+                distinct_capture.file("apps/test.app/default.cfg"),
+                Some(b"frame_limit=30\n".as_slice())
+            );
+            assert_eq!(
+                distinct_capture.file("apps/test.app/DeFaUlT.cfg"),
+                Some(b"frame_limit=31\n".as_slice())
+            );
+        }
+
+        let missing_source = app_source.replace(&template_path_in_app, "test.app/missing.cfg");
+        fs::write(app_path, missing_source).unwrap();
+        let missing_capture = capture_saved_setup_catalog(root.path()).unwrap();
+        let missing_app = crate::authored_models::parse_app_definition_yaml(
+            std::str::from_utf8(missing_capture.file("apps/test.app.yaml").unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::configuration_renderer::selected_template_contract_from_captured_catalog(
+                &missing_app,
+                &recipe,
+                &missing_capture,
+            )
+            .unwrap_err()
+            .code(),
+            "render_template_unavailable"
+        );
     }
 
     #[test]
@@ -3819,6 +3962,72 @@ mod tests {
         assert_eq!(recommendation["sensitive"], true);
         assert!(recommendation["value"].is_null());
         assert!(recommendation["overrideValue"].is_null());
+    }
+
+    #[test]
+    fn native_description_omits_sensitive_option_values_and_derived_labels() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) = write_saved_v3_setup(&temp, root.path(), false);
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        recipe["inputs"]["value"] = serde_yaml::from_str(
+            "type: enum\nrole: mode\nlabel: Sensitive choice\nrequired: false\ndefault: secret-choice\nsensitive: true\noptions:\n  - value: secret-choice\n",
+        )
+        .unwrap();
+        recipe["inputs"]["ordinary_choice"] = serde_yaml::from_str(
+            "type: enum\nrequired: false\ndefault: safe-choice\noptions:\n  - value: safe-choice\n",
+        )
+        .unwrap();
+        fs::write(&recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        saved
+            .bindings
+            .insert("shared.recipe/value".to_string(), json!("secret-choice"));
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        fs::write(
+            &saved_path,
+            crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap(),
+        )
+        .unwrap();
+
+        let description =
+            describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+
+        let sensitive = description["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|input| input["recipeId"] == "shared.recipe" && input["inputId"] == "value")
+            .unwrap();
+        assert_eq!(sensitive["sensitive"], true);
+        assert!(sensitive["value"].is_null());
+        assert!(sensitive["default"].is_null());
+        assert_eq!(sensitive["options"].as_array().unwrap().len(), 1);
+        assert!(sensitive["options"][0]["value"].is_null());
+        assert!(sensitive["options"][0]["label"].is_null());
+
+        let ordinary = description["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|input| {
+                input["recipeId"] == "shared.recipe" && input["inputId"] == "ordinary_choice"
+            })
+            .unwrap();
+        assert_eq!(ordinary["sensitive"], false);
+        assert_eq!(ordinary["options"][0]["value"], "safe-choice");
+        assert_eq!(ordinary["options"][0]["label"], "safe-choice");
     }
 
     #[test]

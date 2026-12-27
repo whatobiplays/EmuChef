@@ -705,7 +705,7 @@ fn app_configuration_template_diagnostics_from_captured(
                 continue;
             }
             let relative_template = format!("apps/{}", template.path);
-            if captured.file(&relative_template).is_some() {
+            if captured.template_file(&relative_template).is_some() {
                 continue;
             }
             let directory_prefix = format!("{relative_template}/");

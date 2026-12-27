@@ -1293,11 +1293,8 @@ fn captured_catalog_template_bytes<'a>(
         return Err(unavailable());
     }
     let relative_path = relative_components.join("/");
-    let expected_source = captured.root().join(&relative_path);
     captured
-        .files()
-        .iter()
-        .find(|file| file.relative_path() == relative_path && file.source_path() == expected_source)
+        .template_file(&relative_path)
         .map(|file| file.bytes())
         .ok_or_else(unavailable)
 }
