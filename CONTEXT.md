@@ -1682,7 +1682,9 @@ one retained catalog capture. Any required profile or generic choice must come
 from the offer shown during that invocation. The Engine checks live catalog
 content after accepting a choice and before returning the description. Planning
 uses the retained capture, so a source change followed by reversion cannot
-replace the admitted bytes. Saved setup is compared with current plan and
+replace the admitted bytes. Catalog entries must have portable UTF-8 paths;
+literal backslashes in Unix filenames and non-UTF-8 names fail closed. Rename
+affected entries and regenerate associated integrity metadata. Saved setup is compared with current plan and
 recipe contracts only after its originating profile is verified. A verified
 different profile starts a blank setup; an unverified origin or changed
 same-profile contract requires repair or reselection.
@@ -1705,12 +1707,18 @@ When a selected recipe requires a `setup_location_ref`, the CLI asks for a
 current supported storage volume and relative folder. Removable volume choices
 show the current mount-name component so an operator can distinguish cards;
 full mount paths stay in the invocation and are omitted from the result. The
-Engine checks the selected volume after the prompt and before returning the
-description. A missing, ambiguous, replaced, or changed volume stops the
-description and requires a fresh selection. Storage references and volume
+The Engine checks the observed selected volume record after the prompt and
+before returning the description. A missing, ambiguous, or changed observed
+record stops the description and requires a fresh selection. A replacement
+presenting identical observed identity and continuity evidence is
+indistinguishable; the description grants no reusable execution authority.
+Storage references and volume
 evidence remain in the current invocation. The CLI omits the device serial and
-internal transport evidence from its result. Physical reconnect and storage
-behavior remain unqualified.
+internal transport evidence from its result. For a retained selected external
+template, the CLI omits that Recipe/input identity, path value, default, and
+diagnostic payload, so relative paths and template contents do not appear in the
+result. Other file and path inputs keep their ordinary projection behavior.
+Physical reconnect and storage behavior remain unqualified.
 
 The frozen Config Editor still declares its inline user-configuration type as
 schema V1. Rust rejects that shape at the live request boundary, so the editor

@@ -299,14 +299,15 @@ where
         }),
         runtime_capability_availability: None,
     };
-    let initial_description = crate::runtime_configuration::describe_confirmed_saved_configuration(
-        request.clone(),
-        saved.clone(),
-        &confirmation,
-        admitted,
-    );
-    let initial_description = match initial_description {
-        Ok(description) => description,
+    let initial_prepared =
+        crate::runtime_configuration::prepare_confirmed_saved_configuration_from_catalog(
+            request.clone(),
+            saved.clone(),
+            &confirmation,
+            admitted,
+        );
+    let initial_prepared = match initial_prepared {
+        Ok(prepared) => prepared,
         Err("saved_setup_blank") => {
             session
                 .revalidate_before_result_after_observation((observations.session)())
@@ -322,6 +323,9 @@ where
         }
         Err(code) => return Err((code, setup_error_message(code).to_string(), Value::Null)),
     };
+    let retained_templates = initial_prepared.external_template_captures.clone();
+    let initial_description =
+        crate::runtime_configuration::project_configuration_description(initial_prepared);
     let location_inputs = setup_location_inputs(&initial_description);
     let mut setup_locations = Vec::new();
     let description = if location_inputs.is_empty() {
@@ -356,11 +360,12 @@ where
             );
         }
         setup_locations = locations;
-        match crate::runtime_configuration::describe_confirmed_saved_configuration(
+        match crate::runtime_configuration::describe_confirmed_saved_configuration_with_templates(
             request,
             saved,
             &confirmation,
             admitted,
+            &retained_templates,
         ) {
             Ok(description) => description,
             Err("saved_setup_blank") => {
@@ -404,8 +409,16 @@ where
             .revalidate_before_result_after_observation((observations.session)())
             .map_err(setup_session_error)?;
     }
-    sanitized_description(&description, &selection, &facts, &setup_locations)
-        .map_err(|error| ("description_serialization_failed", error, Value::Null))
+    crate::runtime_configuration::revalidate_confirmed_external_templates(&retained_templates)
+        .map_err(|code| (code, setup_error_message(code).to_string(), Value::Null))?;
+    sanitized_description_with_external_templates(
+        &description,
+        &selection,
+        &facts,
+        &setup_locations,
+        &retained_templates,
+    )
+    .map_err(|error| ("description_serialization_failed", error, Value::Null))
 }
 
 fn current_catalog_observation(
@@ -887,11 +900,28 @@ fn safe_device_facts(facts: &DetectedDeviceFacts) -> Value {
     )
 }
 
+#[cfg(test)]
 fn sanitized_description(
     description: &crate::runtime_configuration::ConfigurationDescription,
     selection: &SetupSelection,
     facts: &DetectedDeviceFacts,
     setup_locations: &[SelectedSetupLocation],
+) -> Result<Value, String> {
+    sanitized_description_with_external_templates(
+        description,
+        selection,
+        facts,
+        setup_locations,
+        &[],
+    )
+}
+
+fn sanitized_description_with_external_templates(
+    description: &crate::runtime_configuration::ConfigurationDescription,
+    selection: &SetupSelection,
+    facts: &DetectedDeviceFacts,
+    setup_locations: &[SelectedSetupLocation],
+    external_templates: &[crate::runtime_configuration::ConfirmedExternalTemplateCapture],
 ) -> Result<Value, String> {
     let value = serde_json::to_value(description)
         .map_err(|_| "Description could not be serialized.".to_string())?;
@@ -904,7 +934,11 @@ fn sanitized_description(
         &["contentRequirements", "unavailableCapabilities"],
     );
     let mut inputs = json!(description.inputs);
-    sanitize_input_projection(&mut inputs, serial);
+    let file_input_keys = external_templates
+        .iter()
+        .map(|capture| format!("{}/{}", capture.recipe_id, capture.input_id))
+        .collect::<std::collections::BTreeSet<_>>();
+    sanitize_input_projection(&mut inputs, serial, &file_input_keys);
     redact_sensitive_values(&mut inputs, &["value", "default"]);
     redact_sensitive_input_options(&mut inputs);
     redact_sensitive_input_diagnostics(&mut inputs);
@@ -916,6 +950,7 @@ fn sanitized_description(
         .collect::<std::collections::BTreeSet<_>>();
     let mut diagnostics = json!(description.diagnostics);
     redact_sensitive_diagnostic_payloads(&mut diagnostics, &sensitive_input_keys);
+    redact_file_input_diagnostic_payloads(&mut diagnostics, &file_input_keys);
     let mut managed_property_recommendations = json!(description.managed_property_recommendations);
     redact_sensitive_values(
         &mut managed_property_recommendations,
@@ -1046,6 +1081,41 @@ fn redact_sensitive_diagnostic_payloads(
     }
 }
 
+fn redact_file_input_diagnostic_payloads(
+    value: &mut Value,
+    file_input_keys: &std::collections::BTreeSet<String>,
+) {
+    let Some(rows) = value.as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let key = row.get("key").and_then(Value::as_str);
+        let diagnostic_input_id = row
+            .get("details")
+            .and_then(|details| details.get("input_id"))
+            .and_then(Value::as_str);
+        let input_matches = key.is_some_and(|key| file_input_keys.contains(key))
+            || diagnostic_input_id.is_some_and(|input_id| file_input_keys.contains(input_id));
+        if !input_matches {
+            continue;
+        }
+        if let Some(object) = row.as_object_mut() {
+            if object.contains_key("key") {
+                object.insert("key".to_string(), Value::String("[omitted]".to_string()));
+            }
+            if object.contains_key("message") {
+                object.insert(
+                    "message".to_string(),
+                    Value::String("Input diagnostic details omitted.".to_string()),
+                );
+            }
+            if object.contains_key("details") {
+                object.insert("details".to_string(), json!({}));
+            }
+        }
+    }
+}
+
 fn redact_sensitive_input_diagnostics(inputs: &mut Value) {
     let Some(inputs) = inputs.as_array_mut() else {
         return;
@@ -1068,7 +1138,11 @@ fn redact_sensitive_input_diagnostics(inputs: &mut Value) {
 }
 
 /// Keep fixed input fields while sanitizing authored values and diagnostic payloads.
-fn sanitize_input_projection(value: &mut Value, serial: Option<&str>) {
+fn sanitize_input_projection(
+    value: &mut Value,
+    serial: Option<&str>,
+    external_template_keys: &std::collections::BTreeSet<String>,
+) {
     let Some(inputs) = value.as_array_mut() else {
         return;
     };
@@ -1076,8 +1150,22 @@ fn sanitize_input_projection(value: &mut Value, serial: Option<&str>) {
         let Some(object) = input.as_object_mut() else {
             continue;
         };
+        let is_external_template = object
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| external_template_keys.contains(key));
         for (field, value) in object {
+            if is_external_template
+                && matches!(
+                    field.as_str(),
+                    "id" | "recipeId" | "inputId" | "key" | "value" | "default"
+                )
+            {
+                *value = Value::String("[omitted]".to_string());
+                continue;
+            }
             match field.as_str() {
+                "diagnostics" if is_external_template => *value = Value::Array(Vec::new()),
                 "diagnostics" => *value = sanitize_json(value.clone(), serial),
                 "value" | "default" | "metadata" => {
                     sanitize_authored_value_projection(value, serial)
@@ -2650,6 +2738,23 @@ mod tests {
                 json!({"key":"sensitive-token","sensitive":true,"value":"actual-secret","default":"secret-default"}),
                 json!({"key":"ordinary-mode","sensitive":false,"value":"safe","default":"safe-default","valueSource":"explicit","effectiveConfigurationSource":"explicit"}),
                 json!({"key":"ordinary-map","sensitive":false,"value":{"plan-private":"omitted","ordinary":"kept"},"default":{},"metadata":{"plan-private":"omitted","ordinary":"kept"}}),
+                json!({
+                    "id":"template_file-private",
+                    "recipeId":"shared.recipe-private",
+                    "inputId":"template_file-private",
+                    "key":"shared.recipe-private/template_file-private",
+                    "type":"file",
+                    "sensitive":false,
+                    "value":"private-template/relative-source.cfg",
+                    "default":"private-template/relative-default.cfg",
+                    "diagnostics":[{
+                        "severity":"error",
+                        "code":"template_input_invalid",
+                        "message":"private-template/relative-source.cfg contained raw-template-secret",
+                        "key":"shared.recipe-private/template_file-private",
+                        "details":{"input_id":"shared.recipe-private/template_file-private"}
+                    }]
+                }),
             ],
             diagnostics: vec![
                 crate::runtime_configuration::RuntimeConfigurationDiagnostic {
@@ -2692,6 +2797,19 @@ mod tests {
                     provenance: None,
                     details: json!({}),
                 },
+                crate::runtime_configuration::RuntimeConfigurationDiagnostic {
+                    severity: "error",
+                    code: "template_input_invalid".to_string(),
+                    message: "private-template/relative-source.cfg contained raw-template-secret"
+                        .to_string(),
+                    key: Some("shared.recipe-private/template_file-private".to_string()),
+                    provenance: None,
+                    details: json!({
+                        "input_id": "shared.recipe-private/template_file-private",
+                        "source": "private-template/relative-source.cfg",
+                        "contents": "raw-template-secret"
+                    }),
+                },
             ],
             managed_property_recommendations: Vec::new(),
         };
@@ -2727,11 +2845,20 @@ mod tests {
                 observed_volume: available_internal_volume('c', 'd'),
             },
         ];
-        let projected = sanitized_description(
+        let external_template = tempfile::NamedTempFile::new().unwrap();
+        let retained_template =
+            crate::runtime_configuration::ConfirmedExternalTemplateCapture::capture(
+                "shared.recipe-private",
+                "template_file-private",
+                external_template.path().to_path_buf(),
+            )
+            .unwrap();
+        let projected = sanitized_description_with_external_templates(
             &description,
             &selection,
             &projection_facts,
             &setup_locations,
+            &[retained_template],
         )
         .unwrap();
         let output = projected.to_string();
@@ -2758,6 +2885,31 @@ mod tests {
         assert_eq!(projected["status"], "ready");
         assert_eq!(projected["profileId"], "[omitted]");
         assert_eq!(projected["devicePlan"], "[omitted]");
+        let output = projected.to_string();
+        for private_value in [
+            "private-template/relative-source.cfg",
+            "private-template/relative-default.cfg",
+            "raw-template-secret",
+            "shared.recipe-private/template_file-private",
+            "template_file-private",
+        ] {
+            assert!(!output.contains(private_value));
+        }
+        assert_eq!(projected["inputs"][3]["key"], "[omitted]");
+        assert_eq!(projected["inputs"][3]["value"], "[omitted]");
+        assert!(projected["inputs"][3]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            projected["diagnostics"][5]["code"],
+            "template_input_invalid"
+        );
+        assert_eq!(
+            projected["diagnostics"][5]["message"],
+            "Input diagnostic details omitted."
+        );
+        assert_eq!(projected["diagnostics"][5]["details"], json!({}));
         assert_eq!(projected["selectedRecipes"][0], "[omitted]");
         assert_eq!(projected["selectedRecipes"][1], "shared.recipe");
         assert_eq!(projected["expandedRecipes"][0], "[omitted]");
@@ -2876,6 +3028,67 @@ mod tests {
             brand_projection["managedPropertyRecommendations"][1]["tier"],
             "brand"
         );
+    }
+
+    #[test]
+    fn cli_projection_redacts_only_retained_external_template_path_identity() {
+        let target = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let mut file = tempfile::NamedTempFile::new_in(&target).unwrap();
+        std::io::Write::write_all(&mut file, b"synthetic-template-bytes").unwrap();
+        let relative_path = file
+            .path()
+            .strip_prefix(std::env::current_dir().unwrap())
+            .unwrap();
+        let relative_value = relative_path.to_string_lossy().into_owned();
+        let capture = crate::runtime_configuration::ConfirmedExternalTemplateCapture::capture(
+            "shared.recipe",
+            "template_file",
+            relative_path.to_path_buf(),
+        )
+        .unwrap();
+        let description = crate::runtime_configuration::ConfigurationDescription {
+            catalog: None,
+            target_device: None,
+            device_plan: "plan.alpha".into(),
+            selected_recipes: vec!["shared.recipe".into()],
+            expanded_recipes: vec!["shared.recipe".into()],
+            recipe_options: Vec::new(),
+            inputs: vec![
+                json!({"id":"template_file","recipeId":"shared.recipe","inputId":"template_file","key":"shared.recipe/template_file","type":"file","value":relative_value,"default":"relative-default.cfg","diagnostics":[{"code":"bad_template","message":relative_value,"key":"shared.recipe/template_file","details":{"input_id":"shared.recipe/template_file"}}]}),
+                json!({"id":"ordinary_path","recipeId":"other.recipe","inputId":"ordinary_path","key":"other.recipe/ordinary_path","type":"path","value":"/private/synthetic/ordinary.cfg"}),
+            ],
+            diagnostics: vec![
+                crate::runtime_configuration::RuntimeConfigurationDiagnostic {
+                    severity: "error",
+                    code: "bad_template".into(),
+                    message: relative_value.clone(),
+                    key: Some("shared.recipe/template_file".into()),
+                    provenance: None,
+                    details: json!({"input_id":"shared.recipe/template_file","contents":"synthetic-template-bytes"}),
+                },
+            ],
+            managed_property_recommendations: Vec::new(),
+        };
+        let result = sanitized_description_with_external_templates(
+            &description,
+            &SetupSelection {
+                profile_id: "profile.alpha".into(),
+                plan_id: "plan.alpha".into(),
+                generic_limitations_acknowledged: false,
+            },
+            &facts(),
+            &[],
+            &[capture],
+        )
+        .unwrap();
+        let output = result.to_string();
+        assert!(!output.contains(&relative_value));
+        assert!(!output.contains("synthetic-template-bytes"));
+        assert_eq!(result["inputs"][0]["inputId"], "[omitted]");
+        assert_eq!(result["inputs"][1]["inputId"], "ordinary_path");
+        assert_eq!(result["diagnostics"][0]["code"], "bad_template");
+        assert_eq!(result["diagnostics"][0]["details"], json!({}));
     }
 
     #[test]
@@ -4401,7 +4614,14 @@ mod tests {
 
         assert_eq!(input_value("endpoint"), "https://example.com/catalog");
         assert_eq!(input_value("settings"), json!({"pathStyle": "compact"}));
-        assert_eq!(input_value("local_path"), "[omitted]");
+        let local_path = description["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|input| input["type"] == "path")
+            .unwrap();
+        assert_eq!(local_path["inputId"], "local_path");
+        assert_eq!(local_path["value"], "[omitted]");
         assert_eq!(input_value("device_serial"), "[omitted]");
         assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
     }
@@ -4811,6 +5031,204 @@ mod tests {
         );
         assert_eq!(storage_calls.get(), 3);
         assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn joined_cli_rejects_external_template_change_during_storage_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) = write_saved_v3_setup(&temp, root.path(), true);
+        let template_path = temp.path().join("synthetic-base.cfg");
+        fs::write(&template_path, "mode={{emuchef:mode}}\n").unwrap();
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        recipe["inputs"]["template_file"] = serde_yaml::from_str(
+            "type: file\nrole: generic\nlabel: Template file\nrequired: true\nmultiple: false\ndefault: null\n",
+        )
+        .unwrap();
+        recipe["inputs"]["mode"] = serde_yaml::from_str(
+            "type: boolean\nrole: generic\nlabel: Mode\nrequired: false\ndefault: true\n",
+        )
+        .unwrap();
+        recipe["config"] = serde_yaml::from_str(
+            "app_ref: test.app\nconfiguration: main\ntarget: config\nbase: {input: template_file, variables: {mode: boolean}}\nvariables: {mode: mode}\nproperties: {}\nunmanaged_literals: []\n",
+        )
+        .unwrap();
+        fs::write(&recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+        fs::write(
+            root.path().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets: {config: {kind: file, location: app_data, path: files/test.cfg}}\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates: {}\n    managed_properties:\n      mode: {path: [mode], type: boolean, default: true}\n",
+        )
+        .unwrap();
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        saved.bindings.insert(
+            "shared.recipe/template_file".into(),
+            json!(template_path.to_string_lossy()),
+        );
+        saved
+            .bindings
+            .insert("shared.recipe/mode".into(), json!(false));
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        let saved_bytes = crate::user_configuration::emit_user_configuration_yaml(&saved)
+            .unwrap()
+            .into_bytes();
+        fs::write(&saved_path, &saved_bytes).unwrap();
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let inventory = admitted.inventory().clone();
+        let mut current_facts = facts();
+        current_facts.model = Some("AlphaDevice".into());
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".into(),
+            adb_path: None,
+            serial: "device-1".into(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n1\nEmuChef\n".to_vec());
+        let mut prompt = Vec::new();
+        let changed = std::cell::Cell::new(false);
+        let mut observe_current = || {
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || {
+            if !changed.replace(true) {
+                fs::write(&template_path, "mode=true\n").unwrap();
+            }
+            Ok(vec![available_internal_volume('a', 'b')])
+        };
+        let result = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            SetupSession::from_observation(inventory, initial).unwrap(),
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        );
+        assert!(changed.get());
+        assert_eq!(result.unwrap_err().0, "saved_configuration_repair_required");
+        assert_eq!(fs::read(&template_path).unwrap(), b"mode=true\n");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn joined_cli_revalidates_external_template_on_final_no_storage_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) = write_saved_v3_setup(&temp, root.path(), false);
+        let template_path = temp.path().join("synthetic-base.cfg");
+        fs::write(&template_path, "mode={{emuchef:mode}}\n").unwrap();
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        recipe["inputs"]["template_file"] = serde_yaml::from_str(
+            "type: file\nrole: generic\nlabel: Template file\nrequired: true\nmultiple: false\ndefault: null\n",
+        )
+        .unwrap();
+        recipe["inputs"]["mode"] = serde_yaml::from_str(
+            "type: boolean\nrole: generic\nlabel: Mode\nrequired: false\ndefault: true\n",
+        )
+        .unwrap();
+        recipe["config"] = serde_yaml::from_str(
+            "app_ref: test.app\nconfiguration: main\ntarget: config\nbase: {input: template_file, variables: {mode: boolean}}\nvariables: {mode: mode}\nproperties: {}\nunmanaged_literals: []\n",
+        )
+        .unwrap();
+        fs::write(&recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+        fs::write(
+            root.path().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\ntargets: {config: {kind: file, location: app_data, path: files/test.cfg}}\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates: {}\n    managed_properties:\n      mode: {path: [mode], type: boolean, default: true}\n",
+        )
+        .unwrap();
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        saved.bindings.insert(
+            "shared.recipe/template_file".into(),
+            json!(template_path.to_string_lossy()),
+        );
+        saved
+            .bindings
+            .insert("shared.recipe/mode".into(), json!(false));
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        let saved_bytes = crate::user_configuration::emit_user_configuration_yaml(&saved)
+            .unwrap()
+            .into_bytes();
+        fs::write(&saved_path, &saved_bytes).unwrap();
+        let catalog = CatalogSnapshot::legacy_local(root.path()).unwrap();
+        let captured = capture_saved_setup_catalog(catalog.root()).unwrap();
+        let admitted =
+            crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured.clone())
+                .unwrap();
+        let inventory = admitted.inventory().clone();
+        let mut current_facts = facts();
+        current_facts.model = Some("AlphaDevice".into());
+        let initial = session_observation_from_capture(current_facts.clone(), &captured);
+        let options = SetupCliOptions {
+            catalog_root: root.path().to_path_buf(),
+            configuration_root: Some(temp.path().join("user-configurations")),
+            saved_reference: "saved.alpha".into(),
+            adb_path: None,
+            serial: "device-1".into(),
+        };
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut prompt = Vec::new();
+        let session_observations = std::cell::Cell::new(0usize);
+        let mut observe_current = || {
+            let next = session_observations.get() + 1;
+            session_observations.set(next);
+            if next == 3 {
+                fs::write(&template_path, "mode=true\n").unwrap();
+            }
+            Ok(session_observation_from_capture(
+                current_facts.clone(),
+                &captured,
+            ))
+        };
+        let mut observe_storage = || -> Result<Vec<DeviceVolume>, SessionError> {
+            panic!("no-storage fixture must not observe storage")
+        };
+        let result = describe_saved_setup_from_admitted_session(
+            options,
+            &catalog,
+            &admitted,
+            SetupSession::from_observation(inventory, initial).unwrap(),
+            &mut input,
+            &mut prompt,
+            &mut SetupObservationCallbacks {
+                session: &mut observe_current,
+                storage: &mut observe_storage,
+            },
+        );
+        assert_eq!(session_observations.get(), 3);
+        assert_eq!(result.unwrap_err().0, "saved_configuration_repair_required");
+        assert_eq!(fs::read(&template_path).unwrap(), b"mode=true\n");
+        assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
     }
 
     #[test]

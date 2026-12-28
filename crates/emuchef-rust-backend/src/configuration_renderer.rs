@@ -1243,28 +1243,79 @@ pub(crate) fn selected_template_binding_for_managed_property_from_captured_catal
             "config.base",
         ));
     }
-    let document = parse_document(configuration.format, bytes)?;
-    let Some(Value::String(value)) =
-        document.value_at_path(configuration.format, &property.path)?
-    else {
+    selected_input_for_managed_property_from_template_bytes(
+        configuration.format,
+        &property.path,
+        bytes,
+        &template.variables,
+        &config.variables,
+    )
+}
+
+/// Resolves a managed-property placeholder from already captured template bytes.
+pub(crate) fn selected_input_for_managed_property_from_template_bytes(
+    format: AppConfigurationFormatV1,
+    property_path: &[String],
+    bytes: &[u8],
+    declarations: &IndexMap<String, TemplateVariableTypeV1>,
+    bindings: &IndexMap<String, String>,
+) -> Result<Option<String>, ConfigurationRenderError> {
+    if bytes.len() > MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT {
+        return Err(ConfigurationRenderError::new(
+            "render_template_too_large",
+            "config.base",
+        ));
+    }
+    let document = parse_document(format, bytes)?;
+    let Some(Value::String(value)) = document.value_at_path(format, property_path)? else {
         return Ok(None);
     };
     let Some(variable_id) = placeholder(value)? else {
         return Ok(None);
     };
-    if !template.variables.contains_key(&variable_id) {
+    if !declarations.contains_key(&variable_id) {
         return Err(ConfigurationRenderError::new(
             "render_variable_undeclared",
             format!("config.variables[{variable_id}]"),
         ));
     }
-    let input_id = config.variables.get(&variable_id).ok_or_else(|| {
+    let input_id = bindings.get(&variable_id).ok_or_else(|| {
         ConfigurationRenderError::new(
             "render_variable_binding_missing",
             format!("config.variables[{variable_id}]"),
         )
     })?;
     Ok(Some(input_id.clone()))
+}
+
+pub(crate) fn validate_captured_template_bytes(
+    format: AppConfigurationFormatV1,
+    bytes: &[u8],
+    declarations: &IndexMap<String, TemplateVariableTypeV1>,
+    bindings: &IndexMap<String, String>,
+) -> Result<(), ConfigurationRenderError> {
+    if bytes.len() > MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT {
+        return Err(ConfigurationRenderError::new(
+            "render_template_too_large",
+            "config.base",
+        ));
+    }
+    let document = parse_document(format, bytes)?;
+    for variable_id in document.variable_references()? {
+        if !declarations.contains_key(&variable_id) {
+            return Err(ConfigurationRenderError::new(
+                "render_variable_undeclared",
+                format!("config.variables[{variable_id}]"),
+            ));
+        }
+        if !bindings.contains_key(&variable_id) {
+            return Err(ConfigurationRenderError::new(
+                "render_variable_binding_missing",
+                format!("config.variables[{variable_id}]"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn captured_catalog_template_bytes<'a>(
