@@ -175,6 +175,15 @@ impl ConfirmedSavedCatalog {
     ) -> Result<Self, ConfirmedSavedCatalogError> {
         let recipes = crate::planner::load_top_level_recipes_from_captured_catalog(&captured)
             .map_err(|_| ConfirmedSavedCatalogError::Catalog("catalog_unavailable"))?;
+        let mut recipe_ids = std::collections::BTreeSet::new();
+        if recipes
+            .iter()
+            .any(|recipe| !recipe_ids.insert(recipe.id.as_str()))
+        {
+            return Err(ConfirmedSavedCatalogError::Catalog(
+                "recipe_catalog_ambiguous",
+            ));
+        }
         let inventory = DevicePlanInventory::from_captured_catalog(&captured)
             .map_err(|_| ConfirmedSavedCatalogError::Catalog("catalog_unavailable"))?;
         let app_catalog = crate::catalog::load_app_definition_catalog_from_captured(&captured);

@@ -1214,7 +1214,7 @@ fn contains_absolute_path(value: &str) -> bool {
         let path_boundary = index == 0
             || value[..index].chars().next_back().is_some_and(|previous| {
                 previous.is_whitespace()
-                    || ['=', ':', '(', '[', '{', '\'', '"', ',', ';'].contains(&previous)
+                    || ['=', ':', '(', '[', '{', '\'', '"', '`', ',', ';'].contains(&previous)
             });
         path_boundary
             && !is_non_file_uri_authority_separator(value, index)
@@ -1945,6 +1945,40 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_catalog_rejects_duplicate_recipe_ids_with_conflicting_bindings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        write_recommendation_saved_setup(&temp, root.path(), Some(("setting", false)), false);
+
+        let duplicate = fs::read_to_string(root.path().join("recipes/shared.yaml"))
+            .unwrap()
+            .replace("    setting: setting\n", "    setting: mode\n");
+        assert_ne!(
+            duplicate,
+            fs::read_to_string(root.path().join("recipes/shared.yaml")).unwrap()
+        );
+        fs::write(root.path().join("recipes/shared-copy.yaml"), duplicate).unwrap();
+
+        let captured = capture_saved_setup_catalog(root.path()).unwrap();
+        let loaded =
+            crate::planner::load_top_level_recipes_from_captured_catalog(&captured).unwrap();
+        let duplicates = loaded
+            .iter()
+            .filter(|recipe| recipe.id == "shared.recipe")
+            .collect::<Vec<_>>();
+        assert_eq!(duplicates.len(), 2);
+        assert_ne!(
+            duplicates[0].config.as_ref().unwrap().variables["setting"],
+            duplicates[1].config.as_ref().unwrap().variables["setting"]
+        );
+
+        let error = crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured)
+            .err()
+            .expect("conflicting duplicate recipe identities must be rejected");
+        assert_eq!(error.code(), "recipe_catalog_ambiguous");
+    }
+
+    #[test]
     fn joined_cli_rejects_removed_removable_choice_while_internal_storage_remains() {
         let temp = tempfile::tempdir().unwrap();
         let root = root();
@@ -2634,6 +2668,30 @@ mod tests {
                     provenance: None,
                     details: json!({}),
                 },
+                crate::runtime_configuration::RuntimeConfigurationDiagnostic {
+                    severity: "warning",
+                    code: "quoted_path".to_string(),
+                    message: "Mount: `/storage/ABCD-1234`".to_string(),
+                    key: None,
+                    provenance: None,
+                    details: json!({}),
+                },
+                crate::runtime_configuration::RuntimeConfigurationDiagnostic {
+                    severity: "warning",
+                    code: "unquoted_path".to_string(),
+                    message: "Mount: /storage/ABCD-1234".to_string(),
+                    key: None,
+                    provenance: None,
+                    details: json!({}),
+                },
+                crate::runtime_configuration::RuntimeConfigurationDiagnostic {
+                    severity: "info",
+                    code: "documentation_link".to_string(),
+                    message: "See https://example.test/storage/guide".to_string(),
+                    key: None,
+                    provenance: None,
+                    details: json!({}),
+                },
             ],
             managed_property_recommendations: Vec::new(),
         };
@@ -2691,6 +2749,12 @@ mod tests {
         assert!(!output.contains("recipes/shared.yaml"));
         assert!(projected.get("targetDevice").is_none());
         assert_eq!(projected["diagnostics"][1]["message"], "[omitted]");
+        assert_eq!(projected["diagnostics"][2]["message"], "[omitted]");
+        assert_eq!(projected["diagnostics"][3]["message"], "[omitted]");
+        assert_eq!(
+            projected["diagnostics"][4]["message"],
+            "See https://example.test/storage/guide"
+        );
         assert_eq!(projected["status"], "ready");
         assert_eq!(projected["profileId"], "[omitted]");
         assert_eq!(projected["devicePlan"], "[omitted]");
