@@ -4007,8 +4007,57 @@ mod tests {
             assert_eq!(recommendation["value"], expected_value);
             assert_eq!(recommendation["explicit"], true);
             assert_eq!(recommendation["overrideRecipeId"], "other.recipe");
+            assert_eq!(recommendation["sensitive"], false);
             assert_eq!(fs::read(&saved_path).unwrap(), saved_bytes);
         }
+    }
+
+    fn mark_shared_mode_sensitive(root: &Path) {
+        let path = root.join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        recipe["inputs"]["mode"]["sensitive"] = serde_yaml::Value::Bool(true);
+        fs::write(path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn mixed_sensitive_shared_property_recommendation_cannot_be_downgraded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+        mark_shared_mode_sensitive(root.path());
+        let _ = add_shared_recommendation_recipe(root.path(), &saved_path);
+        let _ = save_other_recipe_override(root.path(), &saved_path, true);
+
+        let description =
+            describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+        let recommendation = &description["managedPropertyRecommendations"][0];
+        assert_eq!(recommendation["recipeId"], "other.recipe");
+        assert_eq!(recommendation["overrideRecipeId"], "other.recipe");
+        assert_eq!(recommendation["sensitive"], true);
+        assert!(recommendation["value"].is_null());
+        assert!(recommendation["overrideValue"].is_null());
+    }
+
+    #[test]
+    fn mixed_sensitive_shared_property_saved_only_value_cannot_be_downgraded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) =
+            write_recommendation_saved_setup(&temp, root.path(), Some(("mode", false)), false);
+        mark_shared_mode_sensitive(root.path());
+        let _ = add_shared_recommendation_recipe(root.path(), &saved_path);
+        let _ = save_other_recipe_override(root.path(), &saved_path, true);
+        let _ = clear_plan_recommendations(root.path(), &saved_path);
+
+        let description =
+            describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+        let recommendation = &description["managedPropertyRecommendations"][0];
+        assert_eq!(recommendation["tier"], "explicit_saved");
+        assert_eq!(recommendation["sensitive"], true);
+        assert!(recommendation["value"].is_null());
+        assert!(recommendation["overrideValue"].is_null());
     }
 
     #[test]
@@ -4090,6 +4139,46 @@ mod tests {
         assert_eq!(recommendation["sensitive"], true);
         assert!(recommendation["value"].is_null());
         assert!(recommendation["overrideValue"].is_null());
+    }
+
+    #[test]
+    fn native_description_redacts_sensitive_recommendation_without_saved_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) = write_recommendation_saved_setup(&temp, root.path(), None, false);
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        recipe["inputs"]["mode"]["sensitive"] = serde_yaml::Value::Bool(true);
+        fs::write(&recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        fs::write(
+            &saved_path,
+            crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap(),
+        )
+        .unwrap();
+
+        let description =
+            describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+        let recommendation = description["managedPropertyRecommendations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|recommendation| recommendation["propertyId"] == "setting")
+            .unwrap();
+        assert_eq!(recommendation["sensitive"], true);
+        assert!(recommendation["value"].is_null());
+        assert!(!recommendation["explicit"].as_bool().unwrap());
     }
 
     #[test]

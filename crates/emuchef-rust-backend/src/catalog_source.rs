@@ -587,11 +587,30 @@ fn normalized_catalog_files_with_saved_setup_template_assets(
                     "Catalog file could not be normalized beneath the snapshot root.",
                 )
             })?;
-            let relative = relative.to_string_lossy().replace('\\', "/");
+            let relative = relative.to_str().ok_or_else(|| {
+                CatalogSourceError::new(
+                    "catalog_integrity_failed",
+                    "Catalog file path is not representable as a portable catalog path.",
+                )
+            })?;
+            #[cfg(not(windows))]
+            if relative.contains('\\') {
+                return Err(CatalogSourceError::new(
+                    "catalog_integrity_failed",
+                    "Catalog file path is not representable as a portable catalog path.",
+                ));
+            }
+            let relative = relative.replace('\\', "/");
             Ok((relative, path))
         })
         .collect::<Result<Vec<_>, CatalogSourceError>>()?;
     paths.sort_by(|left, right| left.0.cmp(&right.0));
+    if paths.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(CatalogSourceError::new(
+            "catalog_integrity_failed",
+            "Catalog contains multiple files with the same portable path.",
+        ));
+    }
     Ok(paths)
 }
 
@@ -712,6 +731,64 @@ mod tests {
         }
         fs::write(root.path().join("recipes/example.yaml"), "example\n").unwrap();
         root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_rejects_noncanonical_paths_in_each_authored_catalog_directory() {
+        for directory in ["recipes", "apps", "device_profiles", "device_plans"] {
+            let root = root();
+            let path = root.path().join(directory).join("literal\\segment.yaml");
+            fs::write(path, "kind: fixture\n").unwrap();
+            assert_eq!(
+                capture_saved_setup_catalog(root.path()).unwrap_err().code(),
+                "catalog_integrity_failed",
+                "directory {directory} must reject a native filename that normalizes into a path"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let root = root();
+            use std::os::unix::ffi::OsStringExt;
+            let invalid_utf8 = std::ffi::OsString::from_vec(b"invalid-\xff.yaml".to_vec());
+            fs::write(
+                root.path().join("recipes").join(invalid_utf8),
+                "kind: fixture\n",
+            )
+            .unwrap();
+            assert_eq!(
+                capture_saved_setup_catalog(root.path()).unwrap_err().code(),
+                "catalog_integrity_failed"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_recipe_loader_keeps_top_level_depth_boundary() {
+        let root = root();
+        fs::write(
+            root.path().join("recipes/example.yaml"),
+            "schema_version: 1\nkind: recipe\nid: example\nname: Example\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts: {}\nartifact_groups: {}\nsteps: []\n",
+        )
+        .unwrap();
+        let nested = root.path().join("recipes/nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join("hidden.yaml"),
+            "schema_version: 1\nkind: recipe\nid: nested.hidden\nname: Hidden\nrecipe_dependencies: []\nprovides: {features: []}\ninputs: {}\nartifacts: {}\nartifact_groups: {}\nsteps: []\n",
+        )
+        .unwrap();
+        let captured = capture_saved_setup_catalog(root.path()).unwrap();
+        let recipes =
+            crate::planner::load_top_level_recipes_from_captured_catalog(&captured).unwrap();
+        assert_eq!(
+            recipes
+                .iter()
+                .map(|recipe| recipe.id.as_str())
+                .collect::<Vec<_>>(),
+            ["example"]
+        );
     }
 
     #[test]

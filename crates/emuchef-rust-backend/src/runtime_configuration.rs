@@ -1030,6 +1030,7 @@ fn resolve_confirmed_managed_property_recommendations(
         std::collections::BTreeMap<String, Value>,
     >::new();
     let mut explicit_details = std::collections::BTreeMap::new();
+    let mut recommendation_sensitivity = std::collections::BTreeMap::new();
     for recipe_id in &prepared.expanded_recipe_refs {
         let Some(recipe) = prepared
             .recipes
@@ -1077,6 +1078,13 @@ fn resolve_confirmed_managed_property_recommendations(
             else {
                 continue;
             };
+            recommendation_sensitivity.insert(
+                (identity.clone(), recipe.id.clone()),
+                recipe
+                    .inputs
+                    .get(&input_id)
+                    .is_some_and(|declaration| declaration.sensitive),
+            );
             let Some(binding) =
                 prepared
                     .binding_resolution
@@ -1155,9 +1163,6 @@ fn resolve_confirmed_managed_property_recommendations(
     let mut descriptions = resolved
         .into_iter()
         .map(|(identity, recommendation)| {
-            let sensitive = explicit_details
-                .get(&identity)
-                .is_some_and(|details| details.4);
             let explicit_recipe_id = explicit_sources.get(&identity).and_then(|sources| {
                 prepared
                     .expanded_recipe_refs
@@ -1166,6 +1171,12 @@ fn resolve_confirmed_managed_property_recommendations(
                     .find(|recipe_id| sources.contains_key(*recipe_id))
                     .cloned()
             });
+            let sensitive = recommendation_sensitivity
+                .iter()
+                .any(|((candidate, _recipe_id), sensitive)| candidate == &identity && *sensitive)
+                || explicit_details
+                    .get(&identity)
+                    .is_some_and(|details| details.4);
             ManagedPropertyRecommendationDescription {
                 profile_id: recommendation.provenance.profile_id,
                 plan_id: recommendation.provenance.plan_id,
@@ -1204,6 +1215,12 @@ fn resolve_confirmed_managed_property_recommendations(
         if resolved_ids.contains(&identity) {
             continue;
         }
+        let sensitive = sensitive
+            || recommendation_sensitivity
+                .iter()
+                .any(|((candidate, _), source_sensitive)| {
+                    candidate == &identity && *source_sensitive
+                });
         descriptions.push(ManagedPropertyRecommendationDescription {
             profile_id: confirmation.profile_id.clone(),
             plan_id: confirmation.device_plan_id.clone(),
