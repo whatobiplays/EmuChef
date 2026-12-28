@@ -452,10 +452,10 @@ fn read_offer_choice<R: BufRead, W: Write>(
                 writeln!(
                     output,
                     "  {} ({}) / {} ({}){}",
-                    choice.profile_id,
-                    choice.profile_name,
-                    choice.plan_id,
-                    choice.plan_name,
+                    terminal_safe_display_text(&choice.profile_id),
+                    terminal_safe_display_text(&choice.profile_name),
+                    terminal_safe_display_text(&choice.plan_id),
+                    terminal_safe_display_text(&choice.plan_name),
                     if choice.generic { " [generic]" } else { "" }
                 )?;
             }
@@ -512,6 +512,18 @@ fn read_offer_choice<R: BufRead, W: Write>(
                 details,
             )
         })
+}
+
+fn terminal_safe_display_text(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
 }
 
 fn offer_details(offer: &SetupOffer, serial: Option<&str>) -> Value {
@@ -643,21 +655,25 @@ fn read_setup_location_selections<R: BufRead, W: Write>(
             )
         })?;
 
-        writeln!(output, "Choose current storage for {}:", setup_input.label)
-            .and_then(|_| {
-                for (choice_index, label) in labels.iter().enumerate() {
-                    writeln!(output, "  {}. {label}", choice_index + 1)?;
-                }
-                write!(output, "Enter a volume number [1-{}]: ", labels.len())?;
-                output.flush()
-            })
-            .map_err(|_| {
-                (
-                    "setup_storage_choice_unavailable",
-                    "The current storage choices could not be displayed.".to_string(),
-                    json!({"inputKey": setup_input.key}),
-                )
-            })?;
+        writeln!(
+            output,
+            "Choose current storage for {}:",
+            terminal_safe_display_text(&setup_input.label)
+        )
+        .and_then(|_| {
+            for (choice_index, label) in labels.iter().enumerate() {
+                writeln!(output, "  {}. {label}", choice_index + 1)?;
+            }
+            write!(output, "Enter a volume number [1-{}]: ", labels.len())?;
+            output.flush()
+        })
+        .map_err(|_| {
+            (
+                "setup_storage_choice_unavailable",
+                "The current storage choices could not be displayed.".to_string(),
+                json!({"inputKey": setup_input.key}),
+            )
+        })?;
         let mut line = String::new();
         let bytes = input.read_line(&mut line).map_err(|_| {
             (
@@ -2004,6 +2020,24 @@ mod tests {
     }
 
     #[test]
+    fn storage_choice_prompt_escapes_control_characters_in_authored_input_labels() {
+        let setup_input = SetupLocationInput {
+            key: "shared.recipe/destination".to_string(),
+            label: "ROM \u{1b}[2Jdestination".to_string(),
+        };
+        let volumes = vec![available_internal_volume('a', 'b')];
+        let mut input = io::Cursor::new(b"1\nSavegames\n".to_vec());
+        let mut output = Vec::new();
+
+        read_setup_location_selections(&[setup_input], &volumes, 1, &mut input, &mut output)
+            .unwrap();
+
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(prompt.contains("Choose current storage for ROM \\u{1b}[2Jdestination:"));
+        assert!(!prompt.contains('\u{1b}'));
+    }
+
+    #[test]
     fn current_device_projection_keeps_ordinary_text_and_omits_serial_bearing_values() {
         let mut current = facts();
         current.manufacturer = Some("Example Labs".to_string());
@@ -2667,6 +2701,90 @@ mod tests {
             })),
             Err(SessionError::SessionChanged)
         );
+    }
+
+    #[test]
+    fn cli_offer_escapes_control_characters_in_catalog_display_names() {
+        let root = root();
+        write_profile(
+            root.path(),
+            "profile.alpha",
+            "  model_patterns: ['^AlphaDevice$']\n",
+            "",
+        );
+        write_plan(root.path(), "plan.alpha", "profile.alpha");
+
+        let profile_path = root.path().join("device_profiles/profile.alpha.yaml");
+        let profile = fs::read_to_string(&profile_path)
+            .unwrap()
+            .replace("name: profile.alpha", "name: \"Alpha\\u001b[2JName\"");
+        fs::write(profile_path, profile).unwrap();
+        let plan_path = root.path().join("device_plans/plan.alpha.yaml");
+        let plan = fs::read_to_string(&plan_path)
+            .unwrap()
+            .replace("name: plan.alpha", "name: \"Plan\\u001b[2JName\"");
+        fs::write(plan_path, plan).unwrap();
+
+        let mut selected_facts = facts();
+        selected_facts.model = Some("AlphaDevice".to_string());
+        let inventory = DevicePlanInventory::load(root.path()).unwrap();
+        let session = session(inventory, selected_facts);
+        let mut input = io::Cursor::new(b"profile.alpha plan.alpha\n".to_vec());
+        let mut output = Vec::new();
+
+        let choice = read_offer_choice(&session, &mut input, &mut output).unwrap();
+        let prompt = String::from_utf8(output).unwrap();
+
+        assert_eq!(choice.profile_id, "profile.alpha");
+        assert_eq!(choice.plan_id, "plan.alpha");
+        assert!(prompt.contains("Alpha\\u{1b}[2JName"));
+        assert!(prompt.contains("Plan\\u{1b}[2JName"));
+        assert!(!prompt.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn cli_offer_escapes_control_characters_in_authored_ids_and_keeps_raw_choice() {
+        let root = root();
+        write_profile(
+            root.path(),
+            "profile.alpha",
+            "  model_patterns: ['^AlphaDevice$']\n",
+            "",
+        );
+        write_plan(root.path(), "plan.alpha", "profile.alpha");
+
+        let profile_path = root.path().join("device_profiles/profile.alpha.yaml");
+        let profile = fs::read_to_string(&profile_path)
+            .unwrap()
+            .replace("id: profile.alpha", "id: \"profile.\\u001b[2Jalpha\"");
+        fs::write(profile_path, profile).unwrap();
+        let plan_path = root.path().join("device_plans/plan.alpha.yaml");
+        let plan = fs::read_to_string(&plan_path)
+            .unwrap()
+            .replace("id: plan.alpha", "id: \"plan.\\u001b[2Jalpha\"")
+            .replace(
+                "device_profile_ref: profile.alpha",
+                "device_profile_ref: \"profile.\\u001b[2Jalpha\"",
+            );
+        fs::write(plan_path, plan).unwrap();
+
+        let profile_id = "profile.\u{1b}[2Jalpha".to_string();
+        let plan_id = "plan.\u{1b}[2Jalpha".to_string();
+        let mut selected_facts = facts();
+        selected_facts.model = Some("AlphaDevice".to_string());
+        let inventory = DevicePlanInventory::load(root.path()).unwrap();
+        let session = session(inventory, selected_facts);
+        let mut input = io::Cursor::new(format!("{profile_id} {plan_id}\n").into_bytes());
+        let mut output = Vec::new();
+
+        let choice = read_offer_choice(&session, &mut input, &mut output).unwrap();
+        let prompt = String::from_utf8(output).unwrap();
+
+        assert_eq!(choice.profile_id, profile_id);
+        assert_eq!(choice.plan_id, plan_id);
+        assert!(prompt.contains("profile.\\u{1b}[2Jalpha"));
+        assert!(prompt.contains("plan.\\u{1b}[2Jalpha"));
+        assert!(!prompt.contains('\u{1b}'));
     }
 
     #[test]

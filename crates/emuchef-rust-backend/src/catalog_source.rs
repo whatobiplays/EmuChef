@@ -668,7 +668,11 @@ fn collect_catalog_files(
         }
         if file_type.is_dir() {
             collect_catalog_files(root, &path, files, include_saved_setup_template_assets)?;
-        } else if file_type.is_file() && entry.file_name() == ".gitkeep" {
+        } else if file_type.is_file()
+            && entry.file_name() == ".gitkeep"
+            && (!include_saved_setup_template_assets
+                || !is_app_configuration_template_asset(root, &path, true))
+        {
             continue;
         } else if file_type.is_file()
             && (is_yaml(&path)
@@ -860,6 +864,30 @@ mod tests {
             Some(b"mode=balanced\n".as_slice())
         );
         assert!(captured.file("apps/test.app/unused.bin").is_none());
+    }
+
+    #[test]
+    fn saved_setup_capture_includes_declared_gitkeep_but_omits_unused_gitkeep() {
+        let root = root();
+        let app_root = root.path().join("apps/test.app");
+        fs::create_dir_all(&app_root).unwrap();
+        fs::write(app_root.join(".gitkeep"), "mode=selected\n").unwrap();
+        let unused_app_root = root.path().join("apps/unused.app");
+        fs::create_dir_all(&unused_app_root).unwrap();
+        fs::write(unused_app_root.join(".gitkeep"), "placeholder only\n").unwrap();
+        fs::write(
+            root.path().join("apps/test.app.yaml"),
+            "schema_version: 1\nkind: app_definition\nid: test.app\nname: Test app\ncategory: emulator\npackage_id: com.example.test\nartifacts: {}\ntargets:\n  config:\n    kind: file\n    location: external_app_data\n    path: files/test.cfg\nconfigurations:\n  main:\n    format: key_value/v1\n    target: config\n    templates:\n      keep-template:\n        path: test.app/.gitkeep\n        variables: {}\n    managed_properties: {}\nmetadata: {}\n",
+        )
+        .unwrap();
+
+        let captured = capture_saved_setup_catalog(root.path()).unwrap();
+
+        assert_eq!(
+            captured.file("apps/test.app/.gitkeep"),
+            Some(b"mode=selected\n".as_slice())
+        );
+        assert!(captured.file("apps/unused.app/.gitkeep").is_none());
     }
 
     #[test]

@@ -1707,7 +1707,7 @@ When a selected recipe requires a `setup_location_ref`, the CLI asks for a
 current supported storage volume and relative folder. Removable volume choices
 show the current mount-name component so an operator can distinguish cards;
 full mount paths stay in the invocation and are omitted from the result. The
-The Engine checks the observed selected volume record after the prompt and
+Engine checks the observed selected volume record after the prompt and
 before returning the description. A missing, ambiguous, or changed observed
 record stops the description and requires a fresh selection. A replacement
 presenting identical observed identity and continuity evidence is
