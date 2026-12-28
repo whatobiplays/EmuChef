@@ -1094,13 +1094,18 @@ fn redact_file_input_diagnostic_payloads(
             .get("details")
             .and_then(|details| details.get("input_id"))
             .and_then(Value::as_str);
+        let related_matches = row
+            .get("details")
+            .and_then(|details| details.get("related_key"))
+            .and_then(Value::as_str)
+            .is_some_and(|related_key| file_input_keys.contains(related_key));
         let input_matches = key.is_some_and(|key| file_input_keys.contains(key))
             || diagnostic_input_id.is_some_and(|input_id| file_input_keys.contains(input_id));
-        if !input_matches {
+        if !input_matches && !related_matches {
             continue;
         }
         if let Some(object) = row.as_object_mut() {
-            if object.contains_key("key") {
+            if input_matches && object.contains_key("key") {
                 object.insert("key".to_string(), Value::String("[omitted]".to_string()));
             }
             if object.contains_key("message") {
@@ -1166,7 +1171,10 @@ fn sanitize_input_projection(
             }
             match field.as_str() {
                 "diagnostics" if is_external_template => *value = Value::Array(Vec::new()),
-                "diagnostics" => *value = sanitize_json(value.clone(), serial),
+                "diagnostics" => {
+                    redact_file_input_diagnostic_payloads(value, external_template_keys);
+                    *value = sanitize_json(value.clone(), serial);
+                }
                 "value" | "default" | "metadata" => {
                     sanitize_authored_value_projection(value, serial)
                 }
@@ -3056,7 +3064,7 @@ mod tests {
             recipe_options: Vec::new(),
             inputs: vec![
                 json!({"id":"template_file","recipeId":"shared.recipe","inputId":"template_file","key":"shared.recipe/template_file","type":"file","value":relative_value,"default":"relative-default.cfg","diagnostics":[{"code":"bad_template","message":relative_value,"key":"shared.recipe/template_file","details":{"input_id":"shared.recipe/template_file"}}]}),
-                json!({"id":"ordinary_path","recipeId":"other.recipe","inputId":"ordinary_path","key":"other.recipe/ordinary_path","type":"path","value":"/private/synthetic/ordinary.cfg"}),
+                json!({"id":"ordinary_path","recipeId":"other.recipe","inputId":"ordinary_path","key":"other.recipe/ordinary_path","type":"path","value":"/private/synthetic/ordinary.cfg","diagnostics":[{"code":"binding_path_reused","message":"relative-template.cfg raw-template-bytes","key":"other.recipe/ordinary_path","details":{"related_key":"shared.recipe/template_file","source":"relative-template.cfg","contents":"raw-template-bytes"}},{"code":"binding_path_reused","message":"safe reuse detail","key":"other.recipe/ordinary_path","details":{"related_key":"other.recipe/ordinary_path","source":"safe"}}]}),
             ],
             diagnostics: vec![
                 crate::runtime_configuration::RuntimeConfigurationDiagnostic {
@@ -3066,6 +3074,22 @@ mod tests {
                     key: Some("shared.recipe/template_file".into()),
                     provenance: None,
                     details: json!({"input_id":"shared.recipe/template_file","contents":"synthetic-template-bytes"}),
+                },
+                crate::runtime_configuration::RuntimeConfigurationDiagnostic {
+                    severity: "warning",
+                    code: "binding_path_reused".into(),
+                    message: "relative-template.cfg raw-template-bytes".into(),
+                    key: Some("other.recipe/ordinary_path".into()),
+                    provenance: None,
+                    details: json!({"related_key":"shared.recipe/template_file","source":"relative-template.cfg","contents":"raw-template-bytes"}),
+                },
+                crate::runtime_configuration::RuntimeConfigurationDiagnostic {
+                    severity: "warning",
+                    code: "binding_path_reused".into(),
+                    message: "safe reuse detail".into(),
+                    key: Some("other.recipe/ordinary_path".into()),
+                    provenance: None,
+                    details: json!({"related_key":"other.recipe/ordinary_path","source":"safe"}),
                 },
             ],
             managed_property_recommendations: Vec::new(),
@@ -3089,6 +3113,43 @@ mod tests {
         assert_eq!(result["inputs"][1]["inputId"], "ordinary_path");
         assert_eq!(result["diagnostics"][0]["code"], "bad_template");
         assert_eq!(result["diagnostics"][0]["details"], json!({}));
+        assert_eq!(result["diagnostics"][1]["code"], "binding_path_reused");
+        assert_eq!(
+            result["diagnostics"][1]["key"],
+            "other.recipe/ordinary_path"
+        );
+        assert_eq!(
+            result["diagnostics"][1]["message"],
+            "Input diagnostic details omitted."
+        );
+        assert_eq!(result["diagnostics"][1]["details"], json!({}));
+        assert_eq!(result["diagnostics"][2]["code"], "binding_path_reused");
+        assert_eq!(result["diagnostics"][2]["message"], "safe reuse detail");
+        assert_eq!(
+            result["inputs"][1]["diagnostics"][0]["code"],
+            "binding_path_reused"
+        );
+        assert_eq!(
+            result["inputs"][1]["diagnostics"][0]["key"],
+            "other.recipe/ordinary_path"
+        );
+        assert_eq!(
+            result["inputs"][1]["diagnostics"][0]["message"],
+            "Input diagnostic details omitted."
+        );
+        assert_eq!(result["inputs"][1]["diagnostics"][0]["details"], json!({}));
+        assert_eq!(
+            result["inputs"][1]["diagnostics"][1]["code"],
+            "binding_path_reused"
+        );
+        assert_eq!(
+            result["inputs"][1]["diagnostics"][1]["message"],
+            "safe reuse detail"
+        );
+        assert_eq!(
+            result["inputs"][1]["diagnostics"][1]["details"]["source"],
+            "safe"
+        );
     }
 
     #[test]
