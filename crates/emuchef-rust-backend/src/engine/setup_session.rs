@@ -1179,7 +1179,7 @@ fn sanitize_input_projection(
             if is_external_template
                 && matches!(
                     field.as_str(),
-                    "id" | "recipeId" | "inputId" | "key" | "value" | "default"
+                    "id" | "recipeId" | "inputId" | "key" | "label" | "value" | "default"
                 )
             {
                 *value = Value::String("[omitted]".to_string());
@@ -3268,6 +3268,60 @@ mod tests {
             result["inputs"][1]["diagnostics"][1]["details"]["source"],
             "safe"
         );
+    }
+
+    #[test]
+    fn external_template_projection_omits_only_external_input_labels() {
+        let temp = tempfile::tempdir().unwrap();
+        let template_path = temp.path().join("private-template.cfg");
+        std::fs::write(&template_path, b"synthetic-template-bytes").unwrap();
+        let capture_default =
+            crate::runtime_configuration::ConfirmedExternalTemplateCapture::capture(
+                "shared.recipe",
+                "private-template",
+                template_path.clone(),
+            )
+            .unwrap();
+        let capture_explicit =
+            crate::runtime_configuration::ConfirmedExternalTemplateCapture::capture(
+                "shared.recipe",
+                "custom-template",
+                template_path,
+            )
+            .unwrap();
+        let description = crate::runtime_configuration::ConfigurationDescription {
+            catalog: None,
+            target_device: None,
+            device_plan: "plan.alpha".into(),
+            selected_recipes: vec!["shared.recipe".into()],
+            expanded_recipes: vec!["shared.recipe".into()],
+            recipe_options: Vec::new(),
+            inputs: vec![
+                json!({"id":"private-template","recipeId":"shared.recipe","inputId":"private-template","key":"shared.recipe/private-template","label":"private-template","type":"file","value":"private-template.cfg"}),
+                json!({"id":"custom-template","recipeId":"shared.recipe","inputId":"custom-template","key":"shared.recipe/custom-template","label":"Public template label","type":"file","value":"private-template.cfg"}),
+                json!({"id":"ordinary-file","recipeId":"other.recipe","inputId":"ordinary-file","key":"other.recipe/ordinary-file","label":"Ordinary file label","type":"file","value":"ordinary.cfg"}),
+            ],
+            diagnostics: Vec::new(),
+            managed_property_recommendations: Vec::new(),
+        };
+
+        let result = sanitized_description_with_external_templates(
+            &description,
+            &SetupSelection {
+                profile_id: "profile.alpha".into(),
+                plan_id: "plan.alpha".into(),
+                generic_limitations_acknowledged: false,
+            },
+            &facts(),
+            &[],
+            &[capture_default, capture_explicit],
+        )
+        .unwrap();
+
+        assert_eq!(result["inputs"][0]["label"], "[omitted]");
+        assert_eq!(result["inputs"][1]["label"], "[omitted]");
+        assert_eq!(result["inputs"][2]["label"], "Ordinary file label");
+        assert!(!result.to_string().contains("private-template"));
     }
 
     #[test]
