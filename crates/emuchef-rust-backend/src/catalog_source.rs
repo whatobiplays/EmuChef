@@ -90,7 +90,16 @@ pub(crate) struct CapturedCatalog {
     root: PathBuf,
     files: Vec<CapturedCatalogFile>,
     template_references: std::collections::BTreeMap<String, String>,
+    template_path_kinds: std::collections::BTreeMap<String, CapturedTemplatePathKind>,
     content_sha256: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CapturedTemplatePathKind {
+    File,
+    Directory,
+    Missing,
+    Unsafe,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -104,6 +113,7 @@ struct SavedSetupCapturePaths {
     paths: Vec<NormalizedCatalogPath>,
     retained_documents: RetainedCatalogDocuments,
     template_references: std::collections::BTreeMap<String, String>,
+    template_path_kinds: std::collections::BTreeMap<String, CapturedTemplatePathKind>,
 }
 
 impl CapturedCatalog {
@@ -139,6 +149,15 @@ impl CapturedCatalog {
         self.files
             .iter()
             .find(|file| file.relative_path == relative_path)
+    }
+
+    pub(crate) fn template_path_kind(
+        &self,
+        authored_relative_path: &str,
+    ) -> Option<CapturedTemplatePathKind> {
+        self.template_path_kinds
+            .get(authored_relative_path)
+            .copied()
     }
 }
 
@@ -294,6 +313,7 @@ fn capture_catalog_with_saved_setup_template_assets(
         paths,
         mut retained_documents,
         template_references,
+        template_path_kinds,
     } = if include_saved_setup_template_assets {
         saved_setup_capture_paths(root, paths)?
     } else {
@@ -301,6 +321,7 @@ fn capture_catalog_with_saved_setup_template_assets(
             paths,
             retained_documents: std::collections::BTreeMap::new(),
             template_references: std::collections::BTreeMap::new(),
+            template_path_kinds: std::collections::BTreeMap::new(),
         }
     };
     let mut hasher = Sha256::new();
@@ -330,6 +351,7 @@ fn capture_catalog_with_saved_setup_template_assets(
         root: root.to_path_buf(),
         files: captured_files,
         template_references,
+        template_path_kinds,
         content_sha256: hasher.finalize().into(),
     })
 }
@@ -353,6 +375,7 @@ fn saved_setup_capture_paths(
         available_by_canonical_path.insert(canonical, relative.clone());
     }
     let mut template_references = std::collections::BTreeMap::new();
+    let mut template_path_kinds = std::collections::BTreeMap::new();
     let mut app_definitions = Vec::new();
     let mut retained_documents = RetainedCatalogDocuments::new();
     for (relative, path) in &available_by_path {
@@ -386,13 +409,15 @@ fn saved_setup_capture_paths(
                 ) {
                     continue;
                 }
-                if let Some(relative) = resolve_enumerated_template_path(
+                let authored_relative = format!("apps/{}", template.path);
+                let (kind, resolved) = resolve_enumerated_template_path(
                     root,
                     &app.id,
                     &template.path,
                     &available_by_canonical_path,
-                ) {
-                    let authored_relative = format!("apps/{}", template.path);
+                );
+                template_path_kinds.insert(authored_relative.clone(), kind);
+                if let Some(relative) = resolved {
                     let path = available_by_path.get(&relative).expect("indexed path");
                     selected.insert(relative.clone(), path.clone());
                     template_references.insert(authored_relative, relative);
@@ -404,6 +429,7 @@ fn saved_setup_capture_paths(
         paths: selected.into_iter().collect(),
         retained_documents,
         template_references,
+        template_path_kinds,
     })
 }
 
@@ -412,34 +438,51 @@ fn resolve_enumerated_template_path(
     app_id: &str,
     authored_path: &str,
     available_by_canonical_path: &std::collections::BTreeMap<PathBuf, String>,
-) -> Option<String> {
+) -> (CapturedTemplatePathKind, Option<String>) {
     let app_directory = root.join("apps").join(app_id);
     let mut candidate = app_directory.clone();
     let components = authored_path.split('/').skip(1).collect::<Vec<_>>();
     if components.is_empty() {
-        return None;
+        return (CapturedTemplatePathKind::Unsafe, None);
     }
     for (index, component) in components.iter().enumerate() {
         candidate.push(component);
-        let metadata = fs::symlink_metadata(&candidate).ok()?;
-        if metadata.file_type().is_symlink()
-            || if index + 1 == components.len() {
-                !metadata.is_file()
-            } else {
-                !metadata.is_dir()
+        let metadata = match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (CapturedTemplatePathKind::Missing, None)
             }
+            Err(_) => return (CapturedTemplatePathKind::Unsafe, None),
+        };
+        if metadata.file_type().is_symlink() {
+            return (CapturedTemplatePathKind::Unsafe, None);
+        }
+        if index + 1 == components.len() && metadata.is_dir() {
+            return (CapturedTemplatePathKind::Directory, None);
+        }
+        if (index + 1 == components.len() && !metadata.is_file())
+            || (index + 1 < components.len() && !metadata.is_dir())
         {
-            return None;
+            return (CapturedTemplatePathKind::Unsafe, None);
         }
     }
-    let canonical_app = fs::canonicalize(app_directory).ok()?;
-    let canonical_template = fs::canonicalize(candidate).ok()?;
+    let Some(canonical_app) = fs::canonicalize(app_directory).ok() else {
+        return (CapturedTemplatePathKind::Unsafe, None);
+    };
+    let Some(canonical_template) = fs::canonicalize(candidate).ok() else {
+        return (CapturedTemplatePathKind::Unsafe, None);
+    };
     if !canonical_template.starts_with(canonical_app) {
-        return None;
+        return (CapturedTemplatePathKind::Unsafe, None);
     }
-    available_by_canonical_path
+    let result = available_by_canonical_path
         .get(&canonical_template)
-        .cloned()
+        .cloned();
+    if result.is_some() {
+        (CapturedTemplatePathKind::File, result)
+    } else {
+        (CapturedTemplatePathKind::Missing, None)
+    }
 }
 
 fn read_catalog_file(path: &Path) -> Result<Vec<u8>, CatalogSourceError> {

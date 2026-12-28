@@ -708,19 +708,19 @@ fn app_configuration_template_diagnostics_from_captured(
             if captured.template_file(&relative_template).is_some() {
                 continue;
             }
-            let directory_prefix = format!("{relative_template}/");
-            let is_directory = captured
-                .files()
-                .iter()
-                .any(|file| file.relative_path().starts_with(&directory_prefix));
+            let path_kind = captured.template_path_kind(&relative_template);
+            let is_directory =
+                path_kind == Some(crate::catalog_source::CapturedTemplatePathKind::Directory);
+            let is_unsafe =
+                path_kind == Some(crate::catalog_source::CapturedTemplatePathKind::Unsafe);
             diagnostics.push(diagnostic(
                 "error",
-                if is_directory {
+                if is_directory || is_unsafe {
                     "app_configuration_template_path_unsafe"
                 } else {
                     "app_configuration_template_missing"
                 },
-                if is_directory {
+                if is_directory || is_unsafe {
                     "The App Configuration template must be a regular file inside the owning app directory and may not traverse a symlink."
                 } else {
                     "The App Configuration template file does not exist."
@@ -1907,6 +1907,38 @@ mod specification_regression_tests {
             .diagnostics
             .iter()
             .any(|issue| issue["code"] == "app_definition_yaml_invalid"));
+    }
+
+    #[test]
+    fn captured_template_diagnostics_preserve_empty_directory_kind() {
+        let root = TempDir::new().expect("captured template directory kind");
+        for directory in ["apps", "recipes", "device_profiles", "device_plans"] {
+            fs::create_dir_all(root.path().join(directory)).expect("create authored directory");
+        }
+        let (apps, _) = write_configuration_catalog(root.path());
+        let template = apps.join("retroarch/default.cfg");
+        fs::remove_file(&template).expect("remove template file");
+        fs::create_dir(&template).expect("create empty directory at template path");
+
+        let expected = load_app_definition_catalog(root.path());
+        let captured = crate::catalog_source::capture_saved_setup_catalog(root.path())
+            .expect("capture directory template kind");
+        let projected = load_app_definition_catalog_from_captured(&captured);
+        assert_eq!(projected.diagnostics, expected.diagnostics);
+        let diagnostic = projected
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic["code"] == "app_configuration_template_path_unsafe")
+            .expect("directory template diagnostic");
+        assert_eq!(diagnostic["code"], "app_configuration_template_path_unsafe");
+
+        fs::remove_dir(&template).expect("remove empty template directory");
+        let missing_capture = crate::catalog_source::capture_saved_setup_catalog(root.path())
+            .expect("capture missing template kind");
+        assert!(load_app_definition_catalog_from_captured(&missing_capture)
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "app_configuration_template_missing"));
     }
 
     #[test]

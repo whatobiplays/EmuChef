@@ -907,6 +907,15 @@ fn sanitized_description(
     sanitize_input_projection(&mut inputs, serial);
     redact_sensitive_values(&mut inputs, &["value", "default"]);
     redact_sensitive_input_options(&mut inputs);
+    redact_sensitive_input_diagnostics(&mut inputs);
+    let sensitive_input_keys = description
+        .inputs
+        .iter()
+        .filter(|input| input.get("sensitive").and_then(Value::as_bool) == Some(true))
+        .filter_map(|input| input.get("key").and_then(Value::as_str).map(str::to_owned))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut diagnostics = json!(description.diagnostics);
+    redact_sensitive_diagnostic_payloads(&mut diagnostics, &sensitive_input_keys);
     let mut managed_property_recommendations = json!(description.managed_property_recommendations);
     redact_sensitive_values(
         &mut managed_property_recommendations,
@@ -935,7 +944,7 @@ fn sanitized_description(
         "recipeOptions": recipe_options,
         "inputs": inputs,
         "managedPropertyRecommendations": managed_property_recommendations,
-        "diagnostics": sanitize_json(json!(description.diagnostics), serial),
+        "diagnostics": sanitize_json(diagnostics, serial),
         "setupLocations": setup_locations
             .iter()
             .map(|location| {
@@ -997,6 +1006,61 @@ fn redact_sensitive_input_options(value: &mut Value) {
             for field in ["value", "label"] {
                 if fields.contains_key(field) {
                     fields.insert(field.to_string(), Value::Null);
+                }
+            }
+        }
+    }
+}
+
+fn redact_sensitive_diagnostic_payloads(
+    value: &mut Value,
+    sensitive_input_keys: &std::collections::BTreeSet<String>,
+) {
+    let Some(rows) = value.as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let key_match = row
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| sensitive_input_keys.contains(key));
+        let diagnostic_input_id = row
+            .get("details")
+            .and_then(|details| details.get("input_id"))
+            .and_then(Value::as_str);
+        let sensitive_id_match = row
+            .get("key")
+            .and_then(Value::as_str)
+            .zip(diagnostic_input_id)
+            .is_some_and(|(recipe_id, input_id)| {
+                sensitive_input_keys.contains(&format!("{recipe_id}/{input_id}"))
+            });
+        if !key_match && !sensitive_id_match {
+            continue;
+        }
+        if let Some(details) = row.get_mut("details").and_then(Value::as_object_mut) {
+            if details.contains_key("expected") {
+                details.insert("expected".to_string(), Value::Null);
+            }
+        }
+    }
+}
+
+fn redact_sensitive_input_diagnostics(inputs: &mut Value) {
+    let Some(inputs) = inputs.as_array_mut() else {
+        return;
+    };
+    for input in inputs {
+        if input.get("sensitive").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(rows) = input.get_mut("diagnostics").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for row in rows {
+            if let Some(details) = row.get_mut("details").and_then(Value::as_object_mut) {
+                if details.contains_key("expected") {
+                    details.insert("expected".to_string(), Value::Null);
                 }
             }
         }
@@ -3962,6 +4026,98 @@ mod tests {
         assert_eq!(recommendation["sensitive"], true);
         assert!(recommendation["value"].is_null());
         assert!(recommendation["overrideValue"].is_null());
+    }
+
+    #[test]
+    fn native_description_redacts_sensitive_enum_diagnostics_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = root();
+        let (saved_path, _) = write_saved_v3_setup(&temp, root.path(), false);
+        let recipe_path = root.path().join("recipes/shared.yaml");
+        let mut recipe: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        recipe["inputs"]["value"] = serde_yaml::from_str(
+            "type: enum\nrequired: false\ndefault: secret-choice\nsensitive: true\noptions:\n  - value: secret-choice\n",
+        )
+        .unwrap();
+        recipe["inputs"]["ordinary_choice"] = serde_yaml::from_str(
+            "type: enum\nrequired: false\ndefault: safe-choice\noptions:\n  - value: safe-choice\n",
+        )
+        .unwrap();
+        fs::write(&recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+        for plan_id in ["plan.alpha", "plan.beta"] {
+            let plan_path = root.path().join(format!("device_plans/{plan_id}.yaml"));
+            let mut plan: serde_yaml::Value =
+                serde_yaml::from_str(&fs::read_to_string(&plan_path).unwrap()).unwrap();
+            plan["overrides"] = serde_yaml::from_str(
+                "shared.recipe/value: invalid-secret\nshared.recipe/ordinary_choice: invalid-ordinary\n",
+            )
+            .unwrap();
+            fs::write(plan_path, serde_yaml::to_string(&plan).unwrap()).unwrap();
+        }
+        let mut saved = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved_path).unwrap(),
+        )
+        .unwrap();
+        saved.bindings.shift_remove("shared.recipe/value");
+        saved.bindings.shift_remove("shared.recipe/ordinary_choice");
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &saved_path,
+            root.path(),
+        )
+        .unwrap();
+        fs::write(
+            &saved_path,
+            crate::user_configuration::emit_user_configuration_yaml(&saved).unwrap(),
+        )
+        .unwrap();
+
+        let description =
+            describe_from_current_fixture(&temp, root.path(), b"profile.alpha plan.alpha\n");
+
+        let sensitive = description["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|input| input["key"] == "shared.recipe/value")
+            .unwrap();
+        let ordinary = description["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|input| input["key"] == "shared.recipe/ordinary_choice")
+            .unwrap();
+        assert_eq!(sensitive["sensitive"], true);
+        assert!(!sensitive["diagnostics"].as_array().unwrap().is_empty());
+        assert_eq!(
+            sensitive["diagnostics"][0]["details"]["expected"],
+            Value::Null
+        );
+        assert_eq!(ordinary["sensitive"], false);
+        assert_eq!(
+            ordinary["diagnostics"][0]["details"]["expected"],
+            json!(["safe-choice"])
+        );
+
+        let sensitive_top_level = description["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|diagnostic| diagnostic["key"] == "shared.recipe/value")
+            .unwrap();
+        let ordinary_top_level = description["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|diagnostic| diagnostic["key"] == "shared.recipe/ordinary_choice")
+            .unwrap();
+        assert_eq!(sensitive_top_level["code"], "binding_validation_failed");
+        assert_eq!(sensitive_top_level["details"]["expected"], Value::Null);
+        assert_eq!(
+            ordinary_top_level["details"]["expected"],
+            json!(["safe-choice"])
+        );
     }
 
     #[test]
