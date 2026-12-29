@@ -11,6 +11,7 @@ use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -24,8 +25,11 @@ const SETUP_LOCATION: &str = "EmuChef";
 const TEST_DEVICE_ROOT_IDENTITY: &str = "8:90";
 const TEST_SETUP_LOCATION_IDENTITY: &str = "8:101";
 const TEST_HELPER_ROOT_IDENTITY: &str = "8:200";
-const TEST_STORAGE_MOUNT_REPORT: &str = "Disks:\n DiskInfo{disk:179,0}:\n  flags=DEFAULT_PRIMARY size=64000000000 label=null\n  sysPath=/sys/block/sda\n\nVolumes:\n VolumeInfo{emulated;0}:\n  type=EMULATED diskId=disk:179,0 partGuid=null mountFlags=PRIMARY|VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/emulated/0 internalPath=/data/media/0\n";
-const TEST_STORAGE_VOLUME_REPORT: &str = "emulated;0 mounted null\n";
+pub(super) const TEST_STORAGE_MOUNT_REPORT: &str = "Disks:\n DiskInfo{disk:179,0}:\n  flags=DEFAULT_PRIMARY size=64000000000 label=null\n  sysPath=/sys/block/sda\n\nVolumes:\n VolumeInfo{emulated;0}:\n  type=EMULATED diskId=disk:179,0 partGuid=null mountFlags=PRIMARY|VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/emulated/0 internalPath=/data/media/0\n";
+pub(super) const TEST_STORAGE_VOLUME_REPORT: &str = "emulated;0 mounted null\n";
+pub(super) const TEST_STORAGE_MOUNT_REPORT_WITH_REMOVABLE: &str = "Disks:\n DiskInfo{disk:179,0}:\n  flags=DEFAULT_PRIMARY size=64000000000 label=null\n  sysPath=/sys/block/sda\n DiskInfo{disk:179,64}:\n  flags=SD size=32000000000 label=SDCARD\n  sysPath=/sys/block/mmcblk0\n\nVolumes:\n VolumeInfo{emulated;0}:\n  type=EMULATED diskId=disk:179,0 partGuid=null mountFlags=PRIMARY|VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=null fsUuid=null fsLabel=null\n  path=/storage/emulated/0 internalPath=/data/media/0\n VolumeInfo{public:179,65}:\n  type=PUBLIC diskId=disk:179,64 partGuid=null mountFlags=VISIBLE_FOR_READ|VISIBLE_FOR_WRITE mountUserId=0 state=MOUNTED\n  fsType=vfat fsUuid=8C4B-1A2F fsLabel=SDCARD\n  path=/storage/8C4B-1A2F internalPath=/mnt/media_rw/8C4B-1A2F\n";
+pub(super) const TEST_STORAGE_VOLUME_REPORT_WITH_REMOVABLE: &str =
+    "emulated;0 mounted null\npublic:179,65 mounted 8C4B-1A2F\n";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_SHELL_PACKET_BYTES: usize = 1024 * 1024;
 
@@ -262,8 +266,12 @@ fn decode_octal_argument(argument: &str) -> io::Result<Vec<u8>> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ServerBehavior {
     Stable,
+    MissingApiLevel,
+    MissingProductModel,
     IdentityObservationIncomplete,
+    #[cfg(not(target_os = "windows"))]
     ChangeTransportAfterFirstListing,
+    ChangeTransportAfterChoice,
     DeviceIdentityChangesBeforeMutation,
     AvdIdentityChangesBeforeMutation,
     DeviceIdentityChangesBeforeDirectory,
@@ -300,7 +308,6 @@ pub(super) struct ServerSnapshot {
     pub(super) shell_commands: Vec<String>,
     #[cfg(all(test, restricted_execution_copy_commit_helper))]
     pub(super) shell_service_commands: Vec<String>,
-    #[cfg(unix)]
     pub(super) transport_listing_requests: usize,
     pub(super) publish_dispatches: usize,
     #[cfg(unix)]
@@ -353,6 +360,16 @@ struct ServerState {
     shell_commands: Vec<String>,
     shell_service_commands: Vec<String>,
     transport_listing_requests: usize,
+    device_listing_on_transport_listing_request: Option<(usize, Vec<u8>)>,
+    transient_device_listing_on_transport_listing_request: Option<(usize, Vec<u8>)>,
+    catalog_change_on_getprop: Option<(usize, PathBuf, Vec<u8>)>,
+    storage_reports_on_transport_listing_request: Option<(usize, Vec<u8>, Vec<u8>)>,
+    getprop_count: usize,
+    catalog_change_on_storage_probe: Option<(usize, PathBuf, Vec<u8>)>,
+    storage_probe_failure_on: Option<usize>,
+    storage_probe_count: usize,
+    storage_mount_report: Vec<u8>,
+    storage_volume_report: Vec<u8>,
     publish_dispatches: usize,
     directory_dispatches: usize,
     helper_payload_bytes: usize,
@@ -475,6 +492,16 @@ impl FakeAdbServer {
             shell_commands: Vec::new(),
             shell_service_commands: Vec::new(),
             transport_listing_requests: 0,
+            device_listing_on_transport_listing_request: None,
+            transient_device_listing_on_transport_listing_request: None,
+            catalog_change_on_getprop: None,
+            storage_reports_on_transport_listing_request: None,
+            getprop_count: 0,
+            catalog_change_on_storage_probe: None,
+            storage_probe_failure_on: None,
+            storage_probe_count: 0,
+            storage_mount_report: TEST_STORAGE_MOUNT_REPORT.as_bytes().to_vec(),
+            storage_volume_report: TEST_STORAGE_VOLUME_REPORT.as_bytes().to_vec(),
             publish_dispatches: 0,
             directory_dispatches: 0,
             helper_payload_bytes: 0,
@@ -597,7 +624,6 @@ impl FakeAdbServer {
             shell_commands: state.shell_commands.clone(),
             #[cfg(all(test, restricted_execution_copy_commit_helper))]
             shell_service_commands: state.shell_service_commands.clone(),
-            #[cfg(unix)]
             transport_listing_requests: state.transport_listing_requests,
             publish_dispatches: state.publish_dispatches,
             #[cfg(unix)]
@@ -664,6 +690,76 @@ impl FakeAdbServer {
             .expect("lock fake ADB state")
             .cancellation_token = Some(token);
     }
+
+    pub(super) fn change_catalog_on_storage_probe(
+        &self,
+        probe_number: usize,
+        path: PathBuf,
+        contents: Vec<u8>,
+    ) {
+        let mut state = self.state.lock().expect("lock fake ADB state");
+        state.catalog_change_on_storage_probe = Some((probe_number, path, contents));
+    }
+
+    pub(super) fn change_catalog_on_getprop(
+        &self,
+        observation_number: usize,
+        path: PathBuf,
+        contents: Vec<u8>,
+    ) {
+        let mut state = self.state.lock().expect("lock fake ADB state");
+        state.catalog_change_on_getprop = Some((observation_number, path, contents));
+    }
+
+    pub(super) fn change_device_listing_on_transport_listing_request(
+        &self,
+        request_number: usize,
+        listing: Vec<u8>,
+    ) {
+        self.state
+            .lock()
+            .expect("lock fake ADB state")
+            .device_listing_on_transport_listing_request = Some((request_number, listing));
+    }
+
+    pub(super) fn return_transient_device_listing_on_transport_listing_request(
+        &self,
+        request_number: usize,
+        listing: Vec<u8>,
+    ) {
+        self.state
+            .lock()
+            .expect("lock fake ADB state")
+            .transient_device_listing_on_transport_listing_request =
+            Some((request_number, listing));
+    }
+
+    pub(super) fn set_storage_reports(&self, mount_report: Vec<u8>, volume_report: Vec<u8>) {
+        let mut state = self.state.lock().expect("lock fake ADB state");
+        state.storage_mount_report = mount_report;
+        state.storage_volume_report = volume_report;
+    }
+
+    pub(super) fn change_storage_reports_on_transport_listing_request(
+        &self,
+        request_number: usize,
+        mount_report: Vec<u8>,
+        volume_report: Vec<u8>,
+    ) {
+        self.state
+            .lock()
+            .expect("lock fake ADB state")
+            .storage_reports_on_transport_listing_request =
+            Some((request_number, mount_report, volume_report));
+    }
+
+    pub(super) fn fail_storage_probe_on(&self, probe_number: usize) {
+        self.state
+            .lock()
+            .expect("lock fake ADB state")
+            .storage_probe_failure_on = Some(probe_number);
+    }
+
     pub(super) fn cancel_after_next_host_request(&self) {
         self.state
             .lock()
@@ -761,20 +857,60 @@ fn handle_connection(
                 return Ok(());
             }
             "host:devices-l" => {
+                let mut transient_listing = None;
                 let listing = {
                     let mut state = shared_state.lock().expect("lock fake ADB state");
                     state.transport_listing_requests += 1;
-                    if let Some(listing) = &state.device_listing {
+                    if state
+                        .storage_reports_on_transport_listing_request
+                        .as_ref()
+                        .is_some_and(|(number, _, _)| *number == state.transport_listing_requests)
+                    {
+                        let (_, mount_report, volume_report) = state
+                            .storage_reports_on_transport_listing_request
+                            .take()
+                            .expect("configured storage report change is present");
+                        state.storage_mount_report = mount_report;
+                        state.storage_volume_report = volume_report;
+                    }
+                    if state
+                        .transient_device_listing_on_transport_listing_request
+                        .as_ref()
+                        .is_some_and(|(number, _)| *number == state.transport_listing_requests)
+                    {
+                        let (_, listing) = state
+                            .transient_device_listing_on_transport_listing_request
+                            .take()
+                            .expect("configured transient device listing is present");
+                        transient_listing = Some(listing);
+                    }
+                    if state
+                        .device_listing_on_transport_listing_request
+                        .as_ref()
+                        .is_some_and(|(number, _)| *number == state.transport_listing_requests)
+                    {
+                        let (_, listing) = state
+                            .device_listing_on_transport_listing_request
+                            .take()
+                            .expect("configured device listing change is present");
+                        state.device_listing = Some(listing);
+                    }
+                    if let Some(listing) = transient_listing.as_ref() {
+                        listing.clone()
+                    } else if let Some(listing) = &state.device_listing {
                         listing.clone()
                     } else {
-                        let transport_id = if state.behavior
-                            == ServerBehavior::ChangeTransportAfterFirstListing
-                            && state.transport_listing_requests > 1
-                        {
-                            2
-                        } else {
-                            1
+                        let transport_changed = match state.behavior {
+                            #[cfg(not(target_os = "windows"))]
+                            ServerBehavior::ChangeTransportAfterFirstListing => {
+                                state.transport_listing_requests > 1
+                            }
+                            ServerBehavior::ChangeTransportAfterChoice => {
+                                state.transport_listing_requests > 2
+                            }
+                            _ => false,
                         };
+                        let transport_id = if transport_changed { 2 } else { 1 };
                         format!(
                             "List of devices attached\n{}\tdevice transport_id:{transport_id}\n",
                             state.serial
@@ -2026,6 +2162,35 @@ impl ServerState {
     }
 
     fn read_only_output(&mut self, command: &str) -> io::Result<Vec<u8>> {
+        if command == "getprop" {
+            self.getprop_count += 1;
+            if self
+                .catalog_change_on_getprop
+                .as_ref()
+                .is_some_and(|(number, _, _)| *number == self.getprop_count)
+            {
+                let (_, path, contents) = self
+                    .catalog_change_on_getprop
+                    .take()
+                    .expect("configured catalog change is present");
+                std::fs::write(path, contents)?;
+            }
+            let model = if self.behavior == ServerBehavior::MissingProductModel {
+                ""
+            } else {
+                "[ro.product.model]: [AYANEO Pocket S mini]\n"
+            };
+            let api_level = if self.behavior == ServerBehavior::MissingApiLevel {
+                ""
+            } else {
+                "[ro.build.version.sdk]: [33]\n"
+            };
+            return Ok(format!(
+                "[ro.serialno]: [{}]\n[ro.build.fingerprint]: [AYANEO/pocket_s_mini/test]\n[ro.product.manufacturer]: [AYANEO]\n[ro.product.brand]: [AYANEO]\n{}[ro.product.name]: [pocket_s_mini]\n[ro.product.device]: [pocket_s_mini]\n[ro.product.board]: [handheld]\n[ro.hardware]: [handheld]\n[ro.product.cpu.abilist]: [arm64-v8a]\n[ro.build.version.release]: [13]\n{}",
+                self.serial, model, api_level
+            )
+            .into_bytes());
+        }
         if command.contains("EMUCHEF_ROM_OWNER_PROBE") {
             let Some(owner_id) = self.remote_writer_lock_owner.as_deref() else {
                 return Ok(b"NONE\n".to_vec());
@@ -2064,10 +2229,29 @@ impl ServerState {
             .into_bytes());
         }
         if command == "dumpsys mount" {
-            return Ok(TEST_STORAGE_MOUNT_REPORT.as_bytes().to_vec());
+            self.storage_probe_count += 1;
+            if self.storage_probe_failure_on == Some(self.storage_probe_count) {
+                self.storage_probe_failure_on = None;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "configured fake storage probe failure",
+                ));
+            }
+            if self
+                .catalog_change_on_storage_probe
+                .as_ref()
+                .is_some_and(|(probe_number, _, _)| *probe_number == self.storage_probe_count)
+            {
+                let (_, path, contents) = self
+                    .catalog_change_on_storage_probe
+                    .take()
+                    .expect("configured catalog change is present");
+                std::fs::write(path, contents)?;
+            }
+            return Ok(self.storage_mount_report.clone());
         }
         if command == "sm list-volumes all" {
-            return Ok(TEST_STORAGE_VOLUME_REPORT.as_bytes().to_vec());
+            return Ok(self.storage_volume_report.clone());
         }
         if command == "id -u" {
             return Ok(b"2000\n".to_vec());

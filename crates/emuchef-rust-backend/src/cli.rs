@@ -1877,7 +1877,7 @@ fn plan_usage() -> &'static str {
 }
 
 fn cli_usage() -> &'static str {
-    "usage: emuchef {plan,recommendations,validate,apply,engine} ...\n       emuchef --sidecar"
+    "usage: emuchef {plan,recommendations,validate,apply,engine} ...\n       emuchef engine setup describe --catalog-root PATH --saved REF --serial SERIAL [--adb PATH] [--config-root PATH]\n       emuchef --sidecar"
 }
 
 fn recommendation_usage() -> &'static str {

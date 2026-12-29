@@ -819,13 +819,52 @@ pub(crate) fn compatibility_baseline_from_parts_with_root_and_app_definitions(
         .iter()
         .map(|app| (app.id.clone(), app.clone()))
         .collect::<HashMap<_, _>>();
-    validate_selected_app_contracts(&expanded, &expanded_map, &apps, Some(root))?;
+    validate_selected_app_contracts(&expanded, &expanded_map, &apps, Some(root), None)?;
     compatibility_baseline_from_parts_with_app_definitions_and_root(
         configuration,
         recipes,
         parts,
         admitted_app_definitions,
         Some(root),
+        None,
+    )
+}
+
+pub(crate) fn compatibility_baseline_from_captured_parts(
+    configuration: &UserConfiguration,
+    recipes: &[Recipe],
+    parts: &planner_device_plan::PlannerInputParts,
+    admitted_app_definitions: &[crate::authored_models::AppDefinitionV1],
+    captured: &crate::catalog_source::CapturedCatalog,
+) -> Result<SavedCompatibilityBaseline, UserConfigurationLoadError> {
+    let recipe_by_id = recipes
+        .iter()
+        .map(|recipe| (recipe.id.as_str(), recipe))
+        .collect::<HashMap<_, _>>();
+    let expanded = expanded_recipe_contracts(&configuration.selected_recipes, &recipe_by_id)?;
+    let expanded_map = recipes
+        .iter()
+        .filter(|recipe| expanded.contains(&recipe.id))
+        .map(|recipe| (recipe.id.clone(), recipe.clone()))
+        .collect::<HashMap<_, _>>();
+    let apps = admitted_app_definitions
+        .iter()
+        .map(|app| (app.id.clone(), app.clone()))
+        .collect::<HashMap<_, _>>();
+    validate_selected_app_contracts(
+        &expanded,
+        &expanded_map,
+        &apps,
+        Some(captured.root()),
+        Some(captured),
+    )?;
+    compatibility_baseline_from_parts_with_app_definitions_and_root(
+        configuration,
+        recipes,
+        parts,
+        admitted_app_definitions,
+        Some(captured.root()),
+        Some(captured),
     )
 }
 
@@ -835,6 +874,7 @@ fn compatibility_baseline_from_parts_with_app_definitions_and_root(
     parts: &planner_device_plan::PlannerInputParts,
     admitted_app_definitions: &[crate::authored_models::AppDefinitionV1],
     root: Option<&Path>,
+    captured: Option<&crate::catalog_source::CapturedCatalog>,
 ) -> Result<SavedCompatibilityBaseline, UserConfigurationLoadError> {
     let app_definitions = admitted_app_definitions
         .iter()
@@ -842,24 +882,7 @@ fn compatibility_baseline_from_parts_with_app_definitions_and_root(
         .map(|app| (app.id.clone(), app))
         .collect::<HashMap<_, _>>();
 
-    let device_plan_value = json!({
-        "format": "emuchef.user_configuration.v3",
-        "snapshot": "device_plan",
-        "id": parts.device_plan_ref,
-        "profile": parts.device_profile_ref,
-        "recipes": parts.recipe_refs,
-        "selectedRecipes": parts.selected_recipe_refs,
-        "overrides": parts.device_plan_input_bindings,
-        "profileCapabilities": parts.runtime_capabilities,
-    });
-    let device_plan = SavedContractSnapshot {
-        id: configuration.device_plan.clone(),
-        label: parts
-            .device_plan_name
-            .clone()
-            .unwrap_or_else(|| "Saved setup".to_string()),
-        fingerprint: fingerprint_value(&device_plan_value),
-    };
+    let device_plan = device_plan_compatibility_snapshot(configuration, parts);
 
     let recipe_by_id = recipes
         .iter()
@@ -892,7 +915,12 @@ fn compatibility_baseline_from_parts_with_app_definitions_and_root(
             id: recipe.id.clone(),
             label: recipe.name.clone(),
             selected: selected.contains(recipe.id.as_str()),
-            fingerprint: fingerprint_value(&recipe_contract_value(recipe, &app_definitions, root)?),
+            fingerprint: fingerprint_value(&recipe_contract_value(
+                recipe,
+                &app_definitions,
+                root,
+                captured,
+            )?),
             inputs,
         });
     }
@@ -900,6 +928,30 @@ fn compatibility_baseline_from_parts_with_app_definitions_and_root(
         device_plan,
         recipes: recipe_snapshots,
     })
+}
+
+pub(crate) fn device_plan_compatibility_snapshot(
+    configuration: &UserConfiguration,
+    parts: &planner_device_plan::PlannerInputParts,
+) -> SavedContractSnapshot {
+    let device_plan_value = json!({
+        "format": "emuchef.user_configuration.v3",
+        "snapshot": "device_plan",
+        "id": parts.device_plan_ref,
+        "profile": parts.device_profile_ref,
+        "recipes": parts.recipe_refs,
+        "selectedRecipes": parts.selected_recipe_refs,
+        "overrides": parts.device_plan_input_bindings,
+        "profileCapabilities": parts.runtime_capabilities,
+    });
+    SavedContractSnapshot {
+        id: configuration.device_plan.clone(),
+        label: parts
+            .device_plan_name
+            .clone()
+            .unwrap_or_else(|| "Saved setup".to_string()),
+        fingerprint: fingerprint_value(&device_plan_value),
+    }
 }
 
 pub fn compatibility_baseline_state(
@@ -1011,6 +1063,7 @@ fn validate_selected_app_contracts(
     recipes: &HashMap<String, Recipe>,
     apps: &HashMap<String, crate::authored_models::AppDefinitionV1>,
     root: Option<&Path>,
+    captured: Option<&crate::catalog_source::CapturedCatalog>,
 ) -> Result<(), UserConfigurationLoadError> {
     let app_values = apps.values().cloned().collect::<Vec<_>>();
     let mut referenced = HashSet::new();
@@ -1152,15 +1205,29 @@ fn validate_selected_app_contracts(
                     )));
                 }
             }
-            if root.is_some()
-                && recipe
-                    .config
-                    .as_ref()
-                    .is_some_and(|config| config.app_ref == app_id)
+            if let Some(config) = recipe
+                .config
+                .as_ref()
+                .filter(|config| config.app_ref == app_id)
             {
                 if let Some(root) = root {
-                    crate::configuration_renderer::selected_template_contract(app, recipe, root)
-                        .map_err(|error| UserConfigurationLoadError::structural(format!("Selected Recipe '{}' has an invalid App Configuration template: {error}", recipe.id)))?;
+                    if let RecipeConfigurationBaseV1::Template(_) = &config.base {
+                        let result = if let Some(captured) = captured {
+                            crate::configuration_renderer::selected_template_contract_from_captured_catalog(
+                                app, recipe, captured,
+                            )
+                        } else {
+                            crate::configuration_renderer::selected_template_contract(
+                                app, recipe, root,
+                            )
+                        };
+                        result.map_err(|error| {
+                            UserConfigurationLoadError::structural(format!(
+                                "Selected Recipe '{}' has an invalid App Configuration template: {error}",
+                                recipe.id
+                            ))
+                        })?;
+                    }
                 }
             }
         }
@@ -1280,6 +1347,7 @@ fn recipe_config_contract_value(
     recipe: &Recipe,
     apps: &HashMap<String, crate::authored_models::AppDefinitionV1>,
     root: Option<&Path>,
+    captured: Option<&crate::catalog_source::CapturedCatalog>,
 ) -> Result<JsonValue, UserConfigurationLoadError> {
     let Some(config) = &recipe.config else {
         return Ok(JsonValue::Null);
@@ -1300,8 +1368,25 @@ fn recipe_config_contract_value(
             ))
         })?;
     let template = match &config.base {
-        RecipeConfigurationBaseV1::Template(id) => root.map(|root| crate::configuration_renderer::selected_template_contract(app, recipe, root))
-            .transpose().map_err(|error| UserConfigurationLoadError::structural(error.to_string()))?.unwrap_or_else(|| json!({"kind":"app_definition_template","id":id,"path":configuration.templates.get(id).map(|template| template.path.as_str())})),
+        RecipeConfigurationBaseV1::Template(id) => {
+            let contract = if let Some(root) = root {
+                if let Some(captured) = captured {
+                    Some(crate::configuration_renderer::selected_template_contract_from_captured_catalog(
+                        app, recipe, captured,
+                    ))
+                } else {
+                    Some(crate::configuration_renderer::selected_template_contract(
+                        app, recipe, root,
+                    ))
+                }
+            } else {
+                None
+            };
+            contract
+                .transpose()
+                .map_err(|error| UserConfigurationLoadError::structural(error.to_string()))?
+                .unwrap_or_else(|| json!({"kind":"app_definition_template","id":id,"path":configuration.templates.get(id).map(|template| template.path.as_str())}))
+        }
         RecipeConfigurationBaseV1::Input(id) => json!({"kind":"recipe_input","id":id}),
     };
     let managed_properties = serde_json::to_value(&configuration.managed_properties)
@@ -1388,6 +1473,7 @@ fn recipe_contract_value(
     recipe: &Recipe,
     app_definitions: &HashMap<String, crate::authored_models::AppDefinitionV1>,
     root: Option<&Path>,
+    captured: Option<&crate::catalog_source::CapturedCatalog>,
 ) -> Result<JsonValue, UserConfigurationLoadError> {
     let inputs = recipe
         .inputs
@@ -1429,7 +1515,7 @@ fn recipe_contract_value(
         "artifacts": artifacts,
         "artifactGroups": artifact_groups,
         "steps": recipe.steps.iter().map(step_contract_value).collect::<Vec<_>>(),
-        "config": recipe_config_contract_value(recipe, app_definitions, root)?,
+        "config": recipe_config_contract_value(recipe, app_definitions, root, captured)?,
     });
     let mut referenced_app_ids = recipe
         .steps

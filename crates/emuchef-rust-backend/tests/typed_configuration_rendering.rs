@@ -1314,7 +1314,7 @@ fn setup_location_resolution_requires_current_device_session_authority() {
     let app = app(
         "key_value/v1",
         Some("          destination: device_path\n"),
-        "",
+        "      install_path:\n        path: [install_path]\n        type: string\n        validators:\n          min_length: 30\n",
     );
     let mut recipe = recipe(&app);
     recipe.inputs.insert(
@@ -1390,6 +1390,23 @@ fn setup_location_resolution_requires_current_device_session_authority() {
         rendered.bytes(),
         b"install_path=\"/storage/emulated/0/EmuChef/ROMs\"\n"
     );
+    let mut disallowed_path_binding = current_binding.clone();
+    disallowed_path_binding.relative_path = "x".into();
+    let disallowed_path = CurrentSetupLocationBinding {
+        device_handle: authority.device_handle.clone(),
+        binding: disallowed_path_binding,
+    };
+    let error = render(
+        &workspace,
+        &app,
+        &recipe,
+        &inputs,
+        Some(&authority),
+        &[disallowed_path],
+        &OrderedMap::new(),
+    )
+    .expect_err("a syntactically valid but disallowed rendered path must fail");
+    assert_eq!(error.code(), "render_managed_value_invalid");
     let provenance = rendered.provenance().device_authority.as_ref().unwrap();
     let provenance_json = serde_json::to_string(rendered.provenance()).unwrap();
     assert!(!provenance_json.contains("/storage/emulated/0"));

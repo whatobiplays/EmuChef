@@ -171,6 +171,12 @@ pub(crate) fn resolve_engine_root() -> Result<ResolvedRoot, RootError> {
     resolve_with_inputs(inputs, HostPlatform::current()?)
 }
 
+/// Opens an initialized Engine root without creating first-run root records.
+pub(crate) fn resolve_existing_engine_root() -> Result<Option<ResolvedRoot>, RootError> {
+    let inputs = RootInputs::from_environment()?;
+    resolve_existing_with_inputs(inputs, HostPlatform::current()?)
+}
+
 #[derive(Clone, Debug)]
 struct RootInputs {
     home: PathBuf,
@@ -250,6 +256,174 @@ fn resolve_with_inputs(
             resolve_fixed_root(state_root)
         }
     }
+}
+
+fn resolve_existing_with_inputs(
+    inputs: RootInputs,
+    platform: HostPlatform,
+) -> Result<Option<ResolvedRoot>, RootError> {
+    let home = normalize_absolute(&inputs.home)?;
+    match platform {
+        HostPlatform::Linux => resolve_existing_linux(&home),
+        HostPlatform::MacOs => {
+            let state_root =
+                normalize_absolute(&home.join("Library/Application Support/EmuChef/Engine"))?;
+            let witness = state_root
+                .parent()
+                .ok_or_else(|| RootError::Configuration {
+                    reason: "the fixed Engine state root has no parent directory".to_string(),
+                })?
+                .join(".engine-root-witness");
+            if !record_exists(&witness)? {
+                return Ok(None);
+            }
+            resolve_fixed_root_existing(state_root).map(Some)
+        }
+        HostPlatform::Windows => {
+            let local_app_data =
+                inputs
+                    .local_app_data
+                    .as_ref()
+                    .ok_or_else(|| RootError::Configuration {
+                        reason: "LOCALAPPDATA is not set".to_string(),
+                    })?;
+            let state_root = normalize_absolute(&local_app_data.join("EmuChef/Engine"))?;
+            let witness = state_root
+                .parent()
+                .ok_or_else(|| RootError::Configuration {
+                    reason: "the fixed Engine state root has no parent directory".to_string(),
+                })?
+                .join(".engine-root-witness");
+            if !record_exists(&witness)? {
+                return Ok(None);
+            }
+            resolve_fixed_root_existing(state_root).map(Some)
+        }
+    }
+}
+
+fn resolve_existing_linux(home: &Path) -> Result<Option<ResolvedRoot>, RootError> {
+    let state_base = normalize_absolute(&home.join(".local/state"))?;
+    let fixed_anchor = state_base.join("emuchef");
+    let anchor_witness = state_base.join("emuchef.anchor-witness");
+    if !record_exists(&anchor_witness)? {
+        return Ok(None);
+    }
+
+    let lock_path = state_base.join("emuchef-engine-mutation.lock");
+    let lock_file = open_existing_permanent_lock(&lock_path)?;
+    acquire_lock(&lock_file, &lock_path)?;
+
+    let anchor = read_record(&anchor_witness, "anchor")?
+        .ok_or_else(|| integrity(&anchor_witness, "the safety anchor witness is missing"))?;
+    if anchor != fixed_anchor {
+        return Err(integrity(
+            &anchor_witness,
+            "the fixed safety anchor does not match its witness",
+        ));
+    }
+    if !is_directory_without_following_links(&fixed_anchor)? {
+        return Err(integrity(
+            &fixed_anchor,
+            "a witnessed fixed safety anchor is missing",
+        ));
+    }
+    ensure_existing_directory_durable(&fixed_anchor)?;
+    let intent_path = fixed_anchor.join("engine-root-intent");
+    let binding_path = fixed_anchor.join("engine-root-binding");
+    let witness_path = fixed_anchor.join("engine-root-witness");
+    let intent = read_record(&intent_path, "intent")?
+        .ok_or_else(|| integrity(&intent_path, "the initialization intent is missing"))?;
+    let binding = read_record(&binding_path, "binding")?
+        .ok_or_else(|| integrity(&binding_path, "the root binding is missing"))?;
+    let witnessed_root = read_record(&witness_path, "witness")?
+        .ok_or_else(|| integrity(&witness_path, "the completed root witness is missing"))?;
+    if intent != witnessed_root || binding != witnessed_root {
+        return Err(integrity(
+            &fixed_anchor,
+            "the initialized Engine root records do not agree",
+        ));
+    }
+    if !is_directory_without_following_links(&witnessed_root)? {
+        return Err(integrity(
+            &witnessed_root,
+            "a witnessed Engine state directory is missing",
+        ));
+    }
+    ensure_existing_directory_durable(&witnessed_root)?;
+    Ok(Some(ResolvedRoot {
+        state_root: witnessed_root,
+        #[cfg(test)]
+        mutation_lock_path: lock_path,
+        needs_initialization: false,
+        witness_path,
+        intent_path: Some(intent_path),
+        binding_path: Some(binding_path),
+        _lock_file: lock_file,
+    }))
+}
+
+fn resolve_fixed_root_existing(state_root: PathBuf) -> Result<ResolvedRoot, RootError> {
+    let parent = state_root
+        .parent()
+        .ok_or_else(|| RootError::Configuration {
+            reason: "the fixed Engine state root has no parent directory".to_string(),
+        })?;
+    let lock_parent = parent.parent().ok_or_else(|| RootError::Configuration {
+        reason: "the fixed Engine mutation lock has no parent directory".to_string(),
+    })?;
+    let witness_path = parent.join(".engine-root-witness");
+    let lock_path = lock_parent.join(".engine-mutation.lock");
+    let lock_file = open_existing_permanent_lock(&lock_path)?;
+    acquire_lock(&lock_file, &lock_path)?;
+    let witnessed_root = read_record(&witness_path, "witness")?
+        .ok_or_else(|| integrity(&witness_path, "the fixed Engine root witness is missing"))?;
+    if witnessed_root != state_root {
+        return Err(integrity(
+            &witness_path,
+            "the fixed Engine root differs from its outside-root witness",
+        ));
+    }
+    if !is_directory_without_following_links(&state_root)? {
+        return Err(integrity(
+            &state_root,
+            "a witnessed Engine state directory is missing",
+        ));
+    }
+    ensure_existing_directory_durable(&state_root)?;
+    Ok(ResolvedRoot {
+        state_root,
+        #[cfg(test)]
+        mutation_lock_path: lock_path,
+        needs_initialization: false,
+        witness_path,
+        intent_path: None,
+        binding_path: None,
+        _lock_file: lock_file,
+    })
+}
+
+fn open_existing_permanent_lock(path: &Path) -> Result<File, RootError> {
+    let parent = path.parent().ok_or_else(|| RootError::Configuration {
+        reason: "the Engine lock path has no parent directory".to_string(),
+    })?;
+    ensure_existing_directory_durable(parent)?;
+
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| io_error("inspect the existing Engine mutation lock", path, error))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(integrity(path, "the permanent lock is not a regular file"));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = options
+        .open(path)
+        .map_err(|error| io_error("open the existing Engine mutation lock", path, error))?;
+    file.sync_all()
+        .map_err(|error| io_error("flush the existing Engine mutation lock", path, error))?;
+    sync_directory(parent)?;
+    Ok(file)
 }
 
 fn resolve_linux(inputs: &RootInputs, home: &Path) -> Result<ResolvedRoot, RootError> {
@@ -940,8 +1114,8 @@ fn io_error(operation: &'static str, path: &Path, source: io::Error) -> RootErro
 mod tests {
     use super::{
         decode_record, encode_record, ensure_directory_durable, normalize_absolute,
-        open_permanent_lock, resolve_with_inputs, write_record_atomically, HostPlatform,
-        ResolvedRoot, RootError, RootInputs,
+        open_permanent_lock, resolve_existing_with_inputs, resolve_with_inputs,
+        write_record_atomically, HostPlatform, ResolvedRoot, RootError, RootInputs,
     };
     use std::{
         fs::{self, OpenOptions},
@@ -1201,6 +1375,58 @@ mod tests {
             .expect("restore record directory permissions");
 
         assert!(matches!(result, Err(RootError::Io { .. })));
+    }
+
+    #[test]
+    fn existing_root_resolution_leaves_a_clean_fixed_root_untouched() {
+        let temp = TestRoot::new();
+        let home = temp.path().join("home");
+        let local_app_data = temp.path().join("local-app-data");
+
+        assert!(resolve_existing_with_inputs(
+            fixed_inputs(&home, &local_app_data),
+            HostPlatform::MacOs,
+        )
+        .expect("inspect absent fixed root")
+        .is_none());
+        assert!(!home.exists());
+        assert!(!local_app_data.exists());
+    }
+
+    #[test]
+    fn existing_root_resolution_leaves_a_clean_linux_anchor_untouched() {
+        let temp = TestRoot::new();
+        let home = temp.path().join("home");
+        let xdg = temp.path().join("xdg-state");
+
+        assert!(
+            resolve_existing_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux,)
+                .expect("inspect absent Linux root")
+                .is_none()
+        );
+        assert!(!home.exists());
+        assert!(!xdg.exists());
+    }
+
+    #[test]
+    fn existing_root_resolution_opens_a_completed_fixed_root() {
+        let temp = TestRoot::new();
+        let home = temp.path().join("home");
+        let local_app_data = temp.path().join("local-app-data");
+        let mut initial =
+            resolve_with_inputs(fixed_inputs(&home, &local_app_data), HostPlatform::MacOs)
+                .expect("initialize fixture root");
+        initial
+            .mark_initialized()
+            .expect("mark fixture initialized");
+        initial.release_fixture_lock();
+
+        let existing =
+            resolve_existing_with_inputs(fixed_inputs(&home, &local_app_data), HostPlatform::MacOs)
+                .expect("open completed root")
+                .expect("completed root exists");
+        assert!(!existing.needs_initialization());
+        existing.release_fixture_lock();
     }
 
     #[test]
@@ -1602,6 +1828,72 @@ mod tests {
         let result = resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux);
         assert!(is_integrity_error(result));
         assert!(!home.join(".local/state/emuchef").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_read_only_open_rejects_relocated_anchor_symlink_without_changing_records() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TestRoot::new();
+        let home = temp.path().join("home");
+        let xdg = temp.path().join("separate-state");
+        let mut initialized = resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux)
+            .expect("initial root should resolve");
+        initialized
+            .mark_initialized()
+            .expect("root should be initialized for the read-only open");
+        let state_root = initialized.state_root().to_path_buf();
+        initialized.release_fixture_lock();
+
+        let existing = resolve_existing_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux)
+            .expect("the initialized fixed anchor should be readable")
+            .expect("initialized root should be present");
+        existing.release_fixture_lock();
+
+        let state_base = home.join(".local/state");
+        let anchor = state_base.join("emuchef");
+        let relocated_anchor = temp.path().join("relocated-anchor");
+        let anchor_witness = state_base.join("emuchef.anchor-witness");
+        let lock_path = state_base.join("emuchef-engine-mutation.lock");
+        let record_paths = [
+            anchor.join("engine-root-intent"),
+            anchor.join("engine-root-binding"),
+            anchor.join("engine-root-witness"),
+            anchor_witness.clone(),
+            lock_path.clone(),
+        ];
+        let state_entries_before = fs::read_dir(&state_root)
+            .expect("read initialized Engine state directory")
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        let records_before = record_paths
+            .iter()
+            .map(|path| fs::read(path).expect("read initialized root record"))
+            .collect::<Vec<_>>();
+
+        fs::rename(&anchor, &relocated_anchor).expect("relocate initialized anchor");
+        symlink(&relocated_anchor, &anchor).expect("link fixed anchor to relocated directory");
+
+        assert!(matches!(
+            resolve_existing_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux),
+            Err(RootError::Integrity { .. })
+        ));
+        let metadata = fs::symlink_metadata(&anchor).expect("inspect fixed anchor entry");
+        assert!(metadata.file_type().is_symlink());
+        for (path, expected) in record_paths.iter().zip(records_before) {
+            let actual_path = if path.starts_with(&anchor) {
+                relocated_anchor.join(path.strip_prefix(&anchor).unwrap())
+            } else {
+                path.clone()
+            };
+            assert_eq!(fs::read(actual_path).unwrap(), expected);
+        }
+        let state_entries_after = fs::read_dir(&state_root)
+            .expect("read Engine state after rejected open")
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(state_entries_after, state_entries_before);
     }
 
     #[test]

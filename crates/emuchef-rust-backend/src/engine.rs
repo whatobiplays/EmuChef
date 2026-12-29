@@ -46,6 +46,14 @@ impl Engine {
         Self::open_with_legacy_roots(Vec::new())
     }
 
+    /// Creates an Engine context for a read-only command with interactive prompts.
+    ///
+    /// It leaves Ctrl+C under the process default so an interrupted prompt cannot
+    /// continue later and publish a description from the cancelled invocation.
+    pub(crate) fn open_read_only() -> Self {
+        Self::new()
+    }
+
     /// Starts an Engine invocation and includes configured roots in its legacy-state gate.
     pub(crate) fn open_with_legacy_roots(
         legacy_roots: Vec<std::path::PathBuf>,
@@ -83,6 +91,18 @@ impl Engine {
         self.lock_state()?.ensure_admission_clear()
     }
 
+    /// Checks existing Engine safety state without creating a new state store.
+    pub(crate) fn ensure_existing_admission_clear(&self) -> Result<(), EngineError> {
+        let root = root::resolve_existing_engine_root()
+            .map_err(EngineError::root)?
+            .ok_or_else(|| {
+                EngineError::safety_state(safety_state::SafetyStateError::InvalidState(
+                    "read-only setup description requires initialized Engine state".to_owned(),
+                ))
+            })?;
+        LockedState::open_existing(root, self.legacy_roots.clone())?.ensure_admission_clear()
+    }
+
     /// Observes one device through an operator-supplied ADB client and existing local server.
     pub fn observe_adb_identity(
         &self,
@@ -105,6 +125,9 @@ impl Engine {
 
     /// Runs the internal Engine ROM command and keeps mutation authority inside the Engine.
     pub(crate) fn run_rom_cli(args: &[String]) -> crate::ProcessOutput {
+        if args.first().map(String::as_str) == Some("setup") {
+            return setup_session::run_setup_cli(&args[1..]);
+        }
         rom::run_cli(args)
     }
 
@@ -250,6 +273,31 @@ mod tests {
 
     static NEXT_ROOT_ID: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn setup_description_cli_dispatch_rejects_preselected_profile_flags() {
+        let args = [
+            "setup".to_string(),
+            "describe".to_string(),
+            "--catalog-root".to_string(),
+            "/catalog".to_string(),
+            "--saved".to_string(),
+            "saved.alpha".to_string(),
+            "--serial".to_string(),
+            "device-1".to_string(),
+            "--profile".to_string(),
+            "profile.alpha".to_string(),
+            "--plan".to_string(),
+            "plan.alpha".to_string(),
+        ];
+
+        let result = Engine::run_rom_cli(&args);
+
+        assert_eq!(result.exit_code, 2);
+        assert!(result
+            .stderr
+            .contains("invalid or repeated option '--profile'"));
+    }
+
     fn temporary_state_root() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "emuchef-engine-test-{}-{}",
@@ -277,6 +325,22 @@ mod tests {
         )
         .expect("open existing Engine state");
         drop(locked);
+        fs::remove_dir_all(state_root).expect("remove temporary Engine root");
+    }
+
+    #[test]
+    fn open_existing_rejects_an_uninitialized_root_without_a_safety_witness() {
+        let state_root = temporary_state_root();
+        let root = root::ResolvedRoot::for_test(state_root.clone(), true);
+
+        assert!(LockedState::open_existing(root, Vec::new()).is_err());
+        assert!(!state_root.join("root.witness").exists());
+        let entries = fs::read_dir(&state_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![std::ffi::OsString::from("mutation.lock")]);
+
         fs::remove_dir_all(state_root).expect("remove temporary Engine root");
     }
 
@@ -359,6 +423,7 @@ mod rom;
 mod rom_approval;
 mod root;
 mod safety_state;
+mod setup_session;
 
 #[cfg(test)]
 #[path = "engine/safety_state_tests.rs"]

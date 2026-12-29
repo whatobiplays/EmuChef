@@ -434,6 +434,45 @@ pub fn load_app_definition_catalog(authored_root: &Path) -> AppDefinitionCatalog
     load_app_definition_catalog_from_paths(authored_root, &app_files)
 }
 
+pub(crate) fn load_app_definition_catalog_from_captured(
+    captured: &crate::catalog_source::CapturedCatalog,
+) -> AppDefinitionCatalog {
+    let authored_root = captured.root();
+    let app_files = captured
+        .files()
+        .iter()
+        .filter(|file| {
+            let Some(name) = file.relative_path().strip_prefix("apps/") else {
+                return false;
+            };
+            !name.is_empty()
+                && !name.contains('/')
+                && matches!(
+                    Path::new(name).extension().and_then(|ext| ext.to_str()),
+                    Some("yaml" | "yml")
+                )
+        })
+        .map(|file| {
+            let path = file.source_path().to_path_buf();
+            let parsed = std::str::from_utf8(file.bytes())
+                .map_err(|_| {
+                    (
+                        "app_definition_yaml_invalid".to_string(),
+                        "The app definition is not valid schema-v1 YAML.".to_string(),
+                    )
+                })
+                .and_then(|source| {
+                    authored_models::parse_app_definition_yaml(source)
+                        .map_err(|error| (error.code().to_string(), error.message().to_string()))
+                });
+            (path, parsed)
+        })
+        .collect();
+    load_app_definition_catalog_from_records(authored_root, app_files, |path, app| {
+        app_configuration_template_diagnostics_from_captured(authored_root, path, app, captured)
+    })
+}
+
 fn app_definition_catalog_unreadable(error: std::io::Error) -> AppDefinitionCatalog {
     AppDefinitionCatalog {
         entries: Vec::new(),
@@ -453,19 +492,42 @@ fn load_app_definition_catalog_from_paths(
     authored_root: &Path,
     app_files: &[PathBuf],
 ) -> AppDefinitionCatalog {
+    let records = app_files
+        .iter()
+        .map(|path| {
+            let parsed = authored_models::load_app_definition(path)
+                .map_err(|error| (error.code().to_string(), error.message().to_string()));
+            (path.clone(), parsed)
+        })
+        .collect();
+    load_app_definition_catalog_from_records(authored_root, records, |path, app| {
+        app_configuration_template_diagnostics(authored_root, path, app)
+    })
+}
+
+type ParsedAppDefinitionRecord = (PathBuf, Result<AppDefinitionV1, (String, String)>);
+
+fn load_app_definition_catalog_from_records<F>(
+    authored_root: &Path,
+    app_files: Vec<ParsedAppDefinitionRecord>,
+    template_diagnostics: F,
+) -> AppDefinitionCatalog
+where
+    F: Fn(&Path, &AppDefinitionV1) -> Vec<Value>,
+{
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut packages: HashMap<String, (String, String)> = HashMap::new();
-    for path in app_files {
-        let file = authored_relative_path(authored_root, path);
-        let value = match authored_models::load_app_definition(path) {
+    for (path, parsed) in app_files {
+        let file = authored_relative_path(authored_root, &path);
+        let value = match parsed {
             Ok(value) => value,
-            Err(error) => {
+            Err((code, message)) => {
                 diagnostics.push(diagnostic(
                     "error",
-                    error.code(),
-                    error.message(),
+                    &code,
+                    &message,
                     &file,
                     Some("app_definition"),
                     None,
@@ -476,16 +538,12 @@ fn load_app_definition_catalog_from_paths(
         };
         diagnostics.extend(model_diagnostics(
             authored_root,
-            path,
+            &path,
             "app_definition",
             Some(&value.id),
             authored_models::validate_app_definition(&value),
         ));
-        diagnostics.extend(app_configuration_template_diagnostics(
-            authored_root,
-            path,
-            &value,
-        ));
+        diagnostics.extend(template_diagnostics(&path, &value));
         if let Some(first_file) = ids.get(&value.id) {
             diagnostics.push(diagnostic(
                 "error",
@@ -631,6 +689,52 @@ fn app_configuration_template_diagnostics(
             )
         })
         .collect()
+}
+
+fn app_configuration_template_diagnostics_from_captured(
+    authored_root: &Path,
+    app_file: &Path,
+    app: &AppDefinitionV1,
+    captured: &crate::catalog_source::CapturedCatalog,
+) -> Vec<Value> {
+    let relative_file = authored_relative_path(authored_root, app_file);
+    let mut diagnostics = Vec::new();
+    for (configuration_id, configuration) in &app.configurations {
+        for (template_id, template) in &configuration.templates {
+            if !authored_models::is_valid_app_configuration_template_path(&app.id, &template.path) {
+                continue;
+            }
+            let relative_template = format!("apps/{}", template.path);
+            if captured.template_file(&relative_template).is_some() {
+                continue;
+            }
+            let path_kind = captured.template_path_kind(&relative_template);
+            let is_directory =
+                path_kind == Some(crate::catalog_source::CapturedTemplatePathKind::Directory);
+            let is_unsafe =
+                path_kind == Some(crate::catalog_source::CapturedTemplatePathKind::Unsafe);
+            diagnostics.push(diagnostic(
+                "error",
+                if is_directory || is_unsafe {
+                    "app_configuration_template_path_unsafe"
+                } else {
+                    "app_configuration_template_missing"
+                },
+                if is_directory || is_unsafe {
+                    "The App Configuration template must be a regular file inside the owning app directory and may not traverse a symlink."
+                } else {
+                    "The App Configuration template file does not exist."
+                },
+                &relative_file,
+                Some("app_definition"),
+                Some(&app.id),
+                Some(&format!(
+                    "configurations[{configuration_id}].templates[{template_id}].path"
+                )),
+            ));
+        }
+    }
+    diagnostics
 }
 
 /// Validate every top-level schema-v1 app definition, device profile, and Device Plan.
@@ -1769,6 +1873,74 @@ mod specification_regression_tests {
         .expect("Recipe fixture");
         (apps, recipe_path)
     }
+
+    #[test]
+    fn captured_app_catalog_preserves_invalid_and_duplicate_diagnostics() {
+        let root = TempDir::new().expect("captured App Definition catalog");
+        for directory in ["apps", "recipes", "device_profiles", "device_plans"] {
+            fs::create_dir_all(root.path().join(directory)).expect("create authored directory");
+        }
+        let authored = include_str!("../../../authored/apps/retroarch.yaml");
+        fs::write(root.path().join("apps/a-retroarch.yaml"), authored)
+            .expect("write first App Definition");
+        fs::write(root.path().join("apps/z-retroarch.yaml"), authored)
+            .expect("write duplicate App Definition");
+        fs::write(root.path().join("apps/invalid.yaml"), "schema_version: [\n")
+            .expect("write invalid App Definition");
+
+        let expected = load_app_definition_catalog(root.path());
+        let captured =
+            crate::catalog_source::capture_catalog(root.path()).expect("capture catalog bytes");
+        let actual = load_app_definition_catalog_from_captured(&captured);
+
+        assert_eq!(actual.entries, expected.entries);
+        assert_eq!(actual.diagnostics, expected.diagnostics);
+        assert!(actual
+            .diagnostics
+            .iter()
+            .any(|issue| issue["code"] == "app_definition_id_conflict"));
+        assert!(actual
+            .diagnostics
+            .iter()
+            .any(|issue| issue["code"] == "app_package_id_conflict"));
+        assert!(actual
+            .diagnostics
+            .iter()
+            .any(|issue| issue["code"] == "app_definition_yaml_invalid"));
+    }
+
+    #[test]
+    fn captured_template_diagnostics_preserve_empty_directory_kind() {
+        let root = TempDir::new().expect("captured template directory kind");
+        for directory in ["apps", "recipes", "device_profiles", "device_plans"] {
+            fs::create_dir_all(root.path().join(directory)).expect("create authored directory");
+        }
+        let (apps, _) = write_configuration_catalog(root.path());
+        let template = apps.join("retroarch/default.cfg");
+        fs::remove_file(&template).expect("remove template file");
+        fs::create_dir(&template).expect("create empty directory at template path");
+
+        let expected = load_app_definition_catalog(root.path());
+        let captured = crate::catalog_source::capture_saved_setup_catalog(root.path())
+            .expect("capture directory template kind");
+        let projected = load_app_definition_catalog_from_captured(&captured);
+        assert_eq!(projected.diagnostics, expected.diagnostics);
+        let diagnostic = projected
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic["code"] == "app_configuration_template_path_unsafe")
+            .expect("directory template diagnostic");
+        assert_eq!(diagnostic["code"], "app_configuration_template_path_unsafe");
+
+        fs::remove_dir(&template).expect("remove empty template directory");
+        let missing_capture = crate::catalog_source::capture_saved_setup_catalog(root.path())
+            .expect("capture missing template kind");
+        assert!(load_app_definition_catalog_from_captured(&missing_capture)
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "app_configuration_template_missing"));
+    }
+
     #[test]
     fn configuration_catalog_validation_and_projection_keep_typed_contracts() {
         let root = TempDir::new().expect("temporary authored root");

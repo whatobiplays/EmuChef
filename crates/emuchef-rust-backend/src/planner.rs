@@ -1720,6 +1720,30 @@ pub(crate) fn load_top_level_recipes(
         .collect()
 }
 
+pub(crate) fn load_top_level_recipes_from_captured_catalog(
+    captured: &crate::catalog_source::CapturedCatalog,
+) -> Result<Vec<Recipe>, PlannerLoadError> {
+    captured
+        .files()
+        .iter()
+        .filter(|file| {
+            let Some(name) = file.relative_path().strip_prefix("recipes/") else {
+                return false;
+            };
+            !name.is_empty() && !name.contains('/') && is_yaml_extension(Path::new(name))
+        })
+        .map(|file| {
+            let path = file.source_path();
+            yaml::load_recipe_from_bytes(file.bytes(), path).map_err(|error| {
+                PlannerLoadError::new(
+                    "authored_data_invalid",
+                    format!("Failed to load planner recipe {}: {error}", path.display()),
+                )
+            })
+        })
+        .collect()
+}
+
 fn is_yaml_extension(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|extension| extension.to_str()),
