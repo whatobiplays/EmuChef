@@ -1187,6 +1187,7 @@ fn sanitize_input_projection(
             }
             match field.as_str() {
                 "diagnostics" if is_external_template => *value = Value::Array(Vec::new()),
+                "options" if is_external_template => *value = Value::Array(Vec::new()),
                 "diagnostics" => {
                     redact_file_input_diagnostic_payloads(value, external_template_keys);
                     *value = sanitize_json(value.clone(), serial);
@@ -1559,7 +1560,13 @@ impl SetupOffer {
             {
                 continue;
             }
+            if !crate::authored_models::is_valid_identifier(&profile.profile_id) {
+                return Err(SessionError::ResolverUnavailable);
+            }
             for plan in profile.plans {
+                if !crate::authored_models::is_valid_identifier(&plan.plan_id) {
+                    return Err(SessionError::ResolverUnavailable);
+                }
                 if plan.profile_id != profile.profile_id {
                     return Err(SessionError::ResolverUnavailable);
                 }
@@ -2743,7 +2750,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_offer_escapes_control_characters_in_authored_ids_and_keeps_raw_choice() {
+    fn cli_offer_rejects_authored_ids_outside_identifier_grammar() {
         let root = root();
         write_profile(
             root.path(),
@@ -2756,35 +2763,30 @@ mod tests {
         let profile_path = root.path().join("device_profiles/profile.alpha.yaml");
         let profile = fs::read_to_string(&profile_path)
             .unwrap()
-            .replace("id: profile.alpha", "id: \"profile.\\u001b[2Jalpha\"");
+            .replace("id: profile.alpha", "id: \"profile.bad id\"");
         fs::write(profile_path, profile).unwrap();
         let plan_path = root.path().join("device_plans/plan.alpha.yaml");
-        let plan = fs::read_to_string(&plan_path)
-            .unwrap()
-            .replace("id: plan.alpha", "id: \"plan.\\u001b[2Jalpha\"")
-            .replace(
-                "device_profile_ref: profile.alpha",
-                "device_profile_ref: \"profile.\\u001b[2Jalpha\"",
-            );
-        fs::write(plan_path, plan).unwrap();
-
-        let profile_id = "profile.\u{1b}[2Jalpha".to_string();
-        let plan_id = "plan.\u{1b}[2Jalpha".to_string();
+        let plan = fs::read_to_string(&plan_path).unwrap();
+        fs::write(&plan_path, plan).unwrap();
         let mut selected_facts = facts();
         selected_facts.model = Some("AlphaDevice".to_string());
         let inventory = DevicePlanInventory::load(root.path()).unwrap();
-        let session = session(inventory, selected_facts);
-        let mut input = io::Cursor::new(format!("{profile_id} {plan_id}\n").into_bytes());
-        let mut output = Vec::new();
+        assert!(SetupSession::from_observation(inventory, observation(selected_facts)).is_err());
 
-        let choice = read_offer_choice(&session, &mut input, &mut output).unwrap();
-        let prompt = String::from_utf8(output).unwrap();
-
-        assert_eq!(choice.profile_id, profile_id);
-        assert_eq!(choice.plan_id, plan_id);
-        assert!(prompt.contains("profile.\\u{1b}[2Jalpha"));
-        assert!(prompt.contains("plan.\\u{1b}[2Jalpha"));
-        assert!(!prompt.contains('\u{1b}'));
+        write_profile(
+            root.path(),
+            "profile.alpha",
+            "  model_patterns: ['^AlphaDevice$']\n",
+            "",
+        );
+        let plan = fs::read_to_string(&plan_path)
+            .unwrap()
+            .replace("id: plan.alpha", "id: \"plan.bad id\"");
+        fs::write(plan_path, plan).unwrap();
+        let mut selected_facts = facts();
+        selected_facts.model = Some("AlphaDevice".to_string());
+        let inventory = DevicePlanInventory::load(root.path()).unwrap();
+        assert!(SetupSession::from_observation(inventory, observation(selected_facts)).is_err());
     }
 
     #[test]
@@ -3297,9 +3299,9 @@ mod tests {
             expanded_recipes: vec!["shared.recipe".into()],
             recipe_options: Vec::new(),
             inputs: vec![
-                json!({"id":"private-template","recipeId":"shared.recipe","inputId":"private-template","key":"shared.recipe/private-template","label":"private-template","type":"file","value":"private-template.cfg"}),
-                json!({"id":"custom-template","recipeId":"shared.recipe","inputId":"custom-template","key":"shared.recipe/custom-template","label":"Public template label","type":"file","value":"private-template.cfg"}),
-                json!({"id":"ordinary-file","recipeId":"other.recipe","inputId":"ordinary-file","key":"other.recipe/ordinary-file","label":"Ordinary file label","type":"file","value":"ordinary.cfg"}),
+                json!({"id":"private-template","recipeId":"shared.recipe","inputId":"private-template","key":"shared.recipe/private-template","label":"private-template","type":"file","value":"private-template.cfg","options":[{"value":"private-template.cfg","label":"private-template.cfg"}]}),
+                json!({"id":"custom-template","recipeId":"shared.recipe","inputId":"custom-template","key":"shared.recipe/custom-template","label":"Public template label","type":"file","value":"private-template.cfg","options":[{"value":"private-template.cfg","label":"private-template.cfg"}]}),
+                json!({"id":"ordinary-file","recipeId":"other.recipe","inputId":"ordinary-file","key":"other.recipe/ordinary-file","label":"Ordinary file label","type":"file","value":"ordinary.cfg","options":[{"value":"ordinary.cfg","label":"ordinary.cfg"}]}),
             ],
             diagnostics: Vec::new(),
             managed_property_recommendations: Vec::new(),
@@ -3321,6 +3323,9 @@ mod tests {
         assert_eq!(result["inputs"][0]["label"], "[omitted]");
         assert_eq!(result["inputs"][1]["label"], "[omitted]");
         assert_eq!(result["inputs"][2]["label"], "Ordinary file label");
+        assert_eq!(result["inputs"][0]["options"], json!([]));
+        assert_eq!(result["inputs"][1]["options"], json!([]));
+        assert_eq!(result["inputs"][2]["options"][0]["value"], "ordinary.cfg");
         assert!(!result.to_string().contains("private-template"));
     }
 

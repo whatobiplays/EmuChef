@@ -2305,14 +2305,26 @@ mod setup_session_engine_entry_tests {
             .expect("pipe current setup choice into CLI")
             .write_all(input)
             .expect("send current setup choice");
+        let mut stdout = child.stdout.take().expect("pipe Engine CLI stdout");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            std::io::Read::read_to_end(&mut stdout, &mut captured).expect("read Engine CLI stdout");
+            captured
+        });
+        let mut stderr = child.stderr.take().expect("pipe Engine CLI stderr");
+        let stderr_reader = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            std::io::Read::read_to_end(&mut stderr, &mut captured).expect("read Engine CLI stderr");
+            captured
+        });
         super::super::test_support::wait_for_exit(&mut child);
-        let actual = child
-            .wait_with_output()
-            .expect("capture Engine CLI streams");
+        child.wait().expect("collect Engine CLI process status");
+        let actual_stdout = stdout_reader.join().expect("join Engine CLI stdout reader");
+        let actual_stderr = stderr_reader.join().expect("join Engine CLI stderr reader");
         let mut result: serde_json::Value =
             serde_json::from_slice(&fs::read(result_path).unwrap()).unwrap();
-        result["actualStdout"] = serde_json::json!(String::from_utf8_lossy(&actual.stdout));
-        result["actualStderr"] = serde_json::json!(String::from_utf8_lossy(&actual.stderr));
+        result["actualStdout"] = serde_json::json!(String::from_utf8_lossy(&actual_stdout));
+        result["actualStderr"] = serde_json::json!(String::from_utf8_lossy(&actual_stderr));
         result
     }
 
@@ -2418,6 +2430,47 @@ mod setup_session_engine_entry_tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(config_names_after, config_names_before);
+    }
+
+    #[test]
+    fn engine_setup_child_drains_large_offer_output_before_waiting() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog_root = temp.path().join("catalog");
+        let configuration_root = temp.path().join("user-configurations");
+        let _ = write_setup_catalog(&catalog_root, &configuration_root);
+        let profile_path = catalog_root.join("device_profiles/profile.alpha.yaml");
+        let profile = fs::read_to_string(&profile_path).unwrap();
+        let large_display_name = "A".repeat(256 * 1024);
+        let large_profile = profile.replace(
+            "name: profile.alpha",
+            &format!("name: {large_display_name}"),
+        );
+        assert_ne!(
+            profile, large_profile,
+            "fixture display name must be replaced"
+        );
+        fs::write(profile_path, large_profile).unwrap();
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+
+        let process = run_setup_cli_in_child(
+            &server,
+            &temp,
+            &catalog_root,
+            &configuration_root,
+            b"profile.alpha plan.alpha\n",
+        );
+
+        assert_eq!(process["exitCode"], 0);
+        let actual_stderr = process["actualStderr"].as_str().unwrap();
+        assert!(actual_stderr.len() > 64 * 1024);
+        assert!(actual_stderr.contains(&large_display_name));
+        let description: serde_json::Value =
+            serde_json::from_str(process["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(description["status"], "ready");
+        assert!(!process["actualStderr"]
+            .as_str()
+            .unwrap()
+            .contains("device-1"));
     }
 
     #[test]
