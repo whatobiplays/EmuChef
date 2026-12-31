@@ -2445,6 +2445,7 @@ mod tests {
         assert_eq!(setup_revalidations.get(), 3);
     }
 
+    #[cfg(unix)]
     #[test]
     fn composed_configuration_is_reviewed_staged_and_receipted_from_verified_fake_readback() {
         use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
