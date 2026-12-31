@@ -97,7 +97,6 @@ impl HelperHarness {
         replacement: &[u8],
         commit: bool,
     ) -> Output {
-        fs::write(self.selected_root.join("retroarch.cfg"), original).unwrap();
         fs::write(self.stage_root.join("retroarch.cfg"), replacement).unwrap();
         let metadata = fs::metadata(&self.selected_root).unwrap();
         let expected_identity = format!("{}:{}", metadata.dev(), metadata.ino());
@@ -594,6 +593,7 @@ fn selected_root_helper_supports_the_reviewed_two_mebibyte_config_limit() {
     let maximum = 2 * 1024 * 1024;
     let original = vec![b'o'; maximum];
     let replacement = vec![b'n'; maximum];
+    fs::write(harness.target(), &original).unwrap();
 
     let output = harness.invoke_replace("replace-large-config", &original, &replacement, true);
 
@@ -724,6 +724,7 @@ fn configuration_helper_records_an_exact_abort_on_eof_after_ready() {
     assert!(!create.status.success());
     assert!(!harness.target().exists());
     let original = b"owner configuration";
+    fs::write(harness.target(), original).unwrap();
     let replace = harness.invoke_replace("no-replace", original, FROZEN_BYTES, false);
     assert_eq!(replace.stdout, b"READY no-replace\n");
     assert!(!replace.status.success());
@@ -743,6 +744,40 @@ fn configuration_helper_records_an_exact_abort_on_eof_after_ready() {
         assert!(status.status.success());
         assert_eq!(String::from_utf8(status.stdout).unwrap(), format!(
             "STATUS 1 no-{action} {action} aborted retroarch.cfg {} {} {prior} unknown 0 none none\n",
+            harness.digest(), FROZEN_BYTES.len()
+        ));
+    }
+}
+
+#[test]
+fn configuration_helper_records_an_exact_abort_for_target_drift_before_ready() {
+    let harness = HelperHarness::new();
+    let reviewed = b"original";
+    let current = b"modified";
+    fs::write(harness.target(), current).unwrap();
+    let (create, _) = harness.invoke_create("early-create", None, None, false, None, None, None);
+    assert_eq!(create.status.code(), Some(10));
+    assert!(create.stdout.is_empty());
+    assert_eq!(fs::read(harness.target()).unwrap(), current);
+    let replace = harness.invoke_replace("early-replace", reviewed, FROZEN_BYTES, true);
+    assert_eq!(replace.status.code(), Some(1));
+    assert!(replace.stdout.is_empty());
+    assert_eq!(fs::read(harness.target()).unwrap(), current);
+    for (action, prior) in [
+        ("create", "absent 0".to_owned()),
+        (
+            "replace",
+            format!(
+                "{} {}",
+                crate::runtime_configuration::sha256_hex(reviewed),
+                reviewed.len()
+            ),
+        ),
+    ] {
+        let status = harness.operation_status(&format!("early-{action}"));
+        assert!(status.status.success(), "{action} missing abort evidence");
+        assert_eq!(String::from_utf8(status.stdout).unwrap(), format!(
+            "STATUS 1 early-{action} {action} aborted retroarch.cfg {} {} {prior} unknown 0 none none\n",
             harness.digest(), FROZEN_BYTES.len()
         ));
     }
