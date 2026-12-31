@@ -3920,7 +3920,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         }
         let stage_root = next_retroarch_config_write_stage_root(&operation_id);
         let helper_path = format!("{stage_root}-helper");
-        let staged_source = format!("{stage_root}/retroarch.cfg");
+        let staged_source = retroarch_staged_source(&stage_root);
         let mut stage_creation_attempted = false;
         let mut stage_created = false;
         let mut helper_may_exist = false;
@@ -3965,9 +3965,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         if let Err(stage_failure) = stage_result {
             let mut cleanup_warnings = cleanup_retroarch_config_write_stage(
                 &mut self.adapters.device,
-                &stage_root,
+                &fence_binding,
                 &helper_path,
-                &staged_source,
+                None,
                 stage_creation_attempted,
                 stage_created,
                 helper_may_exist,
@@ -4172,9 +4172,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     {
                         cleanup_warnings.extend(cleanup_retroarch_config_write_stage(
                             &mut self.adapters.device,
-                            &stage_root,
+                            &fence_binding,
                             &helper_path,
-                            &staged_source,
+                            None,
                             stage_creation_attempted,
                             stage_created,
                             helper_may_exist,
@@ -4196,9 +4196,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     {
                         cleanup_warnings.extend(cleanup_retroarch_config_write_stage(
                             &mut self.adapters.device,
-                            &stage_root,
+                            &fence_binding,
                             &helper_path,
-                            &staged_source,
+                            None,
                             stage_creation_attempted,
                             stage_created,
                             helper_may_exist,
@@ -4255,9 +4255,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
 
         let mut cleanup_warnings = cleanup_retroarch_config_write_stage(
             &mut self.adapters.device,
-            &stage_root,
+            &fence_binding,
             &helper_path,
-            &staged_source,
+            verified_readback.as_ref(),
             stage_creation_attempted,
             stage_created,
             helper_may_exist,
@@ -4275,6 +4275,8 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                         == Some(crate::operation_fence::OperationFenceOutcome::VerifiedWrite)
                     && record.host_cleanup_complete
                     && record.has_same_identity(&fence_binding.record)
+                    && record.target == fence_binding.record.target
+                    && record.backup == fence_binding.record.backup
             });
             if outcome.2 && cleanup_warnings.is_empty() && fence_confirms_verified_cleanup {
                 self.configuration_write_readback = Some(readback);
@@ -5020,6 +5022,115 @@ mod host_cleanup_recording_tests {
     }
 
     #[test]
+    fn configuration_cleanup_retires_only_the_exact_verified_terminal_status() {
+        use super::adb::{FakeAdbCommandExecutor, RealAdbDevice};
+        use super::configuration_status_can_be_retired;
+        use crate::operation_fence::{
+            advance, advance_with_outcome, OperationFenceBinding, OperationFenceTarget,
+        };
+
+        let target = "/storage/emulated/0/Android/data/com.retroarch/files/retroarch.cfg";
+        let readback = super::ConfigurationWriteReadback {
+            operation: "create".into(),
+            sha256: "b".repeat(64),
+            byte_length: 12,
+        };
+        for (outcome, proof, failed_removal) in [
+            (OperationFenceOutcome::AbortedBeforeWrite, None, false),
+            (OperationFenceOutcome::AbortedBeforeWrite, None, true),
+            (OperationFenceOutcome::VerifiedWrite, Some(&readback), false),
+            (OperationFenceOutcome::VerifiedWrite, Some(&readback), true),
+            (OperationFenceOutcome::VerifiedWrite, None, false),
+            (OperationFenceOutcome::PartialWriteTerminal, None, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("configuration-fence");
+            let mut record = initial_fence();
+            record.target = Some(OperationFenceTarget {
+                operation: "create".into(),
+                app_id: "retroarch".into(),
+                target_id: "config".into(),
+                package_id: "com.retroarch".into(),
+                android_user_id: 0,
+                target_path: target.into(),
+                source_sha256: "b".repeat(64),
+                original_file_precondition: json!({"status":"confirmed_absent","targetPath":target}),
+                backup_mode: "disabled".into(),
+            });
+            write_initial(&path, &record).unwrap();
+            advance(
+                &path,
+                &record,
+                OperationFencePhase::Dispatching,
+                OperationFencePhase::CommitPending,
+            )
+            .unwrap();
+            let binding = OperationFenceBinding { path, record };
+            assert!(!configuration_status_can_be_retired(&binding, proof));
+            advance_with_outcome(
+                &binding.path,
+                &binding.record,
+                OperationFencePhase::CommitPending,
+                outcome,
+            )
+            .unwrap();
+            let mut stale = binding.clone();
+            stale.record.attempt_sequence += 1;
+            assert!(!configuration_status_can_be_retired(&stale, proof));
+            let mut changed_target = binding.clone();
+            changed_target
+                .record
+                .target
+                .as_mut()
+                .unwrap()
+                .android_user_id = 1;
+            assert!(!configuration_status_can_be_retired(&changed_target, proof));
+            let retire = outcome == OperationFenceOutcome::AbortedBeforeWrite || proof.is_some();
+            let stage = super::next_retroarch_config_write_stage_root("cleanup-test");
+            let mut executor = FakeAdbCommandExecutor::default();
+            executor.push_completed(0, "", "");
+            executor.push_completed(0, "", "");
+            if retire {
+                executor.push_completed(i32::from(failed_removal), "", "");
+            }
+            executor.push_completed(i32::from(!retire || failed_removal), "", "");
+            let mut device = RealAdbDevice::with_executor("fake-adb", Some("serial"), executor);
+            let mut warnings = super::cleanup_retroarch_config_write_stage(
+                &mut device,
+                &binding,
+                &format!("{stage}-helper"),
+                proof,
+                true,
+                true,
+                true,
+            );
+            let calls = device.command_executor().calls();
+            assert_eq!(calls.len(), if retire { 4 } else { 3 });
+            if retire {
+                assert_eq!(
+                    calls[2].last().unwrap(),
+                    &format!("rm -f {stage}/.operation-cleanup-test.v1")
+                );
+            }
+            assert_eq!(
+                calls.last().unwrap().last().unwrap(),
+                &format!("rmdir {stage}")
+            );
+            record_host_cleanup_after_staging(&binding.path, &binding.record, &mut warnings);
+            let terminal = read(&binding.path).unwrap();
+            assert_eq!(terminal.outcome, Some(outcome));
+            assert_eq!(terminal.host_cleanup_complete, retire && !failed_removal);
+            assert_eq!(warnings.is_empty(), retire && !failed_removal);
+            assert_eq!(
+                warnings
+                    .iter()
+                    .any(|warning| warning == "operation_status_cleanup_failed"),
+                failed_removal
+            );
+        }
+    }
+
+    #[test]
     fn durable_host_cleanup_recording_is_reported_complete() {
         assert!(host_cleanup_recording_warning(Ok(true)).is_none());
         assert_eq!(cleanup_report_status(&[]), "complete");
@@ -5614,11 +5725,41 @@ fn next_retroarch_config_write_stage_root(operation_id: &str) -> String {
     format!("/data/local/tmp/emuchef/configuration-write-{operation_id}")
 }
 
+fn retroarch_staged_source(stage_root: &str) -> String {
+    format!("{stage_root}/retroarch.cfg")
+}
+
+/// A terminal status alone cannot prove a successful write. The helper's
+/// completion frame must also have verified the reviewed digest and length.
+fn configuration_status_can_be_retired(
+    binding: &crate::operation_fence::OperationFenceBinding,
+    readback: Option<&ConfigurationWriteReadback>,
+) -> bool {
+    use crate::operation_fence::{OperationFenceOutcome, OperationFencePhase};
+
+    let mut expected = binding.record.clone();
+    let Some(target) = &expected.target else {
+        return false;
+    };
+    expected.phase = OperationFencePhase::RemoteQuiescent;
+    expected.outcome = Some(match readback {
+        None => OperationFenceOutcome::AbortedBeforeWrite,
+        Some(readback)
+            if readback.operation == target.operation
+                && readback.sha256 == target.source_sha256 =>
+        {
+            OperationFenceOutcome::VerifiedWrite
+        }
+        Some(_) => return false,
+    });
+    crate::operation_fence::read(&binding.path).is_ok_and(|current| current == expected)
+}
+
 fn cleanup_retroarch_config_write_stage<D: ExecutorDevice>(
     device: &mut D,
-    stage_root: &str,
+    binding: &crate::operation_fence::OperationFenceBinding,
     helper_path: &str,
-    staged_source: &str,
+    verified_readback: Option<&ConfigurationWriteReadback>,
     stage_creation_attempted: bool,
     stage_created: bool,
     helper_may_exist: bool,
@@ -5632,11 +5773,29 @@ fn cleanup_retroarch_config_write_stage<D: ExecutorDevice>(
         warnings.push("helper_cleanup_failed".to_string());
     }
     if stage_created {
-        if device.remove_file(staged_source).is_err() {
+        let operation_id = &binding.record.operation_id;
+        let stage_root = next_retroarch_config_write_stage_root(operation_id);
+        if device
+            .remove_file(&retroarch_staged_source(&stage_root))
+            .is_err()
+        {
             warnings.push("staged_source_cleanup_failed".to_string());
         }
+        // The helper's status query leaves its record in the staging directory.
+        if warnings.is_empty() {
+            if configuration_status_can_be_retired(binding, verified_readback) {
+                if device
+                    .remove_file(&format!("{stage_root}/.operation-{operation_id}.v1"))
+                    .is_err()
+                {
+                    warnings.push("operation_status_cleanup_failed".to_string());
+                }
+            } else if verified_readback.is_some() {
+                warnings.push("operation_fence_reconciliation_incomplete".to_string());
+            }
+        }
         if device
-            .copy_commit_remove_empty_directory(stage_root)
+            .copy_commit_remove_empty_directory(&stage_root)
             .is_err()
         {
             warnings.push("staging_directory_cleanup_failed".to_string());

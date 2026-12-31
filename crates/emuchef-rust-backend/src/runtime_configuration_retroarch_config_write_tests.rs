@@ -713,9 +713,12 @@ fn create_stops_running_retroarch_for_the_reviewed_package_and_user() {
         .expect("review should bind the create precondition");
     bind_operation_fence(&mut runner, &plan, directory.path());
 
-    let run = runner.run(&plan);
+    let completed = runner.run_with_configuration_readback_and_cancel(&plan, |_| {}, || false);
+    let run = completed.result;
 
     assert!(run.success, "{run:?}");
+    assert_eq!(configuration_report(&run)["cleanup"]["status"], "complete");
+    assert_eq!(completed.readback.unwrap().operation, "create");
     assert_eq!(observations.force_stop_calls.load(Ordering::SeqCst), 1);
     assert_eq!(observations.force_stop_user_id.load(Ordering::SeqCst), 0);
     assert!(observations
@@ -891,10 +894,13 @@ fn selected_replace_stops_app_and_verifies_backup_before_replacement() {
         .get("originalSha256")
         .is_none());
     bind_operation_fence(&mut runner, &plan, directory.path());
-    let run = runner.run(&plan);
+    let completed = runner.run_with_configuration_readback_and_cancel(&plan, |_| {}, || false);
+    let run = completed.result;
 
     assert!(run.success, "{run:?}");
     let report = configuration_report(&run);
+    assert_eq!(report["cleanup"]["status"], "complete");
+    assert_eq!(completed.readback.unwrap().operation, "replace");
     assert_eq!(report["backupStatus"], "verified");
     assert_eq!(report["backupSha256"], super::sha256_hex(ORIGINAL_CONFIG));
     let backup_path = report["backupPath"].as_str().unwrap();
@@ -1142,6 +1148,7 @@ struct ConfigurationWriteTestDevice {
     created: bool,
     stage_creation_response_lost: bool,
     stage_created: bool,
+    retained_status: Option<String>,
     stage_cleanup_attempted: bool,
     original_config_bytes: Vec<u8>,
     app_data_root: Option<PathBuf>,
@@ -1172,12 +1179,15 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         Ok(())
     }
 
-    fn remove_file(&mut self, _path: &str) -> Result<(), DeviceOperationError> {
+    fn remove_file(&mut self, path: &str) -> Result<(), DeviceOperationError> {
         if self.fail_cleanup {
             Err(DeviceOperationError::other(
                 "injected staging file cleanup failure",
             ))
         } else {
+            if self.retained_status.as_deref() == Some(path) {
+                self.retained_status = None;
+            }
             Ok(())
         }
     }
@@ -1321,7 +1331,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         &mut self,
         _selected_root: &str,
         _destination_binding: &str,
-        _stage_root: &str,
+        stage_root: &str,
         _helper_path: &str,
         _relative_path: &str,
         package_name: &str,
@@ -1355,6 +1365,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         match self.create_result {
             AdapterCreateResult::Created => {
                 self.created = true;
+                self.retained_status = Some(format!("{stage_root}/.operation-{operation_id}.v1"));
                 after_remote_quiescent(crate::executor::CopyCommitRemoteOutcome::VerifiedWrite)
                     .map_err(DeviceOperationError::other)?;
                 Ok(CopyCommitConfigurationWriteOutcome::CreatedVerified {
@@ -1405,7 +1416,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         &mut self,
         _selected_root: &str,
         _destination_binding: &str,
-        _stage_root: &str,
+        stage_root: &str,
         _helper_path: &str,
         _relative_path: &str,
         package_name: &str,
@@ -1462,6 +1473,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
             return Ok(CopyCommitConfigurationWriteOutcome::AppStillRunning);
         }
         before_helper_dispatch().map_err(DeviceOperationError::other)?;
+        self.retained_status = Some(format!("{stage_root}/.operation-{operation_id}.v1"));
         after_remote_quiescent(crate::executor::CopyCommitRemoteOutcome::VerifiedWrite)
             .map_err(DeviceOperationError::other)?;
         Ok(CopyCommitConfigurationWriteOutcome::ReplacedVerified {
@@ -1488,7 +1500,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         _path: &str,
     ) -> Result<(), DeviceOperationError> {
         self.stage_cleanup_attempted = true;
-        if self.fail_cleanup {
+        if self.fail_cleanup || self.retained_status.is_some() {
             Err(DeviceOperationError::other(
                 "injected staging directory cleanup failure",
             ))
@@ -1529,6 +1541,7 @@ fn running_create_adapter_runner(
         created: false,
         stage_creation_response_lost: false,
         stage_created: false,
+        retained_status: None,
         stage_cleanup_attempted: false,
         original_config_bytes: Vec::new(),
         app_data_root: Some(directory.to_path_buf()),
@@ -1565,6 +1578,7 @@ fn adapter_runner_with_stage_creation_response(
         created: false,
         stage_creation_response_lost,
         stage_created: false,
+        retained_status: None,
         stage_cleanup_attempted: false,
         original_config_bytes: Vec::new(),
         app_data_root: None,
@@ -1603,6 +1617,7 @@ fn replace_adapter_runner(
         created: true,
         stage_creation_response_lost: false,
         stage_created: false,
+        retained_status: None,
         stage_cleanup_attempted: false,
         original_config_bytes: original_config_bytes.to_vec(),
         app_data_root: Some(directory.to_path_buf()),
@@ -2818,7 +2833,10 @@ fn verified_creation_keeps_cleanup_warnings_separate_from_file_outcome() {
     runner.prepare_copy_commit_snapshots(&mut plan).unwrap();
     bind_operation_fence(&mut runner, &plan, directory.path());
 
-    let run = runner.run(&plan);
+    let completed = runner.run_with_configuration_readback_and_cancel(&plan, |_| {}, || false);
+    assert!(completed.readback.is_none());
+    assert!(runner.adapters().device().retained_status.is_some());
+    let run = completed.result;
 
     assert!(run.success, "{run:?}");
     let report = configuration_report(&run);

@@ -90,7 +90,13 @@ impl HelperHarness {
             .unwrap()
     }
 
-    fn invoke_replace(&self, operation_id: &str, original: &[u8], replacement: &[u8]) -> Output {
+    fn invoke_replace(
+        &self,
+        operation_id: &str,
+        original: &[u8],
+        replacement: &[u8],
+        commit: bool,
+    ) -> Output {
         fs::write(self.selected_root.join("retroarch.cfg"), original).unwrap();
         fs::write(self.stage_root.join("retroarch.cfg"), replacement).unwrap();
         let metadata = fs::metadata(&self.selected_root).unwrap();
@@ -115,11 +121,12 @@ impl HelperHarness {
         let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
         let mut ready_frame = String::new();
         stdout_reader.read_line(&mut ready_frame).unwrap();
-        if ready_frame == format!("READY {operation_id}\n") {
+        if commit && ready_frame == format!("READY {operation_id}\n") {
             let mut stdin = child.stdin.take().unwrap();
             writeln!(stdin, "COMMIT {operation_id}").unwrap();
             stdin.flush().unwrap();
-            drop(stdin);
+        } else {
+            drop(child.stdin.take());
         }
 
         let mut stdout = ready_frame.into_bytes();
@@ -375,7 +382,7 @@ impl HelperHarness {
     ) -> Output {
         self.invoke_create(
             "create-test-operation",
-            "create-test-operation",
+            Some("create-test-operation"),
             race,
             partial_write,
             digest,
@@ -389,7 +396,7 @@ impl HelperHarness {
     fn invoke_create(
         &self,
         operation_id: &str,
-        commit_id: &str,
+        commit_id: Option<&str>,
         race: Option<&str>,
         partial_write: bool,
         digest: Option<&str>,
@@ -428,7 +435,9 @@ impl HelperHarness {
         let mut ready_frame = String::new();
         stdout_reader.read_line(&mut ready_frame).unwrap();
         let target_exists_at_ready = self.target().exists();
-        if ready_frame == format!("READY {operation_id}\n") {
+        if let Some(commit_id) =
+            commit_id.filter(|_| ready_frame == format!("READY {operation_id}\n"))
+        {
             let mut stdin = child.stdin.take().unwrap();
             writeln!(stdin, "COMMIT {commit_id}").unwrap();
             stdin.flush().unwrap();
@@ -458,7 +467,7 @@ impl HelperHarness {
     fn invoke_final_readback_fifo_race(&self) -> Output {
         self.invoke_create(
             "create-readback-race",
-            "create-readback-race",
+            Some("create-readback-race"),
             None,
             false,
             None,
@@ -480,6 +489,22 @@ impl HelperHarness {
 
     fn operation_status(&self, operation_id: &str) -> Output {
         self.operation_status_version(operation_id, "v1")
+    }
+
+    fn assert_completed_status_retained(&self, operation_id: &str, status: &Output) {
+        assert!(status.status.success());
+        assert!(String::from_utf8_lossy(&status.stdout).contains(" complete retroarch.cfg "));
+        let path = self
+            .stage_root
+            .join(format!(".operation-{operation_id}.v1"));
+        assert_eq!(fs::read(&path).unwrap(), status.stdout);
+        fs::remove_file(self.stage_root.join("retroarch.cfg")).unwrap();
+        assert_eq!(
+            fs::remove_dir(&self.stage_root).unwrap_err().kind(),
+            std::io::ErrorKind::DirectoryNotEmpty
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(&self.stage_root).unwrap();
     }
 
     fn operation_status_version(&self, operation_id: &str, version: &str) -> Output {
@@ -540,7 +565,7 @@ fn selected_root_helper_replaces_the_existing_config_after_operation_bound_commi
     fs::write(&destination, original).unwrap();
     let original_inode = fs::metadata(&destination).unwrap().ino();
 
-    let output = harness.invoke_replace("replace-operation", original, replacement);
+    let output = harness.invoke_replace("replace-operation", original, replacement, true);
 
     assert!(
         output.status.success(),
@@ -549,9 +574,18 @@ fn selected_root_helper_replaces_the_existing_config_after_operation_bound_commi
     );
     assert_eq!(fs::read(&destination).unwrap(), replacement);
     assert_eq!(fs::metadata(&destination).unwrap().ino(), original_inode);
-    assert!(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line.starts_with("REPLACED ")));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "READY replace-operation\nREPLACED {} {} write=complete flush=complete\n",
+            replacement.len(),
+            crate::runtime_configuration::sha256_hex(replacement)
+        )
+    );
+    harness.assert_completed_status_retained(
+        "replace-operation",
+        &harness.operation_status("replace-operation"),
+    );
 }
 
 #[test]
@@ -561,7 +595,7 @@ fn selected_root_helper_supports_the_reviewed_two_mebibyte_config_limit() {
     let original = vec![b'o'; maximum];
     let replacement = vec![b'n'; maximum];
 
-    let output = harness.invoke_replace("replace-large-config", &original, &replacement);
+    let output = harness.invoke_replace("replace-large-config", &original, &replacement, true);
 
     assert!(
         output.status.success(),
@@ -574,7 +608,7 @@ fn selected_root_helper_supports_the_reviewed_two_mebibyte_config_limit() {
         .any(|line| line.starts_with("REPLACED ")));
 
     let oversized = vec![b'x'; maximum + 1];
-    let output = harness.invoke_replace("reject-oversized-config", &replacement, &oversized);
+    let output = harness.invoke_replace("reject-oversized-config", &replacement, &oversized, true);
 
     assert!(!output.status.success());
     assert_eq!(fs::read(harness.target()).unwrap(), replacement);
@@ -613,7 +647,7 @@ fn selected_root_helper_waits_for_matching_create_commit_before_mutation() {
     let harness = HelperHarness::new();
     let (output, target_exists_at_ready) = harness.invoke_create(
         "create-operation",
-        "create-operation",
+        Some("create-operation"),
         None,
         false,
         None,
@@ -628,8 +662,14 @@ fn selected_root_helper_waits_for_matching_create_commit_before_mutation() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.starts_with("READY create-operation\n"));
-    assert!(stdout.contains("CREATED "));
+    assert_eq!(
+        stdout,
+        format!(
+            "READY create-operation\nCREATED {} {} write=complete flush=complete\n",
+            FROZEN_BYTES.len(),
+            harness.digest()
+        )
+    );
     let status = harness.operation_status("create-operation");
     assert!(
         status.status.success(),
@@ -637,7 +677,7 @@ fn selected_root_helper_waits_for_matching_create_commit_before_mutation() {
         String::from_utf8_lossy(&status.stderr)
     );
     assert_eq!(
-        String::from_utf8(status.stdout).unwrap(),
+        std::str::from_utf8(&status.stdout).unwrap(),
         format!(
             "STATUS 1 create-operation create complete retroarch.cfg {} {} absent 0 {} {} complete complete\n",
             harness.digest(),
@@ -646,6 +686,7 @@ fn selected_root_helper_waits_for_matching_create_commit_before_mutation() {
             FROZEN_BYTES.len(),
         )
     );
+    harness.assert_completed_status_retained("create-operation", &status);
 }
 
 #[test]
@@ -653,7 +694,7 @@ fn selected_root_helper_rejects_a_mismatched_create_commit() {
     let harness = HelperHarness::new();
     let (output, target_exists_at_ready) = harness.invoke_create(
         "create-operation",
-        "another-operation",
+        Some("another-operation"),
         None,
         false,
         None,
@@ -673,6 +714,38 @@ fn selected_root_helper_rejects_a_mismatched_create_commit() {
     assert!(String::from_utf8(status.stdout)
         .unwrap()
         .contains(" create aborted retroarch.cfg "));
+}
+
+#[test]
+fn configuration_helper_records_an_exact_abort_on_eof_after_ready() {
+    let harness = HelperHarness::new();
+    let (create, _) = harness.invoke_create("no-create", None, None, false, None, None, None);
+    assert_eq!(create.stdout, b"READY no-create\n");
+    assert!(!create.status.success());
+    assert!(!harness.target().exists());
+    let original = b"owner configuration";
+    let replace = harness.invoke_replace("no-replace", original, FROZEN_BYTES, false);
+    assert_eq!(replace.stdout, b"READY no-replace\n");
+    assert!(!replace.status.success());
+    assert_eq!(fs::read(harness.target()).unwrap(), original);
+    for (action, prior) in [
+        ("create", "absent 0".to_owned()),
+        (
+            "replace",
+            format!(
+                "{} {}",
+                crate::runtime_configuration::sha256_hex(original),
+                original.len()
+            ),
+        ),
+    ] {
+        let status = harness.operation_status(&format!("no-{action}"));
+        assert!(status.status.success());
+        assert_eq!(String::from_utf8(status.stdout).unwrap(), format!(
+            "STATUS 1 no-{action} {action} aborted retroarch.cfg {} {} {prior} unknown 0 none none\n",
+            harness.digest(), FROZEN_BYTES.len()
+        ));
+    }
 }
 
 #[test]
