@@ -216,6 +216,21 @@ impl AdbIdentity {
         Ok(identity)
     }
 
+    /// Builds an identity fixture without contacting an ADB server.
+    #[cfg(test)]
+    pub(super) fn for_test(path: &Path, serial: &str) -> io::Result<Self> {
+        if serial.is_empty() || serial.chars().any(char::is_whitespace) {
+            return Err(invalid("ADB device serial is missing or invalid"));
+        }
+        Ok(Self {
+            executable: ExecutableIdentity::read(path)?,
+            serial: serial.to_owned(),
+            transport: 1,
+            fingerprint: "test-fingerprint".to_owned(),
+            hardware_serial: "test-hardware-serial".to_owned(),
+        })
+    }
+
     pub(super) fn revalidate(&self, path: Option<&Path>) -> io::Result<()> {
         self.compare(Self::observe(path, &self.serial)?)
     }

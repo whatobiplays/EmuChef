@@ -302,6 +302,15 @@ impl fmt::Debug for RenderedConfiguration {
 pub fn render_recipe_configuration(
     request: ConfigurationRenderRequest<'_>,
 ) -> Result<RenderedConfiguration, ConfigurationRenderError> {
+    render_recipe_configuration_with_capture(request, None)
+}
+
+/// Parse and fingerprint the same template bytes. Confirmed creates supply the
+/// capture bound to the selected Recipe so rendering never reopens its file.
+pub(crate) fn render_recipe_configuration_with_capture(
+    request: ConfigurationRenderRequest<'_>,
+    admitted_template: Option<&[u8]>,
+) -> Result<RenderedConfiguration, ConfigurationRenderError> {
     let recipe_config =
         request.recipe.config.as_ref().ok_or_else(|| {
             ConfigurationRenderError::new("render_configuration_missing", "config")
@@ -371,13 +380,8 @@ pub fn render_recipe_configuration(
                     "config.base.template",
                 ));
             }
-            let path = resolve_catalog_template_path(
-                request.authored_root,
-                &request.app.id,
-                &template.path,
-            )?;
             (
-                path,
+                template.path.as_str(),
                 TemplateSourceProvenance {
                     kind: "app_definition".to_string(),
                     id: template_id.clone(),
@@ -411,7 +415,7 @@ pub fn render_recipe_configuration(
                 ConfigurationRenderError::new("render_base_input_invalid", "config.base.input")
             })?;
             (
-                PathBuf::from(path),
+                path,
                 TemplateSourceProvenance {
                     kind: "recipe_input".to_string(),
                     id: input_id.clone(),
@@ -422,28 +426,39 @@ pub fn render_recipe_configuration(
             )
         }
     };
-    let capture_result = match &catalog_relative_path {
-        Some(relative_path) => {
-            crate::app_definition_persistence::capture_opened_app_definition_file_bounded_under_root(
-                request.authored_root,
-                relative_path,
+    let live_capture;
+    let template_bytes = if let Some(bytes) = admitted_template {
+        bytes
+    } else {
+        let capture_result = match &catalog_relative_path {
+            Some(relative_path) => {
+                resolve_catalog_template_path(
+                    request.authored_root,
+                    &request.app.id,
+                    template_path,
+                )?;
+                crate::app_definition_persistence::capture_opened_app_definition_file_bounded_under_root(
+                    request.authored_root,
+                    relative_path,
+                    MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT,
+                )
+            }
+            None => crate::app_definition_persistence::capture_opened_app_definition_file_bounded(
+                Path::new(template_path),
                 MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT,
-            )
-        }
-        None => crate::app_definition_persistence::capture_opened_app_definition_file_bounded(
-            &template_path,
-            MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT,
-        ),
+            ),
+        };
+        live_capture = capture_result.map_err(|error| {
+            if error.code == "app_definition_file_too_large" {
+                ConfigurationRenderError::new("render_template_too_large", "config.base")
+            } else {
+                ConfigurationRenderError::new("render_template_unavailable", "config.base")
+            }
+        })?;
+        live_capture.raw_bytes()
     };
-    let captured = capture_result.map_err(|error| {
-        if error.code == "app_definition_file_too_large" {
-            ConfigurationRenderError::new("render_template_too_large", "config.base")
-        } else {
-            ConfigurationRenderError::new("render_template_unavailable", "config.base")
-        }
-    })?;
 
-    let mut document = parse_document(configuration.format, captured.raw_bytes())?;
+    let mut document = parse_document(configuration.format, template_bytes)?;
     let references = document.variable_references()?;
     for variable_id in &references {
         if !declarations.contains_key(variable_id) {
@@ -687,7 +702,7 @@ pub fn render_recipe_configuration(
             template_source: &template_source,
             catalog_template_path: catalog_relative_path.as_deref(),
             declarations,
-            exact_template_source: captured.raw_bytes(),
+            exact_template_source: template_bytes,
         })?;
     let provenance = ConfigurationRenderProvenance {
         schema_version: OUTPUT_VERSION,

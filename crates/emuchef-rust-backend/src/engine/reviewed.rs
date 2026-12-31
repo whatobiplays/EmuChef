@@ -252,6 +252,7 @@ impl VerifiedRomTerminal {
 
 pub(super) enum TerminalObservation {
     CancelledBeforeDispatch,
+    ConfigurationNotDispatched,
     ConfigurationTargetUnchanged,
     #[cfg(test)]
     ControlledWrite([u8; 32]),
@@ -269,6 +270,11 @@ impl VerifiedTerminal {
             TerminalObservation::CancelledBeforeDispatch => SettlementEvidence::NotDispatched {
                 reason: "Engine cancellation before dispatch".into(),
             },
+            TerminalObservation::ConfigurationNotDispatched => {
+                SettlementEvidence::NotDispatched {
+                    reason: "Configuration apply stopped before runner dispatch".into(),
+                }
+            }
             TerminalObservation::ConfigurationTargetUnchanged => {
                 SettlementEvidence::NotDispatched {
                     reason: "Configuration target write was refused after durable no-change verification".into(),
@@ -661,7 +667,7 @@ impl Effect {
         match self {
             Self::Rom(effect) => effect.execute(obligation, cancellation, safety),
             Self::Configuration(effect) => {
-                let (result, readback, no_target_change, diagnostic) =
+                let (result, readback, terminal, diagnostic) =
                     effect.execute(obligation, cancellation, safety);
                 let evidence = readback
                     .map(|readback| {
@@ -669,11 +675,7 @@ impl Effect {
                             VerifiedConfigurationTerminal::new(obligation.clone(), readback),
                         ))
                     })
-                    .or_else(|| {
-                        no_target_change.then_some(CompletionEvidence::Terminal(
-                            TerminalObservation::ConfigurationTargetUnchanged,
-                        ))
-                    });
+                    .or_else(|| terminal.map(CompletionEvidence::Terminal));
                 (result, evidence, diagnostic)
             }
             #[cfg(test)]
@@ -771,6 +773,50 @@ impl ControlledEffect {
                 (ExecutionResult::Unresolved, None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod configuration_terminal_tests {
+    use super::{TerminalObservation, VerifiedTerminal};
+    use crate::engine::safety_state::{OperationObligation, SafetyState};
+
+    #[test]
+    fn configuration_pre_runner_refusal_uses_existing_not_dispatched_receipt() {
+        let temporary = tempfile::tempdir().expect("temporary Engine state root");
+        let safety = SafetyState::initialize(temporary.path()).expect("initialize Engine state");
+        let obligation = OperationObligation::new(
+            "configuration-not-dispatched-test",
+            "a".repeat(64),
+            "b".repeat(64),
+        )
+        .expect("create valid configuration obligation");
+        safety
+            .publish_obligation(obligation.clone())
+            .expect("publish configuration obligation");
+        safety
+            .settle_verified(VerifiedTerminal {
+                obligation: obligation.clone(),
+                observation: TerminalObservation::ConfigurationNotDispatched,
+            })
+            .expect("write existing version-two settlement");
+
+        let receipt_path = temporary
+            .path()
+            .join("receipts")
+            .join(format!("{}.json", obligation.operation_id()));
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(receipt_path).expect("read durable settlement"))
+                .expect("parse settlement receipt");
+        assert_eq!(receipt["version"], 2);
+        assert_eq!(receipt["evidence"]["kind"], "notDispatched");
+        assert_eq!(
+            receipt["evidence"]["reason"],
+            "Configuration apply stopped before runner dispatch"
+        );
+        safety
+            .ensure_admission_clear()
+            .expect("terminal receipt clears the published obligation");
     }
 }
 

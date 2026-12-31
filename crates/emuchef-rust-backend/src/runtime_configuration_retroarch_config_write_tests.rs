@@ -553,6 +553,63 @@ pub(crate) fn generated_create_plan() -> ExecutionPlan {
     plan
 }
 
+fn copied_authored_catalog() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let authored_root = temp.path().join("authored");
+    copy_authored_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../authored"),
+        &authored_root,
+    );
+    (temp, authored_root)
+}
+
+fn generated_artifact_bytes(plan: &ExecutionPlan) -> Vec<u8> {
+    let seed = plan
+        .steps
+        .iter()
+        .find(|step| step.id.ends_with("seed_retroarch_cfg"))
+        .expect("the generated configuration plan should include its seed step");
+    let crate::planner::ExecutionParamValue::Literal { value: artifact } = seed
+        .params
+        .get("source")
+        .expect("the seed step should freeze its source")
+    else {
+        panic!("the generated configuration source should be a literal artifact")
+    };
+    artifact["bytes"]
+        .as_array()
+        .expect("the artifact should retain exact bytes")
+        .iter()
+        .map(|byte| byte.as_u64().expect("artifact bytes should be unsigned") as u8)
+        .collect()
+}
+
+fn retroarch_configuration_template_path(prepared: &super::PreparedConfiguration) -> PathBuf {
+    let recipe = prepared
+        .recipes
+        .iter()
+        .find(|recipe| recipe.id == "app.retroarch.configure")
+        .expect("the prepared setup should contain the selected Recipe");
+    let recipe_configuration = recipe.config.as_ref().expect("the Recipe should configure");
+    let crate::model::RecipeConfigurationBaseV1::Template(template_id) = &recipe_configuration.base
+    else {
+        panic!("the RetroArch configuration should use its admitted template")
+    };
+    let app = prepared
+        .admitted_app_definitions
+        .as_ref()
+        .and_then(|apps| {
+            apps.iter()
+                .find(|app| app.id == recipe_configuration.app_ref)
+        })
+        .expect("the admitted App Definition should be retained");
+    let template = app.configurations[&recipe_configuration.configuration]
+        .templates
+        .get(template_id)
+        .expect("the admitted configuration should retain its template");
+    prepared.catalog.root().join("apps").join(&template.path)
+}
+
 #[test]
 fn configuration_only_recipe_is_available_in_the_backend_description() {
     let description = describe_configuration(plan_request(OrderedMap::new())).unwrap();
@@ -1965,6 +2022,150 @@ fn generated_plan_binds_frozen_bytes_and_conditionally_orders_final_launch() {
         .find(|step| step.id.ends_with("launch_retroarch"))
         .unwrap();
     assert!(launch.dependencies.contains(&seed.id));
+}
+
+#[test]
+fn confirmed_create_uses_admitted_template_bytes_when_live_template_matches() {
+    let (_temp, authored_root) = copied_authored_catalog();
+    let (prepared, _confirmation, plan) = super::test_prepared_retroarch_apply_context_for(
+        "app.retroarch.configure",
+        Some(&authored_root),
+    );
+    let template_path = retroarch_configuration_template_path(&prepared);
+    let relative_template_path = template_path
+        .strip_prefix(prepared.catalog.root())
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let admitted_template = prepared
+        .admitted_configuration_template_bytes
+        .get(&relative_template_path)
+        .expect("the selected template should be retained by admission");
+    assert_eq!(&std::fs::read(&template_path).unwrap(), admitted_template);
+
+    let bytes = generated_artifact_bytes(&plan);
+
+    assert_eq!(bytes, b"video_threaded=false\n");
+}
+
+#[test]
+fn confirmed_create_uses_admitted_template_bytes_after_live_template_changes() {
+    let (_temp, authored_root) = copied_authored_catalog();
+    let (prepared, confirmation, initial_plan) = super::test_prepared_retroarch_apply_context_for(
+        "app.retroarch.configure",
+        Some(&authored_root),
+    );
+    let expected = generated_artifact_bytes(&initial_plan);
+    let template_path = retroarch_configuration_template_path(&prepared);
+    let mut changed_template = std::fs::read(&template_path).unwrap();
+    changed_template.extend_from_slice(b"review_admission_probe=live\n");
+    let relative_template_path = template_path
+        .strip_prefix(prepared.catalog.root())
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert_ne!(
+        prepared
+            .admitted_configuration_template_bytes
+            .get(&relative_template_path)
+            .unwrap(),
+        &changed_template
+    );
+    std::fs::write(&template_path, changed_template).unwrap();
+
+    let plan = super::plan_prepared_configuration_with_restriction(
+        &prepared,
+        false,
+        false,
+        None,
+        Some(&confirmation),
+    )
+    .expect("the changed live template should not invalidate admitted create bytes")
+    .plan
+    .expect("the confirmed create should still produce a plan from admitted bytes");
+    let bytes = generated_artifact_bytes(&plan);
+
+    assert_eq!(bytes, expected);
+    assert_eq!(bytes, b"video_threaded=false\n");
+    assert!(!bytes
+        .windows(b"review_admission_probe=live".len())
+        .any(|window| window == b"review_admission_probe=live"));
+}
+
+#[test]
+fn confirmed_create_uses_admitted_template_bytes_for_a_saved_file_input() {
+    const CONFIGURATION_RECIPE_ID: &str = "app.retroarch.configure";
+    let (temp, authored_root) = copied_authored_catalog();
+    let (mut prepared, confirmation, _) = super::test_prepared_retroarch_apply_context_for(
+        CONFIGURATION_RECIPE_ID,
+        Some(&authored_root),
+    );
+    let path = temp.path().join("base.cfg");
+    let original = b"video_threaded={{emuchef:video_threaded}}\n";
+    std::fs::write(&path, original).unwrap();
+    let recipe = prepared
+        .recipes
+        .iter_mut()
+        .find(|recipe| recipe.id == CONFIGURATION_RECIPE_ID)
+        .unwrap();
+    let input = "template_file";
+    recipe
+        .inputs
+        .insert(input.into(), recipe.inputs["retroarch_cfg"].clone());
+    let config = recipe.config.as_mut().unwrap();
+    config.base = crate::model::RecipeConfigurationBaseV1::Input(input.into());
+    config.input_template_variables.insert(
+        "video_threaded".into(),
+        crate::authored_models::TemplateVariableTypeV1::Boolean,
+    );
+    prepared
+        .binding_resolution
+        .resolved_inputs
+        .push(binding_for_recipe(
+            CONFIGURATION_RECIPE_ID,
+            input,
+            "file",
+            serde_json::json!(path),
+            BindingSource::UserConfiguration,
+        ));
+    prepared.external_template_captures =
+        super::capture_confirmed_external_templates(&prepared).unwrap();
+    let freeze = |setup: &super::PreparedConfiguration| {
+        super::freeze_generated_retroarch_configuration(
+            setup,
+            CONFIGURATION_RECIPE_ID,
+            false,
+            BindingSource::UserConfiguration,
+            "create".into(),
+            Some(&confirmation),
+        )
+        .map_err(|diagnostic| diagnostic.code)
+    };
+    let expected = freeze(&prepared).unwrap();
+    std::fs::write(
+        &path,
+        b"video_threaded={{emuchef:video_threaded}}\nextra=true\n",
+    )
+    .unwrap();
+    let frozen = freeze(&prepared).unwrap();
+    assert_eq!(frozen.bytes, b"video_threaded=false\n");
+    assert_eq!(frozen.source_identity, expected.source_identity);
+    assert!(
+        super::revalidate_confirmed_external_templates(&prepared.external_template_captures)
+            .is_err()
+    );
+
+    std::fs::write(&path, original).unwrap();
+    prepared.external_template_captures[0].original_path = temp.path().join("other.cfg");
+    assert_eq!(
+        freeze(&prepared).unwrap_err(),
+        "saved_configuration_repair_required"
+    );
+    prepared.external_template_captures.clear();
+    assert_eq!(
+        freeze(&prepared).unwrap_err(),
+        "saved_configuration_repair_required"
+    );
 }
 
 #[test]

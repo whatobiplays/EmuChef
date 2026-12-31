@@ -100,6 +100,7 @@ pub(super) enum ComposeError {
     InvalidDocument,
     UnsupportedPath,
     InvalidValue,
+    RequiredPropertyMissing,
     DuplicateManagedProperty,
     AmbiguousWriterOrder,
     OverlappingManagedPaths,
@@ -122,6 +123,20 @@ pub(super) fn compose_document(
         ConfigurationFormat::KeyValueV1 => compose_key_value(source, &winners),
         ConfigurationFormat::JsonV1 => compose_json(source, &winners),
     }
+}
+
+/// Rejects a composed configuration that omits a required managed property.
+pub(super) fn validate_required_properties(
+    format: ConfigurationFormat,
+    document: &[u8],
+    required_paths: &[Vec<String>],
+) -> Result<(), ComposeError> {
+    for path in required_paths {
+        if review_span(format, document, path)?.is_none() {
+            return Err(ComposeError::RequiredPropertyMissing);
+        }
+    }
+    Ok(())
 }
 
 /// Returns exact byte spans for each winning property write without including unrelated values.
@@ -208,7 +223,7 @@ fn key_value_value_span(
                 if found.is_some() {
                     return Err(ComposeError::DuplicateManagedProperty);
                 }
-                let value_region = &line[equals + 1..];
+                let value_region = key_value_content(&line[equals + 1..]);
                 let trimmed_start = value_region.trim_start();
                 let trimmed_end = value_region.trim_end();
                 let start = line_start + equals + 1 + value_region.len() - trimmed_start.len();
@@ -383,7 +398,7 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
             if raw_key.is_empty() || raw_key.chars().any(char::is_control) {
                 return Err(ComposeError::InvalidDocument);
             }
-            let raw_value = line[equals + 1..].trim();
+            let raw_value = key_value_content(&line[equals + 1..]).trim();
             validate_key_value_scalar(raw_value)?;
             if let Some(write) = targets.get(raw_key) {
                 let count = seen.entry(raw_key.to_owned()).or_default();
@@ -397,7 +412,7 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
                         replacement: Vec::new(),
                     }),
                     WriteOperation::Set(value) | WriteOperation::Reset(value) => {
-                        let value_region = &line[equals + 1..];
+                        let value_region = key_value_content(&line[equals + 1..]);
                         let trimmed_start = value_region.trim_start();
                         let trimmed_end = value_region.trim_end();
                         let value_start =
@@ -456,6 +471,33 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
         });
     }
     apply_patches(source, patches)
+}
+
+/// Returns a key-value scalar's content before its first unquoted comment marker.
+fn key_value_content(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else {
+                match byte {
+                    b'\\' => escaped = true,
+                    b'"' => in_quotes = false,
+                    _ => {}
+                }
+            }
+        } else {
+            match byte {
+                b'"' => in_quotes = true,
+                b'#' => return &value[..index],
+                _ => {}
+            }
+        }
+    }
+    value
 }
 
 fn validate_key_value_scalar(value: &str) -> Result<(), ComposeError> {
@@ -991,6 +1033,95 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output, b"# keep\r\nunknown = x\r\nvideo_threaded = true");
+    }
+
+    #[test]
+    fn key_value_replacement_preserves_inline_comments_and_quoted_hashes() {
+        let source = b"driver = \"old#driver\"   # keep managed comment\r\nunmanaged = bare # keep unmanaged comment\nquoted = \"left#right\" # keep quoted hash\nescaped = \"left\\\"#right\" # keep escaped quote\n";
+        let writes = [write(
+            "driver",
+            &["driver"],
+            WritePriority::User,
+            0,
+            WriteOperation::Set(json!("new#driver")),
+        )];
+        let output = compose_document(ConfigurationFormat::KeyValueV1, source, &writes).unwrap();
+        assert_eq!(
+            output,
+            b"driver = \"new#driver\"   # keep managed comment\r\nunmanaged = bare # keep unmanaged comment\nquoted = \"left#right\" # keep quoted hash\nescaped = \"left\\\"#right\" # keep escaped quote\n"
+        );
+
+        let changes = review_changes(
+            ConfigurationFormat::KeyValueV1,
+            source,
+            &output,
+            &writes,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(changes[0].source.as_ref().unwrap().text, "\"old#driver\"");
+        assert_eq!(changes[0].output.as_ref().unwrap().text, "\"new#driver\"");
+    }
+
+    #[test]
+    fn required_properties_follow_the_composed_winner() {
+        let required_path = vec!["video_threaded".to_owned()];
+        let source = b"video_threaded=true\n";
+        let clear_wins = [
+            write(
+                "VideoSetting",
+                &["video_threaded"],
+                WritePriority::Model,
+                0,
+                WriteOperation::Reset(json!(true)),
+            ),
+            write(
+                "VideoSetting",
+                &["video_threaded"],
+                WritePriority::User,
+                1,
+                WriteOperation::Clear,
+            ),
+        ];
+        let cleared = compose_document(ConfigurationFormat::KeyValueV1, source, &clear_wins)
+            .expect("compose the higher-priority clear");
+        assert_eq!(cleared, b"");
+        assert_eq!(
+            validate_required_properties(
+                ConfigurationFormat::KeyValueV1,
+                &cleared,
+                std::slice::from_ref(&required_path),
+            ),
+            Err(ComposeError::RequiredPropertyMissing)
+        );
+
+        let reset_wins = [
+            write(
+                "VideoSetting",
+                &["video_threaded"],
+                WritePriority::Model,
+                0,
+                WriteOperation::Clear,
+            ),
+            write(
+                "VideoSetting",
+                &["video_threaded"],
+                WritePriority::User,
+                1,
+                WriteOperation::Reset(json!(true)),
+            ),
+        ];
+        let restored = compose_document(ConfigurationFormat::KeyValueV1, source, &reset_wins)
+            .expect("compose the higher-priority reset");
+        assert_eq!(restored, b"video_threaded=true\n");
+        assert_eq!(
+            validate_required_properties(
+                ConfigurationFormat::KeyValueV1,
+                &restored,
+                std::slice::from_ref(&required_path),
+            ),
+            Ok(())
+        );
     }
 
     #[test]

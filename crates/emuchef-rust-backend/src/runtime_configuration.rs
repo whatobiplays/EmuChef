@@ -96,6 +96,8 @@ pub struct RuntimeConfigurationDiagnostic {
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedConfiguration {
     pub catalog: CatalogSnapshot,
+    /// Template bytes retained from admission, keyed by catalog-relative path for create planning.
+    pub admitted_configuration_template_bytes: std::collections::BTreeMap<String, Vec<u8>>,
     pub admitted_app_definitions: Option<Vec<crate::authored_models::AppDefinitionV1>>,
     pub managed_property_recommendations: Vec<ManagedPropertyRecommendationDescription>,
     pub effective_device_plan: String,
@@ -769,6 +771,19 @@ fn freeze_generated_retroarch_configuration(
                 "The selected RetroArch configuration recipe is unavailable.",
             )
         })?;
+    let admitted_template = if operation == "create" && prepared.admitted_app_definitions.is_some()
+    {
+        Some(
+            admitted_configuration_template(prepared, &app, recipe).ok_or_else(|| {
+                configuration_diagnostic(
+                    "saved_configuration_repair_required",
+                    "The admitted RetroArch configuration template is unavailable.",
+                )
+            })?,
+        )
+    } else {
+        None
+    };
     let resolved_resets = match confirmation {
         Some(confirmation) => resolve_configuration_reset_values(prepared, confirmation, recipe_id)
             .map_err(|code| {
@@ -779,7 +794,7 @@ fn freeze_generated_retroarch_configuration(
             })?,
         None => indexmap::IndexMap::new(),
     };
-    let rendered = crate::configuration_renderer::render_recipe_configuration(
+    let rendered = crate::configuration_renderer::render_recipe_configuration_with_capture(
         crate::configuration_renderer::ConfigurationRenderRequest {
             app: &app,
             recipe,
@@ -789,6 +804,7 @@ fn freeze_generated_retroarch_configuration(
             setup_locations: &[],
             resolved_resets: &resolved_resets,
         },
+        admitted_template,
     )
     .map_err(|error| configuration_diagnostic(error.code(), &error.to_string()))?;
     if rendered.sha256() != sha256_hex(rendered.bytes()) {
@@ -821,6 +837,47 @@ fn freeze_generated_retroarch_configuration(
         sha256,
         operation,
     })
+}
+
+/// A saved file input must still select the path captured for this Recipe and input.
+fn admitted_configuration_template<'a>(
+    prepared: &'a PreparedConfiguration,
+    app: &crate::authored_models::AppDefinitionV1,
+    recipe: &Recipe,
+) -> Option<&'a [u8]> {
+    let config = recipe.config.as_ref()?;
+    match &config.base {
+        crate::model::RecipeConfigurationBaseV1::Template(id) => {
+            let template = app
+                .configurations
+                .get(&config.configuration)?
+                .templates
+                .get(id)?;
+            prepared
+                .admitted_configuration_template_bytes
+                .get(&format!("apps/{}", template.path))
+                .map(Vec::as_slice)
+        }
+        crate::model::RecipeConfigurationBaseV1::Input(id) => {
+            let binding = prepared
+                .binding_resolution
+                .resolved_inputs
+                .iter()
+                .find(|binding| {
+                    binding.recipe_id == recipe.id
+                        && binding.input_id == *id
+                        && binding.source == Some(BindingSource::UserConfiguration)
+                })?;
+            let path = Path::new(binding.value.as_ref()?.as_str()?);
+            let mut captures = prepared
+                .external_template_captures
+                .iter()
+                .filter(|capture| capture.recipe_id == recipe.id && capture.input_id == *id);
+            let capture = captures.next()?;
+            (captures.next().is_none() && capture.original_path == path)
+                .then(|| capture.opened.raw_bytes())
+        }
+    }
 }
 
 fn resolve_configuration_reset_values(
@@ -1265,6 +1322,8 @@ pub(crate) fn prepare_confirmed_saved_configuration_from_catalog_with_templates(
         return Err("saved_configuration_repair_required");
     }
     prepared.admitted_app_definitions = Some(admitted.app_definitions.clone());
+    prepared.admitted_configuration_template_bytes =
+        capture_admitted_retroarch_template_bytes(&prepared, admitted)?;
     prepared.external_template_captures = match retained_templates {
         Some(captures) => captures.to_vec(),
         None => capture_confirmed_external_templates(&prepared)?,
@@ -1272,6 +1331,55 @@ pub(crate) fn prepare_confirmed_saved_configuration_from_catalog_with_templates(
     prepared.managed_property_recommendations =
         resolve_confirmed_managed_property_recommendations(&prepared, confirmation, admitted)?;
     Ok(prepared)
+}
+
+/// Captures selected RetroArch template bytes from the admitted catalog snapshot.
+fn capture_admitted_retroarch_template_bytes(
+    prepared: &PreparedConfiguration,
+    admitted: &ConfirmedSavedCatalog,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, &'static str> {
+    let mut templates = std::collections::BTreeMap::new();
+    for recipe_id in RETROARCH_CONFIGURATION_RECIPE_IDS {
+        let Some(recipe) = prepared
+            .recipes
+            .iter()
+            .find(|recipe| recipe.id == *recipe_id)
+        else {
+            continue;
+        };
+        let Some(recipe_configuration) = recipe.config.as_ref() else {
+            continue;
+        };
+        let crate::model::RecipeConfigurationBaseV1::Template(template_id) =
+            &recipe_configuration.base
+        else {
+            continue;
+        };
+        let app = admitted
+            .app_definitions
+            .iter()
+            .find(|app| app.id == recipe_configuration.app_ref)
+            .ok_or("saved_configuration_repair_required")?;
+        let configuration = app
+            .configurations
+            .get(&recipe_configuration.configuration)
+            .ok_or("saved_configuration_repair_required")?;
+        let template = configuration
+            .templates
+            .get(template_id)
+            .ok_or("saved_configuration_repair_required")?;
+        if !crate::authored_models::is_valid_app_configuration_template_path(
+            &app.id,
+            &template.path,
+        ) {
+            return Err("saved_configuration_repair_required");
+        }
+        let relative_path = format!("apps/{}", template.path);
+        if let Some(captured_template) = admitted.captured.template_file(&relative_path) {
+            templates.insert(relative_path, captured_template.bytes().to_vec());
+        }
+    }
+    Ok(templates)
 }
 
 fn capture_confirmed_external_templates(
@@ -1833,6 +1941,7 @@ fn prepare_loaded_configuration(
 
     PreparedConfiguration {
         catalog: request.catalog,
+        admitted_configuration_template_bytes: std::collections::BTreeMap::new(),
         admitted_app_definitions: None,
         managed_property_recommendations: Vec::new(),
         effective_device_plan,
@@ -4997,7 +5106,7 @@ pub(crate) fn test_prepared_retroarch_apply_context() -> (
     CurrentProfileConfirmation,
     ExecutionPlan,
 ) {
-    test_prepared_retroarch_apply_context_for("app.retroarch.provision")
+    test_prepared_retroarch_apply_context_for("app.retroarch.provision", None)
 }
 
 /// Returns one prepared configuration-only RetroArch setup and its matching plan.
@@ -5007,12 +5116,13 @@ pub(crate) fn test_prepared_retroarch_configure_apply_context() -> (
     CurrentProfileConfirmation,
     ExecutionPlan,
 ) {
-    test_prepared_retroarch_apply_context_for("app.retroarch.configure")
+    test_prepared_retroarch_apply_context_for("app.retroarch.configure", None)
 }
 
 #[cfg(test)]
 fn test_prepared_retroarch_apply_context_for(
     recipe_id: &str,
+    catalog_root: Option<&std::path::Path>,
 ) -> (
     PreparedConfiguration,
     CurrentProfileConfirmation,
@@ -5024,6 +5134,10 @@ fn test_prepared_retroarch_apply_context_for(
         serde_json::json!("managed"),
     );
     let mut request = config_write_tests::plan_request(bindings);
+    if let Some(catalog_root) = catalog_root {
+        request.catalog = CatalogSnapshot::legacy_local(catalog_root)
+            .expect("the test catalog root should resolve");
+    }
     request.selected_recipes = Some(vec![recipe_id.to_owned()]);
     request.device_context = Some(DeviceContextOverride {
         android_api_level: Some(34),
