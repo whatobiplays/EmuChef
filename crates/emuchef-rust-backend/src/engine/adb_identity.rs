@@ -217,7 +217,7 @@ impl AdbIdentity {
     }
 
     /// Builds an identity fixture without contacting an ADB server.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn for_test(path: &Path, serial: &str) -> io::Result<Self> {
         if serial.is_empty() || serial.chars().any(char::is_whitespace) {
             return Err(invalid("ADB device serial is missing or invalid"));

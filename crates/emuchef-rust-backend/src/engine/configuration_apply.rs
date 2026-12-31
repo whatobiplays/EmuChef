@@ -2007,8 +2007,17 @@ mod tests {
     fn request_reader_rejects_duplicate_keys_inside_nested_values() {
         let root = tempfile::tempdir().expect("temporary request directory");
         let path = root.path().join("request.json");
-        fs::write(&path, br#"{"nested":{"value":1,"value":2}}"#).expect("write request fixture");
+        let valid = r#"{"version":1,"writers":[{"recipeId":"app.retroarch.configure","propertyId":"video_threaded","operation":{"kind":"set","value":{"flag":true}}}]}"#;
+        fs::write(&path, valid).unwrap();
+        let request = read_request(&path).expect("valid Set request envelope");
+        assert!(request_version_is_supported(&request));
+        assert!(
+            matches!(&request.writers[0].operation, WriterIntentOperation::Set { value } if value == &json!({"flag":true}))
+        );
 
+        let duplicate = valid.replace(r#""flag":true"#, r#""flag":false,"flag":true"#);
+        assert!(serde_json::from_str::<ConfigurationApplyRequest>(&duplicate).is_ok());
+        fs::write(&path, duplicate).unwrap();
         assert!(read_request(&path).is_err());
     }
 
@@ -2179,6 +2188,7 @@ mod tests {
                 .expect("frozen configuration artifact"),
         )
         .expect("read exact composed configuration bytes");
+        assert!(output_bytes.starts_with(b"video_threaded = "));
         let mut engine = crate::engine::Engine::open_read_only();
         let review = engine
             .review_effect(crate::engine::reviewed::Effect::Configuration(Box::new(

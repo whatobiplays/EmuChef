@@ -1340,6 +1340,13 @@ fn capture_admitted_retroarch_template_bytes(
 ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, &'static str> {
     let mut templates = std::collections::BTreeMap::new();
     for recipe_id in RETROARCH_CONFIGURATION_RECIPE_IDS {
+        if !prepared
+            .expanded_recipe_refs
+            .iter()
+            .any(|id| id == recipe_id)
+        {
+            continue;
+        }
         let Some(recipe) = prepared
             .recipes
             .iter()

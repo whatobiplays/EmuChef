@@ -2025,6 +2025,34 @@ fn generated_plan_binds_frozen_bytes_and_conditionally_orders_final_launch() {
 }
 
 #[test]
+fn confirmed_create_only_captures_templates_for_expanded_recipes() {
+    let (_temp, authored_root) = copied_authored_catalog();
+    let provision = "app.retroarch.provision";
+    let path = authored_root.join("recipes/app.retroarch.provision.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        yaml.replace("template: default", "template: missing"),
+    )
+    .unwrap();
+    let (mut prepared, _, plan) = super::test_prepared_retroarch_apply_context_for(
+        "app.retroarch.configure",
+        Some(&authored_root),
+    );
+    assert_eq!(generated_artifact_bytes(&plan), b"video_threaded=false\n");
+    assert!(!prepared
+        .selected_recipe_refs
+        .iter()
+        .any(|id| id == provision));
+    let admitted = super::ConfirmedSavedCatalog::capture(&prepared.catalog).unwrap();
+    prepared.expanded_recipe_refs.push(provision.to_owned());
+    assert_eq!(
+        super::capture_admitted_retroarch_template_bytes(&prepared, &admitted),
+        Err("saved_configuration_repair_required")
+    );
+}
+
+#[test]
 fn confirmed_create_uses_admitted_template_bytes_when_live_template_matches() {
     let (_temp, authored_root) = copied_authored_catalog();
     let (prepared, _confirmation, plan) = super::test_prepared_retroarch_apply_context_for(

@@ -361,7 +361,14 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
             return Err(ComposeError::UnsupportedPath);
         }
         if let WriteOperation::Set(value) | WriteOperation::Reset(value) = &write.operation {
-            if value.is_array() || value.is_object() {
+            // RetroArch does not consistently decode JSON escapes. Only write
+            // strings whose quoted contents both readers interpret literally.
+            if value.is_array()
+                || value.is_object()
+                || value.as_str().is_some_and(|text| {
+                    text.contains(['\\', '"']) || text.chars().any(char::is_control)
+                })
+            {
                 return Err(ComposeError::InvalidValue);
             }
         }
@@ -419,6 +426,19 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
                             line_start + equals + 1 + value_region.len() - trimmed_start.len();
                         let value_end =
                             (line_start + equals + 1 + trimmed_end.len()).max(value_start);
+                        // RetroArch scans the key up to whitespace before looking for '='.
+                        // Repair compact assignments only on lines we are writing.
+                        if !line[..equals].ends_with([' ', '\t']) {
+                            let separator = line_start + equals;
+                            patches.push(Patch {
+                                range: separator..separator + 1,
+                                replacement: if value_start == separator + 1 {
+                                    b" = ".to_vec()
+                                } else {
+                                    b" =".to_vec()
+                                },
+                            });
+                        }
                         patches.push(Patch {
                             range: value_start..value_end,
                             replacement: serde_json::to_vec(value)
@@ -439,7 +459,7 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
         if let WriteOperation::Set(value) | WriteOperation::Reset(value) = &write.operation {
             let encoded = serde_json::to_vec(value).map_err(|_| ComposeError::InvalidValue)?;
             let mut line = key.as_bytes().to_vec();
-            line.push(b'=');
+            line.extend_from_slice(b" = ");
             line.extend(encoded);
             additions.push((*write, line));
         }
@@ -465,10 +485,19 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
         if preserve_final_newline {
             append.extend(&line_ending);
         }
-        patches.push(Patch {
-            range: source.len()..source.len(),
-            replacement: append,
-        });
+        // Filling an empty final value and adding a key can both insert at EOF.
+        // Keep them in one patch so the value precedes the new line.
+        if let Some(last) = patches
+            .last_mut()
+            .filter(|patch| patch.range.start == source.len())
+        {
+            last.replacement.extend(append);
+        } else {
+            patches.push(Patch {
+                range: source.len()..source.len(),
+                replacement: append,
+            });
+        }
     }
     apply_patches(source, patches)
 }
@@ -1113,7 +1142,7 @@ mod tests {
         ];
         let restored = compose_document(ConfigurationFormat::KeyValueV1, source, &reset_wins)
             .expect("compose the higher-priority reset");
-        assert_eq!(restored, b"video_threaded=true\n");
+        assert_eq!(restored, b"video_threaded = true\n");
         assert_eq!(
             validate_required_properties(
                 ConfigurationFormat::KeyValueV1,
@@ -1142,7 +1171,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(output, b"b=2\nc=\"\"\n");
+        assert_eq!(output, b"b=2\nc = \"\"\n");
     }
 
     #[test]
@@ -1159,7 +1188,7 @@ mod tests {
             )],
         )
         .unwrap();
-        assert_eq!(output, b"option=   \"x\"\n");
+        assert_eq!(output, b"option =   \"x\"\n");
 
         for key in ["#comment", "a=b", " spaced"] {
             let error = compose_document(
@@ -1176,6 +1205,68 @@ mod tests {
             .unwrap_err();
             assert_eq!(error, ComposeError::UnsupportedPath);
         }
+    }
+
+    #[test]
+    fn key_value_fills_an_empty_last_value_before_appending_a_missing_key() {
+        let writes = [
+            write(
+                "a",
+                &["a"],
+                WritePriority::User,
+                0,
+                WriteOperation::Set(json!("x")),
+            ),
+            write(
+                "b",
+                &["b"],
+                WritePriority::User,
+                1,
+                WriteOperation::Set(json!(1)),
+            ),
+        ];
+        for (source, expected) in [
+            ("a=", "a = \"x\"\nb = 1"),
+            ("a=  ", "a =  \"x\"\nb = 1"),
+            ("a=\n", "a = \"x\"\nb = 1\n"),
+            ("keep=1\r\na=  ", "keep=1\r\na =  \"x\"\r\nb = 1"),
+            ("a\t=  old # keep", "a\t=  \"x\" # keep\nb = 1"),
+        ] {
+            let output =
+                compose_document(ConfigurationFormat::KeyValueV1, source.as_bytes(), &writes)
+                    .unwrap();
+            assert_eq!(output, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn key_value_refuses_new_strings_that_depend_on_json_escape_decoding() {
+        for value in [r"a\b", "a\"b", "a\nb", "a\tb", "a\0b"] {
+            for operation in [
+                WriteOperation::Set(json!(value)),
+                WriteOperation::Reset(json!(value)),
+            ] {
+                let writes = [write("a", &["a"], WritePriority::User, 0, operation)];
+                for source in [b"a=old".as_slice(), b""] {
+                    assert_eq!(
+                        compose_document(ConfigurationFormat::KeyValueV1, source, &writes),
+                        Err(ComposeError::InvalidValue)
+                    );
+                }
+                let json = compose_document(ConfigurationFormat::JsonV1, b"{}", &writes).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&json).unwrap()["a"], value);
+            }
+        }
+        let source = br#"keep="a\\b""#;
+        let writes = [write(
+            "a",
+            &["a"],
+            WritePriority::User,
+            0,
+            WriteOperation::Set(json!("café #1")),
+        )];
+        let output = compose_document(ConfigurationFormat::KeyValueV1, source, &writes).unwrap();
+        assert_eq!(output, "keep=\"a\\\\b\"\na = \"café #1\"".as_bytes());
     }
 
     #[test]
