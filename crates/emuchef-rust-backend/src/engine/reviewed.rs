@@ -272,7 +272,7 @@ impl VerifiedTerminal {
             },
             TerminalObservation::ConfigurationNotDispatched => {
                 SettlementEvidence::NotDispatched {
-                    reason: "Configuration apply stopped before runner dispatch".into(),
+                    reason: "Configuration apply stopped before step dispatch".into(),
                 }
             }
             TerminalObservation::ConfigurationTargetUnchanged => {
@@ -812,7 +812,7 @@ mod configuration_terminal_tests {
         assert_eq!(receipt["evidence"]["kind"], "notDispatched");
         assert_eq!(
             receipt["evidence"]["reason"],
-            "Configuration apply stopped before runner dispatch"
+            "Configuration apply stopped before step dispatch"
         );
         safety
             .ensure_admission_clear()

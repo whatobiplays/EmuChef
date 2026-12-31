@@ -156,13 +156,21 @@ pub(super) fn review_changes(
                 WriteOperation::Reset(_) => "reset",
                 WriteOperation::Omit => return Err(ComposeError::InvalidValue),
             };
+            let source = review_span(format, source, &write.path)?;
+            // A scalar binding cannot establish the sensitivity of unknown
+            // members in an old object or array at that path.
+            let structured_source = format == ConfigurationFormat::JsonV1
+                && source
+                    .as_ref()
+                    .is_some_and(|span| span.text.starts_with(['{', '[']));
             Ok(ReviewChange {
                 property_id: write.property_id.clone(),
                 path: write.path.clone(),
                 operation,
-                source: review_span(format, source, &write.path)?,
+                source,
                 output: review_span(format, output, &write.path)?,
-                sensitive: sensitive_paths.iter().any(|path| path == &write.path),
+                sensitive: structured_source
+                    || sensitive_paths.iter().any(|path| path == &write.path),
             })
         })
         .collect()
@@ -195,7 +203,7 @@ fn key_value_value_span(
     document: &[u8],
     path: &[String],
 ) -> Result<Option<Range<usize>>, ComposeError> {
-    if path.len() != 1 {
+    if path.len() != 1 || !retroarch_key_is_representable(&path[0]) {
         return Err(ComposeError::UnsupportedPath);
     }
     let text = std::str::from_utf8(document).map_err(|_| ComposeError::InvalidDocument)?;
@@ -349,6 +357,12 @@ fn apply_patches(source: &[u8], mut patches: Vec<Patch>) -> Result<Vec<u8>, Comp
     Ok(output)
 }
 
+/// RetroArch scans one graphic ASCII token before the separator.
+/// An unquoted '#' starts a comment even in the middle of a key.
+pub(super) fn retroarch_key_is_representable(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()) && !key.contains(['#', '='])
+}
+
 fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>, ComposeError> {
     std::str::from_utf8(source).map_err(|_| ComposeError::InvalidDocument)?;
     let mut targets = BTreeMap::<String, &ManagedWrite>::new();
@@ -357,7 +371,7 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
             return Err(ComposeError::UnsupportedPath);
         }
         let key = &write.path[0];
-        if key.trim() != key || key.starts_with('#') || key.contains('=') {
+        if !retroarch_key_is_representable(key) {
             return Err(ComposeError::UnsupportedPath);
         }
         if let WriteOperation::Set(value) | WriteOperation::Reset(value) = &write.operation {
@@ -1190,7 +1204,15 @@ mod tests {
         .unwrap();
         assert_eq!(output, b"option =   \"x\"\n");
 
-        for key in ["#comment", "a=b", " spaced"] {
+        for key in [
+            "#comment",
+            "a=b",
+            " spaced",
+            "video threaded",
+            "a\tb",
+            "a#b",
+            "vidéo",
+        ] {
             let error = compose_document(
                 ConfigurationFormat::KeyValueV1,
                 b"",
@@ -1205,6 +1227,30 @@ mod tests {
             .unwrap_err();
             assert_eq!(error, ComposeError::UnsupportedPath);
         }
+        let literal = write(
+            "literal",
+            &["video threaded"],
+            WritePriority::User,
+            0,
+            WriteOperation::Set(json!(true)),
+        );
+        assert_eq!(
+            validate_required_properties(
+                ConfigurationFormat::KeyValueV1,
+                b"video threaded = true\n",
+                std::slice::from_ref(&literal.path)
+            ),
+            Err(ComposeError::UnsupportedPath)
+        );
+        assert_eq!(
+            compose_document(
+                ConfigurationFormat::JsonV1,
+                br#"{"video threaded":false}"#,
+                &[literal]
+            )
+            .unwrap(),
+            br#"{"video threaded":true}"#
+        );
     }
 
     #[test]
@@ -1658,6 +1704,31 @@ mod tests {
             b"0.75"
         );
         assert!(!format!("{changes:?}").contains("secret-marker"));
+    }
+
+    #[test]
+    fn scalar_bindings_do_not_disclose_unclassified_json_members() {
+        let clear = write(
+            "audio",
+            &["audio"],
+            WritePriority::User,
+            0,
+            WriteOperation::Clear,
+        );
+        for old in [
+            br#"{"audio":{"token":"secret-marker"}}"#.as_slice(),
+            br#"{"audio":["secret-marker"]}"#,
+        ] {
+            let spans = review_changes(
+                ConfigurationFormat::JsonV1,
+                old,
+                b"{}",
+                std::slice::from_ref(&clear),
+                &[],
+            )
+            .unwrap();
+            assert!(spans[0].sensitive);
+        }
     }
 
     #[test]

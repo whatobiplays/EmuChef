@@ -972,13 +972,19 @@ pub struct ExecutorRunner<D: ExecutorDevice = FakeDryRunDevice> {
     github_release_metadata_fixtures: Option<std::collections::VecDeque<Value>>,
 }
 
-/// Internal lifecycle markers used only by qualification seams.  They are
-/// emitted at the production runner boundary immediately around the selected
-/// atomic operation; they are not serialized execution state or a public DTO.
+/// Internal markers emitted immediately around each call to run_step.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum OperationLifecycle {
     Started { step_id: String },
     Finished { step_id: String },
+}
+
+/// A failed step record can also mean plan admission failed. Only the runner
+/// observes whether execution actually crossed the step boundary.
+pub(crate) struct ConfigurationRunResult {
+    pub(crate) result: ExecutionRunResult,
+    pub(crate) readback: Option<ConfigurationWriteReadback>,
+    pub(crate) step_started: bool,
 }
 
 impl Default for ExecutorRunner<FakeDryRunDevice> {
@@ -1646,12 +1652,22 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
     pub(crate) fn run_with_configuration_readback_and_cancel(
         &mut self,
         plan: &ExecutionPlan,
-        progress_callback: impl FnMut(ExecutionProgressEvent),
+        mut progress_callback: impl FnMut(ExecutionProgressEvent),
         should_cancel: impl Fn() -> bool,
-    ) -> (ExecutionRunResult, Option<ConfigurationWriteReadback>) {
+    ) -> ConfigurationRunResult {
         self.configuration_write_readback = None;
-        let result = self.run_with_progress_and_cancel(plan, progress_callback, should_cancel);
-        (result, self.configuration_write_readback.take())
+        let mut step_started = false;
+        let result = self.run_with_progress_and_cancel_inner(
+            plan,
+            &mut progress_callback,
+            should_cancel,
+            |_| step_started = true,
+        );
+        ConfigurationRunResult {
+            result,
+            readback: self.configuration_write_readback.take(),
+            step_started,
+        }
     }
 
     /// Execute one qualification run while observing the production runner
@@ -3357,7 +3373,11 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     .to_string(),
             ));
             }
-            if current.phase == crate::operation_fence::OperationFencePhase::Dispatching {
+            if current.phase == crate::operation_fence::OperationFencePhase::Dispatching
+                && !result
+                    .as_ref()
+                    .is_err_and(configuration_failure_may_have_changed_target)
+            {
                 let mut cleanup_warnings = Vec::new();
                 record_not_dispatched_host_cleanup(
                     &binding.path,
@@ -4871,6 +4891,15 @@ fn host_cleanup_recording_warning(result: io::Result<bool>) -> Option<&'static s
     }
 }
 
+/// A sandbox write does not advance the remote helper fence. A reported
+/// partial write must still prevent a no-dispatch settlement.
+fn configuration_failure_may_have_changed_target(failure: &StepFailure) -> bool {
+    failure
+        .outputs
+        .get("configuration_create_report")
+        .is_some_and(|report| report.value["mayHaveChanged"] != Value::Bool(false))
+}
+
 /// Records a no-dispatch outcome before marking completed host staging cleanup.
 fn record_not_dispatched_host_cleanup(
     path: &std::path::Path,
@@ -4976,6 +5005,18 @@ mod host_cleanup_recording_tests {
             cleanup_report_status(&warnings),
             &warnings,
         )
+    }
+
+    #[test]
+    fn configuration_failure_cannot_clear_a_possible_partial_write() {
+        for changed in [true, false] {
+            let failure =
+                super::qualification_failure("failed", json!({"mayHaveChanged": changed}));
+            assert_eq!(
+                super::configuration_failure_may_have_changed_target(&failure),
+                changed
+            );
+        }
     }
 
     #[test]

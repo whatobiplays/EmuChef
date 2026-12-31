@@ -271,10 +271,7 @@ impl ConfigurationApplyRunner {
         binding: OperationFenceBinding,
         plan: &ExecutionPlan,
         cancellation: &super::CancellationToken,
-    ) -> (
-        crate::executor::ExecutionRunResult,
-        Option<ConfigurationWriteReadback>,
-    ) {
+    ) -> crate::executor::ConfigurationRunResult {
         match self {
             Self::Device(runner) => {
                 runner.set_operation_fence(Some(binding));
@@ -352,13 +349,12 @@ fn initial_configuration_fence_record(
     }
 }
 
-/// Reconciles only an absent or untouched initial fence after the runner was not entered.
+/// Reconciles an untouched initial fence only when no step could have run.
 fn reconcile_pre_dispatch_configuration_fence(
     path: &Path,
     expected: &OperationFenceRecord,
 ) -> bool {
     match crate::operation_fence::read(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
         Ok(record) if record == *expected => {}
         _ => return false,
     }
@@ -395,24 +391,6 @@ fn reconcile_pre_dispatch_configuration_fence(
             && record.target.is_none()
             && record.backup.is_none()
     })
-}
-
-/// Confirms the executor cancelled before this plan's only step was scheduled.
-fn configuration_step_cancelled_before_dispatch(
-    result: &crate::executor::ExecutionRunResult,
-    expected_step_id: Option<&str>,
-) -> bool {
-    let Some(expected_step_id) = expected_step_id else {
-        return false;
-    };
-    result.cancelled
-        && !result.success
-        && result.total_steps == 1
-        && result.steps.len() == 1
-        && result.steps.first().is_some_and(|step| {
-            step.step_id == expected_step_id
-                && step.status == crate::executor::StepRunStatus::Cancelled
-        })
 }
 
 pub(super) fn read_request(path: &Path) -> Result<ConfigurationApplyRequest, ()> {
@@ -554,7 +532,7 @@ pub(super) fn prepare_effect_from_confirmed_setup(
 
 fn derive_apply_request(
     request: ConfigurationApplyRequest,
-    plan: ExecutionPlan,
+    mut plan: ExecutionPlan,
     prepared: &crate::runtime_configuration::PreparedConfiguration,
     confirmation: &crate::runtime_configuration::CurrentProfileConfirmation,
     catalog_sha256: &str,
@@ -747,6 +725,9 @@ fn derive_apply_request(
             operation,
         });
     }
+    // The single configuration step carries its source bytes in a literal.
+    // Resolver artifacts belong to the steps excluded from this review.
+    plan.artifacts.clear();
     let plan_digest = crate::plan_digest::execution_plan_digest(&plan)
         .map_err(|_| "confirmed configuration plan could not be encoded")?;
     let authority_digest = digest_json(&json!({
@@ -1288,9 +1269,7 @@ fn normalize_writers(
         }
         if format == RequestFormat::KeyValueV1
             && (writer.path.len() != 1
-                || writer.path[0].trim() != writer.path[0]
-                || writer.path[0].starts_with('#')
-                || writer.path[0].contains('='))
+                || !super::configuration_document::retroarch_key_is_representable(&writer.path[0]))
         {
             return Err("configuration path cannot be represented in key_value/v1");
         }
@@ -1484,8 +1463,9 @@ impl ConfigurationApplyEffect {
             record: fence_record.clone(),
         };
         if crate::operation_fence::write_initial(&binding.path, &binding.record).is_err() {
-            let no_dispatch =
-                reconcile_pre_dispatch_configuration_fence(&binding.path, &fence_record);
+            let no_dispatch = matches!(crate::operation_fence::read(&binding.path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                || reconcile_pre_dispatch_configuration_fence(&binding.path, &fence_record);
             return (
                 if no_dispatch {
                     ExecutionResult::NotDispatched
@@ -1500,8 +1480,39 @@ impl ConfigurationApplyEffect {
         }
         let fence_path = binding.path.clone();
         let fence_identity = binding.record.clone();
-        let (result, readback) = self.runner.run(binding, &self.plan, cancellation);
-        let no_target_change = !result.success
+        let crate::executor::ConfigurationRunResult {
+            result,
+            readback,
+            step_started,
+        } = self.runner.run(binding, &self.plan, cancellation);
+        if !step_started
+            && readback.is_none()
+            && result.total_steps == 1
+            && matches!((self.plan.steps.as_slice(), result.steps.as_slice()),
+                ([step], [record]) if step.id == record.step_id)
+            && reconcile_pre_dispatch_configuration_fence(&fence_path, &fence_identity)
+        {
+            let (terminal, diagnostic) = if result.cancelled {
+                (
+                    TerminalObservation::CancelledBeforeDispatch,
+                    "configuration_cancelled_before_step_scheduling",
+                )
+            } else {
+                (
+                    TerminalObservation::ConfigurationNotDispatched,
+                    "configuration_step_not_started",
+                )
+            };
+            return (
+                ExecutionResult::NotDispatched,
+                None,
+                Some(terminal),
+                Some(diagnostic.to_owned()),
+            );
+        }
+        let no_target_change = step_started
+            && readback.is_none()
+            && !result.success
             && crate::operation_fence::read(&fence_path).is_ok_and(|record| {
                 configuration_fence_proves_no_target_change(
                     &record,
@@ -1525,22 +1536,9 @@ impl ConfigurationApplyEffect {
                 Some("configuration_target_write_refused_without_change".to_owned()),
             );
         }
-        let cancelled_before_scheduling = result.cancelled
-            && configuration_step_cancelled_before_dispatch(
-                &result,
-                self.plan.steps.first().map(|step| step.id.as_str()),
-            )
-            && reconcile_pre_dispatch_configuration_fence(&fence_path, &fence_identity);
-        if cancelled_before_scheduling {
-            return (
-                ExecutionResult::NotDispatched,
-                None,
-                Some(super::reviewed::TerminalObservation::CancelledBeforeDispatch),
-                Some("configuration_cancelled_before_step_scheduling".to_owned()),
-            );
-        }
         let Some(readback) = readback.filter(|readback| {
-            result.success
+            step_started
+                && result.success
                 && !result.cancelled
                 && readback.operation == self.operation
                 && readback.sha256 == self.expected_sha256
@@ -1664,6 +1662,50 @@ mod tests {
             confirmation,
             &catalog_sha256,
         )
+    }
+
+    fn add_missing_local_artifact(plan: &mut ExecutionPlan, path: &Path) {
+        use crate::planner::{
+            ExecutionArtifact, ExecutionArtifactSource, ExecutionInputValue, RuntimeValue,
+        };
+        let input_id = "other.recipe/apk_file".to_owned();
+        plan.inputs.push(ExecutionInputValue {
+            id: input_id.clone(),
+            value: RuntimeValue {
+                type_name: "file_path".to_owned(),
+                value: json!(path),
+                location: Some("host".to_owned()),
+            },
+        });
+        plan.artifacts.push(ExecutionArtifact {
+            id: "other.recipe/installer".to_owned(),
+            type_name: "apk".to_owned(),
+            source: ExecutionArtifactSource::LocalInput { input_id },
+            cache: "none".to_owned(),
+            app_provenance: None,
+        });
+        crate::planner::validate_execution_plan_local_input_bindings(plan).unwrap();
+    }
+
+    #[test]
+    fn configuration_review_excludes_artifacts_of_removed_steps() {
+        let (prepared, confirmation, mut plan) =
+            crate::runtime_configuration::test_prepared_retroarch_apply_context();
+        let temporary = tempfile::tempdir().unwrap();
+        add_missing_local_artifact(&mut plan, &temporary.path().join("missing.apk"));
+        let request = derive_apply_request(
+            configuration_apply_cli_request_for("app.retroarch.provision"),
+            plan,
+            &prepared,
+            &confirmation,
+            &"a".repeat(64),
+        )
+        .unwrap();
+        let frozen = crate::cli::parse_execution_plan_json(&request.plan).unwrap();
+        assert!(frozen.artifacts.is_empty());
+        assert!(
+            crate::executor::retroarch_config_write_artifact_for_review(&frozen.steps[0]).is_some()
+        );
     }
 
     #[test]
@@ -3159,6 +3201,129 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn clearing_a_parent_redacts_sensitive_descendants_across_configurations() {
+        use crate::runtime_configuration::managed_property_value_is_sensitive;
+        let (mut prepared, confirmation, mut plan) =
+            crate::runtime_configuration::test_prepared_retroarch_configure_apply_context();
+        let recipe = prepared
+            .recipes
+            .iter()
+            .find(|recipe| recipe.id == "app.retroarch.configure")
+            .unwrap();
+        let parent = crate::runtime_configuration::ManagedPropertyRecommendationDescription {
+            profile_id: confirmation.profile_id.clone(),
+            plan_id: confirmation.device_plan_id.clone(),
+            recipe_id: recipe.id.clone(),
+            app_id: "retroarch".to_owned(),
+            configuration_id: recipe.config.as_ref().unwrap().configuration.clone(),
+            property_id: "video_threaded".to_owned(),
+            value: json!(true),
+            tier: "generic",
+            explicit: false,
+            override_recipe_id: None,
+            override_value: None,
+            sensitive: false,
+        };
+        let mut child = parent.clone();
+        child.configuration_id = "credentials".to_owned();
+        child.sensitive = true;
+        let app = prepared
+            .admitted_app_definitions
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|app| app.id == "retroarch")
+            .unwrap();
+        let configuration = app
+            .configurations
+            .get_mut(&parent.configuration_id)
+            .unwrap();
+        configuration.format = crate::authored_models::AppConfigurationFormatV1::JsonV1;
+        let property = configuration
+            .managed_properties
+            .get_mut("video_threaded")
+            .unwrap();
+        property.path = vec!["auth".to_owned()];
+        property.clearable = true;
+        let mut nested = configuration.clone();
+        nested
+            .managed_properties
+            .get_mut("video_threaded")
+            .unwrap()
+            .path = vec!["auth".to_owned(), "token".to_owned()];
+        app.configurations
+            .insert(child.configuration_id.clone(), nested);
+        let sensitive = |prepared: &crate::runtime_configuration::PreparedConfiguration,
+                         path: &[String]| {
+            managed_property_value_is_sensitive(prepared, "retroarch", "config", path)
+        };
+        prepared.managed_property_recommendations = vec![parent];
+        assert!(!sensitive(&prepared, &["auth".to_owned()]));
+        assert!(sensitive(
+            &prepared,
+            &["auth".to_owned(), "unknown".to_owned()]
+        ));
+        prepared.managed_property_recommendations.push(child);
+        assert!(sensitive(&prepared, &["auth".to_owned()]));
+        crate::executor::update_retroarch_config_write_artifact_bytes(
+            &mut plan.steps[0],
+            br#"{"auth":{"token":"old-private-marker"},"other":1}"#,
+        )
+        .unwrap();
+        let mut intent = configuration_apply_cli_request();
+        intent.writers[0].operation = WriterIntentOperation::Clear;
+        let request =
+            derive_apply_request(intent, plan, &prepared, &confirmation, &"a".repeat(64)).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let effect = prepare_effect_with_identity(
+            request,
+            PathBuf::from("test-only-adb"),
+            None,
+            Some(temporary.path()),
+        )
+        .unwrap();
+        let mut engine = Engine::open_read_only();
+        let review = engine
+            .review_effect(Effect::Configuration(Box::new(effect)))
+            .unwrap();
+        let document = review.document();
+        assert!(!document.to_string().contains("old-private-marker"));
+        let spans: Value = serde_json::from_str(
+            document["configuration"]["preview"]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(spans[0]["source"]["text"], "[redacted]");
+        assert!(spans[0]["output"].is_null());
+        prepared.managed_property_recommendations[0].sensitive = true;
+        prepared.managed_property_recommendations[1].sensitive = false;
+        assert!(sensitive(
+            &prepared,
+            &["auth".to_owned(), "token".to_owned()]
+        ));
+        let app = prepared
+            .admitted_app_definitions
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|app| app.id == "retroarch")
+            .unwrap();
+        app.configurations
+            .get_mut("credentials")
+            .unwrap()
+            .managed_properties
+            .get_mut("video_threaded")
+            .unwrap()
+            .path[0] = "author".to_owned();
+        assert!(!sensitive(
+            &prepared,
+            &["author".to_owned(), "token".to_owned()]
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn sensitive_clear_redacts_the_existing_value_in_engine_review() {
         use crate::planner::TargetDeviceBinding;
 
@@ -3277,11 +3442,90 @@ mod tests {
         assert!(fence.backup.is_none());
 
         let partial_path = temporary.path().join("partial-fence.json");
+        assert!(!reconcile_pre_dispatch_configuration_fence(
+            &partial_path,
+            &initial
+        ));
+        assert!(!reconcile_pre_dispatch_configuration_fence(
+            &fence_path,
+            &initial
+        ));
         fs::write(&partial_path, b"{\"version\":1").expect("write partial fence control");
         assert!(!reconcile_pre_dispatch_configuration_fence(
             &partial_path,
             &initial
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_local_admission_failure_reconciles_the_initial_fence() {
+        use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
+        let (temporary, mut effect) = fake_configuration_effect();
+        add_missing_local_artifact(&mut effect.plan, &temporary.path().join("missing.apk"));
+        let root = temporary.path().join("engine-state");
+        let mut engine = Engine::open_read_only();
+        let review = engine
+            .review_effect(Effect::Configuration(Box::new(effect)))
+            .unwrap();
+        let mut consent = engine.consent_to(review).unwrap();
+        let locked = crate::engine::LockedState {
+            safety: SafetyState::initialize(&root).unwrap(),
+            _root: ResolvedRoot::for_test(root.clone(), false),
+            legacy_roots: Vec::new(),
+        };
+        let finished = engine.admit_under_exclusion(locked, &mut consent).unwrap();
+        assert_eq!(finished.outcome(), ExecutionResult::NotDispatched);
+        assert!(finished.configuration_readback().is_none());
+        let safety = SafetyState::open_existing(&root).unwrap();
+        safety.ensure_admission_clear().unwrap();
+        let id = finished.operation().operation_id();
+        let receipt: Value = serde_json::from_slice(
+            &fs::read(root.join("receipts").join(format!("{id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["version"], 2);
+        assert_eq!(receipt["evidence"]["kind"], "notDispatched");
+        let fence =
+            crate::operation_fence::read(&safety.configuration_fence_path(id).unwrap()).unwrap();
+        assert_eq!(fence.phase, OperationFencePhase::RemoteQuiescent);
+        assert_eq!(
+            fence.outcome,
+            Some(crate::operation_fence::OperationFenceOutcome::NotDispatched)
+        );
+        assert!(fence.host_cleanup_complete && fence.target.is_none() && fence.backup.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_verification_after_a_configuration_write_keeps_admission_blocked() {
+        let (temporary, mut effect) = fake_configuration_effect();
+        let staged = temporary
+            .path()
+            .join("configuration-sandbox/device")
+            .join(effect.destination.trim_start_matches('/'));
+        effect.plan.steps[0]
+            .verify
+            .push(crate::planner::ExecutionStepCondition {
+                type_name: "package_installed".to_owned(),
+                app_id: Some("unavailable".to_owned()),
+                params: Default::default(),
+            });
+        let safety = super::super::safety_state::SafetyState::initialize(
+            &temporary.path().join("engine-state"),
+        )
+        .unwrap();
+        let obligation = effect.observe_identity().unwrap();
+        safety.publish_obligation(obligation.clone()).unwrap();
+        let (outcome, readback, terminal, _) = effect.execute(
+            &obligation,
+            &crate::engine::CancellationToken::new(),
+            &safety,
+        );
+        assert!(staged.is_file());
+        assert_eq!(outcome, ExecutionResult::Unresolved);
+        assert!(readback.is_none() && terminal.is_none());
+        assert!(safety.ensure_admission_clear().is_err());
     }
 
     #[cfg(unix)]

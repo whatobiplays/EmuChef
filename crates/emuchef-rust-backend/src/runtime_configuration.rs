@@ -99,6 +99,9 @@ pub(crate) struct PreparedConfiguration {
     /// Template bytes retained from admission, keyed by catalog-relative path for create planning.
     pub admitted_configuration_template_bytes: std::collections::BTreeMap<String, Vec<u8>>,
     pub admitted_app_definitions: Option<Vec<crate::authored_models::AppDefinitionV1>>,
+    /// Selected sensitive bindings can exist without a saved value or recommendation.
+    sensitive_configuration_paths:
+        BTreeSet<crate::recommendation_resolver::ManagedPropertyIdentity>,
     pub managed_property_recommendations: Vec<ManagedPropertyRecommendationDescription>,
     pub effective_device_plan: String,
     pub recipes: Vec<Recipe>,
@@ -1038,8 +1041,8 @@ fn resolve_confirmed_base_recommendations(
     .map_err(|_| "configuration_recommendation_unavailable")
 }
 
-/// Returns true when a validated selected input marks this managed destination as sensitive.
-/// Unknown destinations stay redacted because their sensitivity has not been established.
+/// A visible span needs an exact non-sensitive binding. A sensitive ancestor
+/// or descendant on the same target also protects the span.
 pub(crate) fn managed_property_value_is_sensitive(
     prepared: &PreparedConfiguration,
     app_id: &str,
@@ -1049,8 +1052,17 @@ pub(crate) fn managed_property_value_is_sensitive(
     let Some(app_definitions) = prepared.admitted_app_definitions.as_deref() else {
         return true;
     };
-    let mut found = false;
-    let mut sensitive = false;
+    let overlaps = |other: &[String]| other.starts_with(path) || path.starts_with(other);
+    if prepared
+        .sensitive_configuration_paths
+        .iter()
+        .any(|binding| {
+            binding.app_id == app_id && binding.target_id == target_id && overlaps(&binding.path)
+        })
+    {
+        return true;
+    }
+    let mut exact_match = false;
     for recommendation in &prepared.managed_property_recommendations {
         if recommendation.app_id != app_id {
             continue;
@@ -1070,12 +1082,15 @@ pub(crate) fn managed_property_value_is_sensitive(
         else {
             return true;
         };
-        if configuration.target == target_id && property.path == path {
-            found = true;
-            sensitive |= recommendation.sensitive;
+        if configuration.target != target_id {
+            continue;
         }
+        if recommendation.sensitive && overlaps(&property.path) {
+            return true;
+        }
+        exact_match |= property.path == path;
     }
-    !found || sensitive
+    !exact_match
 }
 
 fn configuration_diagnostic(
@@ -1329,7 +1344,7 @@ pub(crate) fn prepare_confirmed_saved_configuration_from_catalog_with_templates(
         None => capture_confirmed_external_templates(&prepared)?,
     };
     prepared.managed_property_recommendations =
-        resolve_confirmed_managed_property_recommendations(&prepared, confirmation, admitted)?;
+        resolve_confirmed_managed_property_recommendations(&mut prepared, confirmation, admitted)?;
     Ok(prepared)
 }
 
@@ -1455,7 +1470,7 @@ fn capture_confirmed_external_templates(
 }
 
 fn resolve_confirmed_managed_property_recommendations(
-    prepared: &PreparedConfiguration,
+    prepared: &mut PreparedConfiguration,
     confirmation: &CurrentProfileConfirmation,
     admitted: &ConfirmedSavedCatalog,
 ) -> Result<Vec<ManagedPropertyRecommendationDescription>, &'static str> {
@@ -1468,7 +1483,7 @@ fn resolve_confirmed_managed_property_recommendations(
         std::collections::BTreeMap<String, Value>,
     >::new();
     let mut explicit_details = std::collections::BTreeMap::new();
-    let mut recommendation_sensitivity = std::collections::BTreeMap::new();
+    let mut sensitive_paths = BTreeSet::new();
     for recipe_id in &prepared.expanded_recipe_refs {
         let Some(recipe) = prepared
             .recipes
@@ -1498,13 +1513,6 @@ fn resolve_confirmed_managed_property_recommendations(
                 property_id,
             )
             .map_err(|_| "saved_configuration_repair_required")?;
-            if config
-                .properties
-                .get(property_id)
-                .is_some_and(|exposure| exposure.override_operation.is_some())
-            {
-                continue;
-            }
             let selected_input = match &config.base {
                 crate::model::RecipeConfigurationBaseV1::Template(_) => {
                     crate::configuration_renderer::
@@ -1538,13 +1546,22 @@ fn resolve_confirmed_managed_property_recommendations(
             let Some(input_id) = selected_input else {
                 continue;
             };
-            recommendation_sensitivity.insert(
-                (identity.clone(), recipe.id.clone()),
-                recipe
-                    .inputs
-                    .get(&input_id)
-                    .is_some_and(|declaration| declaration.sensitive),
-            );
+            if recipe
+                .inputs
+                .get(&input_id)
+                .is_some_and(|input| input.sensitive)
+            {
+                sensitive_paths.insert(identity.clone());
+            }
+            // An override replaces the selected input's value, but the old
+            // target can still contain bytes supplied by that input.
+            if config
+                .properties
+                .get(property_id)
+                .is_some_and(|exposure| exposure.override_operation.is_some())
+            {
+                continue;
+            }
             let Some(binding) =
                 prepared
                     .binding_resolution
@@ -1582,10 +1599,6 @@ fn resolve_confirmed_managed_property_recommendations(
                     config.configuration.clone(),
                     property_id.clone(),
                     value.clone(),
-                    recipe
-                        .inputs
-                        .get(&input_id)
-                        .is_some_and(|declaration| declaration.sensitive),
                 ),
             );
         }
@@ -1631,12 +1644,7 @@ fn resolve_confirmed_managed_property_recommendations(
                     .find(|recipe_id| sources.contains_key(*recipe_id))
                     .cloned()
             });
-            let sensitive = recommendation_sensitivity
-                .iter()
-                .any(|((candidate, _recipe_id), sensitive)| candidate == &identity && *sensitive)
-                || explicit_details
-                    .get(&identity)
-                    .is_some_and(|details| details.4);
+            let sensitive = sensitive_paths.contains(&identity);
             ManagedPropertyRecommendationDescription {
                 profile_id: recommendation.provenance.profile_id,
                 plan_id: recommendation.provenance.plan_id,
@@ -1670,17 +1678,11 @@ fn resolve_confirmed_managed_property_recommendations(
             }
         })
         .collect::<Vec<_>>();
-    for (identity, (recipe_id, configuration_id, property_id, value, sensitive)) in explicit_details
-    {
+    for (identity, (recipe_id, configuration_id, property_id, value)) in explicit_details {
         if resolved_ids.contains(&identity) {
             continue;
         }
-        let sensitive = sensitive
-            || recommendation_sensitivity
-                .iter()
-                .any(|((candidate, _), source_sensitive)| {
-                    candidate == &identity && *source_sensitive
-                });
+        let sensitive = sensitive_paths.contains(&identity);
         descriptions.push(ManagedPropertyRecommendationDescription {
             profile_id: confirmation.profile_id.clone(),
             plan_id: confirmation.device_plan_id.clone(),
@@ -1700,6 +1702,7 @@ fn resolve_confirmed_managed_property_recommendations(
             sensitive,
         });
     }
+    prepared.sensitive_configuration_paths = sensitive_paths;
     Ok(descriptions)
 }
 
@@ -1950,6 +1953,7 @@ fn prepare_loaded_configuration(
         catalog: request.catalog,
         admitted_configuration_template_bytes: std::collections::BTreeMap::new(),
         admitted_app_definitions: None,
+        sensitive_configuration_paths: BTreeSet::new(),
         managed_property_recommendations: Vec::new(),
         effective_device_plan,
         recipes,
@@ -3875,6 +3879,79 @@ mod tests {
             recommendation.override_recipe_id.as_deref(),
             Some("shared.recipe")
         );
+    }
+
+    #[test]
+    fn sensitive_template_default_protects_a_recommended_child_without_a_parent_recommendation() {
+        let (temp, catalog, mut saved, template) = external_user_template_fixture();
+        let root = catalog.root();
+        fs::write(&template, r#"{"auth":"{{emuchef:mode}}"}"#).unwrap();
+        let child_template = temp.path().join("child.json");
+        fs::write(&child_template, r#"{"auth":{"token":"{{emuchef:mode}}"}}"#).unwrap();
+        let recipe_path = root.join("recipes/shared.yaml");
+        let mut parent: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        let mut child = parent.clone();
+        parent["inputs"]["mode"]["sensitive"] = true.into();
+        child["id"] = "child.recipe".into();
+        child["config"]["configuration"] = "child".into();
+        fs::write(recipe_path, serde_yaml::to_string(&parent).unwrap()).unwrap();
+        fs::write(
+            root.join("recipes/child.yaml"),
+            serde_yaml::to_string(&child).unwrap(),
+        )
+        .unwrap();
+        let app_path = root.join("apps/test.app.yaml");
+        let mut app: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&app_path).unwrap()).unwrap();
+        let main = &mut app["configurations"]["main"];
+        main["format"] = "json/v1".into();
+        main["managed_properties"]["mode"]["path"] = serde_yaml::to_value(["auth"]).unwrap();
+        let mut nested = main.clone();
+        nested["managed_properties"]["mode"]["path"] =
+            serde_yaml::to_value(["auth", "token"]).unwrap();
+        app["configurations"]["child"] = nested;
+        fs::write(app_path, serde_yaml::to_string(&app).unwrap()).unwrap();
+        let plan_path = root.join("device_plans/plan.alpha.yaml");
+        let mut plan: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&plan_path).unwrap()).unwrap();
+        plan["recipes"].as_sequence_mut().unwrap().push(
+            serde_yaml::from_str("{recipe_ref: child.recipe, selected_by_default: true}").unwrap(),
+        );
+        plan["recommendations"][0]["recipe_ref"] = "child.recipe".into();
+        fs::write(plan_path, serde_yaml::to_string(&plan).unwrap()).unwrap();
+        saved.selected_recipes.push("child.recipe".into());
+        saved.bindings.shift_remove("shared.recipe/mode");
+        saved
+            .bindings
+            .insert("child.recipe/template_file".into(), json!(child_template));
+        user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            root,
+        )
+        .unwrap();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let admitted = ConfirmedSavedCatalog::capture(&catalog).unwrap();
+        let prepared = prepare_confirmed_saved_configuration_from_catalog(
+            saved_intent_request(catalog.clone(), "plan.alpha"),
+            saved,
+            &confirmation,
+            &admitted,
+        )
+        .unwrap();
+        let [row] = prepared.managed_property_recommendations.as_slice() else {
+            panic!("only the child has a recommendation")
+        };
+        assert_eq!(row.configuration_id, "child");
+        assert!(!row.sensitive);
+        assert!(managed_property_value_is_sensitive(
+            &prepared,
+            "test.app",
+            "config",
+            &["auth".into(), "token".into()]
+        ));
     }
 
     #[test]
