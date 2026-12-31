@@ -2540,81 +2540,28 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
                     &mut allow_commit,
                 )
             });
-            if let Some(outcome) = confirmed_commit_block_outcome(&result, commit_block.get()) {
-                return Ok(outcome);
-            }
-            let result = result?;
-            let status = self.copy_commit_read_operation_status(
-                selected_root,
-                destination_binding,
-                stage_root,
-                helper_path,
-                operation_id,
-                "create",
-                expected_source_sha256,
-                expected_source_length,
-                "absent",
-                0,
-            )?;
-            let remote_outcome = match status {
-                VerifiedOperationStatus::Complete => super::CopyCommitRemoteOutcome::VerifiedWrite,
-                VerifiedOperationStatus::Aborted => {
-                    super::CopyCommitRemoteOutcome::AbortedBeforeWrite
-                }
-                VerifiedOperationStatus::PartialWriteTerminal => {
-                    super::CopyCommitRemoteOutcome::PartialWriteTerminal
-                }
+            let read_status = || {
+                self.copy_commit_read_operation_status(
+                    selected_root,
+                    destination_binding,
+                    stage_root,
+                    helper_path,
+                    operation_id,
+                    "create",
+                    expected_source_sha256,
+                    expected_source_length,
+                    "absent",
+                    0,
+                )
             };
-            after_remote_quiescent(remote_outcome).map_err(AdbCommandError::Resolution)?;
-            if status == VerifiedOperationStatus::PartialWriteTerminal {
-                return Ok(super::CopyCommitConfigurationWriteOutcome::PartialWriteTerminal);
-            }
-            if status == VerifiedOperationStatus::Aborted && result.returncode == 0 {
-                return Err(AdbCommandError::Resolution(
-                    "remote create helper exited without completing the reviewed write".to_string(),
-                ));
-            }
-            match result.returncode {
-                0 => {
-                    if status != VerifiedOperationStatus::Complete {
-                        return Err(AdbCommandError::Resolution(
-                            "remote create helper did not record verified completion".to_string(),
-                        ));
-                    }
-                    let mut fields = result.stdout.split_whitespace();
-                    let marker = fields.next();
-                    let byte_length = fields.next().and_then(|value| value.parse::<u64>().ok());
-                    let digest = fields.next();
-                    let write_state = fields.next();
-                    let flush_state = fields.next();
-                    if marker == Some("CREATED")
-                        && byte_length == Some(expected_source_length)
-                        && digest == Some(expected_source_sha256)
-                        && write_state == Some("write=complete")
-                        && flush_state == Some("flush=complete")
-                        && fields.next().is_none()
-                    {
-                        Ok(
-                            super::CopyCommitConfigurationWriteOutcome::CreatedVerified {
-                                sha256: expected_source_sha256.to_string(),
-                                byte_length: expected_source_length,
-                            },
-                        )
-                    } else {
-                        Ok(super::CopyCommitConfigurationWriteOutcome::PartialWriteUnverified)
-                    }
-                }
-                returncode => {
-                    match Self::copy_commit_create_file_outcome_for_return_code(returncode) {
-                        Some(outcome) => Ok(outcome),
-                        None => Err(AdbCommandError::CommandFailed {
-                            args: result.args,
-                            returncode,
-                            stderr: result.stderr,
-                        }),
-                    }
-                }
-            }
+            Self::finish_configuration_write(
+                result, commit_block.get(), read_status, &expected_ready,
+                &format!("{expected_ready}CREATED {expected_source_length} {expected_source_sha256} write=complete flush=complete\n"),
+                super::CopyCommitConfigurationWriteOutcome::CreatedVerified {
+                    sha256: expected_source_sha256.to_string(), byte_length: expected_source_length,
+                },
+                after_remote_quiescent,
+            )
         }
     }
 
@@ -2741,86 +2688,97 @@ impl<E: AdbCommandExecutor> RealAdbDevice<E> {
                     &mut allow_commit,
                 )
             });
-            if let Some(outcome) = confirmed_commit_block_outcome(&result, commit_block.get()) {
-                return Ok(outcome);
-            }
-            let result = result?;
-            let status = self.copy_commit_read_operation_status(
-                selected_root,
-                destination_binding,
-                stage_root,
-                helper_path,
-                operation_id,
-                "replace",
-                expected_source_sha256,
-                expected_source_length,
-                expected_original_sha256,
-                expected_original_length,
-            )?;
-            let remote_outcome = match status {
-                VerifiedOperationStatus::Complete => super::CopyCommitRemoteOutcome::VerifiedWrite,
-                VerifiedOperationStatus::Aborted => {
-                    super::CopyCommitRemoteOutcome::AbortedBeforeWrite
-                }
-                VerifiedOperationStatus::PartialWriteTerminal => {
-                    super::CopyCommitRemoteOutcome::PartialWriteTerminal
-                }
-            };
-            after_remote_quiescent(remote_outcome).map_err(AdbCommandError::Resolution)?;
-            if status == VerifiedOperationStatus::PartialWriteTerminal {
-                return Ok(super::CopyCommitConfigurationWriteOutcome::PartialWriteTerminal);
-            }
-            if status == VerifiedOperationStatus::Aborted && result.returncode == 0 {
-                return Err(AdbCommandError::Resolution(
-                    "remote replacement helper exited without completing the reviewed write"
-                        .to_string(),
-                ));
-            }
-            if result.returncode != 0 {
-                return match Self::copy_commit_create_file_outcome_for_return_code(
-                    result.returncode,
-                ) {
-                    Some(outcome) => Ok(outcome),
-                    None => Err(AdbCommandError::CommandFailed {
-                        args: result.args,
-                        returncode: result.returncode,
-                        stderr: result.stderr,
-                    }),
-                };
-            }
-            if status != VerifiedOperationStatus::Complete {
-                return Err(AdbCommandError::Resolution(
-                    "remote replacement helper did not record verified completion".to_string(),
-                ));
-            }
-
-            let replacement_line = result
-                .stdout
-                .lines()
-                .find(|line| line.starts_with("REPLACED "));
-            let mut fields = replacement_line.unwrap_or_default().split_whitespace();
-            let marker = fields.next();
-            let byte_length = fields.next().and_then(|value| value.parse::<u64>().ok());
-            let digest = fields.next();
-            let write_status = fields.next();
-            let flush_status = fields.next();
-            if marker == Some("REPLACED")
-                && digest == Some(expected_source_sha256)
-                && byte_length == Some(expected_source_length)
-                && write_status == Some("write=complete")
-                && flush_status == Some("flush=complete")
-                && fields.next().is_none()
-            {
-                Ok(
-                    super::CopyCommitConfigurationWriteOutcome::ReplacedVerified {
-                        sha256: expected_source_sha256.to_string(),
-                        byte_length: expected_source_length,
-                    },
+            let read_status = || {
+                self.copy_commit_read_operation_status(
+                    selected_root,
+                    destination_binding,
+                    stage_root,
+                    helper_path,
+                    operation_id,
+                    "replace",
+                    expected_source_sha256,
+                    expected_source_length,
+                    expected_original_sha256,
+                    expected_original_length,
                 )
-            } else {
-                Ok(super::CopyCommitConfigurationWriteOutcome::PartialWriteUnverified)
-            }
+            };
+            Self::finish_configuration_write(
+                result, commit_block.get(), read_status, &expected_ready,
+                &format!("{expected_ready}REPLACED {expected_source_length} {expected_source_sha256} write=complete flush=complete\n"),
+                super::CopyCommitConfigurationWriteOutcome::ReplacedVerified {
+                    sha256: expected_source_sha256.to_string(), byte_length: expected_source_length,
+                },
+                after_remote_quiescent,
+            )
         }
+    }
+
+    /// Check both sources of evidence before recording a terminal fence.
+    /// The owned process retains the READY frame in its captured output.
+    #[cfg(any(
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
+    fn finish_configuration_write(
+        result: Result<AdbCommandResult, AdbCommandError>,
+        commit_block: Option<AppCommitBlockReason>,
+        mut read_status: impl FnMut() -> Result<VerifiedOperationStatus, AdbCommandError>,
+        expected_ready: &str,
+        expected_output: &str,
+        verified: super::CopyCommitConfigurationWriteOutcome,
+        after_remote_quiescent: &mut dyn FnMut(
+            super::CopyCommitRemoteOutcome,
+        ) -> Result<(), String>,
+    ) -> Result<super::CopyCommitConfigurationWriteOutcome, AdbCommandError> {
+        use super::{CopyCommitConfigurationWriteOutcome, CopyCommitRemoteOutcome};
+        if confirmed_configuration_abort(&result, commit_block, &mut read_status) {
+            after_remote_quiescent(CopyCommitRemoteOutcome::AbortedBeforeWrite)
+                .map_err(AdbCommandError::Resolution)?;
+            if let Some(reason) = commit_block {
+                return Ok(reason.outcome());
+            }
+            // A pre-READY abort proves no write, but does not identify the cause.
+        }
+        let result = result?;
+        let (remote, outcome) = match read_status()? {
+            VerifiedOperationStatus::Complete
+                if result.returncode == 0 && result.stdout == expected_output =>
+            {
+                (CopyCommitRemoteOutcome::VerifiedWrite, Ok(verified))
+            }
+            VerifiedOperationStatus::Aborted
+                if result.stdout == expected_ready
+                    && (result.returncode == 1
+                        || (result.returncode == 10
+                            && matches!(
+                                verified,
+                                CopyCommitConfigurationWriteOutcome::CreatedVerified { .. }
+                            ))) =>
+            {
+                (
+                    CopyCommitRemoteOutcome::AbortedBeforeWrite,
+                    Self::copy_commit_create_file_outcome_for_return_code(result.returncode)
+                        .ok_or_else(|| command_failed(&result)),
+                )
+            }
+            VerifiedOperationStatus::PartialWriteTerminal
+                if result.returncode != 0 && result.stdout == expected_ready =>
+            {
+                (
+                    CopyCommitRemoteOutcome::PartialWriteTerminal,
+                    Ok(CopyCommitConfigurationWriteOutcome::PartialWriteTerminal),
+                )
+            }
+            _ if result.returncode != 0 => return Err(command_failed(&result)),
+            _ => {
+                return Err(AdbCommandError::Resolution(
+                    "configuration helper output conflicts with the reviewed operation status"
+                        .to_string(),
+                ))
+            }
+        };
+        after_remote_quiescent(remote).map_err(AdbCommandError::Resolution)?;
+        outcome
     }
 
     #[cfg(any(
@@ -3331,21 +3289,25 @@ impl AppCommitBlockReason {
     feature = "android-copy-commit-helper",
     restricted_execution_copy_commit_helper
 ))]
-fn confirmed_commit_block_outcome(
+fn confirmed_configuration_abort(
     result: &Result<AdbCommandResult, AdbCommandError>,
     reason: Option<AppCommitBlockReason>,
-) -> Option<super::CopyCommitConfigurationWriteOutcome> {
-    if matches!(
-        result.as_ref(),
-        Err(AdbCommandError::ProcessFailed {
-            cleanup: ProcessCleanup::Confirmed,
-            ..
-        })
-    ) {
-        reason.map(AppCommitBlockReason::outcome)
-    } else {
-        None
-    }
+    read_status: impl FnOnce() -> Result<VerifiedOperationStatus, AdbCommandError>,
+) -> bool {
+    // Local cleanup only confirms the child exited. Without an exact remote
+    // abort, propagate the original failure and leave the fence pending.
+    let Err(AdbCommandError::ProcessFailed {
+        kind,
+        cleanup: ProcessCleanup::Confirmed,
+    }) = result
+    else {
+        return false;
+    };
+    matches!(
+        (kind, reason),
+        (ProcessFailureKind::ProtocolReady, None)
+            | (ProcessFailureKind::ProtocolCommitPreparation, Some(_))
+    ) && matches!(read_status(), Ok(VerifiedOperationStatus::Aborted))
 }
 
 #[cfg(any(
@@ -5507,30 +5469,294 @@ Internal storage (/storage/emulated/0) total size: 32000000000 (30517 MiB)\n";
     }
 
     #[test]
-    fn commit_quiescence_failure_is_reported_only_after_helper_cleanup_is_confirmed() {
+    fn commit_refusal_queries_remote_status_only_before_commit_with_confirmed_cleanup() {
         let confirmed: Result<AdbCommandResult, AdbCommandError> =
             Err(AdbCommandError::ProcessFailed {
                 kind: ProcessFailureKind::ProtocolCommitPreparation,
                 cleanup: ProcessCleanup::Confirmed,
             });
-        assert_eq!(
-            confirmed_commit_block_outcome(&confirmed, Some(AppCommitBlockReason::Running)),
-            Some(super::super::CopyCommitConfigurationWriteOutcome::AppStillRunning)
-        );
-        assert_eq!(
-            confirmed_commit_block_outcome(&confirmed, Some(AppCommitBlockReason::Unverified)),
-            Some(super::super::CopyCommitConfigurationWriteOutcome::AppStateUnverified)
-        );
+        use super::super::CopyCommitConfigurationWriteOutcome;
+        for (reason, outcome) in [
+            (
+                AppCommitBlockReason::Running,
+                CopyCommitConfigurationWriteOutcome::AppStillRunning,
+            ),
+            (
+                AppCommitBlockReason::Unverified,
+                CopyCommitConfigurationWriteOutcome::AppStateUnverified,
+            ),
+        ] {
+            assert!(confirmed_configuration_abort(
+                &confirmed,
+                Some(reason),
+                || Ok(VerifiedOperationStatus::Aborted)
+            ));
+            assert_eq!(reason.outcome(), outcome);
+        }
 
-        let uncertain: Result<AdbCommandResult, AdbCommandError> =
-            Err(AdbCommandError::ProcessFailed {
-                kind: ProcessFailureKind::ProtocolCommitPreparation,
-                cleanup: ProcessCleanup::Uncertain,
-            });
-        assert_eq!(
-            confirmed_commit_block_outcome(&uncertain, Some(AppCommitBlockReason::Running)),
-            None
-        );
+        let unexpected_query = || panic!("no status query for an unrelated or uncertain failure");
+        assert!(!confirmed_configuration_abort(
+            &confirmed,
+            None,
+            unexpected_query
+        ));
+        for (kind, cleanup) in [
+            (ProcessFailureKind::ProtocolReady, ProcessCleanup::Uncertain),
+            (
+                ProcessFailureKind::ProtocolCommitPreparation,
+                ProcessCleanup::Uncertain,
+            ),
+            (ProcessFailureKind::Cancelled, ProcessCleanup::Confirmed),
+            (ProcessFailureKind::ProtocolWrite, ProcessCleanup::Confirmed),
+        ] {
+            let failure = Err(AdbCommandError::ProcessFailed { kind, cleanup });
+            for reason in [None, Some(AppCommitBlockReason::Running)] {
+                assert!(!confirmed_configuration_abort(
+                    &failure,
+                    reason,
+                    unexpected_query
+                ));
+            }
+        }
+    }
+
+    #[cfg(any(
+        feature = "android-copy-commit-helper",
+        restricted_execution_copy_commit_helper
+    ))]
+    #[test]
+    fn configuration_commit_requires_matching_status_and_helper_output() {
+        use super::super::{CopyCommitConfigurationWriteOutcome, CopyCommitRemoteOutcome};
+
+        let root = "/storage/emulated/0/Android/data/com.retroarch.aarch64/files";
+        let binding = serde_json::json!({
+            "canonicalPath": root, "parentIdentity": "253:102", "selectedIdentity": "253:103"
+        })
+        .to_string();
+        let source = "a".repeat(64);
+        let original = "b".repeat(64);
+        let package = "package:com.retroarch.aarch64 uid:10123\n";
+        for action in ["create", "replace"] {
+            let prior = if action == "create" {
+                "absent 0".to_owned()
+            } else {
+                format!("{original} 9")
+            };
+            let abort = format!("STATUS 1 op-1 {action} aborted retroarch.cfg {source} 12 {prior} unknown 0 none none\n");
+            let complete = format!("STATUS 1 op-1 {action} complete retroarch.cfg {source} 12 {prior} {source} 12 complete complete\n");
+            let run = |running: bool, helper_exit: i32, stdout: &str, status: &str| {
+                let mut executor = FakeAdbCommandExecutor::default();
+                let ready_seen = stdout.starts_with("READY op-1\n");
+                let binding_probes = [
+                    "2000",
+                    "/storage/self/primary",
+                    "/storage/emulated/0",
+                    root,
+                    "253:102",
+                    "253:103",
+                ];
+                for output in binding_probes.into_iter().chain([
+                    "uid=0(root) gid=0(root) context=u:r:su:s0\n",
+                    package,
+                    "UID PID NAME\n1000 7 system_server\n",
+                ]) {
+                    executor.push_completed(0, output, "");
+                }
+                executor.push_completed(helper_exit, stdout, "");
+                if ready_seen {
+                    executor.push_completed(0, package, "");
+                    let table = if running {
+                        "UID PID NAME\n10123 42 com.retroarch.aarch64\n"
+                    } else {
+                        "UID PID NAME\n1000 7 system_server\n"
+                    };
+                    executor.push_completed(0, table, "");
+                }
+                for output in binding_probes {
+                    executor.push_completed(0, output, "");
+                }
+                executor.push_completed(i32::from(status.is_empty()), status, "");
+                let mut device = RealAdbDevice::with_executor("fake-adb", Some("serial"), executor);
+                device.configure_root_authority(true);
+                let mut dispatched = false;
+                let mut terminal = Vec::new();
+                let mut before = || {
+                    dispatched = true;
+                    Ok(())
+                };
+                let mut after = |outcome| {
+                    terminal.push(outcome);
+                    Ok(())
+                };
+                let result = if action == "create" {
+                    device.copy_commit_create_file_exclusive(
+                        root,
+                        &binding,
+                        "/stage",
+                        "/stage/helper",
+                        "retroarch.cfg",
+                        "com.retroarch.aarch64",
+                        0,
+                        "absent",
+                        &source,
+                        12,
+                        "op-1",
+                        &mut before,
+                        &mut after,
+                    )
+                } else {
+                    device.copy_commit_replace_retroarch_config(
+                        root,
+                        &binding,
+                        "/stage",
+                        "/stage/helper",
+                        "retroarch.cfg",
+                        "com.retroarch.aarch64",
+                        0,
+                        &original,
+                        9,
+                        &source,
+                        12,
+                        "op-1",
+                        &mut before,
+                        &mut after,
+                    )
+                };
+                let executor = device.command_executor();
+                assert!(dispatched, "{action}: {result:?}");
+                assert_eq!(
+                    executor.ready_commit_frames().is_empty(),
+                    running || !ready_seen
+                );
+                assert!(
+                    executor
+                        .calls()
+                        .last()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .ends_with("operation-status op-1 v1"),
+                    "{action}: {result:?}"
+                );
+                (result, terminal)
+            };
+            for status in [
+                abort.clone(),
+                abort.replace("op-1", "op-2"),
+                abort.replace(" 12 ", " 13 "),
+                abort.replace(&prior, "other 9"),
+                abort.replace("aborted", "ready"),
+                abort.replace("aborted", "commit_pending"),
+                abort
+                    .replace("aborted", "failed")
+                    .replace("none none", "unknown unknown"),
+                complete.clone(),
+                String::new(),
+            ] {
+                let (result, terminal) =
+                    run(false, if action == "create" { 10 } else { 1 }, "", &status);
+                assert_eq!(
+                    result,
+                    Err(AdbCommandError::ProcessFailed {
+                        kind: ProcessFailureKind::ProtocolReady,
+                        cleanup: ProcessCleanup::Confirmed,
+                    })
+                );
+                if status == abort {
+                    assert_eq!(terminal, [CopyCommitRemoteOutcome::AbortedBeforeWrite]);
+                } else {
+                    assert!(terminal.is_empty());
+                }
+                let (result, terminal) = run(true, 0, "READY op-1\n", &status);
+                if status == abort {
+                    assert_eq!(terminal, [CopyCommitRemoteOutcome::AbortedBeforeWrite]);
+                    assert_eq!(
+                        result,
+                        Ok(CopyCommitConfigurationWriteOutcome::AppStillRunning)
+                    );
+                } else {
+                    assert!(terminal.is_empty());
+                    assert_eq!(
+                        result,
+                        Err(AdbCommandError::ProcessFailed {
+                            kind: ProcessFailureKind::ProtocolCommitPreparation,
+                            cleanup: ProcessCleanup::Confirmed,
+                        })
+                    );
+                }
+            }
+            let (marker, expected) = if action == "create" {
+                (
+                    "CREATED",
+                    CopyCommitConfigurationWriteOutcome::CreatedVerified {
+                        sha256: source.clone(),
+                        byte_length: 12,
+                    },
+                )
+            } else {
+                (
+                    "REPLACED",
+                    CopyCommitConfigurationWriteOutcome::ReplacedVerified {
+                        sha256: source.clone(),
+                        byte_length: 12,
+                    },
+                )
+            };
+            let output =
+                format!("READY op-1\n{marker} 12 {source} write=complete flush=complete\n");
+            let (result, terminal) = run(false, 0, &output, &complete);
+            assert_eq!(terminal, [CopyCommitRemoteOutcome::VerifiedWrite]);
+            assert_eq!(result, Ok(expected));
+            let ready = "READY op-1\n";
+            let (result, terminal) = run(false, 1, ready, &abort);
+            assert!(matches!(result, Err(AdbCommandError::CommandFailed { .. })));
+            assert_eq!(terminal, [CopyCommitRemoteOutcome::AbortedBeforeWrite]);
+            let (result, terminal) = run(false, 10, ready, &abort);
+            if action == "create" {
+                assert_eq!(
+                    result,
+                    Ok(CopyCommitConfigurationWriteOutcome::TargetAlreadyExists)
+                );
+                assert_eq!(terminal, [CopyCommitRemoteOutcome::AbortedBeforeWrite]);
+            } else {
+                assert!(result.is_err() && terminal.is_empty());
+            }
+            let partial = abort
+                .replace("aborted", "failed")
+                .replace("none none", "unknown unknown");
+            let (result, terminal) = run(
+                false,
+                if action == "create" { 12 } else { 1 },
+                ready,
+                &partial,
+            );
+            assert_eq!(
+                result,
+                Ok(CopyCommitConfigurationWriteOutcome::PartialWriteTerminal)
+            );
+            assert_eq!(terminal, [CopyCommitRemoteOutcome::PartialWriteTerminal]);
+            for (code, stdout, status) in [
+                (0, output.as_str(), &abort),
+                (0, ready, &abort),
+                (1, &output, &abort),
+                (11, ready, &abort),
+                (12, ready, &abort),
+                (1, &output, &complete),
+                (0, &output, &partial),
+            ] {
+                let (result, terminal) = run(false, code, stdout, status);
+                assert!(
+                    result.is_err() && terminal.is_empty(),
+                    "{action} {code}: {terminal:?}"
+                );
+            }
+            for malformed in [output.replace(" 12 ", " 13 "), format!("{output}extra\n")] {
+                let (result, terminal) = run(false, 0, &malformed, &complete);
+                assert!(result.is_err() && terminal.is_empty());
+            }
+            let (result, terminal) = run(false, 0, &output, &complete.replace("op-1", "op-2"));
+            assert!(result.is_err() && terminal.is_empty());
+        }
     }
 
     #[test]

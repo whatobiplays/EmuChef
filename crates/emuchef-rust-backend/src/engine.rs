@@ -123,10 +123,13 @@ impl Engine {
             .map_err(EngineError::device_identity)
     }
 
-    /// Runs the internal Engine ROM command and keeps mutation authority inside the Engine.
+    /// Runs an internal Engine command and keeps mutation authority inside the Engine.
     pub(crate) fn run_rom_cli(args: &[String]) -> crate::ProcessOutput {
         if args.first().map(String::as_str) == Some("setup") {
             return setup_session::run_setup_cli(&args[1..]);
+        }
+        if args.first().map(String::as_str) == Some("config") {
+            return setup_session::run_setup_cli(args);
         }
         rom::run_cli(args)
     }
@@ -405,6 +408,8 @@ mod adb_identity;
 mod adb_protocol;
 mod adb_server;
 mod cancellation;
+mod configuration_apply;
+mod configuration_document;
 #[cfg(all(
     test,
     any(

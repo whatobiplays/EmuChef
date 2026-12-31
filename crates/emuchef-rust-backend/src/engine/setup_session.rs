@@ -9,6 +9,9 @@ use super::adb_server::DirectAdbServer;
 use crate::catalog_source::{capture_saved_setup_catalog, CatalogIdentity, CatalogSnapshot};
 use crate::device_probe::{detected_facts_from_getprop_output, DetectedDeviceFacts};
 use crate::device_storage::{DeviceVolume, VolumeKind as DeviceVolumeKind, VolumeStatus};
+use crate::executor::adb::{
+    probe_root_with_route, ProcessAdbCommandExecutor, RootProbeEvidence, RootProbeOutcome,
+};
 use crate::planner_device_plan::DevicePlanInventory;
 use crate::storage_targets::StorageTargetVolumeKind;
 use serde::Deserialize;
@@ -37,6 +40,12 @@ fn run_setup_cli_with_io<R: BufRead, W: Write>(
         stdout: String::new(),
         stderr: format!("{message}\n"),
     };
+    if args.first().map(String::as_str) == Some("config") {
+        if args.get(1).map(String::as_str) != Some("apply") {
+            return error(crate::engine::configuration_apply::USAGE.to_string(), 2);
+        }
+        return run_configuration_apply_cli_with_io(&args[2..], input, output);
+    }
     if args.first().map(String::as_str) != Some("describe") {
         return error(setup_usage().to_string(), 2);
     }
@@ -59,6 +68,378 @@ fn run_setup_cli_with_io<R: BufRead, W: Write>(
                 1
             },
         ),
+    }
+}
+
+fn run_configuration_apply_cli_with_io<R: BufRead, W: Write>(
+    args: &[String],
+    input: &mut R,
+    output: &mut W,
+) -> crate::ProcessOutput {
+    let options = match crate::engine::configuration_apply::ApplyOptions::parse(args) {
+        Ok(options) => options,
+        Err(()) => return setup_apply_failure(2, crate::engine::configuration_apply::USAGE),
+    };
+    let request = match crate::engine::configuration_apply::read_request(&options.request_path) {
+        Ok(request) => request,
+        Err(()) => return setup_apply_failure(2, "configuration request is invalid"),
+    };
+    if !crate::engine::configuration_apply::request_version_is_supported(&request) {
+        return setup_apply_failure(2, "unsupported configuration request version");
+    }
+
+    let mut engine = match crate::engine::Engine::open() {
+        Ok(engine) => engine,
+        Err(_) => return setup_apply_failure(1, "Engine admission is unavailable"),
+    };
+    if engine.ensure_admission_clear().is_err() {
+        return setup_apply_failure(1, "Engine admission is blocked by unresolved work");
+    }
+    let catalog = match CatalogSnapshot::legacy_local(&options.catalog_root) {
+        Ok(catalog) => catalog,
+        Err(_) => return setup_apply_failure(1, "Catalog source is unavailable"),
+    };
+    let captured = match capture_saved_setup_catalog(catalog.root()) {
+        Ok(captured) => captured,
+        Err(error) => return setup_apply_failure(1, error.code()),
+    };
+    let admitted =
+        match crate::runtime_configuration::ConfirmedSavedCatalog::from_captured(captured) {
+            Ok(admitted) => admitted,
+            Err(error) => return setup_apply_failure(1, error.code()),
+        };
+    let server = match DirectAdbServer::connect(Some(&options.adb_path)) {
+        Ok(server) => server,
+        Err(_) => return setup_apply_failure(1, "The pinned ADB server could not be observed"),
+    };
+    let catalog_observation = match CatalogObservation::new(
+        catalog.identity().cloned(),
+        admitted.captured().content_sha256(),
+    ) {
+        Ok(observation) => observation,
+        Err(_) => return setup_apply_failure(1, "Catalog identity does not match its content"),
+    };
+    let session = match SetupSession::begin(
+        &server,
+        &options.serial,
+        admitted.inventory().clone(),
+        catalog_observation,
+    ) {
+        Ok(session) => session,
+        Err(_) => return setup_apply_failure(1, "Current setup observation is unavailable"),
+    };
+    let serial = options.serial.clone();
+    let expected_transport_id = session.observation.device.transport_id;
+    let mut observe = || {
+        SessionObservation::capture_with_catalog(&server, &serial, || {
+            current_catalog_observation(&catalog).map_err(|_| SessionError::ObservationUnavailable)
+        })
+    };
+    let mut observe_storage = || {
+        let transport = server
+            .select_transport_for_serial(&serial)
+            .map_err(|_| SessionError::ObservationUnavailable)?;
+        if transport.transport_id != expected_transport_id {
+            return Err(SessionError::SessionChanged);
+        }
+        let volumes = super::rom::inspect_device_volumes(&server, &transport)
+            .map_err(|_| SessionError::StorageEvidenceUnavailable)?;
+        let current_transport = server
+            .select_transport_for_serial(&serial)
+            .map_err(|_| SessionError::ObservationUnavailable)?;
+        if current_transport.serial != serial
+            || current_transport.transport_id != expected_transport_id
+        {
+            return Err(SessionError::SessionChanged);
+        }
+        Ok(volumes)
+    };
+    let mut observations = SetupObservationCallbacks {
+        session: &mut observe,
+        storage: &mut observe_storage,
+    };
+    let prepared = match prepare_confirmed_setup_from_admitted_session(
+        options.configuration_root.clone(),
+        options.saved_reference.clone(),
+        &catalog,
+        &admitted,
+        session,
+        (input, output),
+        &mut observations,
+    ) {
+        Ok(PreparedSetupResult::Ready(prepared)) => *prepared,
+        Ok(PreparedSetupResult::Blank { .. }) => {
+            return setup_apply_failure(1, "The selected saved setup has no configuration to apply")
+        }
+        Err((code, message, details)) => return setup_apply_error(code, &message, details, 1),
+    };
+    let selected_serial = prepared.session.observation.device.serial.clone();
+    let prepared_configuration = prepared.prepared.clone();
+    let confirmation = prepared.confirmation.clone();
+    let facts_serial = prepared.facts.serial.clone();
+    let catalog_sha256 = hex::encode(admitted.captured().content_sha256());
+    let mut prepared = prepared;
+    let mut root_probe = |adb_path: &str, serial: &str| {
+        let mut executor = ProcessAdbCommandExecutor::default();
+        probe_root_with_route(&mut executor, adb_path, serial)
+    };
+    let expected_adb_path = options.adb_path.to_string_lossy().into_owned();
+    let expected_serial = selected_serial.clone();
+    let mut app_process_probe =
+        |adb_path: &str,
+         package_id: &str,
+         android_user_id: u32,
+         target: &crate::planner::TargetDeviceBinding| {
+            if adb_path != expected_adb_path || target.serial != expected_serial {
+                return Err("selected app target does not match the active setup session".into());
+            }
+            let mut device = crate::executor::adb::RealAdbDevice::new(
+                adb_path.to_owned(),
+                Some(target.serial.clone()),
+            );
+            device.app_process_running_for_user(package_id, android_user_id)
+        };
+    let mut revalidate_setup = || revalidate_prepared_setup(&mut prepared, &mut observations);
+    run_prepared_configuration_apply_with(
+        &mut engine,
+        request,
+        &prepared_configuration,
+        &confirmation,
+        facts_serial.as_deref(),
+        &selected_serial,
+        &catalog_sha256,
+        &options,
+        &mut root_probe,
+        &mut revalidate_setup,
+        &mut app_process_probe,
+        crate::engine::configuration_apply::prepare_effect_from_confirmed_setup,
+        |engine, review| engine.consent_to(review),
+        |engine, consent| engine.admit_reviewed(consent),
+    )
+}
+
+/// Applies a configuration request using one freshly prepared setup session.
+/// The callbacks let the CLI use its live adapters and host tests use isolated fakes.
+/// It verifies the bound package is stopped before review and after consent; an
+/// unavailable process check blocks admission. A config step with declared
+/// prerequisites is refused when the session cannot prove they are complete.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_prepared_configuration_apply_with<P, R, Q, B, C, A, CE, AE>(
+    engine: &mut crate::engine::Engine,
+    request: crate::engine::configuration_apply::ConfigurationApplyRequest,
+    prepared: &crate::runtime_configuration::PreparedConfiguration,
+    confirmation: &crate::runtime_configuration::CurrentProfileConfirmation,
+    facts_serial: Option<&str>,
+    selected_serial: &str,
+    catalog_sha256: &str,
+    options: &crate::engine::configuration_apply::ApplyOptions,
+    mut root_probe: P,
+    mut revalidate_setup: R,
+    mut app_process_probe: Q,
+    prepare_effect: B,
+    consent_to: C,
+    admit_reviewed: A,
+) -> crate::ProcessOutput
+where
+    P: FnMut(&str, &str) -> RootProbeEvidence,
+    R: FnMut() -> Result<(), (&'static str, String, Value)>,
+    Q: FnMut(&str, &str, u32, &crate::planner::TargetDeviceBinding) -> Result<bool, String>,
+    B: FnOnce(
+        crate::engine::configuration_apply::ConfigurationApplyRequest,
+        crate::planner::ExecutionPlan,
+        &crate::runtime_configuration::PreparedConfiguration,
+        &crate::runtime_configuration::CurrentProfileConfirmation,
+        &str,
+        PathBuf,
+    )
+        -> Result<crate::engine::configuration_apply::ConfigurationApplyEffect, &'static str>,
+    C: FnMut(
+        &crate::engine::Engine,
+        super::reviewed::Review,
+    ) -> Result<super::reviewed::Consent, CE>,
+    A: FnMut(
+        &mut crate::engine::Engine,
+        &mut super::reviewed::Consent,
+    ) -> Result<super::reviewed::FinishedOperation, AE>,
+{
+    let Some(device_plan_parts) = prepared.device_plan_parts.as_ref() else {
+        return setup_apply_failure(1, "configuration_write_route_unavailable");
+    };
+    if device_plan_parts.device_profile_ref != confirmation.profile_id
+        || device_plan_parts.device_plan_ref != confirmation.device_plan_id
+        || !device_plan_parts.runtime_capabilities.root_shell
+        || !device_plan_parts.runtime_capabilities.app_data_write
+        || selected_serial != options.serial
+        || facts_serial != Some(selected_serial)
+    {
+        return setup_apply_failure(1, "configuration_write_route_unavailable");
+    }
+    let Some(adb_path) = options.adb_path.to_str() else {
+        return setup_apply_failure(1, "configuration_write_route_unavailable");
+    };
+    let profile_capabilities = device_plan_parts.runtime_capabilities.clone();
+    let initial_probe = root_probe(adb_path, selected_serial);
+    let runtime_availability = match configuration_apply_runtime_capability_availability(
+        &profile_capabilities,
+        &initial_probe,
+    ) {
+        Ok(availability) => availability,
+        Err(code) => return setup_apply_failure(1, code),
+    };
+    if let Err((code, message, details)) = revalidate_setup() {
+        return setup_apply_error(code, &message, details, 1);
+    }
+    let planned = match crate::runtime_configuration::plan_confirmed_saved_configuration_for_apply(
+        prepared,
+        confirmation,
+        runtime_availability.clone(),
+    ) {
+        Ok(planned) => planned,
+        Err(error) => return setup_apply_failure(1, error.code()),
+    };
+    let Some(mut plan) = planned.plan else {
+        let code = planned
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity == "error")
+            .map(|diagnostic| diagnostic.code.as_str())
+            .unwrap_or("configuration_apply_plan_unavailable");
+        return setup_apply_failure(1, code);
+    };
+    let mut configuration_steps = std::mem::take(&mut plan.steps)
+        .into_iter()
+        .filter(|step| {
+            step.type_name == "copy_files"
+                && step.app_id.as_deref() == Some("retroarch")
+                && crate::executor::retroarch_config_write_artifact_for_review(step).is_some()
+        })
+        .collect::<Vec<_>>();
+    if configuration_steps.len() != 1 {
+        return setup_apply_failure(1, "configuration_apply_plan_unavailable");
+    }
+    let configuration_step = configuration_steps.remove(0);
+    if !configuration_step.dependencies.is_empty() {
+        return setup_apply_failure(1, "configuration_apply_prerequisite_unverified");
+    }
+    plan.steps.push(configuration_step);
+    let Some(target_device) = plan.target_device.clone() else {
+        return setup_apply_failure(1, "configuration_write_route_unavailable");
+    };
+    if target_device.serial != selected_serial {
+        return setup_apply_failure(1, "configuration_write_route_unavailable");
+    }
+    let effect = match prepare_effect(
+        request,
+        plan,
+        prepared,
+        confirmation,
+        catalog_sha256,
+        options.adb_path.clone(),
+    ) {
+        Ok(effect) => effect,
+        Err(message) => return setup_apply_failure(1, message),
+    };
+    let (package_id, android_user_id) = effect.target_app_process_binding();
+    let package_id = package_id.to_owned();
+    if let Err((code, message, details)) = revalidate_setup() {
+        return setup_apply_error(code, &message, details, 1);
+    }
+    let initial_app_process =
+        app_process_probe(adb_path, &package_id, android_user_id, &target_device);
+    if let Err((code, message, details)) = revalidate_setup() {
+        return setup_apply_error(code, &message, details, 1);
+    }
+    match initial_app_process {
+        Ok(false) => {}
+        Ok(true) => return setup_apply_failure(1, "configuration_apply_app_running"),
+        Err(_) => return setup_apply_failure(1, "configuration_apply_app_process_unverified"),
+    }
+    let expected_runtime_availability = runtime_availability;
+    let selected_serial = selected_serial.to_owned();
+    let adb_path = adb_path.to_owned();
+    let revalidate = || {
+        revalidate_setup().map_err(|(code, _, _)| code.to_string())?;
+        let current_probe = root_probe(&adb_path, &selected_serial);
+        revalidate_setup().map_err(|(code, _, _)| code.to_string())?;
+        revalidate_configuration_apply_root_route(
+            &profile_capabilities,
+            &expected_runtime_availability,
+            &current_probe,
+        )
+        .map_err(str::to_owned)?;
+        let app_running =
+            app_process_probe(&adb_path, &package_id, android_user_id, &target_device)
+                .map_err(|_| "configuration_apply_app_process_unverified".to_owned())?;
+        revalidate_setup().map_err(|(code, _, _)| code.to_string())?;
+        if app_running {
+            return Err("configuration_apply_app_running".to_owned());
+        }
+        Ok(())
+    };
+    crate::engine::configuration_apply::review_and_apply_with_hooks(
+        engine,
+        effect,
+        options,
+        revalidate,
+        consent_to,
+        admit_reviewed,
+    )
+}
+
+/// Combines the selected profile's app-data support with the current root probe.
+/// The profile supplies capability support; the probe supplies a live root route.
+pub(super) fn configuration_apply_runtime_capability_availability(
+    profile_capabilities: &crate::planner::RuntimeCapabilities,
+    root_probe: &RootProbeEvidence,
+) -> Result<crate::runtime_configuration::RuntimeCapabilityAvailability, &'static str> {
+    if !profile_capabilities.root_shell || !profile_capabilities.app_data_write {
+        return Err("configuration_write_route_unavailable");
+    }
+    match (&root_probe.outcome, root_probe.route) {
+        (RootProbeOutcome::Granted, Some(route)) => Ok(
+            crate::runtime_configuration::RuntimeCapabilityAvailability {
+                root_shell: true,
+                app_data_write: profile_capabilities.app_data_write,
+                root_shell_route: Some(route),
+            },
+        ),
+        _ => Err("configuration_write_route_unavailable"),
+    }
+}
+
+/// Requires the reviewed route and capability facts to remain current.
+pub(super) fn revalidate_configuration_apply_root_route(
+    profile_capabilities: &crate::planner::RuntimeCapabilities,
+    expected: &crate::runtime_configuration::RuntimeCapabilityAvailability,
+    root_probe: &RootProbeEvidence,
+) -> Result<(), &'static str> {
+    let current =
+        configuration_apply_runtime_capability_availability(profile_capabilities, root_probe)?;
+    if &current != expected {
+        return Err("configuration_write_route_changed");
+    }
+    Ok(())
+}
+
+fn setup_apply_failure(exit_code: i32, message: &str) -> crate::ProcessOutput {
+    crate::ProcessOutput {
+        exit_code,
+        stdout: String::new(),
+        stderr: format!("{message}\n"),
+    }
+}
+
+fn setup_apply_error(
+    code: &str,
+    message: &str,
+    details: Value,
+    exit_code: i32,
+) -> crate::ProcessOutput {
+    let value = json!({"code": code, "message": message, "details": details});
+    crate::ProcessOutput {
+        exit_code,
+        stdout: String::new(),
+        stderr: format!("{}\n", serde_json::to_string(&value).unwrap_or_default()),
     }
 }
 
@@ -235,7 +616,7 @@ fn describe_saved_setup_from_admitted_session<R, W, F, G>(
     options: SetupCliOptions,
     catalog: &CatalogSnapshot,
     admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
-    mut session: SetupSession,
+    session: SetupSession,
     input: &mut R,
     output: &mut W,
     observations: &mut SetupObservationCallbacks<'_, F, G>,
@@ -246,6 +627,74 @@ where
     F: FnMut() -> Result<SessionObservation, SessionError>,
     G: FnMut() -> Result<Vec<DeviceVolume>, SessionError>,
 {
+    let prepared = prepare_confirmed_setup_from_admitted_session(
+        options.configuration_root,
+        options.saved_reference,
+        catalog,
+        admitted,
+        session,
+        (input, output),
+        observations,
+    )?;
+    let prepared = match prepared {
+        PreparedSetupResult::Ready(prepared) => *prepared,
+        PreparedSetupResult::Blank { selection, facts } => {
+            let facts = *facts;
+            let identity = sanitized_selection_identity(&selection, facts.serial.as_deref());
+            return Ok(json!({
+                "status": "blank_setup",
+                "profileId": identity["profileId"],
+                "devicePlan": identity["devicePlan"],
+                "selectedRecipes": [],
+                "currentDevice": safe_device_facts(&facts),
+            }));
+        }
+    };
+    let description =
+        crate::runtime_configuration::project_configuration_description(prepared.prepared.clone());
+    sanitized_description_with_external_templates(
+        &description,
+        &prepared.selection,
+        &prepared.facts,
+        &prepared.setup_locations,
+        &prepared.prepared.external_template_captures,
+    )
+    .map_err(|error| ("description_serialization_failed", error, Value::Null))
+}
+
+struct PreparedSetupContext {
+    session: SetupSession,
+    selection: SetupSelection,
+    facts: crate::device_probe::DetectedDeviceFacts,
+    confirmation: crate::runtime_configuration::CurrentProfileConfirmation,
+    prepared: crate::runtime_configuration::PreparedConfiguration,
+    setup_locations: Vec<SelectedSetupLocation>,
+}
+
+enum PreparedSetupResult {
+    Blank {
+        selection: SetupSelection,
+        facts: Box<crate::device_probe::DetectedDeviceFacts>,
+    },
+    Ready(Box<PreparedSetupContext>),
+}
+
+fn prepare_confirmed_setup_from_admitted_session<R, W, F, G>(
+    configuration_root: Option<PathBuf>,
+    saved_reference: String,
+    catalog: &CatalogSnapshot,
+    admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
+    mut session: SetupSession,
+    io: (&mut R, &mut W),
+    observations: &mut SetupObservationCallbacks<'_, F, G>,
+) -> Result<PreparedSetupResult, (&'static str, String, Value)>
+where
+    R: BufRead,
+    W: Write,
+    F: FnMut() -> Result<SessionObservation, SessionError>,
+    G: FnMut() -> Result<Vec<DeviceVolume>, SessionError>,
+{
+    let (input, output) = io;
     let selection = match session.accept_automatic_after_observation((observations.session)()) {
         Ok(selection) => selection.clone(),
         Err(SessionError::ChoiceRequired) => {
@@ -258,8 +707,8 @@ where
         Err(error) => return Err(setup_session_error(error)),
     };
     let (_, saved) = crate::user_configuration::load_user_configuration_reference(
-        options.configuration_root.as_deref(),
-        &options.saved_reference,
+        configuration_root.as_deref(),
+        &saved_reference,
     )
     .map_err(|error| {
         (
@@ -277,7 +726,7 @@ where
     };
     let mut request = crate::runtime_configuration::ConfigurationContextRequest {
         catalog: catalog.clone(),
-        configuration_root: options.configuration_root,
+        configuration_root,
         user_configuration: Some(
             crate::runtime_configuration::UserConfigurationSource::Inline(Box::new(saved.clone())),
         ),
@@ -312,24 +761,20 @@ where
             session
                 .revalidate_before_result_after_observation((observations.session)())
                 .map_err(setup_session_error)?;
-            let identity = sanitized_selection_identity(&selection, facts.serial.as_deref());
-            return Ok(json!({
-                "status": "blank_setup",
-                "profileId": identity["profileId"],
-                "devicePlan": identity["devicePlan"],
-                "selectedRecipes": [],
-                "currentDevice": safe_device_facts(&facts),
-            }));
+            return Ok(PreparedSetupResult::Blank {
+                selection,
+                facts: Box::new(facts),
+            });
         }
         Err(code) => return Err((code, setup_error_message(code).to_string(), Value::Null)),
     };
     let retained_templates = initial_prepared.external_template_captures.clone();
     let initial_description =
-        crate::runtime_configuration::project_configuration_description(initial_prepared);
+        crate::runtime_configuration::project_configuration_description(initial_prepared.clone());
     let location_inputs = setup_location_inputs(&initial_description);
     let mut setup_locations = Vec::new();
-    let description = if location_inputs.is_empty() {
-        initial_description
+    let prepared = if location_inputs.is_empty() {
+        initial_prepared
     } else {
         let volumes = (observations.storage)().map_err(setup_session_error)?;
         let locations = read_setup_location_selections(
@@ -360,65 +805,80 @@ where
             );
         }
         setup_locations = locations;
-        match crate::runtime_configuration::describe_confirmed_saved_configuration_with_templates(
+        match crate::runtime_configuration::prepare_confirmed_saved_configuration_from_catalog_with_templates(
             request,
             saved,
             &confirmation,
             admitted,
-            &retained_templates,
+            Some(&retained_templates),
         ) {
-            Ok(description) => description,
+            Ok(prepared) => prepared,
             Err("saved_setup_blank") => {
                 session
                     .revalidate_before_result_after_observation((observations.session)())
                     .map_err(setup_session_error)?;
-                let identity = sanitized_selection_identity(&selection, facts.serial.as_deref());
-                return Ok(json!({
-                    "status": "blank_setup",
-                    "profileId": identity["profileId"],
-                    "devicePlan": identity["devicePlan"],
-                    "selectedRecipes": [],
-                    "currentDevice": safe_device_facts(&facts),
-                }));
+                return Ok(PreparedSetupResult::Blank {
+                    selection,
+                    facts: Box::new(facts),
+                });
             }
             Err(code) => return Err((code, setup_error_message(code).to_string(), Value::Null)),
         }
     };
-    session
+    let prepared = PreparedSetupContext {
+        session,
+        selection,
+        facts,
+        confirmation,
+        prepared,
+        setup_locations,
+    };
+    let mut prepared = prepared;
+    revalidate_prepared_setup(&mut prepared, observations)?;
+    Ok(PreparedSetupResult::Ready(Box::new(prepared)))
+}
+
+fn revalidate_prepared_setup<F, G>(
+    prepared: &mut PreparedSetupContext,
+    observations: &mut SetupObservationCallbacks<'_, F, G>,
+) -> Result<(), (&'static str, String, Value)>
+where
+    F: FnMut() -> Result<SessionObservation, SessionError>,
+    G: FnMut() -> Result<Vec<DeviceVolume>, SessionError>,
+{
+    prepared
+        .session
         .revalidate_before_result_after_observation((observations.session)())
         .map_err(setup_session_error)?;
-    if !setup_locations.is_empty() {
+    if !prepared.setup_locations.is_empty() {
         let current_volumes = (observations.storage)().map_err(setup_session_error)?;
-        if !selected_locations_match_volumes(&setup_locations, &current_volumes) {
+        if !selected_locations_match_volumes(&prepared.setup_locations, &current_volumes) {
             return Err(storage_reselection_required(
-                &setup_locations,
-                facts.serial.as_deref(),
+                &prepared.setup_locations,
+                prepared.facts.serial.as_deref(),
             ));
         }
-        session
+        prepared
+            .session
             .revalidate_before_result_after_observation((observations.session)())
             .map_err(setup_session_error)?;
         let final_volumes = (observations.storage)().map_err(setup_session_error)?;
-        if !selected_locations_match_volumes(&setup_locations, &final_volumes) {
+        if !selected_locations_match_volumes(&prepared.setup_locations, &final_volumes) {
             return Err(storage_reselection_required(
-                &setup_locations,
-                facts.serial.as_deref(),
+                &prepared.setup_locations,
+                prepared.facts.serial.as_deref(),
             ));
         }
-        session
+        prepared
+            .session
             .revalidate_before_result_after_observation((observations.session)())
             .map_err(setup_session_error)?;
     }
-    crate::runtime_configuration::revalidate_confirmed_external_templates(&retained_templates)
-        .map_err(|code| (code, setup_error_message(code).to_string(), Value::Null))?;
-    sanitized_description_with_external_templates(
-        &description,
-        &selection,
-        &facts,
-        &setup_locations,
-        &retained_templates,
+    crate::runtime_configuration::revalidate_confirmed_external_templates(
+        &prepared.prepared.external_template_captures,
     )
-    .map_err(|error| ("description_serialization_failed", error, Value::Null))
+    .map_err(|code| (code, setup_error_message(code).to_string(), Value::Null))?;
+    Ok(())
 }
 
 fn current_catalog_observation(
@@ -1926,6 +2386,7 @@ impl SetupSession {
 mod tests {
     use super::*;
     use crate::catalog_source::{CatalogContentDigest, CatalogSourceKind};
+    use crate::executor::adb::{FakeAdbCommandExecutor, RootProbeOutcome};
     use std::fs;
     use std::path::Path;
 
@@ -5650,5 +6111,97 @@ mod tests {
             .iter()
             .all(|row| row["propertyId"] != "install_path"));
         assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
+    }
+
+    #[test]
+    fn configuration_apply_capability_requires_profile_support_and_live_route() {
+        let mut executor = FakeAdbCommandExecutor::default();
+        executor.push_completed(0, "uid=0(root) gid=0(root) context=u:r:su:s0\n", "");
+        let probe = probe_root_with_route(&mut executor, "fake-adb", "selected-device");
+        assert_eq!(probe.outcome, RootProbeOutcome::Granted);
+        assert_eq!(probe.route, Some(crate::planner::RootShellRoute::SuCommand));
+
+        let profile = crate::planner::RuntimeCapabilities {
+            adb_available: true,
+            apk_install: true,
+            shared_storage_write: true,
+            app_launch: true,
+            shell_command: true,
+            package_remove_for_user: false,
+            root_shell: true,
+            app_data_write: true,
+            root_shell_route: None,
+        };
+        let availability =
+            configuration_apply_runtime_capability_availability(&profile, &probe).unwrap();
+        assert!(availability.root_shell);
+        assert!(availability.app_data_write);
+        assert_eq!(availability.root_shell_route, probe.route);
+
+        let profile_without_app_data_write = crate::planner::RuntimeCapabilities {
+            app_data_write: false,
+            ..profile.clone()
+        };
+        assert_eq!(
+            configuration_apply_runtime_capability_availability(
+                &profile_without_app_data_write,
+                &probe,
+            ),
+            Err("configuration_write_route_unavailable")
+        );
+
+        for probe in [
+            RootProbeEvidence {
+                outcome: RootProbeOutcome::Denied,
+                route: None,
+            },
+            RootProbeEvidence {
+                outcome: RootProbeOutcome::Unavailable,
+                route: None,
+            },
+            RootProbeEvidence {
+                outcome: RootProbeOutcome::CheckFailed {
+                    reason: crate::executor::adb::RootProbeFailureReason::Transport,
+                    message: "The device connection failed during root access check.",
+                },
+                route: None,
+            },
+        ] {
+            assert_eq!(
+                configuration_apply_runtime_capability_availability(&profile, &probe),
+                Err("configuration_write_route_unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn configuration_apply_rejects_a_changed_root_route_after_review() {
+        let profile = crate::planner::RuntimeCapabilities {
+            adb_available: true,
+            apk_install: true,
+            shared_storage_write: true,
+            app_launch: true,
+            shell_command: true,
+            package_remove_for_user: false,
+            root_shell: true,
+            app_data_write: true,
+            root_shell_route: None,
+        };
+        let reviewed = RootProbeEvidence {
+            outcome: RootProbeOutcome::Granted,
+            route: Some(crate::planner::RootShellRoute::SuCommand),
+        };
+        let expected =
+            configuration_apply_runtime_capability_availability(&profile, &reviewed).unwrap();
+
+        let mut executor = FakeAdbCommandExecutor::default();
+        executor.push_completed(1, "", "su: invalid uid/gid '-c'\n");
+        executor.push_completed(0, "uid=0(root) gid=0(root) context=u:r:su:s0\n", "");
+        let current = probe_root_with_route(&mut executor, "fake-adb", "selected-device");
+        assert_eq!(current.route, Some(crate::planner::RootShellRoute::SuZero));
+        assert_eq!(
+            revalidate_configuration_apply_root_route(&profile, &expected, &current),
+            Err("configuration_write_route_changed")
+        );
     }
 }

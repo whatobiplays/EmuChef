@@ -17,6 +17,8 @@
 #include <sys/syscall.h>
 #endif
 
+#define MAX_CONFIGURATION_BYTES (2U * 1024U * 1024U)
+
 #ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST_DENY_LINKAT
 int emuchef_test_linkat(int old_directory_fd, const char *old_path,
                         int new_directory_fd, const char *new_path, int flags) {
@@ -2621,7 +2623,7 @@ static void read_configuration_base64(int root_fd, const char *relative_path,
                                       const char *precondition) {
     static const char alphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const size_t maximum_length = 512 * 1024;
+    const size_t maximum_length = MAX_CONFIGURATION_BYTES;
     if (strcmp(precondition, "regular") != 0) {
         fail("invalid configuration read precondition");
     }
@@ -2796,7 +2798,8 @@ static unsigned char *read_verified_staged_configuration(
     }
     struct stat source_status;
     if (fstat(source_fd, &source_status) < 0 || !S_ISREG(source_status.st_mode) ||
-        source_status.st_size < 0 || source_status.st_size > 524288) {
+        source_status.st_size < 0 ||
+        (uint64_t)source_status.st_size > MAX_CONFIGURATION_BYTES) {
         close(source_fd);
         close(stage_fd);
         fail("staged RetroArch configuration is not a bounded regular file");
@@ -2852,7 +2855,8 @@ static void replace_configuration_in_place(
     unsigned long long parsed_original_length =
         strtoull(expected_original_length, &length_end, 10);
     if (errno != 0 || length_end == expected_original_length || *length_end != '\0' ||
-        parsed_original_length > 524288 || strlen(expected_original_sha256) != 64 ||
+        parsed_original_length > MAX_CONFIGURATION_BYTES ||
+        strlen(expected_original_sha256) != 64 ||
         strlen(expected_source_sha256) != 64) {
         fail("invalid RetroArch configuration replacement precondition");
     }
@@ -2870,7 +2874,13 @@ static void replace_configuration_in_place(
     }
 
     size_t source_length = 0;
-    unsigned char *source_contents = NULL;
+    /* Bind target refusals to the reviewed operation before emitting READY. */
+    unsigned char *source_contents = read_verified_staged_configuration(
+        stage_root, expected_source_sha256, &source_length);
+    begin_operation_status(stage_root, operation_id, "replace",
+                           expected_source_sha256, (uint64_t)source_length,
+                           expected_original_sha256, (uint64_t)parsed_original_length,
+                           "retroarch.cfg", NULL);
     int target_fd = -1;
     struct stat target_status;
     struct stat named_status;
@@ -2879,6 +2889,7 @@ static void replace_configuration_in_place(
 
     if (fstatat(parent_fd, entry_name, &named_status, AT_SYMLINK_NOFOLLOW) < 0 ||
         !S_ISREG(named_status.st_mode)) {
+        free(source_contents);
         close(parent_fd);
         free(path.storage);
         fail("RetroArch configuration replacement target is not a regular file");
@@ -2891,6 +2902,7 @@ static void replace_configuration_in_place(
         if (target_fd >= 0) {
             close(target_fd);
         }
+        free(source_contents);
         close(parent_fd);
         free(path.storage);
         fail("RetroArch configuration replacement target changed");
@@ -2898,18 +2910,13 @@ static void replace_configuration_in_place(
     sha256_from_fd(target_fd, actual_original_sha256);
     if (strcmp(actual_original_sha256, expected_original_sha256) != 0 ||
         lseek(target_fd, 0, SEEK_SET) < 0) {
+        free(source_contents);
         close(target_fd);
         close(parent_fd);
         free(path.storage);
         fail("RetroArch configuration original-file precondition failed");
     }
 
-    source_contents = read_verified_staged_configuration(
-        stage_root, expected_source_sha256, &source_length);
-    begin_operation_status(stage_root, operation_id, "replace",
-                           expected_source_sha256, (uint64_t)source_length,
-                           expected_original_sha256, (uint64_t)parsed_original_length,
-"retroarch.cfg", NULL);
     await_operation_commit(operation_id);
     mark_operation_commit_pending();
 

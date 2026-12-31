@@ -96,7 +96,12 @@ pub struct RuntimeConfigurationDiagnostic {
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedConfiguration {
     pub catalog: CatalogSnapshot,
+    /// Template bytes retained from admission, keyed by catalog-relative path for create planning.
+    pub admitted_configuration_template_bytes: std::collections::BTreeMap<String, Vec<u8>>,
     pub admitted_app_definitions: Option<Vec<crate::authored_models::AppDefinitionV1>>,
+    /// Selected sensitive bindings can exist without a saved value or recommendation.
+    sensitive_configuration_paths:
+        BTreeSet<crate::recommendation_resolver::ManagedPropertyIdentity>,
     pub managed_property_recommendations: Vec<ManagedPropertyRecommendationDescription>,
     pub effective_device_plan: String,
     pub recipes: Vec<Recipe>,
@@ -751,6 +756,7 @@ fn freeze_generated_retroarch_configuration(
     video_threaded: bool,
     binding_source: BindingSource,
     operation: String,
+    confirmation: Option<&CurrentProfileConfirmation>,
 ) -> Result<FrozenRetroArchConfiguration, RuntimeConfigurationDiagnostic> {
     let app = retroarch_app_definition(prepared).map_err(|code| {
         configuration_diagnostic(
@@ -768,8 +774,30 @@ fn freeze_generated_retroarch_configuration(
                 "The selected RetroArch configuration recipe is unavailable.",
             )
         })?;
-    let resolved_resets = indexmap::IndexMap::new();
-    let rendered = crate::configuration_renderer::render_recipe_configuration(
+    let admitted_template = if operation == "create" && prepared.admitted_app_definitions.is_some()
+    {
+        Some(
+            admitted_configuration_template(prepared, &app, recipe).ok_or_else(|| {
+                configuration_diagnostic(
+                    "saved_configuration_repair_required",
+                    "The admitted RetroArch configuration template is unavailable.",
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let resolved_resets = match confirmation {
+        Some(confirmation) => resolve_configuration_reset_values(prepared, confirmation, recipe_id)
+            .map_err(|code| {
+                configuration_diagnostic(
+                    code,
+                    "A configuration reset has no validated current recommendation or app default.",
+                )
+            })?,
+        None => indexmap::IndexMap::new(),
+    };
+    let rendered = crate::configuration_renderer::render_recipe_configuration_with_capture(
         crate::configuration_renderer::ConfigurationRenderRequest {
             app: &app,
             recipe,
@@ -779,6 +807,7 @@ fn freeze_generated_retroarch_configuration(
             setup_locations: &[],
             resolved_resets: &resolved_resets,
         },
+        admitted_template,
     )
     .map_err(|error| configuration_diagnostic(error.code(), &error.to_string()))?;
     if rendered.sha256() != sha256_hex(rendered.bytes()) {
@@ -811,6 +840,257 @@ fn freeze_generated_retroarch_configuration(
         sha256,
         operation,
     })
+}
+
+/// A saved file input must still select the path captured for this Recipe and input.
+fn admitted_configuration_template<'a>(
+    prepared: &'a PreparedConfiguration,
+    app: &crate::authored_models::AppDefinitionV1,
+    recipe: &Recipe,
+) -> Option<&'a [u8]> {
+    let config = recipe.config.as_ref()?;
+    match &config.base {
+        crate::model::RecipeConfigurationBaseV1::Template(id) => {
+            let template = app
+                .configurations
+                .get(&config.configuration)?
+                .templates
+                .get(id)?;
+            prepared
+                .admitted_configuration_template_bytes
+                .get(&format!("apps/{}", template.path))
+                .map(Vec::as_slice)
+        }
+        crate::model::RecipeConfigurationBaseV1::Input(id) => {
+            let binding = prepared
+                .binding_resolution
+                .resolved_inputs
+                .iter()
+                .find(|binding| {
+                    binding.recipe_id == recipe.id
+                        && binding.input_id == *id
+                        && binding.source == Some(BindingSource::UserConfiguration)
+                })?;
+            let path = Path::new(binding.value.as_ref()?.as_str()?);
+            let mut captures = prepared
+                .external_template_captures
+                .iter()
+                .filter(|capture| capture.recipe_id == recipe.id && capture.input_id == *id);
+            let capture = captures.next()?;
+            (captures.next().is_none() && capture.original_path == path)
+                .then(|| capture.opened.raw_bytes())
+        }
+    }
+}
+
+fn resolve_configuration_reset_values(
+    prepared: &PreparedConfiguration,
+    confirmation: &CurrentProfileConfirmation,
+    recipe_id: &str,
+) -> Result<
+    indexmap::IndexMap<String, crate::configuration_renderer::ResolvedResetValue>,
+    &'static str,
+> {
+    let recipe = prepared
+        .recipes
+        .iter()
+        .find(|recipe| recipe.id == recipe_id)
+        .filter(|_| {
+            prepared
+                .expanded_recipe_refs
+                .iter()
+                .any(|id| id == recipe_id)
+        })
+        .ok_or("configuration_reset_unresolved")?;
+    let recipe_configuration = recipe
+        .config
+        .as_ref()
+        .ok_or("configuration_reset_unresolved")?;
+    let mut resets = indexmap::IndexMap::new();
+    for (property_id, exposure) in &recipe_configuration.properties {
+        if !matches!(
+            exposure.override_operation.as_ref(),
+            Some(crate::model::RecipeConfigOverrideV1::Reset)
+        ) {
+            continue;
+        }
+        let resolved = resolve_confirmed_managed_property_reset(
+            prepared,
+            confirmation,
+            recipe_id,
+            property_id,
+        )?;
+        resets.insert(property_id.clone(), resolved);
+    }
+    Ok(resets)
+}
+
+/// Resolves a reset from the current Device Plan recommendation or the App Definition default.
+pub(crate) fn resolve_confirmed_managed_property_reset(
+    prepared: &PreparedConfiguration,
+    confirmation: &CurrentProfileConfirmation,
+    recipe_id: &str,
+    property_id: &str,
+) -> Result<crate::configuration_renderer::ResolvedResetValue, &'static str> {
+    let recipe = prepared
+        .recipes
+        .iter()
+        .find(|recipe| recipe.id == recipe_id)
+        .filter(|_| {
+            prepared
+                .expanded_recipe_refs
+                .iter()
+                .any(|id| id == recipe_id)
+        })
+        .ok_or("configuration_reset_unresolved")?;
+    let recipe_configuration = recipe
+        .config
+        .as_ref()
+        .ok_or("configuration_reset_unresolved")?;
+    if !recipe_configuration.properties.contains_key(property_id) {
+        return Err("configuration_reset_unresolved");
+    }
+    let app_definitions = prepared
+        .admitted_app_definitions
+        .as_deref()
+        .ok_or("configuration_recommendation_unavailable")?;
+    let app = app_definitions
+        .iter()
+        .find(|app| app.id == recipe_configuration.app_ref)
+        .ok_or("configuration_reset_unresolved")?;
+    let configuration = app
+        .configurations
+        .get(&recipe_configuration.configuration)
+        .ok_or("configuration_reset_unresolved")?;
+    let property = configuration
+        .managed_properties
+        .get(property_id)
+        .ok_or("configuration_reset_unresolved")?;
+    let identity = crate::recommendation_resolver::managed_property_identity_for_recipe(
+        recipe,
+        app,
+        property_id,
+    )
+    .map_err(|_| "configuration_reset_unresolved")?;
+    let recommendations = resolve_confirmed_base_recommendations(prepared, confirmation)?;
+    let (value, source) = match recommendations.get(&identity) {
+        Some(recommendation) => (
+            recommendation.value.clone(),
+            match recommendation.provenance.tier {
+                crate::planner_device_plan::RecommendationTier::ExactModel => {
+                    crate::configuration_renderer::ResetValueSource::ExactModelRecommendation
+                }
+                crate::planner_device_plan::RecommendationTier::Brand => {
+                    crate::configuration_renderer::ResetValueSource::BrandRecommendation
+                }
+                crate::planner_device_plan::RecommendationTier::Generic => {
+                    crate::configuration_renderer::ResetValueSource::GenericRecommendation
+                }
+            },
+        ),
+        None => (
+            property
+                .default
+                .clone()
+                .ok_or("configuration_reset_unresolved")?,
+            crate::configuration_renderer::ResetValueSource::DeviceIndependentDefault,
+        ),
+    };
+    if !crate::authored_models::managed_property_value_is_valid(property, &value) {
+        return Err("configuration_reset_unresolved");
+    }
+    Ok(crate::configuration_renderer::ResolvedResetValue { value, source })
+}
+
+fn resolve_confirmed_base_recommendations(
+    prepared: &PreparedConfiguration,
+    confirmation: &CurrentProfileConfirmation,
+) -> Result<
+    std::collections::BTreeMap<
+        crate::recommendation_resolver::ManagedPropertyIdentity,
+        crate::recommendation_resolver::ResolvedRecommendation,
+    >,
+    &'static str,
+> {
+    let Some(parts) = prepared.device_plan_parts.as_ref() else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    if parts.device_profile_ref != confirmation.profile_id
+        || parts.device_plan_ref != confirmation.device_plan_id
+    {
+        return Err("configuration_recommendation_unavailable");
+    }
+    let app_definitions = prepared
+        .admitted_app_definitions
+        .as_deref()
+        .ok_or("configuration_recommendation_unavailable")?;
+    let context = crate::recommendation_resolver::RecommendationContext {
+        profile_id: &confirmation.profile_id,
+        plan_id: &confirmation.device_plan_id,
+        model: confirmation.facts.model.as_deref().unwrap_or_default(),
+        brand: confirmation.facts.brand.as_deref().unwrap_or_default(),
+    };
+    crate::recommendation_resolver::resolve_recommendations(
+        context,
+        &parts.recommendations,
+        &prepared.recipes,
+        &prepared.expanded_recipe_refs,
+        app_definitions,
+        &std::collections::BTreeMap::new(),
+    )
+    .map_err(|_| "configuration_recommendation_unavailable")
+}
+
+/// A visible span needs an exact non-sensitive binding. A sensitive ancestor
+/// or descendant on the same target also protects the span.
+pub(crate) fn managed_property_value_is_sensitive(
+    prepared: &PreparedConfiguration,
+    app_id: &str,
+    target_id: &str,
+    path: &[String],
+) -> bool {
+    let Some(app_definitions) = prepared.admitted_app_definitions.as_deref() else {
+        return true;
+    };
+    let overlaps = |other: &[String]| other.starts_with(path) || path.starts_with(other);
+    if prepared
+        .sensitive_configuration_paths
+        .iter()
+        .any(|binding| {
+            binding.app_id == app_id && binding.target_id == target_id && overlaps(&binding.path)
+        })
+    {
+        return true;
+    }
+    let mut exact_match = false;
+    for recommendation in &prepared.managed_property_recommendations {
+        if recommendation.app_id != app_id {
+            continue;
+        }
+        let Some(app) = app_definitions
+            .iter()
+            .find(|app| app.id == recommendation.app_id)
+        else {
+            return true;
+        };
+        let Some(configuration) = app.configurations.get(&recommendation.configuration_id) else {
+            return true;
+        };
+        let Some(property) = configuration
+            .managed_properties
+            .get(&recommendation.property_id)
+        else {
+            return true;
+        };
+        if configuration.target != target_id {
+            continue;
+        }
+        if recommendation.sensitive && overlaps(&property.path) {
+            return true;
+        }
+        exact_match |= property.path == path;
+    }
+    !exact_match
 }
 
 fn configuration_diagnostic(
@@ -1057,13 +1337,71 @@ pub(crate) fn prepare_confirmed_saved_configuration_from_catalog_with_templates(
         return Err("saved_configuration_repair_required");
     }
     prepared.admitted_app_definitions = Some(admitted.app_definitions.clone());
+    prepared.admitted_configuration_template_bytes =
+        capture_admitted_retroarch_template_bytes(&prepared, admitted)?;
     prepared.external_template_captures = match retained_templates {
         Some(captures) => captures.to_vec(),
         None => capture_confirmed_external_templates(&prepared)?,
     };
     prepared.managed_property_recommendations =
-        resolve_confirmed_managed_property_recommendations(&prepared, confirmation, admitted)?;
+        resolve_confirmed_managed_property_recommendations(&mut prepared, confirmation, admitted)?;
     Ok(prepared)
+}
+
+/// Captures selected RetroArch template bytes from the admitted catalog snapshot.
+fn capture_admitted_retroarch_template_bytes(
+    prepared: &PreparedConfiguration,
+    admitted: &ConfirmedSavedCatalog,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, &'static str> {
+    let mut templates = std::collections::BTreeMap::new();
+    for recipe_id in RETROARCH_CONFIGURATION_RECIPE_IDS {
+        if !prepared
+            .expanded_recipe_refs
+            .iter()
+            .any(|id| id == recipe_id)
+        {
+            continue;
+        }
+        let Some(recipe) = prepared
+            .recipes
+            .iter()
+            .find(|recipe| recipe.id == *recipe_id)
+        else {
+            continue;
+        };
+        let Some(recipe_configuration) = recipe.config.as_ref() else {
+            continue;
+        };
+        let crate::model::RecipeConfigurationBaseV1::Template(template_id) =
+            &recipe_configuration.base
+        else {
+            continue;
+        };
+        let app = admitted
+            .app_definitions
+            .iter()
+            .find(|app| app.id == recipe_configuration.app_ref)
+            .ok_or("saved_configuration_repair_required")?;
+        let configuration = app
+            .configurations
+            .get(&recipe_configuration.configuration)
+            .ok_or("saved_configuration_repair_required")?;
+        let template = configuration
+            .templates
+            .get(template_id)
+            .ok_or("saved_configuration_repair_required")?;
+        if !crate::authored_models::is_valid_app_configuration_template_path(
+            &app.id,
+            &template.path,
+        ) {
+            return Err("saved_configuration_repair_required");
+        }
+        let relative_path = format!("apps/{}", template.path);
+        if let Some(captured_template) = admitted.captured.template_file(&relative_path) {
+            templates.insert(relative_path, captured_template.bytes().to_vec());
+        }
+    }
+    Ok(templates)
 }
 
 fn capture_confirmed_external_templates(
@@ -1132,7 +1470,7 @@ fn capture_confirmed_external_templates(
 }
 
 fn resolve_confirmed_managed_property_recommendations(
-    prepared: &PreparedConfiguration,
+    prepared: &mut PreparedConfiguration,
     confirmation: &CurrentProfileConfirmation,
     admitted: &ConfirmedSavedCatalog,
 ) -> Result<Vec<ManagedPropertyRecommendationDescription>, &'static str> {
@@ -1145,7 +1483,7 @@ fn resolve_confirmed_managed_property_recommendations(
         std::collections::BTreeMap<String, Value>,
     >::new();
     let mut explicit_details = std::collections::BTreeMap::new();
-    let mut recommendation_sensitivity = std::collections::BTreeMap::new();
+    let mut sensitive_paths = BTreeSet::new();
     for recipe_id in &prepared.expanded_recipe_refs {
         let Some(recipe) = prepared
             .recipes
@@ -1175,13 +1513,6 @@ fn resolve_confirmed_managed_property_recommendations(
                 property_id,
             )
             .map_err(|_| "saved_configuration_repair_required")?;
-            if config
-                .properties
-                .get(property_id)
-                .is_some_and(|exposure| exposure.override_operation.is_some())
-            {
-                continue;
-            }
             let selected_input = match &config.base {
                 crate::model::RecipeConfigurationBaseV1::Template(_) => {
                     crate::configuration_renderer::
@@ -1215,13 +1546,22 @@ fn resolve_confirmed_managed_property_recommendations(
             let Some(input_id) = selected_input else {
                 continue;
             };
-            recommendation_sensitivity.insert(
-                (identity.clone(), recipe.id.clone()),
-                recipe
-                    .inputs
-                    .get(&input_id)
-                    .is_some_and(|declaration| declaration.sensitive),
-            );
+            if recipe
+                .inputs
+                .get(&input_id)
+                .is_some_and(|input| input.sensitive)
+            {
+                sensitive_paths.insert(identity.clone());
+            }
+            // An override replaces the selected input's value, but the old
+            // target can still contain bytes supplied by that input.
+            if config
+                .properties
+                .get(property_id)
+                .is_some_and(|exposure| exposure.override_operation.is_some())
+            {
+                continue;
+            }
             let Some(binding) =
                 prepared
                     .binding_resolution
@@ -1259,10 +1599,6 @@ fn resolve_confirmed_managed_property_recommendations(
                     config.configuration.clone(),
                     property_id.clone(),
                     value.clone(),
-                    recipe
-                        .inputs
-                        .get(&input_id)
-                        .is_some_and(|declaration| declaration.sensitive),
                 ),
             );
         }
@@ -1308,12 +1644,7 @@ fn resolve_confirmed_managed_property_recommendations(
                     .find(|recipe_id| sources.contains_key(*recipe_id))
                     .cloned()
             });
-            let sensitive = recommendation_sensitivity
-                .iter()
-                .any(|((candidate, _recipe_id), sensitive)| candidate == &identity && *sensitive)
-                || explicit_details
-                    .get(&identity)
-                    .is_some_and(|details| details.4);
+            let sensitive = sensitive_paths.contains(&identity);
             ManagedPropertyRecommendationDescription {
                 profile_id: recommendation.provenance.profile_id,
                 plan_id: recommendation.provenance.plan_id,
@@ -1347,17 +1678,11 @@ fn resolve_confirmed_managed_property_recommendations(
             }
         })
         .collect::<Vec<_>>();
-    for (identity, (recipe_id, configuration_id, property_id, value, sensitive)) in explicit_details
-    {
+    for (identity, (recipe_id, configuration_id, property_id, value)) in explicit_details {
         if resolved_ids.contains(&identity) {
             continue;
         }
-        let sensitive = sensitive
-            || recommendation_sensitivity
-                .iter()
-                .any(|((candidate, _), source_sensitive)| {
-                    candidate == &identity && *source_sensitive
-                });
+        let sensitive = sensitive_paths.contains(&identity);
         descriptions.push(ManagedPropertyRecommendationDescription {
             profile_id: confirmation.profile_id.clone(),
             plan_id: confirmation.device_plan_id.clone(),
@@ -1377,6 +1702,7 @@ fn resolve_confirmed_managed_property_recommendations(
             sensitive,
         });
     }
+    prepared.sensitive_configuration_paths = sensitive_paths;
     Ok(descriptions)
 }
 
@@ -1625,7 +1951,9 @@ fn prepare_loaded_configuration(
 
     PreparedConfiguration {
         catalog: request.catalog,
+        admitted_configuration_template_bytes: std::collections::BTreeMap::new(),
         admitted_app_definitions: None,
+        sensitive_configuration_paths: BTreeSet::new(),
         managed_property_recommendations: Vec::new(),
         effective_device_plan,
         recipes,
@@ -1714,6 +2042,38 @@ pub(crate) fn plan_configuration_with_restriction(
     backup_waiver_digest: Option<&str>,
 ) -> Result<PlanConfigurationResult, ConfigurationContextError> {
     let prepared = prepare_configuration_with_restriction(request, restrict_privileged_execution)?;
+    plan_prepared_configuration_with_restriction(
+        &prepared,
+        restrict_privileged_execution,
+        configuration_backup_enabled,
+        backup_waiver_digest,
+        None,
+    )
+}
+
+/// Plans the current, confirmed setup with its admitted catalog and session facts.
+pub(crate) fn plan_confirmed_saved_configuration_for_apply(
+    prepared: &PreparedConfiguration,
+    confirmation: &CurrentProfileConfirmation,
+    runtime_availability: RuntimeCapabilityAvailability,
+) -> Result<PlanConfigurationResult, ConfigurationContextError> {
+    let mut prepared = prepared.clone();
+    prepared.runtime_capability_availability = Some(runtime_availability.clone());
+    prepared.runtime_capabilities = apply_runtime_capability_availability(
+        prepared.runtime_capabilities,
+        Some(&runtime_availability),
+        false,
+    );
+    plan_prepared_configuration_with_restriction(&prepared, false, false, None, Some(confirmation))
+}
+
+fn plan_prepared_configuration_with_restriction(
+    prepared: &PreparedConfiguration,
+    restrict_privileged_execution: bool,
+    configuration_backup_enabled: bool,
+    backup_waiver_digest: Option<&str>,
+    confirmation: Option<&CurrentProfileConfirmation>,
+) -> Result<PlanConfigurationResult, ConfigurationContextError> {
     let resolved_inputs = prepared.binding_resolution.resolved_inputs.clone();
     if prepared
         .diagnostics
@@ -1726,7 +2086,7 @@ pub(crate) fn plan_configuration_with_restriction(
             review: None,
             copy_commit_preparation_required: false,
             resolved_inputs,
-            diagnostics: prepared.diagnostics,
+            diagnostics: prepared.diagnostics.clone(),
 
             ..Default::default()
         });
@@ -1758,11 +2118,12 @@ pub(crate) fn plan_configuration_with_restriction(
             binding_source,
             operation,
         }) => match freeze_generated_retroarch_configuration(
-            &prepared,
+            prepared,
             recipe_id,
             *video_threaded,
             *binding_source,
             operation.clone(),
+            confirmation,
         ) {
             Ok(frozen) => Some(frozen),
             Err(diagnostic) => {
@@ -1814,7 +2175,7 @@ pub(crate) fn plan_configuration_with_restriction(
     };
 
     let retroarch_config_write_target = match retroarch_config_write_target_identity(
-        &prepared,
+        prepared,
         selected_configuration.as_ref(),
         frozen_configuration.as_ref(),
     ) {
@@ -1866,7 +2227,7 @@ pub(crate) fn plan_configuration_with_restriction(
             review: None,
             copy_commit_preparation_required: false,
             resolved_inputs,
-            diagnostics: prepared.diagnostics,
+            diagnostics: prepared.diagnostics.clone(),
 
             ..Default::default()
         });
@@ -1935,7 +2296,7 @@ pub(crate) fn plan_configuration_with_restriction(
         generated_input_file = Some(temporary);
     }
 
-    let result = plan_prepared_configuration(&prepared, input);
+    let result = plan_prepared_configuration(prepared, input);
     let required_operation_step_ids = result.required_operation_step_ids;
     let mut diagnostics = prepared.diagnostics.clone();
     diagnostics.extend(
@@ -2627,23 +2988,7 @@ pub(crate) fn describe_confirmed_saved_configuration(
     describe_prepared_confirmed_configuration(prepared)
 }
 
-pub(crate) fn describe_confirmed_saved_configuration_with_templates(
-    request: ConfigurationContextRequest,
-    saved: UserConfiguration,
-    confirmation: &CurrentProfileConfirmation,
-    admitted: &ConfirmedSavedCatalog,
-    retained_templates: &[ConfirmedExternalTemplateCapture],
-) -> Result<ConfigurationDescription, &'static str> {
-    let prepared = prepare_confirmed_saved_configuration_from_catalog_with_templates(
-        request,
-        saved,
-        confirmation,
-        admitted,
-        Some(retained_templates),
-    )?;
-    describe_prepared_confirmed_configuration(prepared)
-}
-
+#[cfg(test)]
 fn describe_prepared_confirmed_configuration(
     prepared: PreparedConfiguration,
 ) -> Result<ConfigurationDescription, &'static str> {
@@ -3534,6 +3879,79 @@ mod tests {
             recommendation.override_recipe_id.as_deref(),
             Some("shared.recipe")
         );
+    }
+
+    #[test]
+    fn sensitive_template_default_protects_a_recommended_child_without_a_parent_recommendation() {
+        let (temp, catalog, mut saved, template) = external_user_template_fixture();
+        let root = catalog.root();
+        fs::write(&template, r#"{"auth":"{{emuchef:mode}}"}"#).unwrap();
+        let child_template = temp.path().join("child.json");
+        fs::write(&child_template, r#"{"auth":{"token":"{{emuchef:mode}}"}}"#).unwrap();
+        let recipe_path = root.join("recipes/shared.yaml");
+        let mut parent: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        let mut child = parent.clone();
+        parent["inputs"]["mode"]["sensitive"] = true.into();
+        child["id"] = "child.recipe".into();
+        child["config"]["configuration"] = "child".into();
+        fs::write(recipe_path, serde_yaml::to_string(&parent).unwrap()).unwrap();
+        fs::write(
+            root.join("recipes/child.yaml"),
+            serde_yaml::to_string(&child).unwrap(),
+        )
+        .unwrap();
+        let app_path = root.join("apps/test.app.yaml");
+        let mut app: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&app_path).unwrap()).unwrap();
+        let main = &mut app["configurations"]["main"];
+        main["format"] = "json/v1".into();
+        main["managed_properties"]["mode"]["path"] = serde_yaml::to_value(["auth"]).unwrap();
+        let mut nested = main.clone();
+        nested["managed_properties"]["mode"]["path"] =
+            serde_yaml::to_value(["auth", "token"]).unwrap();
+        app["configurations"]["child"] = nested;
+        fs::write(app_path, serde_yaml::to_string(&app).unwrap()).unwrap();
+        let plan_path = root.join("device_plans/plan.alpha.yaml");
+        let mut plan: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&plan_path).unwrap()).unwrap();
+        plan["recipes"].as_sequence_mut().unwrap().push(
+            serde_yaml::from_str("{recipe_ref: child.recipe, selected_by_default: true}").unwrap(),
+        );
+        plan["recommendations"][0]["recipe_ref"] = "child.recipe".into();
+        fs::write(plan_path, serde_yaml::to_string(&plan).unwrap()).unwrap();
+        saved.selected_recipes.push("child.recipe".into());
+        saved.bindings.shift_remove("shared.recipe/mode");
+        saved
+            .bindings
+            .insert("child.recipe/template_file".into(), json!(child_template));
+        user_configuration::prepare_configuration_for_v3_write(
+            &mut saved,
+            &temp.path().join("saved.yaml"),
+            root,
+        )
+        .unwrap();
+        let confirmation =
+            profile_confirmation(&catalog, "profile.alpha", "plan.alpha", "AlphaDevice");
+        let admitted = ConfirmedSavedCatalog::capture(&catalog).unwrap();
+        let prepared = prepare_confirmed_saved_configuration_from_catalog(
+            saved_intent_request(catalog.clone(), "plan.alpha"),
+            saved,
+            &confirmation,
+            &admitted,
+        )
+        .unwrap();
+        let [row] = prepared.managed_property_recommendations.as_slice() else {
+            panic!("only the child has a recommendation")
+        };
+        assert_eq!(row.configuration_id, "child");
+        assert!(!row.sensitive);
+        assert!(managed_property_value_is_sensitive(
+            &prepared,
+            "test.app",
+            "config",
+            &["auth".into(), "token".into()]
+        ));
     }
 
     #[test]
@@ -4758,3 +5176,120 @@ mod tests {
 #[cfg(test)]
 #[path = "runtime_configuration_retroarch_config_write_tests.rs"]
 mod config_write_tests;
+
+/// Returns the existing generated RetroArch configuration plan for Engine tests.
+#[cfg(test)]
+pub(crate) fn test_generated_retroarch_config_plan() -> ExecutionPlan {
+    config_write_tests::generated_create_plan()
+}
+
+/// Returns one prepared current-catalog RetroArch setup and its matching plan.
+#[cfg(test)]
+pub(crate) fn test_prepared_retroarch_apply_context() -> (
+    PreparedConfiguration,
+    CurrentProfileConfirmation,
+    ExecutionPlan,
+) {
+    test_prepared_retroarch_apply_context_for("app.retroarch.provision", None)
+}
+
+/// Returns one prepared configuration-only RetroArch setup and its matching plan.
+#[cfg(all(test, unix))]
+pub(crate) fn test_prepared_retroarch_configure_apply_context() -> (
+    PreparedConfiguration,
+    CurrentProfileConfirmation,
+    ExecutionPlan,
+) {
+    test_prepared_retroarch_apply_context_for("app.retroarch.configure", None)
+}
+
+#[cfg(test)]
+fn test_prepared_retroarch_apply_context_for(
+    recipe_id: &str,
+    catalog_root: Option<&std::path::Path>,
+) -> (
+    PreparedConfiguration,
+    CurrentProfileConfirmation,
+    ExecutionPlan,
+) {
+    let mut bindings = OrderedMap::new();
+    bindings.insert(
+        format!("{recipe_id}/retroarch_cfg_source"),
+        serde_json::json!("managed"),
+    );
+    let mut request = config_write_tests::plan_request(bindings);
+    if let Some(catalog_root) = catalog_root {
+        request.catalog = CatalogSnapshot::legacy_local(catalog_root)
+            .expect("the test catalog root should resolve");
+    }
+    request.selected_recipes = Some(vec![recipe_id.to_owned()]);
+    request.device_context = Some(DeviceContextOverride {
+        android_api_level: Some(34),
+        ..Default::default()
+    });
+    request.target_device = Some(crate::planner::TargetDeviceBinding {
+        serial: "configuration-apply-test-device".to_owned(),
+        manufacturer: Some("AYANEO".to_owned()),
+        model: Some("KONKR Pocket FIT".to_owned()),
+        android_api_level: Some(34),
+    });
+    let initial = prepare_configuration_with_restriction(request.clone(), false)
+        .expect("the current RetroArch catalog should prepare");
+    let parts = initial
+        .device_plan_parts
+        .as_ref()
+        .expect("the selected Device Plan should be admitted");
+    let confirmation = CurrentProfileConfirmation {
+        profile_id: parts.device_profile_ref.clone(),
+        device_plan_id: parts.device_plan_ref.clone(),
+        catalog: request.catalog.clone(),
+        facts: crate::device_probe::DetectedDeviceFacts {
+            serial: Some("configuration-apply-test-device".to_owned()),
+            manufacturer: Some("AYANEO".to_owned()),
+            brand: Some("AYANEO".to_owned()),
+            model: Some("KONKR Pocket FIT".to_owned()),
+            android_version: Some(14),
+            android_api_level: Some(34),
+            ..Default::default()
+        },
+    };
+    let admitted = ConfirmedSavedCatalog::from_captured(
+        crate::catalog_source::capture_saved_setup_catalog(request.catalog.root())
+            .expect("the current RetroArch catalog should capture"),
+    )
+    .expect("the captured RetroArch catalog should be admitted");
+    let saved = match config_write_tests::saved_configuration_source(
+        recipe_id,
+        "retroarch_cfg_source",
+        serde_json::json!("managed"),
+    ) {
+        UserConfigurationSource::Inline(configuration) => *configuration,
+        UserConfigurationSource::Reference(_) => {
+            panic!("the host fixture must retain an inline saved setup")
+        }
+    };
+    let prepared = prepare_confirmed_saved_configuration_from_catalog_with_templates(
+        request,
+        saved,
+        &confirmation,
+        &admitted,
+        None,
+    )
+    .expect("the current saved setup should retain admitted App Definitions");
+    let planned = plan_prepared_configuration_with_restriction(
+        &prepared,
+        false,
+        false,
+        None,
+        Some(&confirmation),
+    )
+    .expect("the current prepared setup should plan");
+    let mut plan = planned
+        .plan
+        .expect("the current RetroArch setup should produce a plan");
+    plan.steps
+        .retain(|step| step.id.ends_with("seed_retroarch_cfg"));
+    assert_eq!(plan.steps.len(), 1);
+    plan.steps[0].dependencies.clear();
+    (prepared, confirmation, plan)
+}

@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 const FORMAT_VERSION: u8 = 1;
 const RECEIPT_VERSION: u8 = 2;
+const CONFIGURATION_RECEIPT_VERSION: u8 = 7;
 // Version 3 remains readable for recovery, but carries no durable lock disposition.
 const ROM_RECEIPT_VERSION_WITHOUT_WRITER_LOCK_DISPOSITION: u8 = 3;
 // Version 4 records only locks released by the operation.
@@ -38,6 +39,7 @@ const FORMAT_FILE: &str = "state-format.json";
 const OBLIGATIONS_DIR: &str = "obligations";
 const RECEIPTS_DIR: &str = "receipts";
 const PHASES_DIR: &str = "phases";
+const CONFIGURATION_FENCE_SUFFIX: &str = ".configuration-fence.json";
 const ALLOWED_QUIESCENCE_SOURCES: [&str; 3] = [
     "helper_terminal_ack",
     "transport_quiescence_ack",
@@ -251,9 +253,8 @@ pub(super) enum RemoteWriterLockDisposition {
 }
 
 impl OperationObligation {
-    #[cfg(test)]
-    /// Validates and creates an obligation record before any mutation is dispatched.
-    pub fn new(
+    /// Validates and creates an obligation record before a reviewed operation is dispatched.
+    pub(super) fn new(
         operation_id: impl Into<String>,
         reviewed_input_digest: impl Into<String>,
         target_identity_digest: impl Into<String>,
@@ -332,6 +333,12 @@ pub(super) enum SettlementEvidence {
         outcome: SettledOutcome,
         evidence_digest: String,
     },
+    /// Exact configuration bytes observed after a completed guarded write.
+    ConfigurationReadback {
+        operation: String,
+        sha256: String,
+        byte_length: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -380,6 +387,29 @@ impl SettlementEvidence {
                     }
                     other => other,
                 })
+            }
+            Self::ConfigurationReadback {
+                operation,
+                sha256,
+                byte_length,
+            } => {
+                if !matches!(operation.as_str(), "create" | "replace") {
+                    return Err(SafetyStateError::InvalidEvidence(
+                        "configuration readback operation is unsupported".to_owned(),
+                    ));
+                }
+                validate_digest(sha256, "configuration readback").map_err(|error| match error {
+                    SafetyStateError::InvalidState(message) => {
+                        SafetyStateError::InvalidEvidence(message)
+                    }
+                    other => other,
+                })?;
+                if *byte_length > 2 * 1024 * 1024 {
+                    return Err(SafetyStateError::InvalidEvidence(
+                        "configuration readback exceeds the supported byte limit".to_owned(),
+                    ));
+                }
+                Ok(())
             }
         }
     }
@@ -514,6 +544,14 @@ impl StoredReceipt {
         }
         match self.version {
             RECEIPT_VERSION if obligation.rom.is_none() => {
+                if matches!(
+                    &self.evidence,
+                    SettlementEvidence::ConfigurationReadback { .. }
+                ) {
+                    return Err(SafetyStateError::InvalidState(
+                        "configuration readback requires a version 7 receipt".to_owned(),
+                    ));
+                }
                 if !phase_chain.records.is_empty()
                     || self.phase_chain_digest.is_some()
                     || self.remote_artifact_cleanup.is_some()
@@ -522,6 +560,21 @@ impl StoredReceipt {
                 {
                     return Err(SafetyStateError::InvalidState(
                         "legacy receipt contains ROM phase evidence".to_owned(),
+                    ));
+                }
+            }
+            CONFIGURATION_RECEIPT_VERSION if obligation.rom.is_none() => {
+                if !matches!(
+                    self.evidence,
+                    SettlementEvidence::ConfigurationReadback { .. }
+                ) || !phase_chain.records.is_empty()
+                    || self.phase_chain_digest.is_some()
+                    || self.remote_artifact_cleanup.is_some()
+                    || self.remote_recovery_artifact_cleanup.is_some()
+                    || self.remote_writer_lock_disposition.is_some()
+                {
+                    return Err(SafetyStateError::InvalidState(
+                        "configuration receipt contains incompatible evidence".to_owned(),
                     ));
                 }
             }
@@ -806,6 +859,36 @@ impl SafetyState {
         self.write_receipt(&obligation.operation_id, evidence, Some(&obligation))
     }
 
+    pub(super) fn settle_configuration_verified(
+        &self,
+        proof: super::reviewed::VerifiedConfigurationTerminal,
+    ) -> Result<(), SafetyStateError> {
+        let (obligation, evidence) = proof.into_record();
+        if obligation.rom.is_some()
+            || !matches!(&evidence, SettlementEvidence::ConfigurationReadback { .. })
+        {
+            return Err(SafetyStateError::InvalidEvidence(
+                "configuration settlement requires an exact readback proof".to_owned(),
+            ));
+        }
+        self.write_configuration_receipt(&obligation, evidence)
+    }
+
+    pub(super) fn configuration_fence_path(
+        &self,
+        operation_id: &str,
+    ) -> Result<PathBuf, SafetyStateError> {
+        if !valid_identifier(operation_id) {
+            return Err(SafetyStateError::InvalidState(
+                "operation identifier is not a safe file name".to_owned(),
+            ));
+        }
+        Ok(self
+            .root
+            .join(OBLIGATIONS_DIR)
+            .join(format!("{operation_id}.configuration-fence.json")))
+    }
+
     pub(super) fn append_rom_phase(
         &self,
         obligation: &OperationObligation,
@@ -971,6 +1054,46 @@ impl SafetyState {
         write_immutable(&receipt_path, &bytes, fail_parent_sync)
     }
 
+    fn write_configuration_receipt(
+        &self,
+        expected_obligation: &OperationObligation,
+        evidence: SettlementEvidence,
+    ) -> Result<(), SafetyStateError> {
+        let operation_id = &expected_obligation.operation_id;
+        if !valid_identifier(operation_id) {
+            return Err(SafetyStateError::InvalidState(
+                "operation identifier is not a safe file name".to_owned(),
+            ));
+        }
+        evidence.validate()?;
+        let obligation = read_stored_obligation(&self.obligation_path(operation_id))?;
+        obligation.validate(operation_id)?;
+        if obligation != StoredObligation::from(expected_obligation.clone())
+            || obligation.rom.is_some()
+        {
+            return Err(SafetyStateError::InvalidEvidence(
+                "configuration readback does not bind the admitted operation".to_owned(),
+            ));
+        }
+        let receipt_path = self.receipt_path(operation_id);
+        if receipt_path.exists() {
+            return Err(SafetyStateError::AlreadySettled(operation_id.to_owned()));
+        }
+        let receipt = StoredReceipt {
+            version: CONFIGURATION_RECEIPT_VERSION,
+            operation_id: operation_id.to_owned(),
+            obligation_digest: digest_hex(&canonical_json(&obligation)?),
+            evidence,
+            phase_chain_digest: None,
+            remote_artifact_cleanup: None,
+            remote_recovery_artifact_cleanup: None,
+            remote_writer_lock_disposition: None,
+        };
+        let bytes = canonical_json(&receipt)?;
+        let fail_parent_sync = self.take_receipt_sync_failure();
+        write_immutable(&receipt_path, &bytes, fail_parent_sync)
+    }
+
     fn write_rom_receipt(
         &self,
         expected_obligation: &OperationObligation,
@@ -1040,9 +1163,18 @@ impl SafetyState {
         require_directory(&obligations_path, "obligations directory")?;
         require_directory(&receipts_path, "receipts directory")?;
 
-        let mut ids = read_record_ids(&obligations_path)?;
+        let mut ids = read_record_ids(&obligations_path, true)?;
         ids.sort();
-        let receipt_ids = read_record_ids(&receipts_path)?;
+        let configuration_fence_ids = read_configuration_fence_ids(&obligations_path)?;
+        if configuration_fence_ids
+            .iter()
+            .any(|fence_id| !ids.contains(fence_id))
+        {
+            return Err(SafetyStateError::InvalidState(
+                "configuration fence has no matching immutable obligation".to_owned(),
+            ));
+        }
+        let receipt_ids = read_record_ids(&receipts_path, false)?;
         let phase_ids = read_phase_operation_ids(&self.root)?;
         if phase_ids.iter().any(|phase_id| !ids.contains(phase_id)) {
             return Err(SafetyStateError::InvalidState(
@@ -1391,6 +1523,9 @@ fn validate_rom_terminal(
         SettlementEvidence::ControlledTerminal { .. } => Err(SafetyStateError::InvalidEvidence(
             "controlled test evidence cannot settle ROM work".to_owned(),
         )),
+        SettlementEvidence::ConfigurationReadback { .. } => Err(SafetyStateError::InvalidEvidence(
+            "configuration readback cannot settle ROM work".to_owned(),
+        )),
     }
 }
 
@@ -1631,7 +1766,10 @@ fn read_stored_obligation_with_bytes(
     Ok((obligation, bytes))
 }
 
-fn read_record_ids(directory: &Path) -> Result<Vec<String>, SafetyStateError> {
+fn read_record_ids(
+    directory: &Path,
+    allow_configuration_fence_sidecars: bool,
+) -> Result<Vec<String>, SafetyStateError> {
     let mut ids = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -1641,6 +1779,19 @@ fn read_record_ids(directory: &Path) -> Result<Vec<String>, SafetyStateError> {
                 "safety-state filename is not UTF-8".to_owned(),
             ));
         };
+        if let Some(id) = name.strip_suffix(CONFIGURATION_FENCE_SUFFIX) {
+            if !allow_configuration_fence_sidecars {
+                return Err(SafetyStateError::InvalidState(
+                    "unexpected file in receipts directory".to_owned(),
+                ));
+            }
+            if !valid_identifier(id) || !entry.file_type()?.is_file() {
+                return Err(SafetyStateError::InvalidState(
+                    "configuration fence entry is not a regular record file".to_owned(),
+                ));
+            }
+            continue;
+        }
         let Some(id) = name.strip_suffix(".json") else {
             return Err(SafetyStateError::InvalidState(
                 "unexpected file in obligations directory".to_owned(),
@@ -1649,6 +1800,37 @@ fn read_record_ids(directory: &Path) -> Result<Vec<String>, SafetyStateError> {
         if !valid_identifier(id) || !entry.file_type()?.is_file() {
             return Err(SafetyStateError::InvalidState(
                 "obligation entry is not a regular record file".to_owned(),
+            ));
+        }
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
+}
+
+fn read_configuration_fence_ids(directory: &Path) -> Result<Vec<String>, SafetyStateError> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(SafetyStateError::InvalidState(
+                "safety-state filename is not UTF-8".to_owned(),
+            ));
+        };
+        let Some(id) = name.strip_suffix(CONFIGURATION_FENCE_SUFFIX) else {
+            continue;
+        };
+        if !valid_identifier(id) || !entry.file_type()?.is_file() {
+            return Err(SafetyStateError::InvalidState(
+                "configuration fence entry is not a regular record file".to_owned(),
+            ));
+        }
+        let record = crate::operation_fence::read(&entry.path()).map_err(|error| {
+            SafetyStateError::InvalidState(format!("configuration fence is invalid: {error}"))
+        })?;
+        if record.operation_id != id {
+            return Err(SafetyStateError::InvalidState(
+                "configuration fence identity does not match its filename".to_owned(),
             ));
         }
         ids.push(id.to_owned());

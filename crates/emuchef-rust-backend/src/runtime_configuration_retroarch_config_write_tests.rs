@@ -111,7 +111,7 @@ fn runtime_availability(
     }
 }
 
-fn plan_request(explicit_bindings: OrderedMap<Value>) -> ConfigurationContextRequest {
+pub(super) fn plan_request(explicit_bindings: OrderedMap<Value>) -> ConfigurationContextRequest {
     let authored_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../authored");
     // Host-planning fixtures model a currently qualified root-shell route.
     ConfigurationContextRequest {
@@ -503,7 +503,7 @@ fn configuration_write_requires_a_qualified_root_route() {
         .any(|diagnostic| { diagnostic.code == "configuration_write_route_unavailable" }));
 }
 
-fn saved_configuration_source(
+pub(super) fn saved_configuration_source(
     recipe_id: &str,
     input_id: &str,
     value: Value,
@@ -536,7 +536,7 @@ fn saved_configuration_source(
     super::UserConfigurationSource::Inline(Box::new(configuration))
 }
 
-fn generated_create_plan() -> ExecutionPlan {
+pub(crate) fn generated_create_plan() -> ExecutionPlan {
     let mut bindings = OrderedMap::new();
     bindings.insert(
         "app.retroarch.provision/retroarch_cfg_source".to_string(),
@@ -551,6 +551,63 @@ fn generated_create_plan() -> ExecutionPlan {
     assert_eq!(plan.steps.len(), 1);
     plan.steps[0].dependencies.clear();
     plan
+}
+
+fn copied_authored_catalog() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let authored_root = temp.path().join("authored");
+    copy_authored_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../authored"),
+        &authored_root,
+    );
+    (temp, authored_root)
+}
+
+fn generated_artifact_bytes(plan: &ExecutionPlan) -> Vec<u8> {
+    let seed = plan
+        .steps
+        .iter()
+        .find(|step| step.id.ends_with("seed_retroarch_cfg"))
+        .expect("the generated configuration plan should include its seed step");
+    let crate::planner::ExecutionParamValue::Literal { value: artifact } = seed
+        .params
+        .get("source")
+        .expect("the seed step should freeze its source")
+    else {
+        panic!("the generated configuration source should be a literal artifact")
+    };
+    artifact["bytes"]
+        .as_array()
+        .expect("the artifact should retain exact bytes")
+        .iter()
+        .map(|byte| byte.as_u64().expect("artifact bytes should be unsigned") as u8)
+        .collect()
+}
+
+fn retroarch_configuration_template_path(prepared: &super::PreparedConfiguration) -> PathBuf {
+    let recipe = prepared
+        .recipes
+        .iter()
+        .find(|recipe| recipe.id == "app.retroarch.configure")
+        .expect("the prepared setup should contain the selected Recipe");
+    let recipe_configuration = recipe.config.as_ref().expect("the Recipe should configure");
+    let crate::model::RecipeConfigurationBaseV1::Template(template_id) = &recipe_configuration.base
+    else {
+        panic!("the RetroArch configuration should use its admitted template")
+    };
+    let app = prepared
+        .admitted_app_definitions
+        .as_ref()
+        .and_then(|apps| {
+            apps.iter()
+                .find(|app| app.id == recipe_configuration.app_ref)
+        })
+        .expect("the admitted App Definition should be retained");
+    let template = app.configurations[&recipe_configuration.configuration]
+        .templates
+        .get(template_id)
+        .expect("the admitted configuration should retain its template");
+    prepared.catalog.root().join("apps").join(&template.path)
 }
 
 #[test]
@@ -656,9 +713,12 @@ fn create_stops_running_retroarch_for_the_reviewed_package_and_user() {
         .expect("review should bind the create precondition");
     bind_operation_fence(&mut runner, &plan, directory.path());
 
-    let run = runner.run(&plan);
+    let completed = runner.run_with_configuration_readback_and_cancel(&plan, |_| {}, || false);
+    let run = completed.result;
 
     assert!(run.success, "{run:?}");
+    assert_eq!(configuration_report(&run)["cleanup"]["status"], "complete");
+    assert_eq!(completed.readback.unwrap().operation, "create");
     assert_eq!(observations.force_stop_calls.load(Ordering::SeqCst), 1);
     assert_eq!(observations.force_stop_user_id.load(Ordering::SeqCst), 0);
     assert!(observations
@@ -834,10 +894,13 @@ fn selected_replace_stops_app_and_verifies_backup_before_replacement() {
         .get("originalSha256")
         .is_none());
     bind_operation_fence(&mut runner, &plan, directory.path());
-    let run = runner.run(&plan);
+    let completed = runner.run_with_configuration_readback_and_cancel(&plan, |_| {}, || false);
+    let run = completed.result;
 
     assert!(run.success, "{run:?}");
     let report = configuration_report(&run);
+    assert_eq!(report["cleanup"]["status"], "complete");
+    assert_eq!(completed.readback.unwrap().operation, "replace");
     assert_eq!(report["backupStatus"], "verified");
     assert_eq!(report["backupSha256"], super::sha256_hex(ORIGINAL_CONFIG));
     let backup_path = report["backupPath"].as_str().unwrap();
@@ -1085,6 +1148,7 @@ struct ConfigurationWriteTestDevice {
     created: bool,
     stage_creation_response_lost: bool,
     stage_created: bool,
+    retained_status: Option<String>,
     stage_cleanup_attempted: bool,
     original_config_bytes: Vec<u8>,
     app_data_root: Option<PathBuf>,
@@ -1115,12 +1179,15 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         Ok(())
     }
 
-    fn remove_file(&mut self, _path: &str) -> Result<(), DeviceOperationError> {
+    fn remove_file(&mut self, path: &str) -> Result<(), DeviceOperationError> {
         if self.fail_cleanup {
             Err(DeviceOperationError::other(
                 "injected staging file cleanup failure",
             ))
         } else {
+            if self.retained_status.as_deref() == Some(path) {
+                self.retained_status = None;
+            }
             Ok(())
         }
     }
@@ -1264,7 +1331,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         &mut self,
         _selected_root: &str,
         _destination_binding: &str,
-        _stage_root: &str,
+        stage_root: &str,
         _helper_path: &str,
         _relative_path: &str,
         package_name: &str,
@@ -1298,6 +1365,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         match self.create_result {
             AdapterCreateResult::Created => {
                 self.created = true;
+                self.retained_status = Some(format!("{stage_root}/.operation-{operation_id}.v1"));
                 after_remote_quiescent(crate::executor::CopyCommitRemoteOutcome::VerifiedWrite)
                     .map_err(DeviceOperationError::other)?;
                 Ok(CopyCommitConfigurationWriteOutcome::CreatedVerified {
@@ -1348,7 +1416,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         &mut self,
         _selected_root: &str,
         _destination_binding: &str,
-        _stage_root: &str,
+        stage_root: &str,
         _helper_path: &str,
         _relative_path: &str,
         package_name: &str,
@@ -1405,6 +1473,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
             return Ok(CopyCommitConfigurationWriteOutcome::AppStillRunning);
         }
         before_helper_dispatch().map_err(DeviceOperationError::other)?;
+        self.retained_status = Some(format!("{stage_root}/.operation-{operation_id}.v1"));
         after_remote_quiescent(crate::executor::CopyCommitRemoteOutcome::VerifiedWrite)
             .map_err(DeviceOperationError::other)?;
         Ok(CopyCommitConfigurationWriteOutcome::ReplacedVerified {
@@ -1431,7 +1500,7 @@ impl ExecutorDevice for ConfigurationWriteTestDevice {
         _path: &str,
     ) -> Result<(), DeviceOperationError> {
         self.stage_cleanup_attempted = true;
-        if self.fail_cleanup {
+        if self.fail_cleanup || self.retained_status.is_some() {
             Err(DeviceOperationError::other(
                 "injected staging directory cleanup failure",
             ))
@@ -1472,6 +1541,7 @@ fn running_create_adapter_runner(
         created: false,
         stage_creation_response_lost: false,
         stage_created: false,
+        retained_status: None,
         stage_cleanup_attempted: false,
         original_config_bytes: Vec::new(),
         app_data_root: Some(directory.to_path_buf()),
@@ -1508,6 +1578,7 @@ fn adapter_runner_with_stage_creation_response(
         created: false,
         stage_creation_response_lost,
         stage_created: false,
+        retained_status: None,
         stage_cleanup_attempted: false,
         original_config_bytes: Vec::new(),
         app_data_root: None,
@@ -1546,6 +1617,7 @@ fn replace_adapter_runner(
         created: true,
         stage_creation_response_lost: false,
         stage_created: false,
+        retained_status: None,
         stage_cleanup_attempted: false,
         original_config_bytes: original_config_bytes.to_vec(),
         app_data_root: Some(directory.to_path_buf()),
@@ -1965,6 +2037,178 @@ fn generated_plan_binds_frozen_bytes_and_conditionally_orders_final_launch() {
         .find(|step| step.id.ends_with("launch_retroarch"))
         .unwrap();
     assert!(launch.dependencies.contains(&seed.id));
+}
+
+#[test]
+fn confirmed_create_only_captures_templates_for_expanded_recipes() {
+    let (_temp, authored_root) = copied_authored_catalog();
+    let provision = "app.retroarch.provision";
+    let path = authored_root.join("recipes/app.retroarch.provision.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        yaml.replace("template: default", "template: missing"),
+    )
+    .unwrap();
+    let (mut prepared, _, plan) = super::test_prepared_retroarch_apply_context_for(
+        "app.retroarch.configure",
+        Some(&authored_root),
+    );
+    assert_eq!(generated_artifact_bytes(&plan), b"video_threaded=false\n");
+    assert!(!prepared
+        .selected_recipe_refs
+        .iter()
+        .any(|id| id == provision));
+    let admitted = super::ConfirmedSavedCatalog::capture(&prepared.catalog).unwrap();
+    prepared.expanded_recipe_refs.push(provision.to_owned());
+    assert_eq!(
+        super::capture_admitted_retroarch_template_bytes(&prepared, &admitted),
+        Err("saved_configuration_repair_required")
+    );
+}
+
+#[test]
+fn confirmed_create_uses_admitted_template_bytes_when_live_template_matches() {
+    let (_temp, authored_root) = copied_authored_catalog();
+    let (prepared, _confirmation, plan) = super::test_prepared_retroarch_apply_context_for(
+        "app.retroarch.configure",
+        Some(&authored_root),
+    );
+    let template_path = retroarch_configuration_template_path(&prepared);
+    let relative_template_path = template_path
+        .strip_prefix(prepared.catalog.root())
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let admitted_template = prepared
+        .admitted_configuration_template_bytes
+        .get(&relative_template_path)
+        .expect("the selected template should be retained by admission");
+    assert_eq!(&std::fs::read(&template_path).unwrap(), admitted_template);
+
+    let bytes = generated_artifact_bytes(&plan);
+
+    assert_eq!(bytes, b"video_threaded=false\n");
+}
+
+#[test]
+fn confirmed_create_uses_admitted_template_bytes_after_live_template_changes() {
+    let (_temp, authored_root) = copied_authored_catalog();
+    let (prepared, confirmation, initial_plan) = super::test_prepared_retroarch_apply_context_for(
+        "app.retroarch.configure",
+        Some(&authored_root),
+    );
+    let expected = generated_artifact_bytes(&initial_plan);
+    let template_path = retroarch_configuration_template_path(&prepared);
+    let mut changed_template = std::fs::read(&template_path).unwrap();
+    changed_template.extend_from_slice(b"review_admission_probe=live\n");
+    let relative_template_path = template_path
+        .strip_prefix(prepared.catalog.root())
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert_ne!(
+        prepared
+            .admitted_configuration_template_bytes
+            .get(&relative_template_path)
+            .unwrap(),
+        &changed_template
+    );
+    std::fs::write(&template_path, changed_template).unwrap();
+
+    let plan = super::plan_prepared_configuration_with_restriction(
+        &prepared,
+        false,
+        false,
+        None,
+        Some(&confirmation),
+    )
+    .expect("the changed live template should not invalidate admitted create bytes")
+    .plan
+    .expect("the confirmed create should still produce a plan from admitted bytes");
+    let bytes = generated_artifact_bytes(&plan);
+
+    assert_eq!(bytes, expected);
+    assert_eq!(bytes, b"video_threaded=false\n");
+    assert!(!bytes
+        .windows(b"review_admission_probe=live".len())
+        .any(|window| window == b"review_admission_probe=live"));
+}
+
+#[test]
+fn confirmed_create_uses_admitted_template_bytes_for_a_saved_file_input() {
+    const CONFIGURATION_RECIPE_ID: &str = "app.retroarch.configure";
+    let (temp, authored_root) = copied_authored_catalog();
+    let (mut prepared, confirmation, _) = super::test_prepared_retroarch_apply_context_for(
+        CONFIGURATION_RECIPE_ID,
+        Some(&authored_root),
+    );
+    let path = temp.path().join("base.cfg");
+    let original = b"video_threaded={{emuchef:video_threaded}}\n";
+    std::fs::write(&path, original).unwrap();
+    let recipe = prepared
+        .recipes
+        .iter_mut()
+        .find(|recipe| recipe.id == CONFIGURATION_RECIPE_ID)
+        .unwrap();
+    let input = "template_file";
+    recipe
+        .inputs
+        .insert(input.into(), recipe.inputs["retroarch_cfg"].clone());
+    let config = recipe.config.as_mut().unwrap();
+    config.base = crate::model::RecipeConfigurationBaseV1::Input(input.into());
+    config.input_template_variables.insert(
+        "video_threaded".into(),
+        crate::authored_models::TemplateVariableTypeV1::Boolean,
+    );
+    prepared
+        .binding_resolution
+        .resolved_inputs
+        .push(binding_for_recipe(
+            CONFIGURATION_RECIPE_ID,
+            input,
+            "file",
+            serde_json::json!(path),
+            BindingSource::UserConfiguration,
+        ));
+    prepared.external_template_captures =
+        super::capture_confirmed_external_templates(&prepared).unwrap();
+    let freeze = |setup: &super::PreparedConfiguration| {
+        super::freeze_generated_retroarch_configuration(
+            setup,
+            CONFIGURATION_RECIPE_ID,
+            false,
+            BindingSource::UserConfiguration,
+            "create".into(),
+            Some(&confirmation),
+        )
+        .map_err(|diagnostic| diagnostic.code)
+    };
+    let expected = freeze(&prepared).unwrap();
+    std::fs::write(
+        &path,
+        b"video_threaded={{emuchef:video_threaded}}\nextra=true\n",
+    )
+    .unwrap();
+    let frozen = freeze(&prepared).unwrap();
+    assert_eq!(frozen.bytes, b"video_threaded=false\n");
+    assert_eq!(frozen.source_identity, expected.source_identity);
+    assert!(
+        super::revalidate_confirmed_external_templates(&prepared.external_template_captures)
+            .is_err()
+    );
+
+    std::fs::write(&path, original).unwrap();
+    prepared.external_template_captures[0].original_path = temp.path().join("other.cfg");
+    assert_eq!(
+        freeze(&prepared).unwrap_err(),
+        "saved_configuration_repair_required"
+    );
+    prepared.external_template_captures.clear();
+    assert_eq!(
+        freeze(&prepared).unwrap_err(),
+        "saved_configuration_repair_required"
+    );
 }
 
 #[test]
@@ -2589,7 +2833,10 @@ fn verified_creation_keeps_cleanup_warnings_separate_from_file_outcome() {
     runner.prepare_copy_commit_snapshots(&mut plan).unwrap();
     bind_operation_fence(&mut runner, &plan, directory.path());
 
-    let run = runner.run(&plan);
+    let completed = runner.run_with_configuration_readback_and_cancel(&plan, |_| {}, || false);
+    assert!(completed.readback.is_none());
+    assert!(runner.adapters().device().retained_status.is_some());
+    let run = completed.result;
 
     assert!(run.success, "{run:?}");
     let report = configuration_report(&run);

@@ -1,5 +1,6 @@
 use tempfile::TempDir;
 
+use super::reviewed::VerifiedConfigurationTerminal;
 use super::safety_state::{
     OperationObligation, RemoteArtifactCleanup, RomOperationDescriptor, RomPhase, SafetyState,
     SafetyStateError, SettledOutcome, SettlementEvidence,
@@ -757,6 +758,126 @@ fn a_settlement_receipt_is_immutable_for_its_obligation() {
     store
         .ensure_admission_clear()
         .expect("valid immutable receipt clears admission");
+}
+
+#[test]
+fn verified_configuration_readback_writes_an_immutable_v7_receipt() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = new_obligation("configuration-operation-a");
+    store
+        .admit(obligation.clone())
+        .expect("publish reviewed configuration obligation");
+    let proof = VerifiedConfigurationTerminal::new(
+        obligation.clone(),
+        crate::executor::ConfigurationWriteReadback {
+            operation: "replace".to_owned(),
+            sha256: "d".repeat(64),
+            byte_length: 48,
+        },
+    );
+
+    store
+        .settle_configuration_verified(proof)
+        .expect("publish verified configuration receipt");
+    let receipt =
+        std::fs::read_to_string(root.path().join("receipts/configuration-operation-a.json"))
+            .expect("read configuration receipt");
+    assert!(receipt.contains("\"version\":7"));
+    assert!(receipt.contains("configurationReadback"));
+    assert!(receipt.contains("\"operation\":\"replace\""));
+    assert!(matches!(
+        store.settle_configuration_verified(VerifiedConfigurationTerminal::new(
+            obligation,
+            crate::executor::ConfigurationWriteReadback {
+                operation: "replace".to_owned(),
+                sha256: "d".repeat(64),
+                byte_length: 48,
+            },
+        )),
+        Err(SafetyStateError::AlreadySettled(id)) if id == "configuration-operation-a"
+    ));
+    store
+        .ensure_admission_clear()
+        .expect("verified configuration receipt clears admission");
+}
+
+#[test]
+fn configuration_receipt_rejects_invalid_readback_evidence() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    let obligation = new_obligation("configuration-operation-invalid");
+    store
+        .admit(obligation.clone())
+        .expect("publish reviewed configuration obligation");
+
+    assert!(matches!(
+        store.settle_configuration_verified(VerifiedConfigurationTerminal::new(
+            obligation.clone(),
+            crate::executor::ConfigurationWriteReadback {
+                operation: "replace".to_owned(),
+                sha256: "not-a-digest".to_owned(),
+                byte_length: 48,
+            },
+        )),
+        Err(SafetyStateError::InvalidEvidence(_))
+    ));
+    assert!(matches!(
+        store.settle_configuration_verified(VerifiedConfigurationTerminal::new(
+            obligation.clone(),
+            crate::executor::ConfigurationWriteReadback {
+                operation: "delete".to_owned(),
+                sha256: "d".repeat(64),
+                byte_length: 48,
+            },
+        )),
+        Err(SafetyStateError::InvalidEvidence(_))
+    ));
+    let mismatched = OperationObligation::new(
+        "configuration-operation-invalid",
+        "e".repeat(64),
+        "f".repeat(64),
+    )
+    .expect("valid alternate obligation identity");
+    assert!(matches!(
+        store.settle_configuration_verified(VerifiedConfigurationTerminal::new(
+            mismatched,
+            crate::executor::ConfigurationWriteReadback {
+                operation: "replace".to_owned(),
+                sha256: "d".repeat(64),
+                byte_length: 48,
+            },
+        )),
+        Err(SafetyStateError::InvalidEvidence(_))
+    ));
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::UnresolvedOperation(id)) if id == "configuration-operation-invalid"
+    ));
+}
+
+#[test]
+fn generic_v2_receipts_cannot_settle_configuration_readback() {
+    let root = TempDir::new().expect("temporary safety-state root");
+    let store = SafetyState::initialize(root.path()).expect("initialize safety state");
+    store
+        .admit(new_obligation("configuration-operation-v2"))
+        .expect("publish reviewed configuration obligation");
+    store
+        .settle(
+            "configuration-operation-v2",
+            SettlementEvidence::ConfigurationReadback {
+                operation: "replace".to_owned(),
+                sha256: "d".repeat(64),
+                byte_length: 48,
+            },
+        )
+        .expect("write generic receipt for validation control");
+
+    assert!(matches!(
+        store.ensure_admission_clear(),
+        Err(SafetyStateError::InvalidState(reason)) if reason.contains("version 7")
+    ));
 }
 
 #[test]

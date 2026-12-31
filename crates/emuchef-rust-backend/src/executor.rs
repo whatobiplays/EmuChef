@@ -504,6 +504,25 @@ pub(crate) enum CopyCommitConfigurationWriteOutcome {
     PartialWriteUnverified,
 }
 
+/// Exact destination state captured while preparing a reviewed configuration write.
+/// Existing bytes are retained only for replacement; creation records an absence precondition.
+pub(crate) struct PreparedRetroArchConfigurationWrite {
+    pub(crate) step_id: String,
+    pub(crate) operation: String,
+    pub(crate) destination: String,
+    pub(crate) precondition: Value,
+    pub(crate) original_bytes: Option<Vec<u8>>,
+}
+
+/// Readback details emitted only after the guarded configuration helper verifies exact bytes.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConfigurationWriteReadback {
+    pub(crate) operation: String,
+    pub(crate) sha256: String,
+    pub(crate) byte_length: u64,
+}
+
 // Remote write states are constructed only by the optional copy-commit helper.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -948,17 +967,24 @@ pub struct ExecutorRunner<D: ExecutorDevice = FakeDryRunDevice> {
     operation_fence: Option<crate::operation_fence::OperationFenceBinding>,
     root_preflight: RootPreflightState,
     root_preflight_failure: Option<String>,
+    configuration_write_readback: Option<ConfigurationWriteReadback>,
     #[cfg(test)]
     github_release_metadata_fixtures: Option<std::collections::VecDeque<Value>>,
 }
 
-/// Internal lifecycle markers used only by qualification seams.  They are
-/// emitted at the production runner boundary immediately around the selected
-/// atomic operation; they are not serialized execution state or a public DTO.
+/// Internal markers emitted immediately around each call to run_step.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum OperationLifecycle {
     Started { step_id: String },
     Finished { step_id: String },
+}
+
+/// A failed step record can also mean plan admission failed. Only the runner
+/// observes whether execution actually crossed the step boundary.
+pub(crate) struct ConfigurationRunResult {
+    pub(crate) result: ExecutionRunResult,
+    pub(crate) readback: Option<ConfigurationWriteReadback>,
+    pub(crate) step_started: bool,
 }
 
 impl Default for ExecutorRunner<FakeDryRunDevice> {
@@ -969,6 +995,7 @@ impl Default for ExecutorRunner<FakeDryRunDevice> {
             operation_fence: None,
             root_preflight: RootPreflightState::NotRun,
             root_preflight_failure: None,
+            configuration_write_readback: None,
             #[cfg(test)]
             github_release_metadata_fixtures: None,
         }
@@ -1039,6 +1066,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             operation_fence: None,
             root_preflight: RootPreflightState::NotRun,
             root_preflight_failure: None,
+            configuration_write_readback: None,
             #[cfg(test)]
             github_release_metadata_fixtures: None,
         }
@@ -1071,6 +1099,16 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         plan: &mut ExecutionPlan,
         storage_targets: &[StorageTargetBinding],
     ) -> Result<(), String> {
+        self.prepare_copy_commit_snapshots_with_configuration_sources(plan, storage_targets)
+            .map(|_| ())
+    }
+
+    /// Prepare copy snapshots and retain the exact existing configuration bytes used for review.
+    pub(crate) fn prepare_copy_commit_snapshots_with_configuration_sources(
+        &mut self,
+        plan: &mut ExecutionPlan,
+        storage_targets: &[StorageTargetBinding],
+    ) -> Result<Vec<PreparedRetroArchConfigurationWrite>, String> {
         plan.copy_commit_snapshots.clear();
         validate_supported_copy_plan(plan)?;
         self.adapters
@@ -1257,8 +1295,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             &snapshots,
         )?;
         plan.copy_commit_snapshots = snapshots;
-        self.prepare_retroarch_config_write_precondition(plan, &sandbox)?;
-        Ok(())
+        self.prepare_retroarch_config_write_precondition(plan, &sandbox)
     }
 
     /// Bind the exact configuration artifact to one confirmed-absent target.
@@ -1269,8 +1306,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         &mut self,
         plan: &mut ExecutionPlan,
         sandbox: &SandboxRoots,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<PreparedRetroArchConfigurationWrite>, String> {
         let state = ExecutionState::from_plan(plan);
+        let mut prepared = Vec::new();
         let step_ids = plan
             .steps
             .iter()
@@ -1436,17 +1474,8 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                 );
             }
 
-            let precondition = if operation == "create" {
-                json!({
-                    "status": "confirmed_absent",
-                    "authority": authority,
-                    "targetPath": destination,
-                    "parentPath": parent,
-                    "parentBinding": parent_binding,
-                    "entryName": file_name,
-                })
-            } else {
-                let original_bytes = if self.adapters.device.uses_fake_device_filesystem() {
+            let original_bytes = if operation == "replace" {
+                Some(if self.adapters.device.uses_fake_device_filesystem() {
                     let target = sandbox
                         .fake_device_path(destination)
                         .map_err(|error| error.message)?;
@@ -1467,7 +1496,23 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                         .device
                         .copy_commit_read_retroarch_config(parent, &parent_binding)
                         .map_err(|error| error.message)?
-                };
+                })
+            } else {
+                None
+            };
+            let precondition = if operation == "create" {
+                json!({
+                    "status": "confirmed_absent",
+                    "authority": authority,
+                    "targetPath": destination,
+                    "parentPath": parent,
+                    "parentBinding": parent_binding,
+                    "entryName": file_name,
+                })
+            } else {
+                let original_bytes = original_bytes.as_ref().ok_or_else(|| {
+                    "RetroArch configuration replacement bytes are unavailable.".to_string()
+                })?;
                 json!({
                     "status": "confirmed_existing",
                     "authority": authority,
@@ -1475,10 +1520,17 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     "parentPath": parent,
                     "parentBinding": parent_binding,
                     "entryName": file_name,
-                    "sha256": crate::runtime_configuration::sha256_hex(&original_bytes),
+                    "sha256": crate::runtime_configuration::sha256_hex(original_bytes),
                     "byteLength": original_bytes.len(),
                 })
             };
+            prepared.push(PreparedRetroArchConfigurationWrite {
+                step_id: step_id.clone(),
+                operation: operation.to_string(),
+                destination: destination.to_string(),
+                precondition: precondition.clone(),
+                original_bytes,
+            });
             let step = plan
                 .steps
                 .iter_mut()
@@ -1508,7 +1560,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                 value["backupWaiverDigest"] = Value::Null;
             }
         }
-        Ok(())
+        Ok(prepared)
     }
 
     fn fake_directory_identity_binding(path: &Path) -> Result<String, String> {
@@ -1595,6 +1647,27 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         should_cancel: impl Fn() -> bool,
     ) -> ExecutionRunResult {
         self.run_with_progress_and_cancel_inner(plan, &mut progress_callback, should_cancel, |_| {})
+    }
+
+    pub(crate) fn run_with_configuration_readback_and_cancel(
+        &mut self,
+        plan: &ExecutionPlan,
+        mut progress_callback: impl FnMut(ExecutionProgressEvent),
+        should_cancel: impl Fn() -> bool,
+    ) -> ConfigurationRunResult {
+        self.configuration_write_readback = None;
+        let mut step_started = false;
+        let result = self.run_with_progress_and_cancel_inner(
+            plan,
+            &mut progress_callback,
+            should_cancel,
+            |_| step_started = true,
+        );
+        ConfigurationRunResult {
+            result,
+            readback: self.configuration_write_readback.take(),
+            step_started,
+        }
     }
 
     /// Execute one qualification run while observing the production runner
@@ -3300,7 +3373,11 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     .to_string(),
             ));
             }
-            if current.phase == crate::operation_fence::OperationFencePhase::Dispatching {
+            if current.phase == crate::operation_fence::OperationFencePhase::Dispatching
+                && !result
+                    .as_ref()
+                    .is_err_and(configuration_failure_may_have_changed_target)
+            {
                 let mut cleanup_warnings = Vec::new();
                 record_not_dispatched_host_cleanup(
                     &binding.path,
@@ -3482,14 +3559,31 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             // reviewed parent identity.
             let sandbox_parent_binding =
                 (expected_authority == "dry_run_sandbox").then_some(expected_parent_binding);
-            return execute_fake_retroarch_config_write(
+            let outputs = execute_fake_retroarch_config_write(
                 &sandbox,
                 self.adapters.fake_protected_write_root_anchor.as_ref(),
                 destination,
                 sandbox_parent_binding,
                 &bytes,
                 artifact,
-            );
+            )?;
+            let simulated_readback = outputs
+                .get("configuration_create_report")
+                .map(|value| &value.value)
+                .filter(|report| {
+                    report["verified"] == Value::Bool(true)
+                        && report["operation"].as_str() == Some(operation)
+                        && report["sha256"].as_str() == Some(expected_sha256.as_str())
+                        && report["byteLength"].as_u64() == Some(bytes.len() as u64)
+                });
+            if simulated_readback.is_some() {
+                self.configuration_write_readback = Some(ConfigurationWriteReadback {
+                    operation: operation.to_string(),
+                    sha256: expected_sha256,
+                    byte_length: bytes.len() as u64,
+                });
+            }
+            return Ok(outputs);
         }
 
         let mut original_config_bytes = None;
@@ -3826,7 +3920,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         }
         let stage_root = next_retroarch_config_write_stage_root(&operation_id);
         let helper_path = format!("{stage_root}-helper");
-        let staged_source = format!("{stage_root}/retroarch.cfg");
+        let staged_source = retroarch_staged_source(&stage_root);
         let mut stage_creation_attempted = false;
         let mut stage_created = false;
         let mut helper_may_exist = false;
@@ -3871,9 +3965,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         if let Err(stage_failure) = stage_result {
             let mut cleanup_warnings = cleanup_retroarch_config_write_stage(
                 &mut self.adapters.device,
-                &stage_root,
+                &fence_binding,
                 &helper_path,
-                &staged_source,
+                None,
                 stage_creation_attempted,
                 stage_created,
                 helper_may_exist,
@@ -3976,15 +4070,26 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                 &mut after_remote_quiescent,
             )
         };
+        let mut verified_readback = None;
         let outcome = match create_result {
             Ok(CopyCommitConfigurationWriteOutcome::CreatedVerified { sha256, byte_length })
                 if is_create && sha256 == expected_sha256 && byte_length == bytes.len() as u64 =>
             {
+                verified_readback = Some(ConfigurationWriteReadback {
+                    operation: operation.to_string(),
+                    sha256,
+                    byte_length,
+                });
                 ("created_verified", false, true, true, None)
             }
             Ok(CopyCommitConfigurationWriteOutcome::ReplacedVerified { sha256, byte_length })
                 if !is_create && sha256 == expected_sha256 && byte_length == bytes.len() as u64 =>
             {
+                verified_readback = Some(ConfigurationWriteReadback {
+                    operation: operation.to_string(),
+                    sha256,
+                    byte_length,
+                });
                 ("replaced_verified", false, true, true, None)
             }
             Ok(CopyCommitConfigurationWriteOutcome::CreatedVerified { .. }) => (
@@ -4067,9 +4172,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     {
                         cleanup_warnings.extend(cleanup_retroarch_config_write_stage(
                             &mut self.adapters.device,
-                            &stage_root,
+                            &fence_binding,
                             &helper_path,
-                            &staged_source,
+                            None,
                             stage_creation_attempted,
                             stage_created,
                             helper_may_exist,
@@ -4091,9 +4196,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     {
                         cleanup_warnings.extend(cleanup_retroarch_config_write_stage(
                             &mut self.adapters.device,
-                            &stage_root,
+                            &fence_binding,
                             &helper_path,
-                            &staged_source,
+                            None,
                             stage_creation_attempted,
                             stage_created,
                             helper_may_exist,
@@ -4150,9 +4255,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
 
         let mut cleanup_warnings = cleanup_retroarch_config_write_stage(
             &mut self.adapters.device,
-            &stage_root,
+            &fence_binding,
             &helper_path,
-            &staged_source,
+            verified_readback.as_ref(),
             stage_creation_attempted,
             stage_created,
             helper_may_exist,
@@ -4162,6 +4267,21 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             &fence_binding.record,
             &mut cleanup_warnings,
         );
+        if let Some(readback) = verified_readback {
+            let durable = crate::operation_fence::read(&fence_binding.path);
+            let fence_confirms_verified_cleanup = durable.as_ref().is_ok_and(|record| {
+                record.phase == crate::operation_fence::OperationFencePhase::RemoteQuiescent
+                    && record.outcome
+                        == Some(crate::operation_fence::OperationFenceOutcome::VerifiedWrite)
+                    && record.host_cleanup_complete
+                    && record.has_same_identity(&fence_binding.record)
+                    && record.target == fence_binding.record.target
+                    && record.backup == fence_binding.record.backup
+            });
+            if outcome.2 && cleanup_warnings.is_empty() && fence_confirms_verified_cleanup {
+                self.configuration_write_readback = Some(readback);
+            }
+        }
         let report = configuration_backup_report(
             config_write_report(
                 &report_artifact,
@@ -4773,6 +4893,15 @@ fn host_cleanup_recording_warning(result: io::Result<bool>) -> Option<&'static s
     }
 }
 
+/// A sandbox write does not advance the remote helper fence. A reported
+/// partial write must still prevent a no-dispatch settlement.
+fn configuration_failure_may_have_changed_target(failure: &StepFailure) -> bool {
+    failure
+        .outputs
+        .get("configuration_create_report")
+        .is_some_and(|report| report.value["mayHaveChanged"] != Value::Bool(false))
+}
+
 /// Records a no-dispatch outcome before marking completed host staging cleanup.
 fn record_not_dispatched_host_cleanup(
     path: &std::path::Path,
@@ -4878,6 +5007,127 @@ mod host_cleanup_recording_tests {
             cleanup_report_status(&warnings),
             &warnings,
         )
+    }
+
+    #[test]
+    fn configuration_failure_cannot_clear_a_possible_partial_write() {
+        for changed in [true, false] {
+            let failure =
+                super::qualification_failure("failed", json!({"mayHaveChanged": changed}));
+            assert_eq!(
+                super::configuration_failure_may_have_changed_target(&failure),
+                changed
+            );
+        }
+    }
+
+    #[test]
+    fn configuration_cleanup_retires_only_the_exact_verified_terminal_status() {
+        use super::adb::{FakeAdbCommandExecutor, RealAdbDevice};
+        use super::configuration_status_can_be_retired;
+        use crate::operation_fence::{
+            advance, advance_with_outcome, OperationFenceBinding, OperationFenceTarget,
+        };
+
+        let target = "/storage/emulated/0/Android/data/com.retroarch/files/retroarch.cfg";
+        let readback = super::ConfigurationWriteReadback {
+            operation: "create".into(),
+            sha256: "b".repeat(64),
+            byte_length: 12,
+        };
+        for (outcome, proof, failed_removal) in [
+            (OperationFenceOutcome::AbortedBeforeWrite, None, false),
+            (OperationFenceOutcome::AbortedBeforeWrite, None, true),
+            (OperationFenceOutcome::VerifiedWrite, Some(&readback), false),
+            (OperationFenceOutcome::VerifiedWrite, Some(&readback), true),
+            (OperationFenceOutcome::VerifiedWrite, None, false),
+            (OperationFenceOutcome::PartialWriteTerminal, None, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("configuration-fence");
+            let mut record = initial_fence();
+            record.target = Some(OperationFenceTarget {
+                operation: "create".into(),
+                app_id: "retroarch".into(),
+                target_id: "config".into(),
+                package_id: "com.retroarch".into(),
+                android_user_id: 0,
+                target_path: target.into(),
+                source_sha256: "b".repeat(64),
+                original_file_precondition: json!({"status":"confirmed_absent","targetPath":target}),
+                backup_mode: "disabled".into(),
+            });
+            write_initial(&path, &record).unwrap();
+            advance(
+                &path,
+                &record,
+                OperationFencePhase::Dispatching,
+                OperationFencePhase::CommitPending,
+            )
+            .unwrap();
+            let binding = OperationFenceBinding { path, record };
+            assert!(!configuration_status_can_be_retired(&binding, proof));
+            advance_with_outcome(
+                &binding.path,
+                &binding.record,
+                OperationFencePhase::CommitPending,
+                outcome,
+            )
+            .unwrap();
+            let mut stale = binding.clone();
+            stale.record.attempt_sequence += 1;
+            assert!(!configuration_status_can_be_retired(&stale, proof));
+            let mut changed_target = binding.clone();
+            changed_target
+                .record
+                .target
+                .as_mut()
+                .unwrap()
+                .android_user_id = 1;
+            assert!(!configuration_status_can_be_retired(&changed_target, proof));
+            let retire = outcome == OperationFenceOutcome::AbortedBeforeWrite || proof.is_some();
+            let stage = super::next_retroarch_config_write_stage_root("cleanup-test");
+            let mut executor = FakeAdbCommandExecutor::default();
+            executor.push_completed(0, "", "");
+            executor.push_completed(0, "", "");
+            if retire {
+                executor.push_completed(i32::from(failed_removal), "", "");
+            }
+            executor.push_completed(i32::from(!retire || failed_removal), "", "");
+            let mut device = RealAdbDevice::with_executor("fake-adb", Some("serial"), executor);
+            let mut warnings = super::cleanup_retroarch_config_write_stage(
+                &mut device,
+                &binding,
+                &format!("{stage}-helper"),
+                proof,
+                true,
+                true,
+                true,
+            );
+            let calls = device.command_executor().calls();
+            assert_eq!(calls.len(), if retire { 4 } else { 3 });
+            if retire {
+                assert_eq!(
+                    calls[2].last().unwrap(),
+                    &format!("rm -f {stage}/.operation-cleanup-test.v1")
+                );
+            }
+            assert_eq!(
+                calls.last().unwrap().last().unwrap(),
+                &format!("rmdir {stage}")
+            );
+            record_host_cleanup_after_staging(&binding.path, &binding.record, &mut warnings);
+            let terminal = read(&binding.path).unwrap();
+            assert_eq!(terminal.outcome, Some(outcome));
+            assert_eq!(terminal.host_cleanup_complete, retire && !failed_removal);
+            assert_eq!(warnings.is_empty(), retire && !failed_removal);
+            assert_eq!(
+                warnings
+                    .iter()
+                    .any(|warning| warning == "operation_status_cleanup_failed"),
+                failed_removal
+            );
+        }
     }
 
     #[test]
@@ -5475,11 +5725,41 @@ fn next_retroarch_config_write_stage_root(operation_id: &str) -> String {
     format!("/data/local/tmp/emuchef/configuration-write-{operation_id}")
 }
 
+fn retroarch_staged_source(stage_root: &str) -> String {
+    format!("{stage_root}/retroarch.cfg")
+}
+
+/// A terminal status alone cannot prove a successful write. The helper's
+/// completion frame must also have verified the reviewed digest and length.
+fn configuration_status_can_be_retired(
+    binding: &crate::operation_fence::OperationFenceBinding,
+    readback: Option<&ConfigurationWriteReadback>,
+) -> bool {
+    use crate::operation_fence::{OperationFenceOutcome, OperationFencePhase};
+
+    let mut expected = binding.record.clone();
+    let Some(target) = &expected.target else {
+        return false;
+    };
+    expected.phase = OperationFencePhase::RemoteQuiescent;
+    expected.outcome = Some(match readback {
+        None => OperationFenceOutcome::AbortedBeforeWrite,
+        Some(readback)
+            if readback.operation == target.operation
+                && readback.sha256 == target.source_sha256 =>
+        {
+            OperationFenceOutcome::VerifiedWrite
+        }
+        Some(_) => return false,
+    });
+    crate::operation_fence::read(&binding.path).is_ok_and(|current| current == expected)
+}
+
 fn cleanup_retroarch_config_write_stage<D: ExecutorDevice>(
     device: &mut D,
-    stage_root: &str,
+    binding: &crate::operation_fence::OperationFenceBinding,
     helper_path: &str,
-    staged_source: &str,
+    verified_readback: Option<&ConfigurationWriteReadback>,
     stage_creation_attempted: bool,
     stage_created: bool,
     helper_may_exist: bool,
@@ -5493,11 +5773,29 @@ fn cleanup_retroarch_config_write_stage<D: ExecutorDevice>(
         warnings.push("helper_cleanup_failed".to_string());
     }
     if stage_created {
-        if device.remove_file(staged_source).is_err() {
+        let operation_id = &binding.record.operation_id;
+        let stage_root = next_retroarch_config_write_stage_root(operation_id);
+        if device
+            .remove_file(&retroarch_staged_source(&stage_root))
+            .is_err()
+        {
             warnings.push("staged_source_cleanup_failed".to_string());
         }
+        // The helper's status query leaves its record in the staging directory.
+        if warnings.is_empty() {
+            if configuration_status_can_be_retired(binding, verified_readback) {
+                if device
+                    .remove_file(&format!("{stage_root}/.operation-{operation_id}.v1"))
+                    .is_err()
+                {
+                    warnings.push("operation_status_cleanup_failed".to_string());
+                }
+            } else if verified_readback.is_some() {
+                warnings.push("operation_fence_reconciliation_incomplete".to_string());
+            }
+        }
         if device
-            .copy_commit_remove_empty_directory(stage_root)
+            .copy_commit_remove_empty_directory(&stage_root)
             .is_err()
         {
             warnings.push("staging_directory_cleanup_failed".to_string());
@@ -5508,7 +5806,7 @@ fn cleanup_retroarch_config_write_stage<D: ExecutorDevice>(
     warnings
 }
 
-fn retroarch_config_write_artifact_bytes(artifact: &Value) -> Result<Vec<u8>, String> {
+pub(crate) fn retroarch_config_write_artifact_bytes(artifact: &Value) -> Result<Vec<u8>, String> {
     if artifact.get("type").and_then(Value::as_str) != Some("configuration_artifact")
         || artifact.get("schemaVersion").and_then(Value::as_u64) != Some(1)
     {
@@ -5561,6 +5859,32 @@ fn retroarch_config_write_artifact_bytes(artifact: &Value) -> Result<Vec<u8>, St
         return Err("Frozen RetroArch configuration source identity is unsupported.".to_string());
     }
     Ok(bytes)
+}
+
+/// Replaces the prepared configuration payload while retaining its write preconditions.
+pub(crate) fn update_retroarch_config_write_artifact_bytes(
+    step: &mut ExecutionStep,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let crate::planner::ExecutionParamValue::Literal { value } = step
+        .params
+        .get_mut("source")
+        .ok_or_else(|| "Frozen RetroArch configuration source is missing.".to_string())?
+    else {
+        return Err("Frozen RetroArch configuration source is not a literal artifact.".to_string());
+    };
+    retroarch_config_write_artifact_bytes(value)?;
+    let digest = crate::runtime_configuration::sha256_hex(bytes);
+    value["bytes"] = Value::Array(bytes.iter().map(|byte| Value::from(*byte)).collect());
+    value["byteLength"] = Value::from(bytes.len() as u64);
+    value["sha256"] = Value::String(digest.clone());
+    let source_identity = value
+        .get_mut("sourceIdentity")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "Frozen RetroArch configuration source identity is missing.".to_string())?;
+    source_identity.insert("sha256".to_string(), Value::String(digest));
+    source_identity.insert("byteLength".to_string(), Value::from(bytes.len() as u64));
+    Ok(())
 }
 
 pub(crate) fn retroarch_config_write_artifact_for_review(step: &ExecutionStep) -> Option<&Value> {

@@ -5321,6 +5321,22 @@ fn confirm_review(
     review: &super::reviewed::Review,
     approved_digest: Option<&str>,
 ) -> Result<(), String> {
+    confirm_review_for_operation(review, approved_digest, "ROM")
+}
+
+/// Uses the shared digest approval and interactive consent flow for configuration review.
+pub(super) fn confirm_configuration_review(
+    review: &super::reviewed::Review,
+    approved_digest: Option<&str>,
+) -> Result<(), String> {
+    confirm_review_for_operation(review, approved_digest, "configuration")
+}
+
+fn confirm_review_for_operation(
+    review: &super::reviewed::Review,
+    approved_digest: Option<&str>,
+    operation: &str,
+) -> Result<(), String> {
     if let Some(approved_digest) = approved_digest {
         if !is_sha256(approved_digest) || approved_digest != review.digest() {
             return Err("--approve-review must exactly match the current review digest".to_owned());
@@ -5328,26 +5344,30 @@ fn confirm_review(
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
-        return Err("noninteractive ROM mutation requires --approve-review DIGEST".to_owned());
+        return Err(format!(
+            "noninteractive {operation} mutation requires --approve-review DIGEST"
+        ));
     }
     let mut stderr = std::io::stderr().lock();
     let document = serde_json::to_vec_pretty(review.document())
-        .map_err(|error| format!("cannot format ROM review: {error}"))?;
+        .map_err(|error| format!("cannot format {operation} review: {error}"))?;
     stderr
         .write_all(&document)
         .and_then(|_| stderr.write_all(b"\nType this exact review digest to consent: "))
         .and_then(|_| stderr.flush())
-        .map_err(|error| format!("cannot display ROM review before consent: {error}"))?;
+        .map_err(|error| format!("cannot display {operation} review before consent: {error}"))?;
     let mut response = String::new();
     std::io::stdin()
         .lock()
         .read_line(&mut response)
-        .map_err(|error| format!("cannot read ROM consent: {error}"))?;
+        .map_err(|error| format!("cannot read {operation} consent: {error}"))?;
     while response.ends_with(['\r', '\n']) {
         response.pop();
     }
     if response != review.digest() {
-        return Err("typed ROM consent did not match the current review digest".to_owned());
+        return Err(format!(
+            "typed {operation} consent did not match the current review digest"
+        ));
     }
     Ok(())
 }
@@ -8870,7 +8890,8 @@ fn operation_name(operation: RomOperation) -> &'static str {
     }
 }
 
-fn next_operation_id() -> Result<String, String> {
+/// Returns a unique filesystem-safe identifier for one reviewed operation.
+pub(super) fn next_operation_id() -> Result<String, String> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mut first = RandomState::new().build_hasher();
@@ -9812,7 +9833,7 @@ fn valid_operation_id(value: &str) -> bool {
 }
 
 fn engine_usage() -> &'static str {
-    "usage: emuchef engine rom {add,update,inspect,reconcile} ..."
+    "usage: emuchef engine rom {add,update,inspect,reconcile} ... | engine setup ... | engine config apply --request PATH --adb PATH [--review-only | --approve-review DIGEST]"
 }
 
 fn rom_usage() -> &'static str {
