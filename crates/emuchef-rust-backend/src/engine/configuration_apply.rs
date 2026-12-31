@@ -1954,6 +1954,7 @@ mod tests {
         assert_eq!(preview["outputSha256"], document["configuration"]["sha256"]);
     }
 
+    #[cfg(unix)]
     fn configuration_apply_cli_request() -> ConfigurationApplyRequest {
         configuration_apply_cli_request_for("app.retroarch.configure")
     }
@@ -2060,6 +2061,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn configuration_apply_cli_reconstructs_review_and_blocks_route_change_after_consent() {
         let (prepared, confirmation, _) =
@@ -2376,6 +2378,7 @@ mod tests {
         assert_eq!(prepare_effect_calls.get(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn configuration_apply_refuses_a_running_app_before_review() {
         let (prepared, confirmation, _) =
