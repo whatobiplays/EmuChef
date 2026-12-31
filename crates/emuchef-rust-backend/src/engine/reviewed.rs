@@ -78,12 +78,43 @@ pub(super) struct VerifiedRomTerminal {
     remote_writer_lock_disposition: RemoteWriterLockDisposition,
 }
 
+pub(super) struct VerifiedConfigurationTerminal {
+    obligation: OperationObligation,
+    readback: crate::executor::ConfigurationWriteReadback,
+}
+
+impl VerifiedConfigurationTerminal {
+    pub(super) fn new(
+        obligation: OperationObligation,
+        readback: crate::executor::ConfigurationWriteReadback,
+    ) -> Self {
+        Self {
+            obligation,
+            readback,
+        }
+    }
+
+    fn readback(&self) -> &crate::executor::ConfigurationWriteReadback {
+        &self.readback
+    }
+
+    pub(super) fn into_record(self) -> (OperationObligation, SettlementEvidence) {
+        let evidence = SettlementEvidence::ConfigurationReadback {
+            operation: self.readback.operation,
+            sha256: self.readback.sha256,
+            byte_length: self.readback.byte_length,
+        };
+        (self.obligation, evidence)
+    }
+}
+
 impl VerifiedRomTerminal {
     pub(super) fn transfer_outcome(&self) -> Option<SettledOutcome> {
         match &self.evidence {
             SettlementEvidence::RemoteQuiescent { outcome, .. } => Some(*outcome),
             SettlementEvidence::NotDispatched { .. }
-            | SettlementEvidence::ControlledTerminal { .. } => None,
+            | SettlementEvidence::ControlledTerminal { .. }
+            | SettlementEvidence::ConfigurationReadback { .. } => None,
         }
     }
 
@@ -221,6 +252,7 @@ impl VerifiedRomTerminal {
 
 pub(super) enum TerminalObservation {
     CancelledBeforeDispatch,
+    ConfigurationTargetUnchanged,
     #[cfg(test)]
     ControlledWrite([u8; 32]),
 }
@@ -228,6 +260,7 @@ pub(super) enum TerminalObservation {
 pub(super) enum CompletionEvidence {
     Terminal(TerminalObservation),
     Rom(Box<VerifiedRomTerminal>),
+    Configuration(Box<VerifiedConfigurationTerminal>),
 }
 
 impl VerifiedTerminal {
@@ -236,6 +269,11 @@ impl VerifiedTerminal {
             TerminalObservation::CancelledBeforeDispatch => SettlementEvidence::NotDispatched {
                 reason: "Engine cancellation before dispatch".into(),
             },
+            TerminalObservation::ConfigurationTargetUnchanged => {
+                SettlementEvidence::NotDispatched {
+                    reason: "Configuration target write was refused after durable no-change verification".into(),
+                }
+            }
             #[cfg(test)]
             TerminalObservation::ControlledWrite(digest) => {
                 SettlementEvidence::ControlledTerminal {
@@ -250,6 +288,7 @@ impl VerifiedTerminal {
 
 pub(super) enum Effect {
     Rom(Box<super::rom::RomEffect>),
+    Configuration(Box<super::configuration_apply::ConfigurationApplyEffect>),
     #[cfg(test)]
     Controlled(ControlledEffect),
 }
@@ -275,6 +314,7 @@ pub(super) struct FinishedOperation {
     /// The separately retained recovery directory state recorded by ROM settlement.
     remote_recovery_artifact_cleanup: Option<RemoteRecoveryArtifactCleanup>,
     remote_recovery_directory: Option<String>,
+    configuration_readback: Option<crate::executor::ConfigurationWriteReadback>,
 }
 
 impl FinishedOperation {
@@ -305,6 +345,12 @@ impl FinishedOperation {
 
     pub(super) fn remote_recovery_directory(&self) -> Option<&str> {
         self.remote_recovery_directory.as_deref()
+    }
+
+    pub(super) fn configuration_readback(
+        &self,
+    ) -> Option<&crate::executor::ConfigurationWriteReadback> {
+        self.configuration_readback.as_ref()
     }
 }
 
@@ -408,6 +454,7 @@ impl Engine {
                 "remoteArtifactCleanup": finished.remote_artifact_cleanup,
                 "remoteRecoveryArtifactCleanup": finished.remote_recovery_artifact_cleanup,
                 "recoveryDirectory": finished.remote_recovery_directory,
+                "configurationReadback": finished.configuration_readback,
             }),
         )
         .map_err(io::Error::other)
@@ -453,6 +500,7 @@ impl Engine {
             remote_artifact_cleanup,
             remote_recovery_artifact_cleanup,
             remote_recovery_directory,
+            configuration_readback,
         ) = match settlement {
             Some(CompletionEvidence::Terminal(observation)) => {
                 locked
@@ -462,7 +510,7 @@ impl Engine {
                         observation,
                     })
                     .map_err(EngineError::safety_state)?;
-                (None, None, None, None)
+                (None, None, None, None, None)
             }
             Some(CompletionEvidence::Rom(proof)) => {
                 let transfer_outcome = proof.transfer_outcome();
@@ -480,9 +528,18 @@ impl Engine {
                     remote_artifact_cleanup,
                     remote_recovery_artifact_cleanup,
                     remote_recovery_directory,
+                    None,
                 )
             }
-            None => (None, None, None, None),
+            Some(CompletionEvidence::Configuration(proof)) => {
+                let configuration_readback = proof.readback().clone();
+                locked
+                    .safety
+                    .settle_configuration_verified(*proof)
+                    .map_err(EngineError::safety_state)?;
+                (None, None, None, None, Some(configuration_readback))
+            }
+            None => (None, None, None, None, None),
         };
         Ok(FinishedOperation {
             operation: reviewed.obligation,
@@ -492,6 +549,7 @@ impl Engine {
             remote_artifact_cleanup,
             remote_recovery_artifact_cleanup,
             remote_recovery_directory,
+            configuration_readback,
         })
     }
 }
@@ -570,6 +628,7 @@ impl Effect {
     fn mutation_ineligibility_reason(&self) -> Option<String> {
         match self {
             Self::Rom(effect) => effect.mutation_ineligibility_reason(),
+            Self::Configuration(effect) => effect.mutation_ineligibility_reason(),
             #[cfg(test)]
             Self::Controlled(_) => None,
         }
@@ -578,6 +637,7 @@ impl Effect {
     fn observe_identity(&self) -> Result<OperationObligation, EngineError> {
         match *self {
             Self::Rom(ref effect) => effect.observe_identity(),
+            Self::Configuration(ref effect) => effect.observe_identity(),
             #[cfg(test)]
             Self::Controlled(ref effect) => effect.observe_identity(),
         }
@@ -586,6 +646,7 @@ impl Effect {
     fn review_document(&self, obligation: &OperationObligation) -> Result<Value, String> {
         match self {
             Self::Rom(effect) => effect.review_document(obligation),
+            Self::Configuration(effect) => effect.review_document(obligation),
             #[cfg(test)]
             Self::Controlled(_) => Ok(serde_json::json!({"operation": obligation})),
         }
@@ -599,6 +660,22 @@ impl Effect {
     ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
         match self {
             Self::Rom(effect) => effect.execute(obligation, cancellation, safety),
+            Self::Configuration(effect) => {
+                let (result, readback, no_target_change, diagnostic) =
+                    effect.execute(obligation, cancellation, safety);
+                let evidence = readback
+                    .map(|readback| {
+                        CompletionEvidence::Configuration(Box::new(
+                            VerifiedConfigurationTerminal::new(obligation.clone(), readback),
+                        ))
+                    })
+                    .or_else(|| {
+                        no_target_change.then_some(CompletionEvidence::Terminal(
+                            TerminalObservation::ConfigurationTargetUnchanged,
+                        ))
+                    });
+                (result, evidence, diagnostic)
+            }
             #[cfg(test)]
             Self::Controlled(effect) => {
                 let (result, observation) = effect.execute(cancellation);
@@ -613,6 +690,7 @@ impl Effect {
     ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
         match self {
             Self::Rom(effect) => effect.not_dispatched(obligation),
+            Self::Configuration(effect) => effect.not_dispatched(obligation),
             #[cfg(test)]
             Self::Controlled(_) => (
                 ExecutionResult::NotDispatched,

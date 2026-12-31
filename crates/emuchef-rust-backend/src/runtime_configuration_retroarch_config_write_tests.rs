@@ -111,7 +111,7 @@ fn runtime_availability(
     }
 }
 
-fn plan_request(explicit_bindings: OrderedMap<Value>) -> ConfigurationContextRequest {
+pub(super) fn plan_request(explicit_bindings: OrderedMap<Value>) -> ConfigurationContextRequest {
     let authored_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../authored");
     // Host-planning fixtures model a currently qualified root-shell route.
     ConfigurationContextRequest {
@@ -503,7 +503,7 @@ fn configuration_write_requires_a_qualified_root_route() {
         .any(|diagnostic| { diagnostic.code == "configuration_write_route_unavailable" }));
 }
 
-fn saved_configuration_source(
+pub(super) fn saved_configuration_source(
     recipe_id: &str,
     input_id: &str,
     value: Value,
@@ -536,7 +536,7 @@ fn saved_configuration_source(
     super::UserConfigurationSource::Inline(Box::new(configuration))
 }
 
-fn generated_create_plan() -> ExecutionPlan {
+pub(crate) fn generated_create_plan() -> ExecutionPlan {
     let mut bindings = OrderedMap::new();
     bindings.insert(
         "app.retroarch.provision/retroarch_cfg_source".to_string(),

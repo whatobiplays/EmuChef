@@ -504,6 +504,25 @@ pub(crate) enum CopyCommitConfigurationWriteOutcome {
     PartialWriteUnverified,
 }
 
+/// Exact destination state captured while preparing a reviewed configuration write.
+/// Existing bytes are retained only for replacement; creation records an absence precondition.
+pub(crate) struct PreparedRetroArchConfigurationWrite {
+    pub(crate) step_id: String,
+    pub(crate) operation: String,
+    pub(crate) destination: String,
+    pub(crate) precondition: Value,
+    pub(crate) original_bytes: Option<Vec<u8>>,
+}
+
+/// Readback details emitted only after the guarded configuration helper verifies exact bytes.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConfigurationWriteReadback {
+    pub(crate) operation: String,
+    pub(crate) sha256: String,
+    pub(crate) byte_length: u64,
+}
+
 // Remote write states are constructed only by the optional copy-commit helper.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -948,6 +967,7 @@ pub struct ExecutorRunner<D: ExecutorDevice = FakeDryRunDevice> {
     operation_fence: Option<crate::operation_fence::OperationFenceBinding>,
     root_preflight: RootPreflightState,
     root_preflight_failure: Option<String>,
+    configuration_write_readback: Option<ConfigurationWriteReadback>,
     #[cfg(test)]
     github_release_metadata_fixtures: Option<std::collections::VecDeque<Value>>,
 }
@@ -969,6 +989,7 @@ impl Default for ExecutorRunner<FakeDryRunDevice> {
             operation_fence: None,
             root_preflight: RootPreflightState::NotRun,
             root_preflight_failure: None,
+            configuration_write_readback: None,
             #[cfg(test)]
             github_release_metadata_fixtures: None,
         }
@@ -1039,6 +1060,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             operation_fence: None,
             root_preflight: RootPreflightState::NotRun,
             root_preflight_failure: None,
+            configuration_write_readback: None,
             #[cfg(test)]
             github_release_metadata_fixtures: None,
         }
@@ -1071,6 +1093,16 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         plan: &mut ExecutionPlan,
         storage_targets: &[StorageTargetBinding],
     ) -> Result<(), String> {
+        self.prepare_copy_commit_snapshots_with_configuration_sources(plan, storage_targets)
+            .map(|_| ())
+    }
+
+    /// Prepare copy snapshots and retain the exact existing configuration bytes used for review.
+    pub(crate) fn prepare_copy_commit_snapshots_with_configuration_sources(
+        &mut self,
+        plan: &mut ExecutionPlan,
+        storage_targets: &[StorageTargetBinding],
+    ) -> Result<Vec<PreparedRetroArchConfigurationWrite>, String> {
         plan.copy_commit_snapshots.clear();
         validate_supported_copy_plan(plan)?;
         self.adapters
@@ -1257,8 +1289,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             &snapshots,
         )?;
         plan.copy_commit_snapshots = snapshots;
-        self.prepare_retroarch_config_write_precondition(plan, &sandbox)?;
-        Ok(())
+        self.prepare_retroarch_config_write_precondition(plan, &sandbox)
     }
 
     /// Bind the exact configuration artifact to one confirmed-absent target.
@@ -1269,8 +1300,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         &mut self,
         plan: &mut ExecutionPlan,
         sandbox: &SandboxRoots,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<PreparedRetroArchConfigurationWrite>, String> {
         let state = ExecutionState::from_plan(plan);
+        let mut prepared = Vec::new();
         let step_ids = plan
             .steps
             .iter()
@@ -1436,17 +1468,8 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                 );
             }
 
-            let precondition = if operation == "create" {
-                json!({
-                    "status": "confirmed_absent",
-                    "authority": authority,
-                    "targetPath": destination,
-                    "parentPath": parent,
-                    "parentBinding": parent_binding,
-                    "entryName": file_name,
-                })
-            } else {
-                let original_bytes = if self.adapters.device.uses_fake_device_filesystem() {
+            let original_bytes = if operation == "replace" {
+                Some(if self.adapters.device.uses_fake_device_filesystem() {
                     let target = sandbox
                         .fake_device_path(destination)
                         .map_err(|error| error.message)?;
@@ -1467,7 +1490,23 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                         .device
                         .copy_commit_read_retroarch_config(parent, &parent_binding)
                         .map_err(|error| error.message)?
-                };
+                })
+            } else {
+                None
+            };
+            let precondition = if operation == "create" {
+                json!({
+                    "status": "confirmed_absent",
+                    "authority": authority,
+                    "targetPath": destination,
+                    "parentPath": parent,
+                    "parentBinding": parent_binding,
+                    "entryName": file_name,
+                })
+            } else {
+                let original_bytes = original_bytes.as_ref().ok_or_else(|| {
+                    "RetroArch configuration replacement bytes are unavailable.".to_string()
+                })?;
                 json!({
                     "status": "confirmed_existing",
                     "authority": authority,
@@ -1475,10 +1514,17 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     "parentPath": parent,
                     "parentBinding": parent_binding,
                     "entryName": file_name,
-                    "sha256": crate::runtime_configuration::sha256_hex(&original_bytes),
+                    "sha256": crate::runtime_configuration::sha256_hex(original_bytes),
                     "byteLength": original_bytes.len(),
                 })
             };
+            prepared.push(PreparedRetroArchConfigurationWrite {
+                step_id: step_id.clone(),
+                operation: operation.to_string(),
+                destination: destination.to_string(),
+                precondition: precondition.clone(),
+                original_bytes,
+            });
             let step = plan
                 .steps
                 .iter_mut()
@@ -1508,7 +1554,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                 value["backupWaiverDigest"] = Value::Null;
             }
         }
-        Ok(())
+        Ok(prepared)
     }
 
     fn fake_directory_identity_binding(path: &Path) -> Result<String, String> {
@@ -1595,6 +1641,17 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         should_cancel: impl Fn() -> bool,
     ) -> ExecutionRunResult {
         self.run_with_progress_and_cancel_inner(plan, &mut progress_callback, should_cancel, |_| {})
+    }
+
+    pub(crate) fn run_with_configuration_readback_and_cancel(
+        &mut self,
+        plan: &ExecutionPlan,
+        progress_callback: impl FnMut(ExecutionProgressEvent),
+        should_cancel: impl Fn() -> bool,
+    ) -> (ExecutionRunResult, Option<ConfigurationWriteReadback>) {
+        self.configuration_write_readback = None;
+        let result = self.run_with_progress_and_cancel(plan, progress_callback, should_cancel);
+        (result, self.configuration_write_readback.take())
     }
 
     /// Execute one qualification run while observing the production runner
@@ -3482,14 +3539,31 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             // reviewed parent identity.
             let sandbox_parent_binding =
                 (expected_authority == "dry_run_sandbox").then_some(expected_parent_binding);
-            return execute_fake_retroarch_config_write(
+            let outputs = execute_fake_retroarch_config_write(
                 &sandbox,
                 self.adapters.fake_protected_write_root_anchor.as_ref(),
                 destination,
                 sandbox_parent_binding,
                 &bytes,
                 artifact,
-            );
+            )?;
+            let simulated_readback = outputs
+                .get("configuration_create_report")
+                .map(|value| &value.value)
+                .filter(|report| {
+                    report["verified"] == Value::Bool(true)
+                        && report["operation"].as_str() == Some(operation)
+                        && report["sha256"].as_str() == Some(expected_sha256.as_str())
+                        && report["byteLength"].as_u64() == Some(bytes.len() as u64)
+                });
+            if simulated_readback.is_some() {
+                self.configuration_write_readback = Some(ConfigurationWriteReadback {
+                    operation: operation.to_string(),
+                    sha256: expected_sha256,
+                    byte_length: bytes.len() as u64,
+                });
+            }
+            return Ok(outputs);
         }
 
         let mut original_config_bytes = None;
@@ -3976,15 +4050,26 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                 &mut after_remote_quiescent,
             )
         };
+        let mut verified_readback = None;
         let outcome = match create_result {
             Ok(CopyCommitConfigurationWriteOutcome::CreatedVerified { sha256, byte_length })
                 if is_create && sha256 == expected_sha256 && byte_length == bytes.len() as u64 =>
             {
+                verified_readback = Some(ConfigurationWriteReadback {
+                    operation: operation.to_string(),
+                    sha256,
+                    byte_length,
+                });
                 ("created_verified", false, true, true, None)
             }
             Ok(CopyCommitConfigurationWriteOutcome::ReplacedVerified { sha256, byte_length })
                 if !is_create && sha256 == expected_sha256 && byte_length == bytes.len() as u64 =>
             {
+                verified_readback = Some(ConfigurationWriteReadback {
+                    operation: operation.to_string(),
+                    sha256,
+                    byte_length,
+                });
                 ("replaced_verified", false, true, true, None)
             }
             Ok(CopyCommitConfigurationWriteOutcome::CreatedVerified { .. }) => (
@@ -4162,6 +4247,19 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             &fence_binding.record,
             &mut cleanup_warnings,
         );
+        if let Some(readback) = verified_readback {
+            let durable = crate::operation_fence::read(&fence_binding.path);
+            let fence_confirms_verified_cleanup = durable.as_ref().is_ok_and(|record| {
+                record.phase == crate::operation_fence::OperationFencePhase::RemoteQuiescent
+                    && record.outcome
+                        == Some(crate::operation_fence::OperationFenceOutcome::VerifiedWrite)
+                    && record.host_cleanup_complete
+                    && record.has_same_identity(&fence_binding.record)
+            });
+            if outcome.2 && cleanup_warnings.is_empty() && fence_confirms_verified_cleanup {
+                self.configuration_write_readback = Some(readback);
+            }
+        }
         let report = configuration_backup_report(
             config_write_report(
                 &report_artifact,
@@ -5508,7 +5606,7 @@ fn cleanup_retroarch_config_write_stage<D: ExecutorDevice>(
     warnings
 }
 
-fn retroarch_config_write_artifact_bytes(artifact: &Value) -> Result<Vec<u8>, String> {
+pub(crate) fn retroarch_config_write_artifact_bytes(artifact: &Value) -> Result<Vec<u8>, String> {
     if artifact.get("type").and_then(Value::as_str) != Some("configuration_artifact")
         || artifact.get("schemaVersion").and_then(Value::as_u64) != Some(1)
     {
@@ -5561,6 +5659,32 @@ fn retroarch_config_write_artifact_bytes(artifact: &Value) -> Result<Vec<u8>, St
         return Err("Frozen RetroArch configuration source identity is unsupported.".to_string());
     }
     Ok(bytes)
+}
+
+/// Replaces the prepared configuration payload while retaining its write preconditions.
+pub(crate) fn update_retroarch_config_write_artifact_bytes(
+    step: &mut ExecutionStep,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let crate::planner::ExecutionParamValue::Literal { value } = step
+        .params
+        .get_mut("source")
+        .ok_or_else(|| "Frozen RetroArch configuration source is missing.".to_string())?
+    else {
+        return Err("Frozen RetroArch configuration source is not a literal artifact.".to_string());
+    };
+    retroarch_config_write_artifact_bytes(value)?;
+    let digest = crate::runtime_configuration::sha256_hex(bytes);
+    value["bytes"] = Value::Array(bytes.iter().map(|byte| Value::from(*byte)).collect());
+    value["byteLength"] = Value::from(bytes.len() as u64);
+    value["sha256"] = Value::String(digest.clone());
+    let source_identity = value
+        .get_mut("sourceIdentity")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "Frozen RetroArch configuration source identity is missing.".to_string())?;
+    source_identity.insert("sha256".to_string(), Value::String(digest));
+    source_identity.insert("byteLength".to_string(), Value::from(bytes.len() as u64));
+    Ok(())
 }
 
 pub(crate) fn retroarch_config_write_artifact_for_review(step: &ExecutionStep) -> Option<&Value> {

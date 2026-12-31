@@ -170,6 +170,28 @@ pub struct AdbIdentity {
 }
 
 impl AdbIdentity {
+    /// Returns a stable digest for the selected ADB executable and device session.
+    pub(super) fn session_identity_digest(&self) -> io::Result<String> {
+        let executable_path = self
+            .executable
+            .path
+            .to_str()
+            .ok_or_else(|| invalid("ADB path is not valid UTF-8"))?;
+        let mut digest = Sha256::new();
+        digest.update(b"emuchef-adb-session-identity-v1\0");
+        update_identity_field(&mut digest, executable_path.as_bytes());
+        update_identity_field(&mut digest, &self.executable.sha256);
+        update_identity_field(&mut digest, self.serial.as_bytes());
+        update_identity_field(&mut digest, &self.transport.to_be_bytes());
+        update_identity_field(&mut digest, self.fingerprint.as_bytes());
+        update_identity_field(&mut digest, self.hardware_serial.as_bytes());
+        #[cfg(target_os = "macos")]
+        for code_directory_hash in &self.executable.code_directory_hashes {
+            update_identity_field(&mut digest, code_directory_hash);
+        }
+        Ok(hex::encode(digest.finalize()))
+    }
+
     pub(super) fn observe(path: Option<&Path>, serial: &str) -> io::Result<Self> {
         let search = std::env::var_os("PATH");
         let executable = ExecutableIdentity::resolve(path, search.as_deref())?;
@@ -280,6 +302,11 @@ impl AdbIdentity {
             hardware_serial,
         })
     }
+}
+
+fn update_identity_field(digest: &mut Sha256, value: &[u8]) {
+    digest.update((value.len() as u64).to_be_bytes());
+    digest.update(value);
 }
 
 struct LoopbackRunner<'a, R>(&'a R);
@@ -518,5 +545,52 @@ mod tests {
         assert!(original
             .revalidate_with(Some(&executable), None, &Inventory::device(7, 7, "first"))
             .is_err());
+    }
+
+    #[test]
+    fn session_identity_digest_binds_the_selected_transport_and_firmware() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = fake_adb(root.path());
+        let first = AdbIdentity::observe_with(
+            Some(&executable),
+            None,
+            "serial-1",
+            &Inventory::device(7, 7, "first firmware"),
+        )
+        .unwrap();
+        let same_session = AdbIdentity::observe_with(
+            Some(&executable),
+            None,
+            "serial-1",
+            &Inventory::device(7, 7, "first firmware"),
+        )
+        .unwrap();
+        let changed_transport = AdbIdentity::observe_with(
+            Some(&executable),
+            None,
+            "serial-1",
+            &Inventory::device(8, 8, "first firmware"),
+        )
+        .unwrap();
+        let changed_firmware = AdbIdentity::observe_with(
+            Some(&executable),
+            None,
+            "serial-1",
+            &Inventory::device(7, 7, "other firmware"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            first.session_identity_digest().unwrap(),
+            same_session.session_identity_digest().unwrap()
+        );
+        assert_ne!(
+            first.session_identity_digest().unwrap(),
+            changed_transport.session_identity_digest().unwrap()
+        );
+        assert_ne!(
+            first.session_identity_digest().unwrap(),
+            changed_firmware.session_identity_digest().unwrap()
+        );
     }
 }

@@ -95,8 +95,13 @@ impl fmt::Debug for ResolvedResetValue {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResetValueSource {
+    /// A value selected by an exact device-model recommendation.
     ExactModelRecommendation,
+    /// A value selected by a brand recommendation.
     BrandRecommendation,
+    /// A value selected by a generic Device Plan recommendation.
+    GenericRecommendation,
+    /// The App Definition's device-independent default value.
     DeviceIndependentDefault,
 }
 
@@ -105,6 +110,7 @@ impl ResetValueSource {
         match self {
             Self::ExactModelRecommendation => "exact_model_recommendation",
             Self::BrandRecommendation => "brand_recommendation",
+            Self::GenericRecommendation => "generic_recommendation",
             Self::DeviceIndependentDefault => "device_independent_default",
         }
     }

@@ -17,6 +17,8 @@
 #include <sys/syscall.h>
 #endif
 
+#define MAX_CONFIGURATION_BYTES (2U * 1024U * 1024U)
+
 #ifdef EMUCHEF_COPY_COMMIT_HELPER_TEST_DENY_LINKAT
 int emuchef_test_linkat(int old_directory_fd, const char *old_path,
                         int new_directory_fd, const char *new_path, int flags) {
@@ -2621,7 +2623,7 @@ static void read_configuration_base64(int root_fd, const char *relative_path,
                                       const char *precondition) {
     static const char alphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const size_t maximum_length = 512 * 1024;
+    const size_t maximum_length = MAX_CONFIGURATION_BYTES;
     if (strcmp(precondition, "regular") != 0) {
         fail("invalid configuration read precondition");
     }
@@ -2796,7 +2798,8 @@ static unsigned char *read_verified_staged_configuration(
     }
     struct stat source_status;
     if (fstat(source_fd, &source_status) < 0 || !S_ISREG(source_status.st_mode) ||
-        source_status.st_size < 0 || source_status.st_size > 524288) {
+        source_status.st_size < 0 ||
+        (uint64_t)source_status.st_size > MAX_CONFIGURATION_BYTES) {
         close(source_fd);
         close(stage_fd);
         fail("staged RetroArch configuration is not a bounded regular file");
@@ -2852,7 +2855,8 @@ static void replace_configuration_in_place(
     unsigned long long parsed_original_length =
         strtoull(expected_original_length, &length_end, 10);
     if (errno != 0 || length_end == expected_original_length || *length_end != '\0' ||
-        parsed_original_length > 524288 || strlen(expected_original_sha256) != 64 ||
+        parsed_original_length > MAX_CONFIGURATION_BYTES ||
+        strlen(expected_original_sha256) != 64 ||
         strlen(expected_source_sha256) != 64) {
         fail("invalid RetroArch configuration replacement precondition");
     }

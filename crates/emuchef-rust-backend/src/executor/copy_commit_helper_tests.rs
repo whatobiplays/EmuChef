@@ -555,6 +555,32 @@ fn selected_root_helper_replaces_the_existing_config_after_operation_bound_commi
 }
 
 #[test]
+fn selected_root_helper_supports_the_reviewed_two_mebibyte_config_limit() {
+    let harness = HelperHarness::new();
+    let maximum = 2 * 1024 * 1024;
+    let original = vec![b'o'; maximum];
+    let replacement = vec![b'n'; maximum];
+
+    let output = harness.invoke_replace("replace-large-config", &original, &replacement);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(harness.target()).unwrap(), replacement);
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.starts_with("REPLACED ")));
+
+    let oversized = vec![b'x'; maximum + 1];
+    let output = harness.invoke_replace("reject-oversized-config", &replacement, &oversized);
+
+    assert!(!output.status.success());
+    assert_eq!(fs::read(harness.target()).unwrap(), replacement);
+}
+
+#[test]
 fn selected_root_helper_rejects_a_symlinked_retroarch_config_read() {
     let harness = HelperHarness::new();
     let outside = harness._directory.path().join("outside-config");

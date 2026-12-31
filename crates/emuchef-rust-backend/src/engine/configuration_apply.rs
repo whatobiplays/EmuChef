@@ -1,0 +1,2851 @@
+//! Reviews and applies one frozen RetroArch configuration write.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{de, Deserialize, Deserializer};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    executor::{adb::RealAdbDevice, ConfigurationWriteReadback, ExecutorAdapters, ExecutorRunner},
+    operation_fence::{OperationFenceBinding, OperationFencePhase, OperationFenceRecord},
+    planner::ExecutionPlan,
+    ProcessOutput,
+};
+
+use super::{
+    reviewed::{CompletionEvidence, Effect, ExecutionResult, TerminalObservation},
+    safety_state::OperationObligation,
+    AdbIdentity, Engine, EngineError,
+};
+
+const REQUEST_VERSION: u8 = 1;
+const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WRITERS: usize = 4096;
+const CONFIGURATION_WRITE_STAGE: &str = "configuration_write";
+pub(super) const USAGE: &str = "usage: engine config apply --request <json-path> --catalog-root <path> --saved <ref> --serial <serial> --adb <adb-path> [--config-root <path>] [--review-only | --approve-review <digest>]";
+
+pub(super) struct ApplyOptions {
+    pub(super) request_path: PathBuf,
+    pub(super) catalog_root: PathBuf,
+    pub(super) configuration_root: Option<PathBuf>,
+    pub(super) saved_reference: String,
+    pub(super) serial: String,
+    pub(super) adb_path: PathBuf,
+    pub(super) review_only: bool,
+    pub(super) approved_digest: Option<String>,
+}
+
+impl ApplyOptions {
+    pub(super) fn parse(args: &[String]) -> Result<Self, ()> {
+        let mut request_path = None;
+        let mut catalog_root = None;
+        let mut configuration_root = None;
+        let mut saved_reference = None;
+        let mut serial = None;
+        let mut adb_path = None;
+        let mut review_only = false;
+        let mut approved_digest = None;
+        let mut index = 0;
+
+        while index < args.len() {
+            let option = args[index].as_str();
+            index += 1;
+            match option {
+                "--request" if request_path.is_none() => {
+                    request_path = Some(PathBuf::from(args.get(index).ok_or(())?));
+                    index += 1;
+                }
+                "--catalog-root" if catalog_root.is_none() => {
+                    catalog_root = Some(PathBuf::from(args.get(index).ok_or(())?));
+                    index += 1;
+                }
+                "--config-root" if configuration_root.is_none() => {
+                    configuration_root = Some(PathBuf::from(args.get(index).ok_or(())?));
+                    index += 1;
+                }
+                "--saved" if saved_reference.is_none() => {
+                    saved_reference = Some(args.get(index).ok_or(())?.clone());
+                    index += 1;
+                }
+                "--serial" if serial.is_none() => {
+                    serial = Some(args.get(index).ok_or(())?.clone());
+                    index += 1;
+                }
+                "--adb" if adb_path.is_none() => {
+                    adb_path = Some(PathBuf::from(args.get(index).ok_or(())?));
+                    index += 1;
+                }
+                "--review-only" if !review_only && approved_digest.is_none() => {
+                    review_only = true;
+                }
+                "--approve-review" if !review_only && approved_digest.is_none() => {
+                    let digest = args.get(index).ok_or(())?.clone();
+                    if !is_sha256(&digest) {
+                        return Err(());
+                    }
+                    approved_digest = Some(digest);
+                    index += 1;
+                }
+                _ => return Err(()),
+            }
+        }
+
+        let request_path = request_path.ok_or(())?;
+        let catalog_root = catalog_root.ok_or(())?;
+        let saved_reference = saved_reference
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(())?;
+        let serial = serial.filter(|value| !value.trim().is_empty()).ok_or(())?;
+        let adb_path = adb_path.ok_or(())?;
+        if !adb_path.is_absolute() {
+            return Err(());
+        }
+        Ok(Self {
+            request_path,
+            catalog_root,
+            configuration_root,
+            saved_reference,
+            serial,
+            adb_path,
+            review_only,
+            approved_digest,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+/// User-selected property operations. Setup and catalog authority is resolved for each invocation.
+pub(super) struct ConfigurationApplyRequest {
+    version: u8,
+    pub(super) writers: Vec<WriterIntent>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+/// Names an exposed Recipe property and the requested user operation.
+pub(super) struct WriterIntent {
+    pub(super) recipe_id: String,
+    pub(super) property_id: String,
+    pub(super) operation: WriterIntentOperation,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case", tag = "kind")]
+/// A user operation that carries no property path, target, priority, or resolved reset value.
+pub(super) enum WriterIntentOperation {
+    Set { value: Value },
+    Clear,
+    Reset,
+    Omit,
+}
+
+/// A plan and property writes derived from the current confirmed setup.
+struct ApplyRequest {
+    format: String,
+    plan: Value,
+    authority_digest: String,
+    writers: Vec<WriterRequest>,
+}
+
+/// One property writer with provenance derived from admitted Recipe and App Definition data.
+struct WriterRequest {
+    recipe_id: String,
+    app_id: String,
+    target_id: String,
+    configuration_id: String,
+    property_id: String,
+    path: Vec<String>,
+    priority: super::configuration_document::WritePriority,
+    writer_order: u32,
+    sensitive: bool,
+    operation: WriterOperation,
+}
+
+#[derive(Clone)]
+enum WriterOperation {
+    Set { value: Value },
+    Clear,
+    Reset { value: Value },
+    Omit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RequestFormat {
+    KeyValueV1,
+    JsonV1,
+}
+
+impl RequestFormat {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "key_value/v1" => Some(Self::KeyValueV1),
+            "json/v1" => Some(Self::JsonV1),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::KeyValueV1 => "key_value/v1",
+            Self::JsonV1 => "json/v1",
+        }
+    }
+
+    fn composer_format(self) -> super::configuration_document::ConfigurationFormat {
+        match self {
+            Self::KeyValueV1 => super::configuration_document::ConfigurationFormat::KeyValueV1,
+            Self::JsonV1 => super::configuration_document::ConfigurationFormat::JsonV1,
+        }
+    }
+}
+
+impl WriterOperation {
+    fn compose(&self) -> super::configuration_document::WriteOperation {
+        match self {
+            Self::Set { value } => {
+                super::configuration_document::WriteOperation::Set(value.clone())
+            }
+            Self::Clear => super::configuration_document::WriteOperation::Clear,
+            Self::Reset { value } => {
+                super::configuration_document::WriteOperation::Reset(value.clone())
+            }
+            Self::Omit => super::configuration_document::WriteOperation::Omit,
+        }
+    }
+
+    fn value_for_sensitivity(&self) -> Option<&Value> {
+        match self {
+            Self::Set { value } | Self::Reset { value } => Some(value),
+            Self::Clear | Self::Omit => None,
+        }
+    }
+
+    fn review_value(&self, sensitive: bool) -> Value {
+        match self {
+            Self::Set { value } => json!({
+                "kind": "set",
+                "value": if sensitive { json!("[redacted]") } else { value.clone() },
+            }),
+            Self::Clear => json!({"kind": "clear"}),
+            Self::Reset { value } => json!({
+                "kind": "reset",
+                "value": if sensitive { json!("[redacted]") } else { value.clone() },
+            }),
+            Self::Omit => json!({"kind": "omit"}),
+        }
+    }
+}
+
+struct NormalizedWriter {
+    request: WriterRequest,
+    recipe_order: u32,
+    sensitive: bool,
+    write: super::configuration_document::ManagedWrite,
+}
+
+enum ConfigurationApplyRunner {
+    Device(ExecutorRunner<RealAdbDevice>),
+    #[cfg(test)]
+    Fake(ExecutorRunner<crate::executor::FakeDryRunDevice>),
+}
+
+impl ConfigurationApplyRunner {
+    fn prepare_copy_commit_snapshots(
+        &mut self,
+        plan: &mut ExecutionPlan,
+    ) -> Result<Vec<crate::executor::PreparedRetroArchConfigurationWrite>, String> {
+        match self {
+            Self::Device(runner) => {
+                runner.prepare_copy_commit_snapshots_with_configuration_sources(plan, &[])
+            }
+            #[cfg(test)]
+            Self::Fake(runner) => {
+                runner.prepare_copy_commit_snapshots_with_configuration_sources(plan, &[])
+            }
+        }
+    }
+
+    fn run(
+        &mut self,
+        binding: OperationFenceBinding,
+        plan: &ExecutionPlan,
+        cancellation: &super::CancellationToken,
+    ) -> (
+        crate::executor::ExecutionRunResult,
+        Option<ConfigurationWriteReadback>,
+    ) {
+        match self {
+            Self::Device(runner) => {
+                runner.set_operation_fence(Some(binding));
+                runner.run_with_configuration_readback_and_cancel(
+                    plan,
+                    |_| {},
+                    || cancellation.is_requested(),
+                )
+            }
+            #[cfg(test)]
+            Self::Fake(runner) => {
+                runner.set_operation_fence(Some(binding));
+                runner.run_with_configuration_readback_and_cancel(
+                    plan,
+                    |_| {},
+                    || cancellation.is_requested(),
+                )
+            }
+        }
+    }
+}
+
+pub(super) struct ConfigurationApplyEffect {
+    operation_id: String,
+    plan: ExecutionPlan,
+    runner: ConfigurationApplyRunner,
+    _sandbox: Option<tempfile::TempDir>,
+    adb_path: PathBuf,
+    adb_identity: Option<AdbIdentity>,
+    device_session_identity_digest: String,
+    device_serial: String,
+    authority_digest: String,
+    plan_digest: String,
+    reviewed_input_digest: String,
+    target_identity_digest: String,
+    format: RequestFormat,
+    preview: Value,
+    operation: String,
+    destination: String,
+    precondition: Value,
+    expected_sha256: String,
+    expected_byte_length: u64,
+    base_recipe_id: Option<String>,
+    package_id: String,
+    android_user_id: u32,
+    backup_mode: String,
+    review_writers: Vec<Value>,
+}
+
+impl ConfigurationApplyEffect {
+    /// Returns the exact package and user whose configuration target is reviewed.
+    pub(super) fn target_app_process_binding(&self) -> (&str, u32) {
+        (&self.package_id, self.android_user_id)
+    }
+}
+
+pub(super) fn read_request(path: &Path) -> Result<ConfigurationApplyRequest, ()> {
+    let metadata = fs::metadata(path).map_err(|_| ())?;
+    if !metadata.is_file() || metadata.len() > MAX_REQUEST_BYTES {
+        return Err(());
+    }
+    let bytes = fs::read(path).map_err(|_| ())?;
+    if bytes.len() as u64 > MAX_REQUEST_BYTES {
+        return Err(());
+    }
+    serde_json::from_slice::<DuplicateCheckedJson>(&bytes).map_err(|_| ())?;
+    serde_json::from_slice(&bytes).map_err(|_| ())
+}
+
+pub(super) fn request_version_is_supported(request: &ConfigurationApplyRequest) -> bool {
+    request.version == REQUEST_VERSION
+}
+
+struct DuplicateCheckedJson;
+
+impl<'de> Deserialize<'de> for DuplicateCheckedJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DuplicateCheckedJsonVisitor)
+    }
+}
+
+struct DuplicateCheckedJsonVisitor;
+
+impl<'de> de::Visitor<'de> for DuplicateCheckedJsonVisitor {
+    type Value = DuplicateCheckedJson;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("one JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(DuplicateCheckedJson)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(DuplicateCheckedJson)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(DuplicateCheckedJson)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(DuplicateCheckedJson)
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(DuplicateCheckedJson)
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(DuplicateCheckedJson)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(DuplicateCheckedJson)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(DuplicateCheckedJson)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::SeqAccess<'de>,
+    {
+        while sequence.next_element::<DuplicateCheckedJson>()?.is_some() {}
+        Ok(DuplicateCheckedJson)
+    }
+
+    fn visit_map<A>(self, mut object: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::MapAccess<'de>,
+    {
+        let mut keys = HashSet::new();
+        while let Some(key) = object.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(de::Error::custom("duplicate JSON object key"));
+            }
+            object.next_value::<DuplicateCheckedJson>()?;
+        }
+        Ok(DuplicateCheckedJson)
+    }
+}
+
+pub(super) fn prepare_effect_from_confirmed_setup(
+    request: ConfigurationApplyRequest,
+    plan: ExecutionPlan,
+    prepared: &crate::runtime_configuration::PreparedConfiguration,
+    confirmation: &crate::runtime_configuration::CurrentProfileConfirmation,
+    catalog_sha256: &str,
+    adb_path: PathBuf,
+) -> Result<ConfigurationApplyEffect, &'static str> {
+    let request = derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
+    let device_serial = crate::cli::parse_execution_plan_json(&request.plan)
+        .map_err(|_| "frozen execution plan is invalid")?
+        .target_device
+        .as_ref()
+        .map(|device| device.serial.clone())
+        .filter(|serial| !serial.is_empty())
+        .ok_or("frozen plan has no exact target device serial")?;
+    let identity = AdbIdentity::observe(Some(&adb_path), &device_serial)
+        .map_err(|_| "the selected ADB and device identity could not be verified")?;
+    prepare_effect_with_identity(request, adb_path, Some(identity), None)
+}
+
+fn derive_apply_request(
+    request: ConfigurationApplyRequest,
+    plan: ExecutionPlan,
+    prepared: &crate::runtime_configuration::PreparedConfiguration,
+    confirmation: &crate::runtime_configuration::CurrentProfileConfirmation,
+    catalog_sha256: &str,
+) -> Result<ApplyRequest, &'static str> {
+    if !request_version_is_supported(&request) {
+        return Err("unsupported configuration request version");
+    }
+    if request.writers.is_empty() || request.writers.len() > MAX_WRITERS {
+        return Err("configuration writer set is empty or too large");
+    }
+    if plan.steps.len() != 1 || plan.source.expanded_recipe_refs != prepared.expanded_recipe_refs {
+        return Err("configuration apply requires the current confirmed configuration plan");
+    }
+    let step = plan.steps.first().ok_or("configuration step is missing")?;
+    if step.type_name != "copy_files"
+        || step.app_id.as_deref() != Some("retroarch")
+        || crate::executor::retroarch_config_write_artifact_for_review(step).is_none()
+    {
+        return Err("only a RetroArch configuration write step is supported");
+    }
+    let source_recipe = unique_prepared_recipe(prepared, &step.recipe_ref)?;
+    let source_recipe_configuration = source_recipe
+        .config
+        .as_ref()
+        .ok_or("configuration source recipe has no admitted App Configuration")?;
+    let app_definitions = prepared
+        .admitted_app_definitions
+        .as_deref()
+        .ok_or("the admitted App Definition catalog is unavailable")?;
+    let source_app = unique_app_definition(app_definitions, &source_recipe_configuration.app_ref)?;
+    let source_configuration = source_app
+        .configurations
+        .get(&source_recipe_configuration.configuration)
+        .ok_or("configuration source App Configuration is unavailable")?;
+    let source_target = source_app
+        .targets
+        .get(&source_configuration.target)
+        .ok_or("configuration source App Target is unavailable")?;
+    // The reviewed adapter is pinned to RetroArch's app-scoped external config file.
+    if source_app.id != "retroarch"
+        || source_configuration.target != "config"
+        || source_target.kind != crate::authored_models::AppTargetKind::File
+        || source_target.location != crate::authored_models::AppTargetLocation::ExternalAppData
+        || source_target.path != "files/retroarch.cfg"
+    {
+        return Err("only RetroArch external_app_data/files/retroarch.cfg is supported");
+    }
+    let format = source_configuration.format.as_str();
+    let mut writers = Vec::with_capacity(request.writers.len());
+    for (writer_order, intent) in request.writers.into_iter().enumerate() {
+        let recipe = unique_prepared_recipe(prepared, &intent.recipe_id)?;
+        let recipe_configuration = recipe
+            .config
+            .as_ref()
+            .ok_or("configuration writer Recipe has no admitted App Configuration")?;
+        if !prepared
+            .expanded_recipe_refs
+            .iter()
+            .any(|recipe_id| recipe_id == &recipe.id)
+        {
+            return Err("configuration writer Recipe is not part of the current selection");
+        }
+        let app = unique_app_definition(app_definitions, &recipe_configuration.app_ref)?;
+        if app.id != source_app.id {
+            return Err("configuration writers resolve to conflicting App Definitions");
+        }
+        let configuration = app
+            .configurations
+            .get(&recipe_configuration.configuration)
+            .ok_or("configuration writer App Configuration is unavailable")?;
+        let target = app
+            .targets
+            .get(&configuration.target)
+            .ok_or("configuration writer App Target is unavailable")?;
+        if configuration.target != source_configuration.target
+            || configuration.format.as_str() != format
+            || target.kind != crate::authored_models::AppTargetKind::File
+            || target.location != crate::authored_models::AppTargetLocation::ExternalAppData
+            || target.path != "files/retroarch.cfg"
+        {
+            return Err("configuration writers resolve to conflicting targets or formats");
+        }
+        let exposure = recipe_configuration
+            .properties
+            .get(&intent.property_id)
+            .ok_or("configuration writer property is not exposed by the Recipe")?;
+        let property = configuration
+            .managed_properties
+            .get(&intent.property_id)
+            .ok_or("configuration writer property is absent from the App Definition")?;
+        let (operation, priority) = match &intent.operation {
+            WriterIntentOperation::Set { value } => {
+                if !crate::authored_models::managed_property_value_is_valid(property, value) {
+                    return Err("configuration writer value does not satisfy its App Definition");
+                }
+                (
+                    WriterOperation::Set {
+                        value: value.clone(),
+                    },
+                    super::configuration_document::WritePriority::User,
+                )
+            }
+            WriterIntentOperation::Clear => {
+                if !property.clearable {
+                    return Err("configuration property does not allow clearing");
+                }
+                (
+                    WriterOperation::Clear,
+                    super::configuration_document::WritePriority::User,
+                )
+            }
+            WriterIntentOperation::Reset => {
+                let resolved =
+                    crate::runtime_configuration::resolve_confirmed_managed_property_reset(
+                        prepared,
+                        confirmation,
+                        &recipe.id,
+                        &intent.property_id,
+                    )?;
+                let priority = match resolved.source {
+                    crate::configuration_renderer::ResetValueSource::ExactModelRecommendation => {
+                        super::configuration_document::WritePriority::Model
+                    }
+                    crate::configuration_renderer::ResetValueSource::BrandRecommendation => {
+                        super::configuration_document::WritePriority::Brand
+                    }
+                    crate::configuration_renderer::ResetValueSource::GenericRecommendation
+                    | crate::configuration_renderer::ResetValueSource::DeviceIndependentDefault => {
+                        super::configuration_document::WritePriority::Generic
+                    }
+                };
+                (
+                    WriterOperation::Reset {
+                        value: resolved.value,
+                    },
+                    priority,
+                )
+            }
+            WriterIntentOperation::Omit => (
+                WriterOperation::Omit,
+                super::configuration_document::WritePriority::Generic,
+            ),
+        };
+        let sensitive = crate::runtime_configuration::managed_property_value_is_sensitive(
+            prepared,
+            &app.id,
+            &configuration.target,
+            &property.path,
+        );
+        writers.push(WriterRequest {
+            recipe_id: recipe.id.clone(),
+            app_id: app.id.clone(),
+            target_id: configuration.target.clone(),
+            configuration_id: recipe_configuration.configuration.clone(),
+            property_id: intent.property_id,
+            path: property.path.clone(),
+            priority,
+            writer_order: u32::try_from(writer_order)
+                .map_err(|_| "configuration writer order exceeds its supported range")?,
+            sensitive,
+            operation,
+        });
+        let _ = exposure;
+    }
+    let plan_digest = crate::plan_digest::execution_plan_digest(&plan)
+        .map_err(|_| "confirmed configuration plan could not be encoded")?;
+    let authority_digest = digest_json(&json!({
+        "catalogContentSha256": catalog_sha256,
+        "profileId": confirmation.profile_id,
+        "devicePlanId": confirmation.device_plan_id,
+        "planDigest": plan_digest,
+    }))?;
+    let plan = serde_json::to_value(plan)
+        .map_err(|_| "confirmed configuration plan could not be encoded")?;
+    Ok(ApplyRequest {
+        format: format.to_owned(),
+        plan,
+        authority_digest,
+        writers,
+    })
+}
+
+fn unique_prepared_recipe<'a>(
+    prepared: &'a crate::runtime_configuration::PreparedConfiguration,
+    recipe_id: &str,
+) -> Result<&'a crate::model::Recipe, &'static str> {
+    let mut matches = prepared
+        .recipes
+        .iter()
+        .filter(|recipe| recipe.id == recipe_id);
+    let recipe = matches
+        .next()
+        .ok_or("configuration writer Recipe is unavailable")?;
+    if matches.next().is_some() {
+        return Err("configuration writer Recipe identity is ambiguous");
+    }
+    Ok(recipe)
+}
+
+fn unique_app_definition<'a>(
+    apps: &'a [crate::authored_models::AppDefinitionV1],
+    app_id: &str,
+) -> Result<&'a crate::authored_models::AppDefinitionV1, &'static str> {
+    let mut matches = apps.iter().filter(|app| app.id == app_id);
+    let app = matches
+        .next()
+        .ok_or("configuration writer App Definition is unavailable")?;
+    if matches.next().is_some() {
+        return Err("configuration writer App Definition identity is ambiguous");
+    }
+    Ok(app)
+}
+
+/// Runs the production review lifecycle with injectable Engine boundaries for host tests.
+pub(super) fn review_and_apply_with_hooks<C, A, CE, AE>(
+    engine: &mut Engine,
+    effect: ConfigurationApplyEffect,
+    options: &ApplyOptions,
+    mut revalidate_setup: impl FnMut() -> Result<(), String>,
+    mut consent_to: C,
+    mut admit_reviewed: A,
+) -> ProcessOutput
+where
+    C: FnMut(&Engine, super::reviewed::Review) -> Result<super::reviewed::Consent, CE>,
+    A: FnMut(
+        &mut Engine,
+        &mut super::reviewed::Consent,
+    ) -> Result<super::reviewed::FinishedOperation, AE>,
+{
+    let review = match engine.review_effect(Effect::Configuration(Box::new(effect))) {
+        Ok(review) => review,
+        Err(_) => return failure(1, "configuration review could not be established"),
+    };
+    let review_digest = review.digest().to_owned();
+    let operation_id = review.operation().operation_id().to_owned();
+    if options.review_only {
+        if let Err(reason) = revalidate_setup() {
+            let message = match reason.as_str() {
+                "configuration_apply_app_running" => "configuration_apply_app_running",
+                "configuration_apply_app_process_unverified" => {
+                    "configuration_apply_app_process_unverified"
+                }
+                _ => "configuration setup changed while preparing the review",
+            };
+            return failure(1, message);
+        }
+        return json_output(
+            0,
+            json!({
+                "status": "review_ready",
+                "operationId": operation_id,
+                "reviewDigest": review_digest,
+                "review": review.document(),
+            }),
+        );
+    }
+
+    if super::rom::confirm_configuration_review(&review, options.approved_digest.as_deref())
+        .is_err()
+    {
+        return failure(2, "configuration review consent was not confirmed");
+    }
+    let mut consent = match consent_to(engine, review) {
+        Ok(consent) => consent,
+        Err(_) => return failure(1, "configuration review is stale"),
+    };
+    if let Err(reason) = revalidate_setup() {
+        let message = match reason.as_str() {
+            "configuration_apply_app_running" => "configuration_apply_app_running",
+            "configuration_apply_app_process_unverified" => {
+                "configuration_apply_app_process_unverified"
+            }
+            _ => "configuration setup changed after consent",
+        };
+        return failure(1, message);
+    }
+    let finished = match admit_reviewed(engine, &mut consent) {
+        Ok(finished) => finished,
+        Err(_) => {
+            return failure(
+                1,
+                "configuration operation could not be admitted or settled",
+            )
+        }
+    };
+    match (finished.outcome(), finished.configuration_readback()) {
+        (ExecutionResult::Settled, Some(readback)) => json_output(
+            0,
+            json!({
+                "status": "settled",
+                "operationId": operation_id,
+                "reviewDigest": review_digest,
+                "readback": readback,
+            }),
+        ),
+        (ExecutionResult::NotDispatched, _) => json_output(
+            2,
+            json!({
+                "status": "not_dispatched",
+                "operationId": operation_id,
+                "reviewDigest": review_digest,
+            }),
+        ),
+        _ => json_output(
+            3,
+            json!({
+                "status": "unresolved",
+                "operationId": operation_id,
+                "reviewDigest": review_digest,
+            }),
+        ),
+    }
+}
+
+/// Prepares a reviewed configuration effect from the frozen plan and selected device identity.
+/// Tests may omit the identity only when they use the isolated fake adapter.
+fn prepare_effect_with_identity(
+    request: ApplyRequest,
+    adb_path: PathBuf,
+    adb_identity: Option<AdbIdentity>,
+    external_sandbox_root: Option<&Path>,
+) -> Result<ConfigurationApplyEffect, &'static str> {
+    let format = RequestFormat::parse(&request.format).ok_or("unsupported configuration format")?;
+    if request.writers.is_empty() || request.writers.len() > MAX_WRITERS {
+        return Err("configuration writer set is empty or too large");
+    }
+
+    let mut plan = crate::cli::parse_execution_plan_json(&request.plan)
+        .map_err(|_| "frozen execution plan is invalid")?;
+    if plan.steps.len() != 1 {
+        return Err("configuration apply requires one configuration step and no other steps");
+    }
+    let step = plan.steps.first().ok_or("configuration step is missing")?;
+    if step.type_name != "copy_files"
+        || step.app_id.as_deref() != Some("retroarch")
+        || crate::executor::retroarch_config_write_artifact_for_review(step).is_none()
+    {
+        return Err("only a RetroArch configuration write step is supported");
+    }
+
+    let device_serial = plan
+        .target_device
+        .as_ref()
+        .map(|device| device.serial.clone())
+        .filter(|serial| !serial.is_empty())
+        .ok_or("frozen plan has no exact target device serial")?;
+    let recipe_order = recipe_order_map(&plan)?;
+    let normalized = normalize_writers(request.writers, &recipe_order, format, &plan)?;
+    let compose_writes = normalized
+        .iter()
+        .map(|writer| writer.write.clone())
+        .collect::<Vec<_>>();
+
+    let device_session_identity_digest = match adb_identity.as_ref() {
+        Some(identity) => identity
+            .session_identity_digest()
+            .map_err(|_| "the selected ADB session identity could not be encoded")?,
+        None => {
+            #[cfg(test)]
+            {
+                hex::encode(Sha256::digest(
+                    format!("configuration-apply-test:{device_serial}").as_bytes(),
+                ))
+            }
+            #[cfg(not(test))]
+            {
+                return Err("the selected ADB and device identity could not be verified");
+            }
+        }
+    };
+    let owned_sandbox = if external_sandbox_root.is_none() {
+        Some(tempfile::tempdir().map_err(|_| "local configuration staging is unavailable")?)
+    } else {
+        None
+    };
+    let sandbox_root = external_sandbox_root
+        .map(Path::to_path_buf)
+        .or_else(|| owned_sandbox.as_ref().map(|root| root.path().to_path_buf()))
+        .ok_or("local configuration staging is unavailable")?;
+    let runtime_root = sandbox_root.join("runtime");
+    let cache_root = sandbox_root.join("cache");
+    let fake_device_root = sandbox_root.join("device");
+    for path in [&runtime_root, &cache_root, &fake_device_root] {
+        fs::create_dir_all(path).map_err(|_| "local configuration staging is unavailable")?;
+    }
+
+    let mut runner = if adb_identity.is_some() {
+        let device = RealAdbDevice::new(
+            adb_path.to_string_lossy().into_owned(),
+            Some(device_serial.clone()),
+        );
+        let adapters = ExecutorAdapters::with_device_and_sandbox_roots(
+            device,
+            runtime_root,
+            cache_root,
+            fake_device_root,
+            Vec::new(),
+            true,
+        );
+        ConfigurationApplyRunner::Device(ExecutorRunner::new(adapters))
+    } else {
+        #[cfg(test)]
+        {
+            let adapters = ExecutorAdapters::with_sandbox_roots(
+                runtime_root,
+                cache_root,
+                fake_device_root,
+                Vec::new(),
+            );
+            ConfigurationApplyRunner::Fake(ExecutorRunner::new(adapters))
+        }
+        #[cfg(not(test))]
+        {
+            return Err("the selected ADB and device identity could not be verified");
+        }
+    };
+    let prepared = runner
+        .prepare_copy_commit_snapshots(&mut plan)
+        .map_err(|_| "RetroArch configuration target preparation failed")?;
+    if prepared.len() != 1 {
+        return Err("prepared plan does not contain exactly one configuration target");
+    }
+    let prepared = prepared
+        .into_iter()
+        .next()
+        .ok_or("prepared configuration target is missing")?;
+    let step = plan.steps.first().ok_or("configuration step is missing")?;
+    if prepared.step_id != step.id
+        || !matches!(prepared.operation.as_str(), "create" | "replace")
+        || prepared.destination.is_empty()
+        || !Path::new(&prepared.destination).is_absolute()
+    {
+        return Err("prepared configuration target identity is unsupported");
+    }
+
+    let artifact = crate::executor::retroarch_config_write_artifact_for_review(step)
+        .cloned()
+        .ok_or("frozen configuration artifact is missing")?;
+    let source_recipe_id = artifact
+        .get("sourceIdentity")
+        .and_then(Value::as_object)
+        .and_then(|source| source.get("recipeId"))
+        .and_then(Value::as_str)
+        .filter(|recipe_id| !recipe_id.is_empty())
+        .ok_or("configuration source recipe identity is missing")?;
+    if source_recipe_id != step.recipe_ref.as_str() {
+        return Err("configuration source recipe does not match the frozen step");
+    }
+    if !recipe_order.contains_key(source_recipe_id) {
+        return Err("configuration source recipe is absent from the frozen recipe order");
+    }
+    if !plan
+        .source
+        .expanded_recipe_refs
+        .iter()
+        .any(|recipe_id| recipe_id == source_recipe_id)
+    {
+        return Err("configuration source recipe is absent from the expanded plan");
+    }
+    let target_identity = artifact
+        .get("targetIdentity")
+        .and_then(Value::as_object)
+        .ok_or("configuration target identity is missing")?;
+    let app_id = target_identity
+        .get("appId")
+        .and_then(Value::as_str)
+        .ok_or("configuration app identity is missing")?;
+    let target_id = target_identity
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or("configuration target identity is missing")?;
+    let package_id = target_identity
+        .get("packageId")
+        .and_then(Value::as_str)
+        .filter(|package_id| !package_id.is_empty())
+        .ok_or("configuration package identity is missing")?;
+    let android_user_id = target_identity
+        .get("androidUserId")
+        .and_then(Value::as_u64)
+        .and_then(|user_id| u32::try_from(user_id).ok())
+        .ok_or("configuration Android user identity is invalid")?;
+    let backup_mode = artifact
+        .get("backupMode")
+        .and_then(Value::as_str)
+        .filter(|mode| *mode == "disabled")
+        .ok_or("configuration backup behavior is outside this operation")?;
+    if app_id != "retroarch" || target_id != "config" || android_user_id != 0 {
+        return Err("prepared configuration target is not RetroArch config");
+    }
+    let matching_apps = plan
+        .apps
+        .iter()
+        .filter(|app| app.id == app_id)
+        .collect::<Vec<_>>();
+    if matching_apps.len() != 1 || matching_apps[0].package_id.as_str() != package_id {
+        return Err("configuration app identity conflicts with the frozen plan");
+    }
+    if normalized.iter().any(|writer| {
+        writer.request.app_id.as_str() != app_id || writer.request.target_id.as_str() != target_id
+    }) {
+        return Err("writer provenance conflicts with the prepared configuration target");
+    }
+
+    let base = if prepared.operation == "replace" {
+        prepared
+            .original_bytes
+            .clone()
+            .ok_or("captured existing configuration bytes are missing")?
+    } else {
+        crate::executor::retroarch_config_write_artifact_bytes(&artifact)
+            .map_err(|_| "generated configuration base bytes are invalid")?
+    };
+    let composed = super::configuration_document::compose_document(
+        format.composer_format(),
+        &base,
+        &compose_writes,
+    )
+    .map_err(compose_error_message)?;
+
+    let step = plan
+        .steps
+        .first_mut()
+        .ok_or("configuration step is missing")?;
+    crate::executor::update_retroarch_config_write_artifact_bytes(step, &composed)
+        .map_err(|_| "composed configuration artifact could not be frozen")?;
+    let plan_digest = crate::plan_digest::execution_plan_digest(&plan)
+        .map_err(|_| "frozen plan could not be encoded")?;
+    let expected_sha256 = crate::runtime_configuration::sha256_hex(&composed);
+    let expected_byte_length = composed.len() as u64;
+    let base_recipe_id = (prepared.operation == "create").then(|| source_recipe_id.to_owned());
+    let target_descriptor = json!({
+        "deviceSerial": device_serial,
+        "deviceSessionIdentityDigest": device_session_identity_digest,
+        "appId": app_id,
+        "targetId": target_id,
+        "packageId": package_id,
+        "androidUserId": android_user_id,
+        "destination": prepared.destination,
+        "stage": CONFIGURATION_WRITE_STAGE,
+        "format": format.label(),
+        "operation": prepared.operation,
+        "baseRecipeId": base_recipe_id,
+        "precondition": prepared.precondition,
+    });
+    let target_identity_digest = digest_json(&target_descriptor)?;
+    let provenance = normalized
+        .iter()
+        .map(|writer| {
+            json!({
+                "recipeId": writer.request.recipe_id,
+                "appId": writer.request.app_id,
+                "targetId": writer.request.target_id,
+                "configurationId": writer.request.configuration_id,
+                "propertyId": writer.request.property_id,
+                "path": writer.request.path,
+                "priority": priority_label(writer.request.priority),
+                "recipeOrder": writer.recipe_order,
+                "writerOrder": writer.request.writer_order,
+                "operation": writer.request.operation.review_value(writer.sensitive),
+                "sensitive": writer.sensitive,
+            })
+        })
+        .collect::<Vec<_>>();
+    // Review exact changed value spans while withholding unrelated document values.
+    let sensitive_paths = normalized
+        .iter()
+        .filter(|writer| writer.sensitive)
+        .map(|writer| writer.write.path.clone())
+        .collect::<Vec<_>>();
+    let changes = super::configuration_document::review_changes(
+        format.composer_format(),
+        &base,
+        &composed,
+        &compose_writes,
+        &sensitive_paths,
+    )
+    .map_err(compose_error_message)?;
+    let preview_spans = changes
+        .iter()
+        .map(|change| {
+            let span_value = |span: Option<&super::configuration_document::ReviewSpan>| {
+                span.map(|span| {
+                    json!({
+                        "startByte": span.start_byte,
+                        "endByte": span.end_byte,
+                        "text": if change.sensitive { "[redacted]" } else { &span.text },
+                    })
+                })
+            };
+            json!({
+                "propertyId": change.property_id,
+                "path": change.path,
+                "operation": change.operation,
+                "source": span_value(change.source.as_ref()),
+                "output": span_value(change.output.as_ref()),
+                "sensitive": change.sensitive,
+            })
+        })
+        .collect::<Vec<_>>();
+    let preview_text = serde_json::to_string_pretty(&preview_spans)
+        .map_err(|_| "configuration change preview could not be encoded")?;
+    let preview_bytes = preview_text.as_bytes();
+    let preview = json!({
+        "kind": "source_preserving_change_spans",
+        "text": preview_text,
+        "outputSha256": expected_sha256,
+        "outputByteLength": expected_byte_length,
+        "displaySha256": crate::runtime_configuration::sha256_hex(preview_bytes),
+        "displayByteLength": preview_bytes.len(),
+    });
+    let reviewed_input_digest = digest_json(&json!({
+        "planDigest": plan_digest,
+        "targetIdentityDigest": target_identity_digest,
+        "outputSha256": expected_sha256,
+        "outputByteLength": expected_byte_length,
+        "writerProvenance": provenance,
+    }))?;
+    let operation_id = next_configuration_operation_id()?;
+
+    Ok(ConfigurationApplyEffect {
+        operation_id,
+        plan,
+        runner,
+        _sandbox: owned_sandbox,
+        adb_path,
+        adb_identity,
+        device_session_identity_digest,
+        device_serial,
+        authority_digest: request.authority_digest,
+        plan_digest,
+        reviewed_input_digest,
+        target_identity_digest,
+        format,
+        preview,
+        operation: prepared.operation,
+        destination: prepared.destination,
+        precondition: prepared.precondition,
+        expected_sha256,
+        expected_byte_length,
+        base_recipe_id,
+        package_id: package_id.to_owned(),
+        android_user_id,
+        backup_mode: backup_mode.to_owned(),
+        review_writers: provenance,
+    })
+}
+
+fn recipe_order_map(plan: &ExecutionPlan) -> Result<HashMap<String, u32>, &'static str> {
+    if plan.recipes.is_empty() || plan.recipes.len() > u32::MAX as usize {
+        return Err("frozen plan has no stable recipe order");
+    }
+    let mut order = HashMap::new();
+    for (index, recipe) in plan.recipes.iter().enumerate() {
+        if recipe.id.is_empty() || order.insert(recipe.id.clone(), index as u32).is_some() {
+            return Err("frozen recipe order is ambiguous");
+        }
+    }
+    Ok(order)
+}
+
+fn normalize_writers(
+    writers: Vec<WriterRequest>,
+    recipe_order: &HashMap<String, u32>,
+    format: RequestFormat,
+    plan: &ExecutionPlan,
+) -> Result<Vec<NormalizedWriter>, &'static str> {
+    let mut local_orders = HashSet::new();
+    let mut normalized = Vec::with_capacity(writers.len());
+    for writer in writers {
+        if writer.recipe_id.is_empty()
+            || writer.configuration_id.is_empty()
+            || writer.property_id.is_empty()
+            || writer.path.is_empty()
+            || writer.path.len() > 32
+            || writer
+                .path
+                .iter()
+                .any(|part| part.is_empty() || part.chars().any(char::is_control))
+        {
+            return Err("configuration writer identity or path is invalid");
+        }
+        let recipe_index = *recipe_order
+            .get(&writer.recipe_id)
+            .ok_or("configuration writer recipe is absent from the frozen plan")?;
+        if !plan
+            .source
+            .expanded_recipe_refs
+            .iter()
+            .any(|recipe_id| recipe_id == &writer.recipe_id)
+        {
+            return Err("configuration writer recipe is absent from the expanded plan");
+        }
+        let sensitive = writer_value_is_sensitive(&writer);
+        if !local_orders.insert((recipe_index, writer.writer_order)) {
+            return Err("configuration writer order is ambiguous within its recipe");
+        }
+        if format == RequestFormat::KeyValueV1
+            && (writer.path.len() != 1
+                || writer.path[0].trim() != writer.path[0]
+                || writer.path[0].starts_with('#')
+                || writer.path[0].contains('='))
+        {
+            return Err("configuration path cannot be represented in key_value/v1");
+        }
+        let order = (u64::from(recipe_index) << 32) | u64::from(writer.writer_order);
+        let write = super::configuration_document::ManagedWrite {
+            property_id: writer.property_id.clone(),
+            path: writer.path.clone(),
+            priority: writer.priority,
+            order,
+            operation: writer.operation.compose(),
+        };
+        normalized.push(NormalizedWriter {
+            request: writer,
+            recipe_order: recipe_index,
+            sensitive,
+            write,
+        });
+    }
+    normalized.sort_by_key(|writer| (writer.recipe_order, writer.request.writer_order));
+    Ok(normalized)
+}
+
+fn writer_value_is_sensitive(writer: &WriterRequest) -> bool {
+    writer.sensitive && writer.operation.value_for_sensitivity().is_some()
+}
+
+fn priority_label(priority: super::configuration_document::WritePriority) -> &'static str {
+    match priority {
+        super::configuration_document::WritePriority::Generic => "generic",
+        super::configuration_document::WritePriority::Brand => "brand",
+        super::configuration_document::WritePriority::Model => "model",
+        super::configuration_document::WritePriority::User => "user",
+    }
+}
+
+fn compose_error_message(error: super::configuration_document::ComposeError) -> &'static str {
+    match error {
+        super::configuration_document::ComposeError::DocumentTooLarge => {
+            "configuration document exceeds its size limit"
+        }
+        super::configuration_document::ComposeError::TooManyWrites => {
+            "configuration writer set exceeds its size limit"
+        }
+        super::configuration_document::ComposeError::InvalidDocument => {
+            "configuration source is invalid for its declared format"
+        }
+        super::configuration_document::ComposeError::UnsupportedPath => {
+            "configuration path is not representable in its declared format"
+        }
+        super::configuration_document::ComposeError::InvalidValue => {
+            "configuration value is invalid or exceeds its size limit"
+        }
+        super::configuration_document::ComposeError::DuplicateManagedProperty => {
+            "configuration source has duplicate managed properties"
+        }
+        super::configuration_document::ComposeError::AmbiguousWriterOrder => {
+            "configuration writer precedence is ambiguous"
+        }
+        super::configuration_document::ComposeError::OverlappingManagedPaths => {
+            "configuration writer paths overlap"
+        }
+    }
+}
+
+fn next_configuration_operation_id() -> Result<String, &'static str> {
+    let mut token = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut token)
+        .map_err(|_| "configuration operation identity is unavailable")?;
+    Ok(format!("config-{}", hex::encode(token)))
+}
+
+fn digest_json(value: &Value) -> Result<String, &'static str> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|_| "configuration review identity is invalid")?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl ConfigurationApplyEffect {
+    fn revalidate_device_identity(&self) -> std::io::Result<()> {
+        if let Some(identity) = &self.adb_identity {
+            return identity.revalidate(Some(&self.adb_path));
+        }
+        #[cfg(test)]
+        {
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            Err(std::io::Error::other(
+                "reviewed device identity is unavailable",
+            ))
+        }
+    }
+
+    pub(super) fn mutation_ineligibility_reason(&self) -> Option<String> {
+        self.revalidate_device_identity()
+            .err()
+            .map(|_| "the reviewed ADB executable or device identity changed".to_owned())
+    }
+
+    pub(super) fn observe_identity(&self) -> Result<OperationObligation, EngineError> {
+        self.revalidate_device_identity().map_err(|_| {
+            EngineError::review("the reviewed ADB executable or device identity changed")
+        })?;
+        OperationObligation::new(
+            self.operation_id.clone(),
+            self.reviewed_input_digest.clone(),
+            self.target_identity_digest.clone(),
+        )
+        .map_err(EngineError::safety_state)
+    }
+
+    pub(super) fn review_document(
+        &self,
+        _obligation: &OperationObligation,
+    ) -> Result<Value, String> {
+        Ok(json!({
+            "operation": "configuration_apply",
+            "operationId": self.operation_id,
+            "planId": self.plan.id,
+            "planDigest": self.plan_digest,
+            "device": {
+                "serial": self.device_serial,
+                "sessionIdentityDigest": self.device_session_identity_digest,
+            },
+            "setupAuthorityDigest": self.authority_digest,
+            "target": {
+                "appId": "retroarch",
+                "targetId": "config",
+                "packageId": self.package_id,
+                "androidUserId": self.android_user_id,
+                "destination": self.destination,
+                "stage": CONFIGURATION_WRITE_STAGE,
+                "format": self.format.label(),
+                "operation": self.operation,
+                "baseRecipeId": self.base_recipe_id,
+                "precondition": self.precondition,
+                "backupMode": self.backup_mode,
+            },
+            "configuration": {
+                "sha256": self.expected_sha256,
+                "byteLength": self.expected_byte_length,
+                "preview": self.preview,
+            },
+            "writers": self.review_writers,
+        }))
+    }
+
+    pub(super) fn execute(
+        mut self,
+        obligation: &OperationObligation,
+        cancellation: &super::CancellationToken,
+        safety: &super::safety_state::SafetyState,
+    ) -> (
+        ExecutionResult,
+        Option<ConfigurationWriteReadback>,
+        bool,
+        Option<String>,
+    ) {
+        if self.revalidate_device_identity().is_err() {
+            return (
+                ExecutionResult::Unresolved,
+                None,
+                false,
+                Some("configuration_device_identity_changed".to_owned()),
+            );
+        }
+        let path = match safety.configuration_fence_path(obligation.operation_id()) {
+            Ok(path) => path,
+            Err(_) => {
+                return (
+                    ExecutionResult::Unresolved,
+                    None,
+                    false,
+                    Some("configuration_fence_unavailable".to_owned()),
+                )
+            }
+        };
+        let binding = OperationFenceBinding {
+            path,
+            record: OperationFenceRecord {
+                version: 1,
+                operation_id: obligation.operation_id().to_owned(),
+                runtime_generation: 1,
+                attempt_sequence: 1,
+                device_handle: self.device_serial.clone(),
+                plan_digest: self.plan_digest.clone(),
+                phase: OperationFencePhase::Dispatching,
+                outcome: None,
+                host_cleanup_complete: false,
+                target: None,
+                backup: None,
+            },
+        };
+        if crate::operation_fence::write_initial(&binding.path, &binding.record).is_err() {
+            return (
+                ExecutionResult::Unresolved,
+                None,
+                false,
+                Some("configuration_fence_persistence_failed".to_owned()),
+            );
+        }
+        let fence_path = binding.path.clone();
+        let fence_identity = binding.record.clone();
+        let (result, readback) = self.runner.run(binding, &self.plan, cancellation);
+        let no_target_change = !result.success
+            && !result.cancelled
+            && crate::operation_fence::read(&fence_path).is_ok_and(|record| {
+                configuration_fence_proves_no_target_change(
+                    &record,
+                    &fence_identity,
+                    &ConfigurationFenceTargetExpectation {
+                        operation: &self.operation,
+                        destination: &self.destination,
+                        package_id: &self.package_id,
+                        android_user_id: self.android_user_id,
+                        output_sha256: &self.expected_sha256,
+                        precondition: &self.precondition,
+                        backup_mode: &self.backup_mode,
+                    },
+                )
+            });
+        if no_target_change {
+            return (
+                ExecutionResult::NotDispatched,
+                None,
+                true,
+                Some("configuration_target_write_refused_without_change".to_owned()),
+            );
+        }
+        let Some(readback) = readback.filter(|readback| {
+            result.success
+                && !result.cancelled
+                && readback.operation == self.operation
+                && readback.sha256 == self.expected_sha256
+                && readback.byte_length == self.expected_byte_length
+        }) else {
+            return (
+                ExecutionResult::Unresolved,
+                None,
+                false,
+                Some("configuration_write_unresolved".to_owned()),
+            );
+        };
+        (ExecutionResult::Settled, Some(readback), false, None)
+    }
+
+    pub(super) fn not_dispatched(
+        self,
+        _obligation: &OperationObligation,
+    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
+        (
+            ExecutionResult::NotDispatched,
+            Some(CompletionEvidence::Terminal(
+                TerminalObservation::CancelledBeforeDispatch,
+            )),
+            None,
+        )
+    }
+}
+
+/// Reviewed configuration fields that a persisted target must still match.
+struct ConfigurationFenceTargetExpectation<'a> {
+    operation: &'a str,
+    destination: &'a str,
+    package_id: &'a str,
+    android_user_id: u32,
+    output_sha256: &'a str,
+    precondition: &'a Value,
+    backup_mode: &'a str,
+}
+
+fn configuration_fence_proves_no_target_change(
+    record: &OperationFenceRecord,
+    expected: &OperationFenceRecord,
+    expected_target: &ConfigurationFenceTargetExpectation<'_>,
+) -> bool {
+    if !record.has_same_identity(expected)
+        || record.plan_digest != expected.plan_digest
+        || record.phase != OperationFencePhase::RemoteQuiescent
+        || !record.host_cleanup_complete
+        || record.backup.is_some()
+    {
+        return false;
+    }
+
+    match (record.outcome, record.target.as_ref()) {
+        (Some(crate::operation_fence::OperationFenceOutcome::NotDispatched), None) => true,
+        (
+            Some(
+                crate::operation_fence::OperationFenceOutcome::NotDispatched
+                | crate::operation_fence::OperationFenceOutcome::AbortedBeforeWrite,
+            ),
+            Some(target),
+        ) => {
+            target.operation == expected_target.operation
+                && target.app_id == "retroarch"
+                && target.target_id == "config"
+                && target.package_id == expected_target.package_id
+                && target.android_user_id == expected_target.android_user_id
+                && target.target_path == expected_target.destination
+                && target.source_sha256 == expected_target.output_sha256
+                && target.original_file_precondition == *expected_target.precondition
+                && target.backup_mode == expected_target.backup_mode
+        }
+        _ => false,
+    }
+}
+
+fn json_output(exit_code: i32, value: Value) -> ProcessOutput {
+    match serde_json::to_string(&value) {
+        Ok(stdout) => ProcessOutput {
+            exit_code,
+            stdout: format!("{stdout}\n"),
+            stderr: String::new(),
+        },
+        Err(_) => failure(1, "configuration result could not be encoded"),
+    }
+}
+
+fn failure(exit_code: i32, message: &str) -> ProcessOutput {
+    ProcessOutput {
+        exit_code,
+        stdout: String::new(),
+        stderr: format!("{message}\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn derive_set_request(
+        prepared: &crate::runtime_configuration::PreparedConfiguration,
+        confirmation: &crate::runtime_configuration::CurrentProfileConfirmation,
+        plan: ExecutionPlan,
+        recipe_id: &str,
+        property_id: &str,
+        value: Value,
+    ) -> Result<ApplyRequest, &'static str> {
+        let catalog_sha256 = "a".repeat(64);
+        derive_apply_request(
+            ConfigurationApplyRequest {
+                version: REQUEST_VERSION,
+                writers: vec![WriterIntent {
+                    recipe_id: recipe_id.to_owned(),
+                    property_id: property_id.to_owned(),
+                    operation: WriterIntentOperation::Set { value },
+                }],
+            },
+            plan,
+            prepared,
+            confirmation,
+            &catalog_sha256,
+        )
+    }
+
+    #[test]
+    fn request_derives_identity_target_and_path_from_admitted_recipe_and_app_definition() {
+        let (prepared, confirmation, plan) =
+            crate::runtime_configuration::test_prepared_retroarch_apply_context();
+        let derived = derive_set_request(
+            &prepared,
+            &confirmation,
+            plan,
+            "app.retroarch.provision",
+            "video_threaded",
+            json!(true),
+        )
+        .expect("the admitted boolean property should be accepted");
+        let writer = derived.writers.first().expect("one derived writer");
+        let recipe = prepared
+            .recipes
+            .iter()
+            .find(|recipe| recipe.id == "app.retroarch.provision")
+            .expect("the selected Recipe is admitted");
+        let _exposure = recipe
+            .config
+            .as_ref()
+            .expect("the Recipe exposes app configuration")
+            .properties
+            .get("video_threaded")
+            .expect("the boolean property is exposed");
+        let app = prepared
+            .admitted_app_definitions
+            .as_ref()
+            .expect("App Definitions are admitted")
+            .iter()
+            .find(|app| app.id == "retroarch")
+            .expect("the RetroArch App Definition is admitted");
+        let configuration = app
+            .configurations
+            .get(&recipe.config.as_ref().unwrap().configuration)
+            .expect("the exposed App Configuration is admitted");
+        let property = configuration
+            .managed_properties
+            .get("video_threaded")
+            .expect("the managed property is admitted");
+
+        assert_eq!(writer.recipe_id, recipe.id);
+        assert_eq!(writer.app_id, app.id);
+        assert_eq!(writer.target_id, configuration.target);
+        assert_eq!(
+            writer.configuration_id,
+            recipe.config.as_ref().unwrap().configuration
+        );
+        assert_eq!(writer.property_id, "video_threaded");
+        assert_eq!(writer.path, property.path);
+        assert_eq!(
+            writer.priority,
+            super::super::configuration_document::WritePriority::User
+        );
+        assert!(
+            matches!(&writer.operation, WriterOperation::Set { value } if value == &json!(true))
+        );
+    }
+
+    #[test]
+    fn request_rejects_a_changed_retroarch_target_location_or_path() {
+        let (mut prepared, confirmation, plan) =
+            crate::runtime_configuration::test_prepared_retroarch_apply_context();
+        {
+            let app = prepared
+                .admitted_app_definitions
+                .as_mut()
+                .expect("the current App Definitions are admitted")
+                .iter_mut()
+                .find(|app| app.id == "retroarch")
+                .expect("RetroArch is admitted");
+            app.targets
+                .get_mut("config")
+                .expect("the RetroArch config target is admitted")
+                .location = crate::authored_models::AppTargetLocation::AppData;
+        }
+        let wrong_location = derive_set_request(
+            &prepared,
+            &confirmation,
+            plan.clone(),
+            "app.retroarch.provision",
+            "video_threaded",
+            json!(true),
+        );
+        assert_eq!(
+            wrong_location.err(),
+            Some("only RetroArch external_app_data/files/retroarch.cfg is supported")
+        );
+
+        {
+            let app = prepared
+                .admitted_app_definitions
+                .as_mut()
+                .expect("the current App Definitions are admitted")
+                .iter_mut()
+                .find(|app| app.id == "retroarch")
+                .expect("RetroArch is admitted");
+            let target = app
+                .targets
+                .get_mut("config")
+                .expect("the RetroArch config target is admitted");
+            target.location = crate::authored_models::AppTargetLocation::ExternalAppData;
+            target.path = "files/other.cfg".to_owned();
+        }
+        let wrong_path = derive_set_request(
+            &prepared,
+            &confirmation,
+            plan,
+            "app.retroarch.provision",
+            "video_threaded",
+            json!(true),
+        );
+        assert_eq!(
+            wrong_path.err(),
+            Some("only RetroArch external_app_data/files/retroarch.cfg is supported")
+        );
+    }
+
+    #[test]
+    fn request_rejects_unselected_recipe_unexposed_property_and_wrong_value_type() {
+        let (prepared, confirmation, plan) =
+            crate::runtime_configuration::test_prepared_retroarch_apply_context();
+
+        let unselected_recipe = derive_set_request(
+            &prepared,
+            &confirmation,
+            plan.clone(),
+            "app.retroarch.configure",
+            "video_threaded",
+            json!(true),
+        );
+        assert!(unselected_recipe.is_err());
+
+        let unexposed_property = derive_set_request(
+            &prepared,
+            &confirmation,
+            plan.clone(),
+            "app.retroarch.provision",
+            "not_exposed",
+            json!(true),
+        );
+        assert!(unexposed_property.is_err());
+
+        let wrong_type = derive_set_request(
+            &prepared,
+            &confirmation,
+            plan,
+            "app.retroarch.provision",
+            "video_threaded",
+            json!("true"),
+        );
+        assert_eq!(
+            wrong_type.err(),
+            Some("configuration writer value does not satisfy its App Definition")
+        );
+    }
+
+    #[test]
+    fn request_rejects_a_value_outside_the_admitted_numeric_range() {
+        let (mut prepared, confirmation, plan) =
+            crate::runtime_configuration::test_prepared_retroarch_apply_context();
+        let recipe = prepared
+            .recipes
+            .iter()
+            .find(|recipe| recipe.id == "app.retroarch.provision")
+            .expect("the selected Recipe is admitted");
+        let configuration_id = recipe
+            .config
+            .as_ref()
+            .expect("the Recipe exposes app configuration")
+            .configuration
+            .clone();
+        let app = prepared
+            .admitted_app_definitions
+            .as_mut()
+            .expect("App Definitions are admitted")
+            .iter_mut()
+            .find(|app| app.id == "retroarch")
+            .expect("the RetroArch App Definition is admitted");
+        let property = app
+            .configurations
+            .get_mut(&configuration_id)
+            .expect("the exposed App Configuration is admitted")
+            .managed_properties
+            .get_mut("video_threaded")
+            .expect("the managed property is admitted");
+        property.type_name = crate::authored_models::ConfigValueTypeV1::Integer;
+        property.default = Some(json!(1));
+        property.validators.minimum = Some(json!(1));
+        property.validators.maximum = Some(json!(10));
+
+        let outside_range = derive_set_request(
+            &prepared,
+            &confirmation,
+            plan,
+            "app.retroarch.provision",
+            "video_threaded",
+            json!(0),
+        );
+        assert_eq!(
+            outside_range.err(),
+            Some("configuration writer value does not satisfy its App Definition")
+        );
+    }
+
+    #[test]
+    fn request_reader_rejects_duplicate_keys_inside_nested_values() {
+        let root = tempfile::tempdir().expect("temporary request directory");
+        let path = root.path().join("request.json");
+        fs::write(&path, br#"{"nested":{"value":1,"value":2}}"#).expect("write request fixture");
+
+        assert!(read_request(&path).is_err());
+    }
+
+    #[test]
+    fn no_write_settlement_requires_matching_quiescent_fence_and_cleanup() {
+        let destination = "/data/user/0/com.retroarch/files/retroarch.cfg";
+        let precondition = json!({
+            "status": "confirmed_absent",
+            "targetPath": destination,
+        });
+        let expected = OperationFenceRecord {
+            version: 1,
+            operation_id: "config-no-write-test".to_owned(),
+            runtime_generation: 1,
+            attempt_sequence: 1,
+            device_handle: "serial-test".to_owned(),
+            plan_digest: "a".repeat(64),
+            phase: OperationFencePhase::Dispatching,
+            outcome: None,
+            host_cleanup_complete: false,
+            target: None,
+            backup: None,
+        };
+        let target = crate::operation_fence::OperationFenceTarget {
+            operation: "create".to_owned(),
+            app_id: "retroarch".to_owned(),
+            target_id: "config".to_owned(),
+            package_id: "com.retroarch".to_owned(),
+            android_user_id: 0,
+            target_path: destination.to_owned(),
+            source_sha256: "b".repeat(64),
+            original_file_precondition: precondition.clone(),
+            backup_mode: "disabled".to_owned(),
+        };
+        let terminal = OperationFenceRecord {
+            phase: OperationFencePhase::RemoteQuiescent,
+            outcome: Some(crate::operation_fence::OperationFenceOutcome::AbortedBeforeWrite),
+            host_cleanup_complete: true,
+            target: Some(target),
+            ..expected.clone()
+        };
+
+        assert!(configuration_fence_proves_no_target_change(
+            &terminal,
+            &expected,
+            &ConfigurationFenceTargetExpectation {
+                operation: "create",
+                destination,
+                package_id: "com.retroarch",
+                android_user_id: 0,
+                output_sha256: &"b".repeat(64),
+                precondition: &precondition,
+                backup_mode: "disabled",
+            },
+        ));
+
+        let mut partial = terminal.clone();
+        partial.outcome = Some(crate::operation_fence::OperationFenceOutcome::PartialWriteTerminal);
+        assert!(!configuration_fence_proves_no_target_change(
+            &partial,
+            &expected,
+            &ConfigurationFenceTargetExpectation {
+                operation: "create",
+                destination,
+                package_id: "com.retroarch",
+                android_user_id: 0,
+                output_sha256: &"b".repeat(64),
+                precondition: &precondition,
+                backup_mode: "disabled",
+            },
+        ));
+
+        let mut cleanup_pending = terminal.clone();
+        cleanup_pending.host_cleanup_complete = false;
+        assert!(!configuration_fence_proves_no_target_change(
+            &cleanup_pending,
+            &expected,
+            &ConfigurationFenceTargetExpectation {
+                operation: "create",
+                destination,
+                package_id: "com.retroarch",
+                android_user_id: 0,
+                output_sha256: &"b".repeat(64),
+                precondition: &precondition,
+                backup_mode: "disabled",
+            },
+        ));
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn non_sensitive_review_preview_exposes_exact_value_spans_from_fake_configuration() {
+        use crate::planner::TargetDeviceBinding;
+
+        const RECIPE_ID: &str = "app.retroarch.provision";
+
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        plan.target_device = Some(TargetDeviceBinding {
+            serial: "configuration-fake-device".to_owned(),
+            manufacturer: None,
+            model: None,
+            android_api_level: None,
+        });
+        let selected_input = plan
+            .resolved_inputs
+            .iter_mut()
+            .find(|input| input.recipe_id == RECIPE_ID && input.input_id == "retroarch_cfg_source")
+            .expect("frozen plan contains the selected configuration-source input");
+        selected_input.sensitive = false;
+        let value = selected_input
+            .value
+            .clone()
+            .expect("selected input has a frozen value");
+        let source_artifact = plan
+            .steps
+            .first()
+            .expect("configuration plan has one step")
+            .params
+            .get("source")
+            .and_then(|source| match source {
+                crate::planner::ExecutionParamValue::Literal { value } => Some(value),
+                _ => None,
+            })
+            .expect("configuration plan has a frozen source artifact");
+        let source_bytes = crate::executor::retroarch_config_write_artifact_bytes(source_artifact)
+            .expect("read exact base configuration bytes");
+        let request = ApplyRequest {
+            format: "key_value/v1".to_owned(),
+            plan: serde_json::to_value(plan).expect("serialize frozen plan"),
+            authority_digest: "test-authority".to_owned(),
+            writers: vec![WriterRequest {
+                recipe_id: RECIPE_ID.to_owned(),
+                app_id: "retroarch".to_owned(),
+                target_id: "config".to_owned(),
+                configuration_id: "retroarch-main".to_owned(),
+                property_id: "ManagedVideoSetting".to_owned(),
+                path: vec!["video_threaded".to_owned()],
+                priority: super::super::configuration_document::WritePriority::User,
+                writer_order: 0,
+                sensitive: false,
+                operation: WriterOperation::Set { value },
+            }],
+        };
+        let effect = prepare_effect_with_identity(
+            request,
+            PathBuf::from("test-only-adb"),
+            None,
+            Some(&temporary.path().join("configuration-sandbox")),
+        )
+        .expect("compose a reviewed non-sensitive property change");
+        let output_bytes = crate::executor::retroarch_config_write_artifact_bytes(
+            effect
+                .plan
+                .steps
+                .first()
+                .expect("one configuration step")
+                .params
+                .get("source")
+                .and_then(|source| match source {
+                    crate::planner::ExecutionParamValue::Literal { value } => Some(value),
+                    _ => None,
+                })
+                .expect("frozen configuration artifact"),
+        )
+        .expect("read exact composed configuration bytes");
+        let mut engine = crate::engine::Engine::open_read_only();
+        let review = engine
+            .review_effect(crate::engine::reviewed::Effect::Configuration(Box::new(
+                effect,
+            )))
+            .expect("Engine reviews exact composed configuration");
+        let document = review.document();
+        let preview = &document["configuration"]["preview"];
+        let spans: Vec<Value> = serde_json::from_str(preview["text"].as_str().unwrap())
+            .expect("preview contains structured source and output spans");
+        let change = spans
+            .iter()
+            .find(|change| change["path"] == json!(["video_threaded"]))
+            .expect("preview identifies the changed managed property");
+        assert_eq!(change["sensitive"], false);
+        let output_span = &change["output"];
+        let start = output_span["startByte"].as_u64().unwrap() as usize;
+        let end = output_span["endByte"].as_u64().unwrap() as usize;
+        let output_text = output_span["text"].as_str().unwrap();
+        assert_ne!(output_text, "[redacted]");
+        assert_eq!(&output_bytes[start..end], output_text.as_bytes());
+        if !change["source"].is_null() {
+            let source_span = &change["source"];
+            let start = source_span["startByte"].as_u64().unwrap() as usize;
+            let end = source_span["endByte"].as_u64().unwrap() as usize;
+            assert_eq!(
+                &source_bytes[start..end],
+                source_span["text"].as_str().unwrap().as_bytes()
+            );
+        }
+        assert_eq!(preview["outputSha256"], document["configuration"]["sha256"]);
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn configuration_apply_cli_request() -> ConfigurationApplyRequest {
+        configuration_apply_cli_request_for("app.retroarch.configure")
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn configuration_apply_cli_request_for(recipe_id: &str) -> ConfigurationApplyRequest {
+        serde_json::from_value(json!({
+            "version": 1,
+            "writers": [{
+                "recipeId": recipe_id,
+                "propertyId": "video_threaded",
+                "operation": {"kind": "set", "value": true}
+            }]
+        }))
+        .expect("deserialize one exposed configuration property intent")
+    }
+
+    fn fake_root_probe_for_route(
+        adb_path: &str,
+        serial: &str,
+        route: crate::planner::RootShellRoute,
+    ) -> crate::executor::adb::RootProbeEvidence {
+        let mut executor = crate::executor::adb::FakeAdbCommandExecutor::default();
+        match route {
+            crate::planner::RootShellRoute::SuCommand => {
+                executor.push_completed(0, "uid=0(root) gid=0(root) context=u:r:su:s0\n", "")
+            }
+            crate::planner::RootShellRoute::SuZero => {
+                executor.push_completed(1, "", "su: invalid uid/gid '-c'\n");
+                executor.push_completed(0, "uid=0(root) gid=0(root) context=u:r:su:s0\n", "");
+            }
+        }
+        let evidence = crate::executor::adb::probe_root_with_route(&mut executor, adb_path, serial);
+        assert_eq!(
+            evidence.outcome,
+            crate::executor::adb::RootProbeOutcome::Granted
+        );
+        assert_eq!(evidence.route, Some(route));
+        assert!(executor.calls().iter().all(|argv| {
+            argv.first().map(String::as_str) == Some(adb_path)
+                && argv.windows(2).any(|pair| pair == ["-s", serial])
+        }));
+        evidence
+    }
+
+    fn fake_app_process_probe<'a>(
+        mut running_states: std::collections::VecDeque<bool>,
+        calls: &'a std::cell::Cell<usize>,
+        expected_serial: &'a str,
+    ) -> impl FnMut(&str, &str, u32, &crate::planner::TargetDeviceBinding) -> Result<bool, String> + 'a
+    {
+        move |adb_path, package_id, android_user_id, target| {
+            assert_eq!(adb_path, "fake-adb");
+            assert_eq!(target.serial, expected_serial);
+            assert!(package_id.starts_with("com.retroarch"));
+            assert_eq!(android_user_id, 0);
+            calls.set(calls.get() + 1);
+            let running = running_states
+                .pop_front()
+                .expect("each app-process check has a scripted fake ADB response");
+            let mut executor = crate::executor::adb::FakeAdbCommandExecutor::default();
+            executor.push_completed(0, &format!("package:{package_id} uid:10123\n"), "");
+            let processes = if running {
+                format!("UID PID NAME\n10123 42 {package_id}\n")
+            } else {
+                "UID PID NAME\n10123 43 com.android.systemui\n".to_owned()
+            };
+            executor.push_completed(0, &processes, "");
+            let mut device = crate::executor::adb::RealAdbDevice::with_executor(
+                adb_path,
+                Some(target.serial.as_str()),
+                executor,
+            );
+            let result = device.app_process_running_for_user(package_id, android_user_id);
+            let commands = device.command_executor().calls();
+            assert_eq!(commands.len(), 2);
+            assert!(commands.iter().all(|argv| {
+                argv.first().map(String::as_str) == Some(adb_path)
+                    && argv.get(1).map(String::as_str) == Some("-s")
+                    && argv.get(2).map(String::as_str) == Some(target.serial.as_str())
+            }));
+            result
+        }
+    }
+
+    fn apply_test_options(
+        prepared: &crate::runtime_configuration::PreparedConfiguration,
+        confirmation: &crate::runtime_configuration::CurrentProfileConfirmation,
+        review_only: bool,
+        approved_digest: Option<String>,
+    ) -> ApplyOptions {
+        ApplyOptions {
+            request_path: PathBuf::from("request.json"),
+            catalog_root: prepared.catalog.root().to_path_buf(),
+            configuration_root: None,
+            saved_reference: "saved-test-setup".to_owned(),
+            serial: confirmation
+                .facts
+                .serial
+                .clone()
+                .expect("confirmed setup has a selected serial"),
+            adb_path: PathBuf::from("fake-adb"),
+            review_only,
+            approved_digest,
+        }
+    }
+
+    #[test]
+    fn configuration_apply_cli_reconstructs_review_and_blocks_route_change_after_consent() {
+        let (prepared, confirmation, _) =
+            crate::runtime_configuration::test_prepared_retroarch_configure_apply_context();
+        let selected_serial = confirmation.facts.serial.as_deref().unwrap();
+        let catalog_sha256 = hex::encode(
+            crate::catalog_source::capture_saved_setup_catalog(prepared.catalog.root())
+                .expect("capture current catalog for the prepared setup")
+                .content_sha256(),
+        );
+        let sandbox = tempfile::TempDir::new().expect("create isolated fake adapter root");
+        let sandbox_root = sandbox.path().to_path_buf();
+        let review_options = apply_test_options(&prepared, &confirmation, true, None);
+        let mut review_routes = std::collections::VecDeque::from([
+            crate::planner::RootShellRoute::SuCommand,
+            crate::planner::RootShellRoute::SuCommand,
+        ]);
+        let review_probe_count = std::cell::Cell::new(0);
+        let review_probe = |adb_path: &str, serial: &str| {
+            review_probe_count.set(review_probe_count.get() + 1);
+            fake_root_probe_for_route(
+                adb_path,
+                serial,
+                review_routes
+                    .pop_front()
+                    .expect("review-only path probes only the current selected route twice"),
+            )
+        };
+        let review_revalidations = std::cell::Cell::new(0);
+        let review_revalidate = || {
+            review_revalidations.set(review_revalidations.get() + 1);
+            Ok(())
+        };
+        let review_process_calls = std::cell::Cell::new(0);
+        let review_process_probe = fake_app_process_probe(
+            std::collections::VecDeque::from([false, false]),
+            &review_process_calls,
+            selected_serial,
+        );
+        let review_engine = &mut crate::engine::Engine::open_read_only();
+        let review_output = super::super::setup_session::run_prepared_configuration_apply_with(
+            review_engine,
+            configuration_apply_cli_request(),
+            &prepared,
+            &confirmation,
+            confirmation.facts.serial.as_deref(),
+            selected_serial,
+            &catalog_sha256,
+            &review_options,
+            review_probe,
+            review_revalidate,
+            review_process_probe,
+            |request, plan, prepared, confirmation, catalog_sha256, adb_path| {
+                let derived =
+                    derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
+                prepare_effect_with_identity(derived, adb_path, None, Some(&sandbox_root))
+            },
+            |_, _| Err("review-only must not request consent"),
+            |_, _| Err("review-only must not admit an operation"),
+        );
+        assert_eq!(review_output.exit_code, 0, "{}", review_output.stderr);
+        let review: Value = serde_json::from_str(&review_output.stdout)
+            .expect("parse the production review response");
+        assert_eq!(review["status"], "review_ready");
+        let digest = review["reviewDigest"]
+            .as_str()
+            .expect("review includes the semantic digest")
+            .to_owned();
+        assert_eq!(review_probe_count.get(), 2);
+        assert_eq!(review_process_calls.get(), 2);
+        assert_eq!(review_revalidations.get(), 6);
+
+        let (prepared, confirmation, _) =
+            crate::runtime_configuration::test_prepared_retroarch_configure_apply_context();
+        let selected_serial = confirmation.facts.serial.as_deref().unwrap();
+        let catalog_sha256 = hex::encode(
+            crate::catalog_source::capture_saved_setup_catalog(prepared.catalog.root())
+                .expect("capture current catalog for the newly prepared setup")
+                .content_sha256(),
+        );
+        let approval_options =
+            apply_test_options(&prepared, &confirmation, false, Some(digest.clone()));
+        let mut approval_routes = std::collections::VecDeque::from([
+            crate::planner::RootShellRoute::SuCommand,
+            crate::planner::RootShellRoute::SuZero,
+        ]);
+        let approval_probe_count = std::cell::Cell::new(0);
+        let approval_probe = |adb_path: &str, serial: &str| {
+            approval_probe_count.set(approval_probe_count.get() + 1);
+            fake_root_probe_for_route(
+                adb_path,
+                serial,
+                approval_routes
+                    .pop_front()
+                    .expect("approval path stops after the route changes"),
+            )
+        };
+        let consented = std::cell::Cell::new(false);
+        let setup_revalidations = std::cell::Cell::new(0);
+        let revalidate = || {
+            setup_revalidations.set(setup_revalidations.get() + 1);
+            if setup_revalidations.get() > 3 {
+                assert!(
+                    consented.get(),
+                    "route revalidation must follow Engine consent"
+                );
+            }
+            Ok(())
+        };
+        let approval_process_calls = std::cell::Cell::new(0);
+        let approval_process_probe = fake_app_process_probe(
+            std::collections::VecDeque::from([false]),
+            &approval_process_calls,
+            selected_serial,
+        );
+        let admission_calls = std::cell::Cell::new(0);
+        let approval_engine = &mut crate::engine::Engine::open_read_only();
+        let approval_output = super::super::setup_session::run_prepared_configuration_apply_with(
+            approval_engine,
+            configuration_apply_cli_request(),
+            &prepared,
+            &confirmation,
+            confirmation.facts.serial.as_deref(),
+            selected_serial,
+            &catalog_sha256,
+            &approval_options,
+            approval_probe,
+            revalidate,
+            approval_process_probe,
+            |request, plan, prepared, confirmation, catalog_sha256, adb_path| {
+                let derived =
+                    derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
+                prepare_effect_with_identity(derived, adb_path, None, Some(&sandbox_root))
+            },
+            |engine, review| {
+                let consent = engine.consent_to(review)?;
+                consented.set(true);
+                Ok::<_, crate::engine::EngineError>(consent)
+            },
+            |_, _| {
+                admission_calls.set(admission_calls.get() + 1);
+                Err("route change must stop before admission")
+            },
+        );
+        assert_eq!(approval_output.exit_code, 1);
+        assert!(approval_output
+            .stderr
+            .contains("configuration setup changed after consent"));
+        assert!(consented.get());
+        assert_eq!(approval_probe_count.get(), 2);
+        assert_eq!(approval_process_calls.get(), 1);
+        assert_eq!(setup_revalidations.get(), 5);
+        assert_eq!(admission_calls.get(), 0);
+
+        let (prepared, confirmation, _) =
+            crate::runtime_configuration::test_prepared_retroarch_configure_apply_context();
+        let selected_serial = confirmation.facts.serial.as_deref().unwrap();
+        let catalog_sha256 = hex::encode(
+            crate::catalog_source::capture_saved_setup_catalog(prepared.catalog.root())
+                .expect("capture current catalog for the prepared setup")
+                .content_sha256(),
+        );
+        let app_running_options = apply_test_options(&prepared, &confirmation, false, Some(digest));
+        let mut app_running_routes = std::collections::VecDeque::from([
+            crate::planner::RootShellRoute::SuCommand,
+            crate::planner::RootShellRoute::SuCommand,
+        ]);
+        let app_running_probe_count = std::cell::Cell::new(0);
+        let app_running_probe = |adb_path: &str, serial: &str| {
+            app_running_probe_count.set(app_running_probe_count.get() + 1);
+            fake_root_probe_for_route(
+                adb_path,
+                serial,
+                app_running_routes
+                    .pop_front()
+                    .expect("approval path probes the selected root route twice"),
+            )
+        };
+        let app_process_calls = std::cell::Cell::new(0);
+        let app_process_probe = fake_app_process_probe(
+            std::collections::VecDeque::from([false, true]),
+            &app_process_calls,
+            selected_serial,
+        );
+        let consented = std::cell::Cell::new(false);
+        let setup_revalidations = std::cell::Cell::new(0);
+        let revalidate = || {
+            setup_revalidations.set(setup_revalidations.get() + 1);
+            if setup_revalidations.get() > 3 {
+                assert!(consented.get(), "post-review checks must follow consent");
+            }
+            Ok(())
+        };
+        let admission_calls = std::cell::Cell::new(0);
+        let app_running_engine = &mut crate::engine::Engine::open_read_only();
+        let app_running_output = super::super::setup_session::run_prepared_configuration_apply_with(
+            app_running_engine,
+            configuration_apply_cli_request(),
+            &prepared,
+            &confirmation,
+            confirmation.facts.serial.as_deref(),
+            selected_serial,
+            &catalog_sha256,
+            &app_running_options,
+            app_running_probe,
+            revalidate,
+            app_process_probe,
+            |request, plan, prepared, confirmation, catalog_sha256, adb_path| {
+                let derived =
+                    derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
+                prepare_effect_with_identity(derived, adb_path, None, Some(&sandbox_root))
+            },
+            |engine, review| {
+                let consent = engine.consent_to(review)?;
+                consented.set(true);
+                Ok::<_, crate::engine::EngineError>(consent)
+            },
+            |_, _| {
+                admission_calls.set(admission_calls.get() + 1);
+                Err("running app must stop before admission")
+            },
+        );
+        assert_eq!(app_running_output.exit_code, 1);
+        assert!(
+            app_running_output
+                .stderr
+                .contains("configuration_apply_app_running"),
+            "{}",
+            app_running_output.stderr
+        );
+        assert!(consented.get());
+        assert_eq!(app_running_probe_count.get(), 2);
+        assert_eq!(app_process_calls.get(), 2);
+        assert_eq!(setup_revalidations.get(), 6);
+        assert_eq!(admission_calls.get(), 0);
+    }
+
+    #[test]
+    fn configuration_apply_refuses_unverified_provisioning_prerequisites() {
+        let (prepared, confirmation, _) =
+            crate::runtime_configuration::test_prepared_retroarch_apply_context();
+        let provision_recipe = prepared
+            .recipes
+            .iter()
+            .find(|recipe| recipe.id == "app.retroarch.provision")
+            .expect("prepared setup contains the provision Recipe");
+        let config_step = provision_recipe
+            .steps
+            .iter()
+            .find(|step| step.id == "seed_retroarch_cfg")
+            .expect("provision Recipe contains the selected config action");
+        assert!(
+            config_step
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.ends_with("stop_retroarch_after_permissions")),
+            "{:?}",
+            config_step.dependencies
+        );
+        let selected_serial = confirmation.facts.serial.as_deref().unwrap();
+        let catalog_sha256 = hex::encode(
+            crate::catalog_source::capture_saved_setup_catalog(prepared.catalog.root())
+                .expect("capture current catalog for the prepared setup")
+                .content_sha256(),
+        );
+        let options = apply_test_options(&prepared, &confirmation, true, None);
+        let root_probe_calls = std::cell::Cell::new(0);
+        let root_probe = |adb_path: &str, serial: &str| {
+            root_probe_calls.set(root_probe_calls.get() + 1);
+            fake_root_probe_for_route(adb_path, serial, crate::planner::RootShellRoute::SuCommand)
+        };
+        let setup_revalidations = std::cell::Cell::new(0);
+        let revalidate = || {
+            setup_revalidations.set(setup_revalidations.get() + 1);
+            Ok(())
+        };
+        let process_probe_calls = std::cell::Cell::new(0);
+        let process_probe = |_: &str,
+                             _: &str,
+                             _: u32,
+                             _: &crate::planner::TargetDeviceBinding|
+         -> Result<bool, String> {
+            process_probe_calls.set(process_probe_calls.get() + 1);
+            Ok(false)
+        };
+        let prepare_effect_calls = std::cell::Cell::new(0);
+        let engine = &mut crate::engine::Engine::open_read_only();
+        let output = super::super::setup_session::run_prepared_configuration_apply_with(
+            engine,
+            configuration_apply_cli_request_for("app.retroarch.provision"),
+            &prepared,
+            &confirmation,
+            confirmation.facts.serial.as_deref(),
+            selected_serial,
+            &catalog_sha256,
+            &options,
+            root_probe,
+            revalidate,
+            process_probe,
+            |_, _, _, _, _, _| {
+                prepare_effect_calls.set(prepare_effect_calls.get() + 1);
+                Err("unresolved prerequisite must stop before effect preparation")
+            },
+            |_, _| Err("unresolved prerequisite must stop before consent"),
+            |_, _| Err("unresolved prerequisite must stop before admission"),
+        );
+        assert_eq!(output.exit_code, 1);
+        assert!(output
+            .stderr
+            .contains("configuration_apply_prerequisite_unverified"));
+        assert_eq!(root_probe_calls.get(), 1);
+        assert_eq!(setup_revalidations.get(), 1);
+        assert_eq!(process_probe_calls.get(), 0);
+        assert_eq!(prepare_effect_calls.get(), 0);
+    }
+
+    #[test]
+    fn configuration_apply_refuses_a_running_app_before_review() {
+        let (prepared, confirmation, _) =
+            crate::runtime_configuration::test_prepared_retroarch_configure_apply_context();
+        let selected_serial = confirmation.facts.serial.as_deref().unwrap();
+        let catalog_sha256 = hex::encode(
+            crate::catalog_source::capture_saved_setup_catalog(prepared.catalog.root())
+                .expect("capture current catalog for the prepared setup")
+                .content_sha256(),
+        );
+        let options = apply_test_options(&prepared, &confirmation, true, None);
+        let mut routes =
+            std::collections::VecDeque::from([crate::planner::RootShellRoute::SuCommand]);
+        let root_probe_calls = std::cell::Cell::new(0);
+        let root_probe = |adb_path: &str, serial: &str| {
+            root_probe_calls.set(root_probe_calls.get() + 1);
+            fake_root_probe_for_route(
+                adb_path,
+                serial,
+                routes
+                    .pop_front()
+                    .expect("the running-app check stops before review revalidation"),
+            )
+        };
+        let process_calls = std::cell::Cell::new(0);
+        let process_probe = fake_app_process_probe(
+            std::collections::VecDeque::from([true]),
+            &process_calls,
+            selected_serial,
+        );
+        let setup_revalidations = std::cell::Cell::new(0);
+        let revalidate = || {
+            setup_revalidations.set(setup_revalidations.get() + 1);
+            Ok(())
+        };
+        let sandbox = tempfile::TempDir::new().expect("create isolated fake adapter root");
+        let sandbox_root = sandbox.path().to_path_buf();
+        let engine = &mut crate::engine::Engine::open_read_only();
+        let output = super::super::setup_session::run_prepared_configuration_apply_with(
+            engine,
+            configuration_apply_cli_request(),
+            &prepared,
+            &confirmation,
+            confirmation.facts.serial.as_deref(),
+            selected_serial,
+            &catalog_sha256,
+            &options,
+            root_probe,
+            revalidate,
+            process_probe,
+            |request, plan, prepared, confirmation, catalog_sha256, adb_path| {
+                let derived =
+                    derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
+                prepare_effect_with_identity(derived, adb_path, None, Some(&sandbox_root))
+            },
+            |_, _| Err("a running app must stop before review"),
+            |_, _| Err("a running app must stop before admission"),
+        );
+        assert_eq!(output.exit_code, 1);
+        assert!(output.stderr.contains("configuration_apply_app_running"));
+        assert_eq!(root_probe_calls.get(), 1);
+        assert_eq!(process_calls.get(), 1);
+        assert_eq!(setup_revalidations.get(), 3);
+    }
+
+    #[test]
+    fn composed_configuration_is_reviewed_staged_and_receipted_from_verified_fake_readback() {
+        use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
+        use crate::planner::TargetDeviceBinding;
+
+        const RECIPE_ID: &str = "app.retroarch.provision";
+
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        plan.target_device = Some(TargetDeviceBinding {
+            serial: "configuration-fake-device".to_owned(),
+            manufacturer: None,
+            model: None,
+            android_api_level: None,
+        });
+        let profile_capabilities = crate::planner::RuntimeCapabilities {
+            adb_available: true,
+            apk_install: true,
+            shared_storage_write: true,
+            app_launch: true,
+            shell_command: true,
+            package_remove_for_user: false,
+            root_shell: true,
+            app_data_write: true,
+            root_shell_route: None,
+        };
+        let mut probe_executor = crate::executor::adb::FakeAdbCommandExecutor::default();
+        probe_executor.push_completed(0, "uid=0(root) gid=0(root) context=u:r:su:s0\n", "");
+        let root_probe = crate::executor::adb::probe_root_with_route(
+            &mut probe_executor,
+            "fake-adb",
+            "configuration-fake-device",
+        );
+        let availability =
+            crate::engine::setup_session::configuration_apply_runtime_capability_availability(
+                &profile_capabilities,
+                &root_probe,
+            )
+            .expect("the selected profile and fake root probe support configuration writes");
+        plan.runtime_capabilities.root_shell = availability.root_shell;
+        plan.runtime_capabilities.app_data_write = availability.app_data_write;
+        plan.runtime_capabilities.root_shell_route = availability.root_shell_route;
+        assert_eq!(
+            plan.runtime_capabilities.root_shell_route,
+            Some(crate::planner::RootShellRoute::SuCommand)
+        );
+        let selected_input = plan
+            .resolved_inputs
+            .iter_mut()
+            .find(|input| input.recipe_id == RECIPE_ID && input.input_id == "retroarch_cfg_source")
+            .expect("frozen plan contains the selected configuration-source input");
+        let sensitive_value = selected_input
+            .value
+            .clone()
+            .expect("selected input has a frozen value");
+        let sensitive_marker = sensitive_value
+            .as_str()
+            .expect("configuration test input is a string")
+            .to_owned();
+        selected_input.sensitive = true;
+        let unmanaged_secret_marker = "unmanaged-secret-review-marker";
+        let source_artifact = plan
+            .steps
+            .first()
+            .expect("configuration plan has one step")
+            .params
+            .get("source")
+            .and_then(|source| match source {
+                crate::planner::ExecutionParamValue::Literal { value } => Some(value),
+                _ => None,
+            })
+            .expect("configuration plan has a frozen source artifact");
+        let mut base_bytes =
+            crate::executor::retroarch_config_write_artifact_bytes(source_artifact)
+                .expect("read exact base configuration bytes");
+        base_bytes.extend_from_slice(
+            format!("\nunmanaged_secret = {unmanaged_secret_marker}").as_bytes(),
+        );
+        crate::executor::update_retroarch_config_write_artifact_bytes(
+            plan.steps
+                .first_mut()
+                .expect("configuration plan has one step"),
+            &base_bytes,
+        )
+        .expect("retain the extra unclassified value in the frozen source");
+
+        let request = ApplyRequest {
+            format: "key_value/v1".to_owned(),
+            plan: serde_json::to_value(plan).expect("serialize frozen plan"),
+            authority_digest: "test-authority".to_owned(),
+            writers: vec![WriterRequest {
+                recipe_id: RECIPE_ID.to_owned(),
+                app_id: "retroarch".to_owned(),
+                target_id: "config".to_owned(),
+                configuration_id: "retroarch-main".to_owned(),
+                property_id: "ManagedVideoSetting".to_owned(),
+                path: vec!["video_threaded".to_owned()],
+                priority: super::super::configuration_document::WritePriority::User,
+                writer_order: 0,
+                sensitive: true,
+                operation: WriterOperation::Set {
+                    value: sensitive_value,
+                },
+            }],
+        };
+        let sandbox_root = temporary.path().join("configuration-sandbox");
+        let effect = prepare_effect_with_identity(
+            request,
+            PathBuf::from("test-only-adb"),
+            None,
+            Some(&sandbox_root),
+        )
+        .expect("compose the frozen plan through the normal preparation path");
+        let destination = effect.destination.clone();
+        let expected_bytes = crate::executor::retroarch_config_write_artifact_bytes(
+            effect
+                .plan
+                .steps
+                .first()
+                .expect("one configuration step")
+                .params
+                .get("source")
+                .and_then(|source| match source {
+                    crate::planner::ExecutionParamValue::Literal { value } => Some(value),
+                    _ => None,
+                })
+                .expect("frozen configuration artifact"),
+        )
+        .expect("read exact composed artifact bytes");
+
+        let mut engine = crate::engine::Engine::open_read_only();
+        let review = engine
+            .review_effect(crate::engine::reviewed::Effect::Configuration(Box::new(
+                effect,
+            )))
+            .expect("Engine reviews composed configuration effect");
+        let review_document = review.document().clone();
+        let preview = &review_document["configuration"]["preview"];
+        assert_eq!(preview["kind"], "source_preserving_change_spans");
+        assert_eq!(
+            preview["outputSha256"],
+            review_document["configuration"]["sha256"]
+        );
+        assert!(!preview["text"]
+            .as_str()
+            .unwrap()
+            .contains(&sensitive_marker));
+        assert!(!preview["text"]
+            .as_str()
+            .unwrap()
+            .contains(unmanaged_secret_marker));
+        assert!(preview["text"].as_str().unwrap().contains("\"source\""));
+        assert!(preview["text"].as_str().unwrap().contains("\"output\""));
+        assert!(preview["text"].as_str().unwrap().contains("[redacted]"));
+        assert!(String::from_utf8_lossy(&expected_bytes).contains(unmanaged_secret_marker));
+        assert_eq!(
+            preview["displaySha256"],
+            crate::runtime_configuration::sha256_hex(preview["text"].as_str().unwrap().as_bytes())
+        );
+        assert_eq!(review_document["writers"][0]["sensitive"], true);
+        assert_eq!(
+            review_document["writers"][0]["operation"]["value"],
+            "[redacted]"
+        );
+
+        let mut review_probe_executor = crate::executor::adb::FakeAdbCommandExecutor::default();
+        review_probe_executor.push_completed(0, "uid=0(root) gid=0(root) context=u:r:su:s0\n", "");
+        let review_probe = crate::executor::adb::probe_root_with_route(
+            &mut review_probe_executor,
+            "fake-adb",
+            "configuration-fake-device",
+        );
+        assert!(
+            crate::engine::setup_session::revalidate_configuration_apply_root_route(
+                &profile_capabilities,
+                &availability,
+                &review_probe,
+            )
+            .is_ok()
+        );
+
+        let mut consent = engine.consent_to(review).expect("consent to exact review");
+        let mut consent_probe_executor = crate::executor::adb::FakeAdbCommandExecutor::default();
+        consent_probe_executor.push_completed(0, "uid=0(root) gid=0(root) context=u:r:su:s0\n", "");
+        let consent_probe = crate::executor::adb::probe_root_with_route(
+            &mut consent_probe_executor,
+            "fake-adb",
+            "configuration-fake-device",
+        );
+        assert!(
+            crate::engine::setup_session::revalidate_configuration_apply_root_route(
+                &profile_capabilities,
+                &availability,
+                &consent_probe,
+            )
+            .is_ok()
+        );
+        let state_root = temporary.path().join("engine-state");
+        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
+        let locked = crate::engine::LockedState {
+            safety,
+            _root: ResolvedRoot::for_test(state_root.clone(), false),
+            legacy_roots: Vec::new(),
+        };
+        let finished = engine
+            .admit_under_exclusion(locked, &mut consent)
+            .expect("admit and settle exact reviewed configuration");
+        assert_eq!(
+            finished.outcome(),
+            crate::engine::reviewed::ExecutionResult::Settled
+        );
+
+        let expected_sha256 = crate::runtime_configuration::sha256_hex(&expected_bytes);
+        let staged_path = sandbox_root
+            .join("device")
+            .join(destination.trim_start_matches('/'));
+        assert_eq!(
+            fs::read(&staged_path).expect("read staged fake-device configuration"),
+            expected_bytes
+        );
+        let readback = finished
+            .configuration_readback()
+            .expect("Engine returns verified configuration readback");
+        assert_eq!(readback.sha256, expected_sha256);
+        assert_eq!(readback.byte_length, expected_bytes.len() as u64);
+
+        let receipt_path = state_root
+            .join("receipts")
+            .join(format!("{}.json", finished.operation().operation_id()));
+        let receipt_bytes = fs::read(receipt_path).expect("read durable configuration receipt");
+        let receipt: Value = serde_json::from_slice(&receipt_bytes).expect("parse receipt");
+        assert_eq!(receipt["version"], 7);
+        assert_eq!(receipt["evidence"]["sha256"], expected_sha256);
+        assert_eq!(
+            receipt["evidence"]["byte_length"],
+            expected_bytes.len() as u64
+        );
+        assert!(!String::from_utf8_lossy(&receipt_bytes).contains(&sensitive_marker));
+        SafetyState::open_existing(&state_root)
+            .expect("reopen settled Engine state")
+            .ensure_admission_clear()
+            .expect("verified configuration receipt clears admission");
+    }
+
+    #[test]
+    fn writer_intent_cannot_supply_authority_or_sensitivity_fields() {
+        let request = json!({
+            "recipeId": "app.retroarch.provision",
+            "appId": "retroarch",
+            "targetId": "config",
+            "configurationId": "retroarch-main",
+            "propertyId": "managed-video-setting",
+            "path": ["video_threaded"],
+            "priority": "user",
+            "writerOrder": 0,
+            "sensitive": false,
+            "operation": {"kind": "set", "value": true}
+        });
+
+        assert!(serde_json::from_value::<WriterIntent>(request).is_err());
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn verified_no_change_refusal_settles_the_existing_not_dispatched_receipt() {
+        use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
+        use crate::planner::TargetDeviceBinding;
+
+        const RECIPE_ID: &str = "app.retroarch.provision";
+
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        plan.target_device = Some(TargetDeviceBinding {
+            serial: "configuration-fake-device".to_owned(),
+            manufacturer: None,
+            model: None,
+            android_api_level: None,
+        });
+        let request = ApplyRequest {
+            format: "key_value/v1".to_owned(),
+            plan: serde_json::to_value(plan).expect("serialize frozen plan"),
+            authority_digest: "test-authority".to_owned(),
+            writers: vec![WriterRequest {
+                recipe_id: RECIPE_ID.to_owned(),
+                app_id: "retroarch".to_owned(),
+                target_id: "config".to_owned(),
+                configuration_id: "retroarch-main".to_owned(),
+                property_id: "video-threaded".to_owned(),
+                path: vec!["video_threaded".to_owned()],
+                priority: super::super::configuration_document::WritePriority::User,
+                writer_order: 0,
+                sensitive: true,
+                operation: WriterOperation::Set { value: json!(true) },
+            }],
+        };
+        let sandbox_root = temporary.path().join("configuration-sandbox");
+        let effect = prepare_effect_with_identity(
+            request,
+            PathBuf::from("test-only-adb"),
+            None,
+            Some(&sandbox_root),
+        )
+        .expect("prepare fake configuration target");
+        let destination = effect.destination.clone();
+        let mut engine = crate::engine::Engine::open_read_only();
+        let review = engine
+            .review_effect(crate::engine::reviewed::Effect::Configuration(Box::new(
+                effect,
+            )))
+            .expect("review exact configuration effect");
+        let mut consent = engine.consent_to(review).expect("consent to exact review");
+
+        let target = sandbox_root
+            .join("device")
+            .join(destination.trim_start_matches('/'));
+        fs::create_dir_all(target.parent().expect("configuration target parent"))
+            .expect("create simulated outside-writer parent");
+        let appeared = b"outside writer retained these bytes";
+        fs::write(&target, appeared).expect("simulate target appearing after review");
+
+        let state_root = temporary.path().join("engine-state");
+        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
+        let locked = crate::engine::LockedState {
+            safety,
+            _root: ResolvedRoot::for_test(state_root.clone(), false),
+            legacy_roots: Vec::new(),
+        };
+        let finished = engine
+            .admit_under_exclusion(locked, &mut consent)
+            .expect("settle verified no-change refusal");
+        assert_eq!(
+            finished.outcome(),
+            crate::engine::reviewed::ExecutionResult::NotDispatched
+        );
+        assert_eq!(
+            finished.execution_diagnostic(),
+            Some("configuration_target_write_refused_without_change")
+        );
+        assert_eq!(fs::read(&target).expect("read unchanged target"), appeared);
+
+        let receipt_path = state_root
+            .join("receipts")
+            .join(format!("{}.json", finished.operation().operation_id()));
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(receipt_path).expect("read not-dispatched receipt"))
+                .expect("parse not-dispatched receipt");
+        assert_eq!(receipt["version"], 2);
+        assert_eq!(receipt["evidence"]["kind"], "notDispatched");
+        SafetyState::open_existing(&state_root)
+            .expect("reopen settled Engine state")
+            .ensure_admission_clear()
+            .expect("verified no-change receipt clears admission");
+    }
+
+    #[test]
+    fn value_bearing_writes_are_redacted_when_internal_sensitivity_is_true() {
+        let plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        let selected_input = plan
+            .resolved_inputs
+            .iter()
+            .find(|input| {
+                input.recipe_id == "app.retroarch.provision"
+                    && input.input_id == "retroarch_cfg_source"
+            })
+            .expect("frozen plan contains the selected configuration-source input");
+        let value = selected_input
+            .value
+            .clone()
+            .expect("selected input has a frozen value");
+        let request = |operation| WriterRequest {
+            recipe_id: "app.retroarch.provision".to_owned(),
+            app_id: "retroarch".to_owned(),
+            target_id: "config".to_owned(),
+            configuration_id: "retroarch-main".to_owned(),
+            property_id: "video-threaded".to_owned(),
+            path: vec!["video_threaded".to_owned()],
+            priority: super::super::configuration_document::WritePriority::User,
+            writer_order: 0,
+            sensitive: true,
+            operation,
+        };
+        let order = recipe_order_map(&plan).expect("stable frozen recipe order");
+        let normalize = |writer| {
+            normalize_writers(vec![writer], &order, RequestFormat::KeyValueV1, &plan)
+                .expect("writer normalizes")
+                .remove(0)
+                .sensitive
+        };
+
+        assert!(normalize(request(WriterOperation::Set {
+            value: value.clone()
+        })));
+        assert!(normalize(request(WriterOperation::Reset { value })));
+        assert!(!normalize(request(WriterOperation::Clear)));
+        assert!(!normalize(request(WriterOperation::Omit)));
+    }
+}
