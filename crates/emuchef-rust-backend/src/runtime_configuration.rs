@@ -5001,7 +5001,7 @@ pub(crate) fn test_prepared_retroarch_apply_context() -> (
 }
 
 /// Returns one prepared configuration-only RetroArch setup and its matching plan.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn test_prepared_retroarch_configure_apply_context() -> (
     PreparedConfiguration,
     CurrentProfileConfirmation,

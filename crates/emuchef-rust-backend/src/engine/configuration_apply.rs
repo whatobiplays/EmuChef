@@ -1999,6 +1999,7 @@ mod tests {
         evidence
     }
 
+    #[cfg(unix)]
     fn fake_app_process_probe<'a>(
         mut running_states: std::collections::VecDeque<bool>,
         calls: &'a std::cell::Cell<usize>,
