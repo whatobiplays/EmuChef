@@ -1954,18 +1954,10 @@ mod tests {
         assert_eq!(preview["outputSha256"], document["configuration"]["sha256"]);
     }
 
-    #[cfg(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    ))]
     fn configuration_apply_cli_request() -> ConfigurationApplyRequest {
         configuration_apply_cli_request_for("app.retroarch.configure")
     }
 
-    #[cfg(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    ))]
     fn configuration_apply_cli_request_for(recipe_id: &str) -> ConfigurationApplyRequest {
         serde_json::from_value(json!({
             "version": 1,
