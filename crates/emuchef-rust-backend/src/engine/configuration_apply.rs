@@ -1085,6 +1085,11 @@ fn prepare_effect_with_identity(
     {
         return Err("required configuration path cannot be represented in key_value/v1");
     }
+    if format == RequestFormat::KeyValueV1 {
+        super::configuration_document::validate_retroarch_key_value_winning_values(&compose_writes)
+            .map_err(compose_error_message)?;
+    }
+
     let composed = super::configuration_document::compose_document(
         format.composer_format(),
         &base,
@@ -1280,18 +1285,6 @@ fn normalize_writers(
                 || !super::configuration_document::retroarch_key_is_representable(&writer.path[0]))
         {
             return Err("configuration path cannot be represented in key_value/v1");
-        }
-        // Keep RetroArch's literal JSON-escape restriction at its apply boundary.
-        if format == RequestFormat::KeyValueV1
-            && matches!(
-                &writer.operation,
-                WriterOperation::Set { value } | WriterOperation::Reset { value }
-                    if value.as_str().is_some_and(|text| {
-                        !super::configuration_document::retroarch_key_value_string_is_representable(text)
-                    })
-            )
-        {
-            return Err("configuration value cannot be represented in key_value/v1");
         }
         let order = (u64::from(recipe_index) << 32) | u64::from(writer.writer_order);
         let write = super::configuration_document::ManagedWrite {
@@ -1973,13 +1966,75 @@ mod tests {
     }
 
     #[test]
-    fn retroarch_apply_rejects_key_value_strings_with_json_escapes() {
+    fn retroarch_apply_validates_only_winning_key_value_strings() {
         let plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
         let recipe_id = "app.retroarch.provision".to_owned();
         let recipe_order = std::collections::HashMap::from([(recipe_id.clone(), 0)]);
+        let make_writer = |property_id: &str,
+                           priority: super::super::configuration_document::WritePriority,
+                           writer_order: u32,
+                           operation: WriterOperation| {
+            WriterRequest {
+                recipe_id: recipe_id.clone(),
+                app_id: "retroarch".to_owned(),
+                target_id: "config".to_owned(),
+                configuration_id: "retroarch-main".to_owned(),
+                property_id: property_id.to_owned(),
+                path: vec!["video_threaded".to_owned()],
+                priority,
+                writer_order,
+                sensitive: false,
+                operation,
+            }
+        };
+
+        let unsafe_value = json!(r#"quote" and backslash\ value"#);
+        let normalized = normalize_writers(
+            vec![
+                make_writer(
+                    "shadowed-reset",
+                    super::super::configuration_document::WritePriority::Generic,
+                    0,
+                    WriterOperation::Reset {
+                        value: unsafe_value.clone(),
+                    },
+                ),
+                make_writer(
+                    "winning-set",
+                    super::super::configuration_document::WritePriority::User,
+                    1,
+                    WriterOperation::Set { value: json!(true) },
+                ),
+            ],
+            &recipe_order,
+            RequestFormat::KeyValueV1,
+            &plan,
+        )
+        .unwrap();
+        let writes = normalized
+            .into_iter()
+            .map(|writer| writer.write)
+            .collect::<Vec<_>>();
+        super::super::configuration_document::validate_retroarch_key_value_winning_values(&writes)
+            .unwrap();
+        assert_eq!(
+            super::super::configuration_document::compose_document(
+                super::super::configuration_document::ConfigurationFormat::KeyValueV1,
+                b"video_threaded = false
+",
+                &writes,
+            )
+            .unwrap(),
+            b"video_threaded = true
+"
+        );
+
         for value in [
-            json!(r#"quote" and backslash\ value"#),
-            json!("control\nvalue"),
+            unsafe_value,
+            json!(
+                "control
+value"
+            ),
         ] {
             for operation in [
                 WriterOperation::Set {
@@ -1989,31 +2044,28 @@ mod tests {
                     value: value.clone(),
                 },
             ] {
-                let writer = WriterRequest {
-                    recipe_id: recipe_id.clone(),
-                    app_id: "retroarch".to_owned(),
-                    target_id: "config".to_owned(),
-                    configuration_id: "retroarch-main".to_owned(),
-                    property_id: "video-threaded".to_owned(),
-                    path: vec!["video_threaded".to_owned()],
-                    priority: super::super::configuration_document::WritePriority::User,
-                    writer_order: 0,
-                    sensitive: false,
-                    operation,
-                };
-                let error = match normalize_writers(
-                    vec![writer],
+                let normalized = normalize_writers(
+                    vec![make_writer(
+                        "winning-value",
+                        super::super::configuration_document::WritePriority::User,
+                        0,
+                        operation,
+                    )],
                     &recipe_order,
                     RequestFormat::KeyValueV1,
                     &plan,
-                ) {
-                    Ok(_) => panic!("RetroArch apply must reject JSON-escaped strings"),
-                    Err(error) => error,
-                };
-                assert_eq!(
-                    error,
-                    "configuration value cannot be represented in key_value/v1"
-                );
+                )
+                .unwrap();
+                let writes = normalized
+                    .into_iter()
+                    .map(|writer| writer.write)
+                    .collect::<Vec<_>>();
+                assert!(matches!(
+                    super::super::configuration_document::validate_retroarch_key_value_winning_values(
+                        &writes
+                    ),
+                    Err(super::super::configuration_document::ComposeError::InvalidValue)
+                ));
             }
         }
     }

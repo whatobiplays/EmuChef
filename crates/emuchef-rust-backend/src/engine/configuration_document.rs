@@ -378,6 +378,23 @@ pub(super) fn retroarch_key_value_string_is_representable(value: &str) -> bool {
     !value.contains(['\\', '"']) && !value.chars().any(char::is_control)
 }
 
+/// Checks only winning writes against RetroArch's string escape rules.
+pub(super) fn validate_retroarch_key_value_winning_values(
+    writes: &[ManagedWrite],
+) -> Result<(), ComposeError> {
+    for write in select_winners(writes)? {
+        if let WriteOperation::Set(value) | WriteOperation::Reset(value) = &write.operation {
+            if value
+                .as_str()
+                .is_some_and(|text| !retroarch_key_value_string_is_representable(text))
+            {
+                return Err(ComposeError::InvalidValue);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>, ComposeError> {
     std::str::from_utf8(source).map_err(|_| ComposeError::InvalidDocument)?;
     let mut targets = BTreeMap::<String, &ManagedWrite>::new();
