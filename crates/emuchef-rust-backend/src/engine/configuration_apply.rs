@@ -1281,6 +1281,18 @@ fn normalize_writers(
         {
             return Err("configuration path cannot be represented in key_value/v1");
         }
+        // Keep RetroArch's literal JSON-escape restriction at its apply boundary.
+        if format == RequestFormat::KeyValueV1
+            && matches!(
+                &writer.operation,
+                WriterOperation::Set { value } | WriterOperation::Reset { value }
+                    if value.as_str().is_some_and(|text| {
+                        !super::configuration_document::retroarch_key_value_string_is_representable(text)
+                    })
+            )
+        {
+            return Err("configuration value cannot be represented in key_value/v1");
+        }
         let order = (u64::from(recipe_index) << 32) | u64::from(writer.writer_order);
         let write = super::configuration_document::ManagedWrite {
             property_id: writer.property_id.clone(),
@@ -1958,6 +1970,52 @@ mod tests {
             error,
             "required configuration path cannot be represented in key_value/v1"
         );
+    }
+
+    #[test]
+    fn retroarch_apply_rejects_key_value_strings_with_json_escapes() {
+        let plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        let recipe_id = "app.retroarch.provision".to_owned();
+        let recipe_order = std::collections::HashMap::from([(recipe_id.clone(), 0)]);
+        for value in [
+            json!(r#"quote" and backslash\ value"#),
+            json!("control\nvalue"),
+        ] {
+            for operation in [
+                WriterOperation::Set {
+                    value: value.clone(),
+                },
+                WriterOperation::Reset {
+                    value: value.clone(),
+                },
+            ] {
+                let writer = WriterRequest {
+                    recipe_id: recipe_id.clone(),
+                    app_id: "retroarch".to_owned(),
+                    target_id: "config".to_owned(),
+                    configuration_id: "retroarch-main".to_owned(),
+                    property_id: "video-threaded".to_owned(),
+                    path: vec!["video_threaded".to_owned()],
+                    priority: super::super::configuration_document::WritePriority::User,
+                    writer_order: 0,
+                    sensitive: false,
+                    operation,
+                };
+                let error = match normalize_writers(
+                    vec![writer],
+                    &recipe_order,
+                    RequestFormat::KeyValueV1,
+                    &plan,
+                ) {
+                    Ok(_) => panic!("RetroArch apply must reject JSON-escaped strings"),
+                    Err(error) => error,
+                };
+                assert_eq!(
+                    error,
+                    "configuration value cannot be represented in key_value/v1"
+                );
+            }
+        }
     }
 
     #[test]

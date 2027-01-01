@@ -373,6 +373,11 @@ pub(super) fn retroarch_key_is_representable(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()) && !key.contains(['#', '='])
 }
 
+/// RetroArch may read JSON string escapes literally, so quotes, backslashes, and control characters are unsafe.
+pub(super) fn retroarch_key_value_string_is_representable(value: &str) -> bool {
+    !value.contains(['\\', '"']) && !value.chars().any(char::is_control)
+}
+
 fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>, ComposeError> {
     std::str::from_utf8(source).map_err(|_| ComposeError::InvalidDocument)?;
     let mut targets = BTreeMap::<String, &ManagedWrite>::new();
@@ -385,14 +390,7 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
             return Err(ComposeError::UnsupportedPath);
         }
         if let WriteOperation::Set(value) | WriteOperation::Reset(value) = &write.operation {
-            // RetroArch does not consistently decode JSON escapes. Only write
-            // strings whose quoted contents both readers interpret literally.
-            if value.is_array()
-                || value.is_object()
-                || value.as_str().is_some_and(|text| {
-                    text.contains(['\\', '"']) || text.chars().any(char::is_control)
-                })
-            {
+            if value.is_array() || value.is_object() {
                 return Err(ComposeError::InvalidValue);
             }
         }
@@ -1367,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn key_value_refuses_new_strings_that_depend_on_json_escape_decoding() {
+    fn key_value_composer_accepts_json_encoded_strings_for_generic_targets() {
         for value in [r"a\b", "a\"b", "a\nb", "a\tb", "a\0b"] {
             for operation in [
                 WriteOperation::Set(json!(value)),
@@ -1375,9 +1373,29 @@ mod tests {
             ] {
                 let writes = [write("a", &["a"], WritePriority::User, 0, operation)];
                 for source in [b"a=old".as_slice(), b""] {
+                    let output =
+                        compose_document(ConfigurationFormat::KeyValueV1, source, &writes).unwrap();
+                    let rendered = std::str::from_utf8(&output).unwrap();
+                    let encoded = rendered
+                        .split_once('=')
+                        .expect("composed key-value assignment")
+                        .1
+                        .trim();
                     assert_eq!(
-                        compose_document(ConfigurationFormat::KeyValueV1, source, &writes),
-                        Err(ComposeError::InvalidValue)
+                        serde_json::from_str::<Value>(encoded).unwrap(),
+                        json!(value)
+                    );
+                    assert_eq!(
+                        review_changes(
+                            ConfigurationFormat::KeyValueV1,
+                            source,
+                            &output,
+                            &writes,
+                            &[],
+                        )
+                        .unwrap()
+                        .len(),
+                        1
                     );
                 }
                 let json = compose_document(ConfigurationFormat::JsonV1, b"{}", &writes).unwrap();
