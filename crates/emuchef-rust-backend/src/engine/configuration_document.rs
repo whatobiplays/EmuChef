@@ -203,7 +203,7 @@ fn key_value_value_span(
     document: &[u8],
     path: &[String],
 ) -> Result<Option<Range<usize>>, ComposeError> {
-    if path.len() != 1 || !retroarch_key_is_representable(&path[0]) {
+    if path.len() != 1 || !key_value_key_is_supported(&path[0]) {
         return Err(ComposeError::UnsupportedPath);
     }
     let text = std::str::from_utf8(document).map_err(|_| ComposeError::InvalidDocument)?;
@@ -242,6 +242,16 @@ fn key_value_value_span(
         line_start = end;
     }
     Ok(found)
+}
+
+/// Apply App Definition key rules while preserving the existing `#` comment syntax.
+fn key_value_key_is_supported(key: &str) -> bool {
+    !key.contains('#')
+        && crate::authored_models::configuration_property_path_tokens(
+            crate::authored_models::AppConfigurationFormatV1::KeyValueV1,
+            &[key.to_owned()],
+        )
+        .is_some()
 }
 
 fn json_value_span(document: &[u8], path: &[String]) -> Result<Option<Range<usize>>, ComposeError> {
@@ -371,7 +381,7 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
             return Err(ComposeError::UnsupportedPath);
         }
         let key = &write.path[0];
-        if !retroarch_key_is_representable(key) {
+        if !key_value_key_is_supported(key) {
             return Err(ComposeError::UnsupportedPath);
         }
         if let WriteOperation::Set(value) | WriteOperation::Reset(value) = &write.operation {
@@ -1208,10 +1218,11 @@ mod tests {
             "#comment",
             "a=b",
             " spaced",
-            "video threaded",
+            "trailing ",
             "a\tb",
+            "a/b",
+            r"a\b",
             "a#b",
-            "vidéo",
         ] {
             let error = compose_document(
                 ConfigurationFormat::KeyValueV1,
@@ -1240,7 +1251,7 @@ mod tests {
                 b"video threaded = true\n",
                 std::slice::from_ref(&literal.path)
             ),
-            Err(ComposeError::UnsupportedPath)
+            Ok(())
         );
         assert_eq!(
             compose_document(
@@ -1251,6 +1262,44 @@ mod tests {
             .unwrap(),
             br#"{"video threaded":true}"#
         );
+    }
+
+    #[test]
+    fn key_value_uses_generic_key_contract_for_composition_and_review() {
+        let unicode = write(
+            "unicode",
+            &["vidéo réglage"],
+            WritePriority::User,
+            0,
+            WriteOperation::Set(json!("new")),
+        );
+        let source = "# keep = comment\nvidéo réglage = old\n".as_bytes();
+        let writes = [unicode];
+        let output = compose_document(ConfigurationFormat::KeyValueV1, source, &writes).unwrap();
+        assert_eq!(
+            output,
+            "# keep = comment\nvidéo réglage = \"new\"\n".as_bytes()
+        );
+        validate_required_properties(
+            ConfigurationFormat::KeyValueV1,
+            &output,
+            &writes
+                .iter()
+                .map(|write| write.path.clone())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let changes = review_changes(
+            ConfigurationFormat::KeyValueV1,
+            source,
+            &output,
+            &writes,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].source.as_ref().unwrap().text, "old");
+        assert_eq!(changes[0].output.as_ref().unwrap().text, "\"new\"");
     }
 
     #[test]

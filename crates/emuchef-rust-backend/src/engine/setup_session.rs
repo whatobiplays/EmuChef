@@ -45,7 +45,7 @@ fn run_setup_cli_with_io<R: BufRead, W: Write>(
     };
     if args.first().map(String::as_str) == Some("config") {
         if args.get(1).map(String::as_str) == Some("library") {
-            return library::run(&args[2..], input);
+            return library::run(&args[2..], input, output);
         }
         if args.get(1).map(String::as_str) != Some("apply") {
             return error(crate::engine::configuration_apply::USAGE.to_string(), 2);
@@ -992,6 +992,9 @@ fn read_offer_choice<R: BufRead, W: Write>(
 }
 
 fn terminal_safe_display_text(value: &str) -> String {
+    if contains_absolute_path(value) {
+        return "[omitted]".to_string();
+    }
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         if character.is_control() {
@@ -1231,7 +1234,7 @@ fn read_setup_location_selections<R: BufRead, W: Write>(
     Ok(selected)
 }
 
-/// Labels removable volumes with their current mount name while keeping full paths internal.
+/// Show indexed removable-volume choices without displaying their mount identifiers.
 fn setup_volume_labels(candidates: &[&DeviceVolume]) -> Option<Vec<String>> {
     let mut removable_index = 0;
     let mut removable_names = std::collections::BTreeSet::new();
@@ -1256,9 +1259,7 @@ fn setup_volume_labels(candidates: &[&DeviceVolume]) -> Option<Vec<String>> {
                 {
                     return None;
                 }
-                Some(format!(
-                    "Removable SD storage {removable_index} ({mount_name})"
-                ))
+                Some(format!("Removable SD storage {removable_index}"))
             }
             _ => None,
         })
@@ -2478,7 +2479,7 @@ mod tests {
     }
 
     #[test]
-    fn removable_storage_prompt_distinguishes_mounts_without_showing_full_paths() {
+    fn removable_storage_prompt_distinguishes_mounts_without_showing_identifiers() {
         let setup_input = SetupLocationInput {
             key: "shared.recipe/destination".to_string(),
             label: "ROM destination".to_string(),
@@ -2494,8 +2495,10 @@ mod tests {
                 .unwrap();
 
         let prompt = String::from_utf8(output).unwrap();
-        assert!(prompt.contains("Removable SD storage 1 (ABCD-1234)"));
-        assert!(prompt.contains("Removable SD storage 2 (5678-EFAB)"));
+        assert!(prompt.contains("Removable SD storage 1"));
+        assert!(prompt.contains("Removable SD storage 2"));
+        assert!(!prompt.contains("ABCD-1234"));
+        assert!(!prompt.contains("5678-EFAB"));
         assert!(!prompt.contains("/storage/"));
         assert_eq!(
             selected[0].observed_volume.mount_root.as_deref(),
@@ -2520,6 +2523,25 @@ mod tests {
         let prompt = String::from_utf8(output).unwrap();
         assert!(prompt.contains("Choose current storage for ROM \\u{1b}[2Jdestination:"));
         assert!(!prompt.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn storage_choice_prompt_omits_path_like_authored_input_labels() {
+        let setup_input = SetupLocationInput {
+            key: "shared.recipe/destination".to_string(),
+            label: "/private/secret-label".to_string(),
+        };
+        let volumes = vec![available_internal_volume('a', 'b')];
+        let mut input = io::Cursor::new(b"1\nSavegames\n".to_vec());
+        let mut output = Vec::new();
+
+        read_setup_location_selections(&[setup_input], &volumes, 1, &mut input, &mut output)
+            .unwrap();
+
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(prompt.contains("Choose current storage for [omitted]:"));
+        assert!(!prompt.contains("/private/"));
+        assert!(!prompt.contains("secret-label"));
     }
 
     #[test]
@@ -2651,7 +2673,7 @@ mod tests {
         assert_eq!(result.unwrap_err().0, "setup_storage_reselection_required");
         assert!(String::from_utf8(prompt)
             .unwrap()
-            .contains("Removable SD storage 1 (ABCD-1234)"));
+            .contains("Removable SD storage 1"));
         assert_eq!(storage_calls, 2);
         assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
     }

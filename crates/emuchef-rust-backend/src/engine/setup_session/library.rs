@@ -17,13 +17,18 @@ use crate::storage_targets::StorageTargetBinding;
 use crate::user_configuration::load_user_configuration_reference;
 use std::path::Path;
 use LibraryError::{
-    CurrentAuthorityInvalid as Stale, CurrentConfigurationInvalid as Invalid, StorageUnavailable,
+    CurrentAuthorityInvalid as Stale, CurrentBindingInvalid as BindingInvalid,
+    CurrentConfigurationInvalid as Invalid, StorageUnavailable,
 };
 
 const USAGE: &str =
     "usage: emuchef engine config library {list,import-catalog,import-user,review,save-generated}";
 
-pub(super) fn run(args: &[String], input: &mut impl BufRead) -> crate::ProcessOutput {
+pub(super) fn run(
+    args: &[String],
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> crate::ProcessOutput {
     let Some((action, args)) = args.split_first() else {
         return setup_apply_failure(2, USAGE);
     };
@@ -63,7 +68,7 @@ pub(super) fn run(args: &[String], input: &mut impl BufRead) -> crate::ProcessOu
     if cfg!(not(unix)) {
         return setup_apply_failure(1, "library_protected_storage_unsupported");
     }
-    match dispatch(action, &options, input) {
+    match dispatch(action, &options, input, output) {
         Ok(result) => crate::ProcessOutput {
             exit_code: 0,
             stdout: format!("{result}\n"),
@@ -86,6 +91,7 @@ fn dispatch(
     action: &str,
     options: &std::collections::BTreeMap<&str, &str>,
     input: &mut impl BufRead,
+    output: &mut impl Write,
 ) -> Result<Value, LibraryError> {
     if action == "list" {
         let state = existing_state()?;
@@ -132,13 +138,14 @@ fn dispatch(
         };
         return Ok(json!({"id": entry.as_str()}));
     }
-    review_entry(action, options, input, &catalog, &admitted)
+    review_entry(action, options, input, output, &catalog, &admitted)
 }
 
 fn review_entry(
     action: &str,
     options: &std::collections::BTreeMap<&str, &str>,
     input: &mut impl BufRead,
+    output: &mut impl Write,
     catalog: &CatalogSnapshot,
     admitted: &ConfirmedSavedCatalog,
 ) -> Result<Value, LibraryError> {
@@ -195,10 +202,20 @@ fn review_entry(
         catalog,
         admitted,
         session,
-        (input, &mut io::sink()),
+        (input, output),
         &mut callbacks,
     )
-    .map_err(|_| Invalid)?
+    .map_err(|(code, _, _)| match code {
+        "setup_storage_reselection_required"
+        | "setup_session_changed"
+        | "engine_admission_blocked"
+        | "catalog_integrity_mismatch" => Stale,
+        "setup_selection_required"
+        | "setup_choice_invalid"
+        | "setup_storage_choice_invalid"
+        | "setup_storage_choice_unavailable" => BindingInvalid,
+        _ => Invalid,
+    })?
     else {
         return Err(Stale);
     };

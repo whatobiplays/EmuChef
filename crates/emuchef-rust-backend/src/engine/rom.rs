@@ -2529,6 +2529,11 @@ configurations:
             }
         }
         assert_eq!(process["exitCode"], exit, "{action}: {process}");
+        if exit == 0 && matches!(action, "review" | "save-generated") {
+            let actual_stderr = process["actualStderr"].as_str().unwrap();
+            assert!(actual_stderr.contains("Choose current storage for"));
+            assert!(actual_stderr.contains("Relative folder under this volume [EmuChef]:"));
+        }
         let snapshot = server.snapshot();
         assert_eq!(snapshot.publish_dispatches, 0);
         assert!(snapshot.shell_commands.iter().all(|command| matches!(
@@ -2572,6 +2577,7 @@ configurations:
         let command = |action, id, input: &[u8], exit| {
             library_command(&temp, &server, action, id, input, exit)
         };
+        assert_eq!(command("list", "", b"", 1), "library_storage_unavailable\n");
         let imported = command("import-user", "", b"", 0);
         let source = imported["id"].as_str().unwrap();
         fs::remove_file(temp.path().join("private-template.cfg")).unwrap();
@@ -2695,20 +2701,26 @@ configurations:
             TEST_STORAGE_MOUNT_REPORT.as_bytes().to_vec(),
             TEST_STORAGE_VOLUME_REPORT.as_bytes().to_vec(),
         );
-        library_command(
-            &temp,
-            &changed,
-            "review",
-            id,
-            b"profile.alpha plan.alpha\n2\nSecond\n",
-            1,
+        assert_eq!(
+            library_command(
+                &temp,
+                &changed,
+                "review",
+                id,
+                b"profile.alpha plan.alpha\n2\nSecond\n",
+                1
+            ),
+            "library_current_authority_invalid\n"
         );
         let stale = FakeAdbServer::start(
             "device-1",
             ServerBehavior::ChangeTransportAfterChoice,
             Vec::new(),
         );
-        library_command(&temp, &stale, "review", id, choice, 1);
+        assert_eq!(
+            library_command(&temp, &stale, "review", id, choice, 1),
+            "library_current_authority_invalid\n"
+        );
         fs::write(
             temp.path().join("catalog/apps/example/default.cfg"),
             "driver=other\n",

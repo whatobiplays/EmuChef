@@ -85,7 +85,9 @@ fn run_rom_cli_child() {
             .ensure_admission_clear()
             .expect("fixture Engine state should be clear");
         drop(engine);
-        Some(engine_state_snapshot())
+        Some(Some(
+            engine_state_snapshot().expect("fixture Engine state should exist"),
+        ))
     } else if library
         && matches!(
             args.get(2).map(String::as_str),
@@ -132,11 +134,9 @@ fn run_rom_cli_child() {
     .expect("write ROM CLI result");
 }
 
-fn engine_state_snapshot() -> Vec<(PathBuf, Option<Vec<u8>>)> {
-    let root = super::root::resolve_existing_engine_root()
-        .expect("resolve Engine state root")
-        .expect("fixture Engine state should exist");
-    engine_state_snapshot_at(root.state_root())
+fn engine_state_snapshot() -> Option<Vec<(PathBuf, Option<Vec<u8>>)>> {
+    let root = super::root::resolve_existing_engine_root().expect("resolve Engine state root")?;
+    Some(engine_state_snapshot_at(root.state_root()))
 }
 
 fn engine_state_snapshot_at(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
