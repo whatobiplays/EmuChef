@@ -1807,9 +1807,17 @@ fn contains_absolute_path(value: &str) -> bool {
                 previous.is_whitespace()
                     || ['=', ':', '(', '[', '{', '\'', '"', '`', ',', ';'].contains(&previous)
             });
+        let explicit_path_context = index == 0
+            || value[..index]
+                .trim_end()
+                .chars()
+                .next_back()
+                .is_some_and(|previous| {
+                    matches!(previous, '=' | ':' | '(' | '[' | '{' | '\'' | '"' | '`')
+                });
         path_boundary
             && !is_non_file_uri_authority_separator(value, index)
-            && looks_like_absolute_path(&value[index..])
+            && looks_like_absolute_path(&value[index..], explicit_path_context)
     })
 }
 
@@ -1839,8 +1847,11 @@ fn is_non_file_uri_authority_separator(value: &str, index: usize) -> bool {
         && !scheme.eq_ignore_ascii_case("file")
 }
 
-fn looks_like_absolute_path(value: &str) -> bool {
-    value.starts_with('/')
+fn looks_like_absolute_path(value: &str, explicit_path_context: bool) -> bool {
+    (value.starts_with('/')
+        && (explicit_path_context
+            || !value[1..].chars().next().is_some_and(char::is_whitespace)
+            || value[1..].contains('/')))
         || value.starts_with("\\\\")
         || (value.len() >= 3
             && value.as_bytes()[0].is_ascii_alphabetic()
@@ -2542,6 +2553,29 @@ mod tests {
         assert!(prompt.contains("Choose current storage for [omitted]:"));
         assert!(!prompt.contains("/private/"));
         assert!(!prompt.contains("secret-label"));
+    }
+
+    #[test]
+    fn storage_choice_prompt_preserves_slash_separated_prose() {
+        let setup_input = SetupLocationInput {
+            key: "shared.recipe/destination".to_string(),
+            label: "ROM / SD destination".to_string(),
+        };
+        let volumes = vec![available_internal_volume('a', 'b')];
+        let mut input = io::Cursor::new(b"1\nSavegames\n".to_vec());
+        let mut output = Vec::new();
+
+        read_setup_location_selections(&[setup_input], &volumes, 1, &mut input, &mut output)
+            .unwrap();
+
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(prompt.contains("Choose current storage for ROM / SD destination:"));
+        assert_eq!(
+            terminal_safe_display_text("/private/secret-label"),
+            "[omitted]"
+        );
+        assert_eq!(terminal_safe_display_text("/ private/ROMs"), "[omitted]");
+        assert_eq!(terminal_safe_display_text("Path: / private"), "[omitted]");
     }
 
     #[test]
@@ -6046,7 +6080,7 @@ mod tests {
         assert_eq!(details["inputKey"], "[omitted]");
         assert!(details["choices"].is_array());
         assert_eq!(details["choices"][0], "Internal shared storage");
-        assert_eq!(details["choices"][1], "[omitted]");
+        assert_eq!(details["choices"][1], "Removable SD storage 1");
         assert!(!details
             .to_string()
             .contains("shared.recipe/destination-choices"));

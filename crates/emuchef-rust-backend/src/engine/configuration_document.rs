@@ -244,9 +244,9 @@ fn key_value_value_span(
     Ok(found)
 }
 
-/// Apply App Definition key rules while preserving the existing `#` comment syntax.
+/// Reject comment-prefixed keys while preserving internal `#` characters as keys.
 fn key_value_key_is_supported(key: &str) -> bool {
-    !key.contains('#')
+    !key.starts_with('#')
         && crate::authored_models::configuration_property_path_tokens(
             crate::authored_models::AppConfigurationFormatV1::KeyValueV1,
             &[key.to_owned()],
@@ -1222,7 +1222,6 @@ mod tests {
             "a\tb",
             "a/b",
             r"a\b",
-            "a#b",
         ] {
             let error = compose_document(
                 ConfigurationFormat::KeyValueV1,
@@ -1300,6 +1299,39 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].source.as_ref().unwrap().text, "old");
         assert_eq!(changes[0].output.as_ref().unwrap().text, "\"new\"");
+    }
+
+    #[test]
+    fn key_value_preserves_internal_hash_keys_and_comment_lines() {
+        let hash_key = write(
+            "hash",
+            &["a#b"],
+            WritePriority::User,
+            0,
+            WriteOperation::Set(json!(1)),
+        );
+        let source = b"# keep = comment\na#b=0\n";
+        let writes = [hash_key];
+        let output = compose_document(ConfigurationFormat::KeyValueV1, source, &writes).unwrap();
+        assert_eq!(output, b"# keep = comment\na#b = 1\n");
+        validate_required_properties(
+            ConfigurationFormat::KeyValueV1,
+            &output,
+            &[writes[0].path.clone()],
+        )
+        .unwrap();
+        let changes = review_changes(
+            ConfigurationFormat::KeyValueV1,
+            source,
+            &output,
+            &writes,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].source.as_ref().unwrap().text, "0");
+        assert_eq!(changes[0].output.as_ref().unwrap().text, "1");
+        assert!(!retroarch_key_is_representable("a#b"));
     }
 
     #[test]

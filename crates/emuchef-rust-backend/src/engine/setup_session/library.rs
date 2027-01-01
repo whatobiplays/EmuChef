@@ -141,6 +141,21 @@ fn dispatch(
     review_entry(action, options, input, output, &catalog, &admitted)
 }
 
+fn classify_setup_error(code: &str) -> LibraryError {
+    match code {
+        "setup_storage_reselection_required"
+        | "setup_session_changed"
+        | "engine_admission_blocked"
+        | "catalog_integrity_mismatch" => Stale,
+        "setup_selection_required"
+        | "setup_choice_invalid"
+        | "setup_choice_unavailable"
+        | "setup_storage_choice_invalid"
+        | "setup_storage_choice_unavailable" => BindingInvalid,
+        _ => Invalid,
+    }
+}
+
 fn review_entry(
     action: &str,
     options: &std::collections::BTreeMap<&str, &str>,
@@ -205,17 +220,7 @@ fn review_entry(
         (input, output),
         &mut callbacks,
     )
-    .map_err(|(code, _, _)| match code {
-        "setup_storage_reselection_required"
-        | "setup_session_changed"
-        | "engine_admission_blocked"
-        | "catalog_integrity_mismatch" => Stale,
-        "setup_selection_required"
-        | "setup_choice_invalid"
-        | "setup_storage_choice_invalid"
-        | "setup_storage_choice_unavailable" => BindingInvalid,
-        _ => Invalid,
-    })?
+    .map_err(|(code, _, _)| classify_setup_error(code))?
     else {
         return Err(Stale);
     };
@@ -446,6 +451,14 @@ fn review(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unavailable_setup_choice_is_a_current_binding_error() {
+        assert!(matches!(
+            super::classify_setup_error("setup_choice_unavailable"),
+            crate::configuration_library::LibraryError::CurrentBindingInvalid
+        ));
+    }
+
     #[test]
     fn library_cli_refuses_authority_and_duplicate_selectors() {
         for flag in [
