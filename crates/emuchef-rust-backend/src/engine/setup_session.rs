@@ -1810,20 +1810,44 @@ fn sanitize_json(value: Value, serial: Option<&str>) -> Value {
 fn contains_absolute_path(value: &str) -> bool {
     let mut previous = None;
     let mut previous_non_whitespace = None;
+    let mut previous_non_whitespace_index = None;
     let mut whitespace_root_pending = false;
     value.char_indices().any(|(index, character)| {
         if whitespace_root_pending && character == '/' {
-            return true;
+            let next_is_whitespace = value[index + 1..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace);
+            if next_is_whitespace {
+                whitespace_root_pending = false;
+            } else {
+                return true;
+            }
         }
         let path_boundary = index == 0
             || previous.is_some_and(|previous: char| {
                 previous.is_whitespace()
                     || ['=', ':', '(', '[', '{', '\'', '"', '`', ',', ';'].contains(&previous)
             });
+        let standalone_path_context = character == '/'
+            && previous.is_some_and(char::is_whitespace)
+            && previous_non_whitespace_index.is_some_and(|end| {
+                end > 0
+                    && value.get(end - 1..end + 1).is_some_and(|word| {
+                        word.eq_ignore_ascii_case("to") || word.eq_ignore_ascii_case("at")
+                    })
+                    && (end == 1
+                        || value[..end - 1]
+                            .chars()
+                            .next_back()
+                            .is_some_and(char::is_whitespace))
+            });
         let explicit_path_context = index == 0
+            || (character == '/' && previous_non_whitespace.is_none())
             || previous_non_whitespace.is_some_and(|previous| {
                 matches!(previous, '=' | ':' | '(' | '[' | '{' | '\'' | '"' | '`')
-            });
+            })
+            || standalone_path_context;
         let path_candidate = path_boundary && !is_non_file_uri_authority_separator(value, index);
         let suffix = &value[index..];
         let whitespace_root = path_candidate
@@ -1837,6 +1861,7 @@ fn contains_absolute_path(value: &str) -> bool {
         previous = Some(character);
         if !character.is_whitespace() {
             previous_non_whitespace = Some(character);
+            previous_non_whitespace_index = Some(index);
         }
         found
     })
@@ -2578,7 +2603,7 @@ mod tests {
     fn storage_choice_prompt_preserves_slash_separated_prose() {
         let setup_input = SetupLocationInput {
             key: "shared.recipe/destination".to_string(),
-            label: "ROM / SD destination".to_string(),
+            label: "ROM / SD / USB destination".to_string(),
         };
         let volumes = vec![available_internal_volume('a', 'b')];
         let mut input = io::Cursor::new(b"1\nSavegames\n".to_vec());
@@ -2588,13 +2613,51 @@ mod tests {
             .unwrap();
 
         let prompt = String::from_utf8(output).unwrap();
-        assert!(prompt.contains("Choose current storage for ROM / SD destination:"));
+        assert!(prompt.contains("Choose current storage for ROM / SD / USB destination:"));
+        assert_eq!(
+            terminal_safe_display_text("Potato / ROM / SD destination"),
+            "Potato / ROM / SD destination"
+        );
+        assert_eq!(
+            terminal_safe_display_text("Format / ROM / SD destination"),
+            "Format / ROM / SD destination"
+        );
         assert_eq!(
             terminal_safe_display_text("/private/secret-label"),
             "[omitted]"
         );
+        assert_eq!(terminal_safe_display_text(" / private/ROMs"), "[omitted]");
+        assert_eq!(terminal_safe_display_text(" / private / ROMs"), "[omitted]");
         assert_eq!(terminal_safe_display_text("/ private/ROMs"), "[omitted]");
         assert_eq!(terminal_safe_display_text("Path: / private"), "[omitted]");
+        assert_eq!(
+            terminal_safe_display_text("Install to / private / ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text("Install at / private / ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text("Install to / private/ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text(r"C:\ROM Library\Disc 1"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text(r"\\server\share\ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text("file:///private/ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text("https://example.test/storage/guide"),
+            "https://example.test/storage/guide"
+        );
     }
 
     #[test]
