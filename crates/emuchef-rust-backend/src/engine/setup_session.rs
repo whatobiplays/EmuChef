@@ -13,12 +13,15 @@ use crate::executor::adb::{
     probe_root_with_route, ProcessAdbCommandExecutor, RootProbeEvidence, RootProbeOutcome,
 };
 use crate::planner_device_plan::DevicePlanInventory;
+use crate::runtime_configuration::UserConfigurationSource;
 use crate::storage_targets::StorageTargetVolumeKind;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod library;
 
 const GETPROP_STDOUT_LIMIT: usize = 1024 * 1024;
 const GETPROP_STDERR_LIMIT: usize = 16 * 1024;
@@ -41,6 +44,9 @@ fn run_setup_cli_with_io<R: BufRead, W: Write>(
         stderr: format!("{message}\n"),
     };
     if args.first().map(String::as_str) == Some("config") {
+        if args.get(1).map(String::as_str) == Some("library") {
+            return library::run(&args[2..], input);
+        }
         if args.get(1).map(String::as_str) != Some("apply") {
             return error(crate::engine::configuration_apply::USAGE.to_string(), 2);
         }
@@ -160,7 +166,7 @@ fn run_configuration_apply_cli_with_io<R: BufRead, W: Write>(
     };
     let prepared = match prepare_confirmed_setup_from_admitted_session(
         options.configuration_root.clone(),
-        options.saved_reference.clone(),
+        UserConfigurationSource::Reference(options.saved_reference.clone()),
         &catalog,
         &admitted,
         session,
@@ -572,25 +578,7 @@ fn describe_saved_setup<R: BufRead, W: Write>(
             .map_err(|_| SessionError::AdmissionBlocked)?;
         Ok(observation)
     };
-    let mut observe_storage = || {
-        let transport = server
-            .select_transport_for_serial(&serial)
-            .map_err(|_| SessionError::ObservationUnavailable)?;
-        if transport.transport_id != expected_transport_id {
-            return Err(SessionError::SessionChanged);
-        }
-        let volumes = super::rom::inspect_device_volumes(&server, &transport)
-            .map_err(|_| SessionError::StorageEvidenceUnavailable)?;
-        let current_transport = server
-            .select_transport_for_serial(&serial)
-            .map_err(|_| SessionError::ObservationUnavailable)?;
-        if current_transport.serial != serial
-            || current_transport.transport_id != expected_transport_id
-        {
-            return Err(SessionError::SessionChanged);
-        }
-        Ok(volumes)
-    };
+    let mut observe_storage = || observe_setup_storage(&server, &serial, expected_transport_id);
     let mut observations = SetupObservationCallbacks {
         session: &mut observe,
         storage: &mut observe_storage,
@@ -604,6 +592,29 @@ fn describe_saved_setup<R: BufRead, W: Write>(
         output,
         &mut observations,
     )
+}
+
+fn observe_setup_storage(
+    server: &DirectAdbServer,
+    serial: &str,
+    expected_transport_id: u64,
+) -> Result<Vec<DeviceVolume>, SessionError> {
+    let transport = server
+        .select_transport_for_serial(serial)
+        .map_err(|_| SessionError::ObservationUnavailable)?;
+    if transport.transport_id != expected_transport_id {
+        return Err(SessionError::SessionChanged);
+    }
+    let volumes = super::rom::inspect_device_volumes(server, &transport)
+        .map_err(|_| SessionError::StorageEvidenceUnavailable)?;
+    let current_transport = server
+        .select_transport_for_serial(serial)
+        .map_err(|_| SessionError::ObservationUnavailable)?;
+    if current_transport.serial != serial || current_transport.transport_id != expected_transport_id
+    {
+        return Err(SessionError::SessionChanged);
+    }
+    Ok(volumes)
 }
 
 /// Supplies fresh device and storage evidence during one CLI invocation.
@@ -629,7 +640,7 @@ where
 {
     let prepared = prepare_confirmed_setup_from_admitted_session(
         options.configuration_root,
-        options.saved_reference,
+        UserConfigurationSource::Reference(options.saved_reference),
         catalog,
         admitted,
         session,
@@ -681,7 +692,7 @@ enum PreparedSetupResult {
 
 fn prepare_confirmed_setup_from_admitted_session<R, W, F, G>(
     configuration_root: Option<PathBuf>,
-    saved_reference: String,
+    setup_input: UserConfigurationSource,
     catalog: &CatalogSnapshot,
     admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
     mut session: SetupSession,
@@ -706,17 +717,23 @@ where
         }
         Err(error) => return Err(setup_session_error(error)),
     };
-    let (_, saved) = crate::user_configuration::load_user_configuration_reference(
-        configuration_root.as_deref(),
-        &saved_reference,
-    )
-    .map_err(|error| {
-        (
-            error.code,
-            "Saved setup could not be loaded.".to_string(),
-            Value::Null,
-        )
-    })?;
+    let saved = match setup_input {
+        UserConfigurationSource::Inline(saved) => *saved,
+        UserConfigurationSource::Reference(saved_reference) => {
+            crate::user_configuration::load_user_configuration_reference(
+                configuration_root.as_deref(),
+                &saved_reference,
+            )
+            .map_err(|error| {
+                (
+                    error.code,
+                    "Saved setup could not be loaded.".to_string(),
+                    Value::Null,
+                )
+            })?
+            .1
+        }
+    };
     let facts = session.facts().clone();
     let confirmation = crate::runtime_configuration::CurrentProfileConfirmation {
         profile_id: selection.profile_id.clone(),

@@ -243,6 +243,16 @@ impl ConfirmedSavedCatalog {
         &self.captured
     }
 
+    pub(crate) fn recipe(&self, id: &str) -> Option<&Recipe> {
+        self.recipes.iter().find(|recipe| recipe.id == id)
+    }
+
+    pub(crate) fn app(&self, id: &str) -> Option<&crate::authored_models::AppDefinitionV1> {
+        let mut matching = self.app_definitions.iter().filter(|app| app.id == id);
+        let app = matching.next()?;
+        matching.next().is_none().then_some(app)
+    }
+
     pub(crate) fn inventory(&self) -> &DevicePlanInventory {
         &self.inventory
     }
@@ -883,7 +893,7 @@ fn admitted_configuration_template<'a>(
     }
 }
 
-fn resolve_configuration_reset_values(
+pub(crate) fn resolve_configuration_reset_values(
     prepared: &PreparedConfiguration,
     confirmation: &CurrentProfileConfirmation,
     recipe_id: &str,

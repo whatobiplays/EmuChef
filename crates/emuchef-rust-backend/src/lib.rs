@@ -25,6 +25,7 @@ pub mod catalog_source;
 mod cli;
 pub mod commands;
 pub mod configuration_backups;
+pub(crate) mod configuration_library;
 pub mod configuration_renderer;
 pub(crate) mod device_probe;
 pub(crate) mod device_profile_match;

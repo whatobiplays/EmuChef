@@ -76,25 +76,43 @@ fn run_rom_cli_child() {
         super::adb_server::install_test_server(endpoint, server_pid, &server_executable)
             .expect("install isolated ROM ADB server identity");
     }
-    let state_before = if args.first().map(String::as_str) == Some("setup") {
+    let library = args.starts_with(&["config".into(), "library".into()]);
+    let setup = args.first().map(String::as_str) == Some("setup");
+    let saving = args.get(2).is_some_and(|action| action == "save-generated");
+    let state_before = if setup {
         let engine = Engine::open_read_only();
         engine
             .ensure_admission_clear()
             .expect("fixture Engine state should be clear");
         drop(engine);
         Some(engine_state_snapshot())
+    } else if library
+        && matches!(
+            args.get(2).map(String::as_str),
+            Some("review" | "list" | "save-generated")
+        )
+    {
+        Some(engine_state_snapshot())
     } else {
         None
     };
-    let output = Engine::run_rom_cli(&args);
-    if let Some(state_before) = state_before {
+    let output = if library {
+        let mut command = vec!["engine".to_owned()];
+        command.extend(args);
+        crate::run_with_args_and_input(&command, "")
+    } else {
+        Engine::run_rom_cli(&args)
+    };
+    if let Some(state_before) =
+        state_before.filter(|_| !library || output.exit_code != 0 || !saving)
+    {
         assert_eq!(
             engine_state_snapshot(),
             state_before,
-            "read-only setup description must preserve Engine state"
+            "read-only commands and failed library saves must preserve Engine state"
         );
     }
-    if args.first().map(String::as_str) == Some("setup") {
+    if setup || library {
         if !output.stdout.is_empty() {
             print!("{}", output.stdout);
         }
