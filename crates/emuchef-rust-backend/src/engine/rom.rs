@@ -2297,8 +2297,16 @@ mod setup_session_engine_entry_tests {
         configuration_root: &Path,
         input: &[u8],
     ) -> serde_json::Value {
-        let (mut child, result_path) =
-            spawn_setup_cli_child(server, temp, catalog_root, configuration_root);
+        collect_setup_output(
+            spawn_setup_cli_child(server, temp, catalog_root, configuration_root),
+            input,
+        )
+    }
+
+    fn collect_setup_output(
+        (mut child, result_path): (std::process::Child, PathBuf),
+        input: &[u8],
+    ) -> serde_json::Value {
         child
             .stdin
             .take()
@@ -2334,13 +2342,6 @@ mod setup_session_engine_entry_tests {
         catalog_root: &Path,
         configuration_root: &Path,
     ) -> (std::process::Child, PathBuf) {
-        let home = temp.path().join("home");
-        let local_app_data = temp.path().join("local-app-data");
-        let state_home = temp.path().join("state-home");
-        let result_path = temp.path().join("result.json");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&local_app_data).unwrap();
-        fs::create_dir_all(&state_home).unwrap();
         let executable = std::env::current_exe().unwrap();
         let args = vec![
             "setup".to_string(),
@@ -2356,6 +2357,22 @@ mod setup_session_engine_entry_tests {
             "--config-root".to_string(),
             configuration_root.display().to_string(),
         ];
+        spawn_engine_cli_child(server, temp, args)
+    }
+
+    fn spawn_engine_cli_child(
+        server: &FakeAdbServer,
+        temp: &tempfile::TempDir,
+        args: Vec<String>,
+    ) -> (std::process::Child, PathBuf) {
+        let home = temp.path().join("home");
+        let local_app_data = temp.path().join("local-app-data");
+        let state_home = temp.path().join("state-home");
+        let result_path = temp.path().join("result.json");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&local_app_data).unwrap();
+        fs::create_dir_all(&state_home).unwrap();
+        let executable = std::env::current_exe().unwrap();
         let mut command =
             super::super::test_support::make_child_command(&home, &local_app_data, &state_home);
         command
@@ -2384,6 +2401,428 @@ mod setup_session_engine_entry_tests {
             command.spawn().expect("spawn isolated Engine CLI fixture"),
             result_path,
         )
+    }
+
+    #[cfg(unix)]
+    fn library_setup(temp: &tempfile::TempDir, user: bool) -> PathBuf {
+        let root = temp.path().join("catalog");
+        let source_root = temp.path().join("source-root");
+        fs::create_dir_all(&source_root).unwrap();
+        let source_path = source_root.join("private-template.cfg");
+        let (saved, _, recipe, _) =
+            write_setup_location_fixture(&root, &temp.path().join("user-configurations"));
+        fs::create_dir(root.join("apps/example")).unwrap();
+        fs::write(
+            root.join("apps/example.yaml"),
+            r#"schema_version: 1
+kind: app_definition
+id: example
+name: Example
+package_id: com.example.app
+targets:
+  settings: {kind: file, location: app_data, path: files/settings.cfg}
+configurations:
+  main:
+    format: key_value/v1
+    target: settings
+    templates:
+      default:
+        path: example/default.cfg
+        variables: {driver: string, destination: device_path}
+    managed_properties:
+      driver:
+        path: [driver]
+        type: string
+        validators: {allowed_values: [saved-value, fresh-value]}
+      mode: {path: [mode], type: boolean}
+"#,
+        )
+        .unwrap();
+        let template = concat!(
+            "\t# fixture header\r\n",
+            " \t\r\n",
+            "driver \t= \t{{emuchef:driver}} # driver note\r\n",
+            "folder\t=\t{{emuchef:destination}}\r\n",
+            "mode = false # default mode\r\n",
+            "unknown=keep # literal note\r\n",
+        );
+        fs::write(root.join("apps/example/default.cfg"), template).unwrap();
+        fs::write(&source_path, template).unwrap();
+        let base = if user {
+            "{input: file, variables: {driver: string, destination: device_path}}"
+        } else {
+            "{template: default}"
+        };
+        let mut text = fs::read_to_string(&recipe)
+            .unwrap()
+            .replace(
+                "inputs:\n",
+                &format!(
+                    "inputs:\n  file: {{type: file, required: false, validation: {{allowed_prefixes: [{}]}}}}\n",
+                    serde_json::to_string(source_root.to_str().unwrap()).unwrap()
+                ),
+            )
+            .replace(
+                "type: setup_location_ref",
+                "type: setup_location_ref\n    label: /private/secret-label",
+            );
+        text.push_str(&format!("config:\n  app_ref: example\n  configuration: main\n  target: settings\n  base: {base}\n  variables: {{driver: value, destination: save_location}}\n  properties:\n    driver: {{required: true}}\n    mode: {{override: {{value: true}}}}\n"));
+        if user {
+            text.push_str("  unmanaged_literals:\n    - {path: [custom_extension], type: string, value: declared}\n");
+        }
+        fs::write(recipe, text).unwrap();
+        if user {
+            let value = serde_json::to_string(source_path.to_str().unwrap()).unwrap();
+            let text = fs::read_to_string(&saved).unwrap().replace(
+                "bindings:\n",
+                &format!("bindings:\n  shared.recipe/file: {{value: {value}}}\n"),
+            );
+            fs::write(&saved, text).unwrap();
+        }
+        refresh_saved_setup_baseline(&saved, &root);
+        saved
+    }
+
+    #[cfg(unix)]
+    fn library_command(
+        temp: &tempfile::TempDir,
+        server: &FakeAdbServer,
+        action: &str,
+        entry: &str,
+        input: &[u8],
+        exit: i32,
+    ) -> serde_json::Value {
+        let catalog = temp.path().join("catalog");
+        let config = temp.path().join("user-configurations");
+        let file = temp.path().join("source-root/private-template.cfg");
+        let executable = std::env::current_exe().unwrap();
+        let mut args = vec!["config", "library", action];
+        if action != "list" {
+            args.extend(["--catalog-root", catalog.to_str().unwrap()]);
+        }
+        if action.starts_with("import-") {
+            args.extend(["--app", "example", "--configuration", "main"]);
+            if action == "import-user" {
+                args.extend(["--file", file.to_str().unwrap()]);
+            } else {
+                args.extend(["--template", "default"]);
+            }
+        } else if action != "list" {
+            args.extend([
+                "--entry",
+                entry,
+                "--recipe",
+                "shared.recipe",
+                "--saved",
+                "saved.alpha",
+                "--serial",
+                "device-1",
+                "--config-root",
+                config.to_str().unwrap(),
+                "--adb",
+                executable.to_str().unwrap(),
+            ]);
+        }
+        let child =
+            spawn_engine_cli_child(server, temp, args.into_iter().map(str::to_owned).collect());
+        let process = collect_setup_output(child, input);
+        for key in ["stdout", "stderr", "actualStdout", "actualStderr"] {
+            let stream = process[key].as_str().unwrap();
+            for private in [
+                "device-1",
+                "private-template",
+                "secret-label",
+                "/storage/",
+                "8C4B-1A2F",
+                "saved-value",
+                "fresh-value",
+                temp.path().to_str().unwrap(),
+            ] {
+                assert!(!stream.contains(private), "private data in {key}");
+            }
+        }
+        assert_eq!(process["exitCode"], exit, "{action}: {process}");
+        if exit == 0 && matches!(action, "review" | "save-generated") {
+            let actual_stderr = process["actualStderr"].as_str().unwrap();
+            assert!(actual_stderr.contains("Choose current storage for"));
+            assert!(actual_stderr.contains("Relative folder under this volume [EmuChef]:"));
+        }
+        let snapshot = server.snapshot();
+        assert_eq!(snapshot.publish_dispatches, 0);
+        assert!(snapshot.shell_commands.iter().all(|command| matches!(
+            command.as_str(),
+            "getprop" | "dumpsys mount" | "sm list-volumes all"
+        )));
+        if exit != 0 {
+            assert_eq!(process["stdout"], "");
+            assert!(process["actualStderr"]
+                .as_str()
+                .unwrap()
+                .contains(process["stderr"].as_str().unwrap().trim()));
+            return process["stderr"].clone();
+        }
+        assert_eq!(process["stderr"], "");
+        assert!(process["actualStdout"]
+            .as_str()
+            .unwrap()
+            .contains(process["stdout"].as_str().unwrap().trim()));
+        serde_json::from_str(process["stdout"].as_str().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn library_store(temp: &tempfile::TempDir) -> PathBuf {
+        let state = if cfg!(target_os = "macos") {
+            "home/Library/Application Support/EmuChef/Engine"
+        } else {
+            "state-home/emuchef/engine"
+        };
+        temp.path().join(state).join("configuration-library")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_cli_reopens_generated_bytes_with_current_inputs_and_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let saved = library_setup(&temp, true);
+        let source_path = temp.path().join("source-root/private-template.cfg");
+        let original = fs::read_to_string(&saved).unwrap();
+        assert!(original.contains(source_path.to_str().unwrap()));
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let command = |action, id, input: &[u8], exit| {
+            library_command(&temp, &server, action, id, input, exit)
+        };
+        assert_eq!(command("list", "", b"", 1), "library_storage_unavailable\n");
+        let imported = command("import-user", "", b"", 0);
+        let source = imported["id"].as_str().unwrap();
+        let store = library_store(&temp);
+        let imported_archive = store.join(source).join("payload.cfg");
+        assert_eq!(
+            fs::read(&imported_archive).unwrap(),
+            fs::read(&source_path).unwrap()
+        );
+        fs::remove_file(&source_path).unwrap();
+        let choice = b"profile.alpha plan.alpha\n1\nFirst\n";
+        let saved_id = command("save-generated", source, choice, 0);
+        assert_eq!(saved_id["changes"], 1);
+        let id = saved_id["id"].as_str().unwrap();
+        let archive = store.join(id).join("payload.cfg");
+        assert!(!archive.starts_with(temp.path().join("source-root")));
+        let first = fs::read_to_string(&archive).unwrap();
+        assert!(first.starts_with("\t# fixture header\n"));
+        assert!(
+            first.contains("/storage/emulated/0/First")
+                && first.contains("saved-value")
+                && first.contains("keep")
+                && first
+                    .lines()
+                    .any(|line| line.starts_with("custom_extension") && line.contains("declared"))
+        );
+        assert!(first
+            .lines()
+            .any(|line| line.replace(' ', "") == "mode=true"));
+        assert_eq!(fs::read_to_string(&saved).unwrap(), original);
+        assert_eq!(
+            command("list", "", b"", 0)["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let updated = original.replace("saved-value", "fresh-value");
+        assert_ne!(updated, original);
+        fs::write(&saved, &updated).unwrap();
+        server.set_storage_reports(
+            TEST_STORAGE_MOUNT_REPORT_WITH_REMOVABLE.as_bytes().to_vec(),
+            TEST_STORAGE_VOLUME_REPORT_WITH_REMOVABLE
+                .as_bytes()
+                .to_vec(),
+        );
+        let fresh = b"profile.alpha plan.alpha\n2\nSecond\n";
+        assert_eq!(command("review", id, fresh, 0)["changes"], 1);
+        let rebound = command("save-generated", id, fresh, 0);
+        let next = fs::read_to_string(
+            store
+                .join(rebound["id"].as_str().unwrap())
+                .join("payload.cfg"),
+        )
+        .unwrap();
+        assert!(
+            next.contains("/storage/8C4B-1A2F/Second")
+                && next.contains("fresh-value")
+                && next.contains("keep")
+                && next
+                    .lines()
+                    .any(|line| line.starts_with("custom_extension") && line.contains("declared"))
+        );
+        assert!(!next.contains("saved-value") && !next.contains("/First"));
+        assert_eq!(fs::read_to_string(&archive).unwrap(), first);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), updated);
+        let outside_path = temp.path().join("outside/private-template.cfg");
+        let outside_binding = updated.replace(
+            source_path.to_str().unwrap(),
+            outside_path.to_str().unwrap(),
+        );
+        fs::write(&saved, &outside_binding).unwrap();
+        assert_eq!(
+            command("review", id, fresh, 1),
+            "library_current_binding_invalid\n"
+        );
+        fs::write(&saved, &updated).unwrap();
+        fs::write(&archive, "tampered").unwrap();
+        assert_eq!(command("review", id, fresh, 1), "library_entry_corrupt\n");
+        fs::write(&archive, first).unwrap();
+        fs::remove_file(store.join(source).join("payload.cfg")).unwrap();
+        assert_eq!(command("review", id, fresh, 1), "library_entry_corrupt\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_cli_rebinds_optional_template_without_saved_file_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let saved = library_setup(&temp, true);
+        let source_path = temp.path().join("source-root/private-template.cfg");
+        let mut configuration = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved).unwrap(),
+        )
+        .unwrap();
+        assert!(configuration
+            .bindings
+            .shift_remove("shared.recipe/file")
+            .is_some());
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut configuration,
+            &saved,
+            &temp.path().join("catalog"),
+        )
+        .unwrap();
+        let without_binding =
+            crate::user_configuration::emit_user_configuration_yaml(&configuration).unwrap();
+        fs::write(&saved, &without_binding).unwrap();
+
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let imported = library_command(&temp, &server, "import-user", "", b"", 0);
+        let source = imported["id"].as_str().unwrap();
+        let store = library_store(&temp);
+        assert_eq!(
+            fs::read(store.join(source).join("payload.cfg")).unwrap(),
+            fs::read(&source_path).unwrap()
+        );
+        fs::remove_file(&source_path).unwrap();
+
+        let generated = library_command(
+            &temp,
+            &server,
+            "save-generated",
+            source,
+            b"profile.alpha plan.alpha\n1\nFirst\n",
+            0,
+        );
+        assert_eq!(generated["changes"], 1);
+        let generated_bytes = fs::read(
+            store
+                .join(generated["id"].as_str().unwrap())
+                .join("payload.cfg"),
+        )
+        .unwrap();
+        let generated_text = String::from_utf8(generated_bytes).unwrap();
+        assert!(
+            generated_text.contains("/storage/emulated/0/First")
+                && generated_text.contains("saved-value")
+                && generated_text.contains("keep")
+        );
+        assert_eq!(fs::read_to_string(&saved).unwrap(), without_binding);
+        assert!(!fs::read_to_string(&saved)
+            .unwrap()
+            .contains(source_path.to_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_cli_rechecks_catalog_setup_and_managed_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let saved = library_setup(&temp, false);
+        let original = fs::read_to_string(&saved).unwrap();
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let imported = library_command(&temp, &server, "import-catalog", "", b"", 0);
+        let id = imported["id"].as_str().unwrap();
+        let choice = b"profile.alpha plan.alpha\n1\nFirst\n";
+        library_command(&temp, &server, "review", id, choice, 0);
+        assert_eq!(
+            library_command(
+                &temp,
+                &server,
+                "review",
+                id,
+                b"profile.beta plan.beta\n1\nFirst\n",
+                1
+            ),
+            "library_current_authority_invalid\n"
+        );
+        fs::write(&saved, original.replace("saved-value", "incompatible")).unwrap();
+        assert_eq!(
+            library_command(&temp, &server, "review", id, choice, 1),
+            "library_current_configuration_invalid\n"
+        );
+        // Change a variable once during selection and once during the last
+        // storage observation after review. Neither attempt may publish.
+        for probe in [2, 9] {
+            fs::write(&saved, &original).unwrap();
+            let drift = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+            drift.change_catalog_on_storage_probe(
+                probe,
+                saved.clone(),
+                original.replace("saved-value", "fresh-value").into_bytes(),
+            );
+            let error = library_command(&temp, &drift, "save-generated", id, choice, 1);
+            assert!(error
+                .as_str()
+                .unwrap()
+                .contains("library_current_authority_invalid"));
+            assert_eq!(fs::read_dir(library_store(&temp)).unwrap().count(), 1);
+            assert!(fs::read_to_string(&saved).unwrap().contains("fresh-value"));
+        }
+        fs::write(&saved, &original).unwrap();
+        let changed = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        changed.set_storage_reports(
+            TEST_STORAGE_MOUNT_REPORT_WITH_REMOVABLE.as_bytes().to_vec(),
+            TEST_STORAGE_VOLUME_REPORT_WITH_REMOVABLE
+                .as_bytes()
+                .to_vec(),
+        );
+        changed.change_storage_reports_on_transport_listing_request(
+            17,
+            TEST_STORAGE_MOUNT_REPORT.as_bytes().to_vec(),
+            TEST_STORAGE_VOLUME_REPORT.as_bytes().to_vec(),
+        );
+        assert_eq!(
+            library_command(
+                &temp,
+                &changed,
+                "review",
+                id,
+                b"profile.alpha plan.alpha\n2\nSecond\n",
+                1
+            ),
+            "library_current_authority_invalid\n"
+        );
+        let stale = FakeAdbServer::start(
+            "device-1",
+            ServerBehavior::ChangeTransportAfterChoice,
+            Vec::new(),
+        );
+        assert_eq!(
+            library_command(&temp, &stale, "review", id, choice, 1),
+            "library_current_authority_invalid\n"
+        );
+        fs::write(
+            temp.path().join("catalog/apps/example/default.cfg"),
+            "driver=other\n",
+        )
+        .unwrap();
+        assert_eq!(
+            library_command(&temp, &server, "review", id, choice, 1),
+            "library_catalog_changed\n"
+        );
     }
 
     #[test]

@@ -127,6 +127,7 @@ pub(crate) struct ConfirmedExternalTemplateCapture {
     pub(crate) input_id: String,
     pub(crate) original_path: PathBuf,
     pub(crate) opened: crate::app_definition_persistence::OpenedAppDefinitionFile,
+    verified_library_payload: bool,
 }
 
 impl ConfirmedExternalTemplateCapture {
@@ -145,7 +146,28 @@ impl ConfirmedExternalTemplateCapture {
             input_id: input_id.to_string(),
             original_path,
             opened,
+            verified_library_payload: false,
         })
+    }
+
+    /// Captures a library payload only when its bytes match the verified digest.
+    pub(crate) fn capture_verified_library_payload(
+        recipe_id: &str,
+        input_id: &str,
+        payload_path: PathBuf,
+        expected_content_sha256: &str,
+    ) -> Result<Self, &'static str> {
+        let mut capture = Self::capture(recipe_id, input_id, payload_path)?;
+        if sha256_hex(capture.opened.raw_bytes()) != expected_content_sha256 {
+            return Err("saved_configuration_repair_required");
+        }
+        capture.verified_library_payload = true;
+        Ok(capture)
+    }
+
+    /// Returns whether this capture matched the expected payload digest.
+    pub(crate) fn is_verified_library_payload(&self) -> bool {
+        self.verified_library_payload
     }
 }
 
@@ -241,6 +263,16 @@ impl ConfirmedSavedCatalog {
 
     pub(crate) fn captured(&self) -> &CapturedCatalog {
         &self.captured
+    }
+
+    pub(crate) fn recipe(&self, id: &str) -> Option<&Recipe> {
+        self.recipes.iter().find(|recipe| recipe.id == id)
+    }
+
+    pub(crate) fn app(&self, id: &str) -> Option<&crate::authored_models::AppDefinitionV1> {
+        let mut matching = self.app_definitions.iter().filter(|app| app.id == id);
+        let app = matching.next()?;
+        matching.next().is_none().then_some(app)
     }
 
     pub(crate) fn inventory(&self) -> &DevicePlanInventory {
@@ -883,7 +915,7 @@ fn admitted_configuration_template<'a>(
     }
 }
 
-fn resolve_configuration_reset_values(
+pub(crate) fn resolve_configuration_reset_values(
     prepared: &PreparedConfiguration,
     confirmation: &CurrentProfileConfirmation,
     recipe_id: &str,
@@ -1301,6 +1333,7 @@ pub(crate) fn prepare_confirmed_saved_configuration_from_catalog(
         confirmation,
         admitted,
         None,
+        None,
     )
 }
 
@@ -1310,6 +1343,7 @@ pub(crate) fn prepare_confirmed_saved_configuration_from_catalog_with_templates(
     confirmation: &CurrentProfileConfirmation,
     admitted: &ConfirmedSavedCatalog,
     retained_templates: Option<&[ConfirmedExternalTemplateCapture]>,
+    verified_library_template: Option<&ConfirmedExternalTemplateCapture>,
 ) -> Result<PreparedConfiguration, &'static str> {
     let clear_unknown_confirmed_api_level = confirmation.facts.android_api_level.is_none();
     if clear_unknown_confirmed_api_level {
@@ -1326,7 +1360,7 @@ pub(crate) fn prepare_confirmed_saved_configuration_from_catalog_with_templates(
         Some(saved),
         admitted.recipes.clone(),
         Ok(parts),
-        clear_unknown_confirmed_api_level,
+        (clear_unknown_confirmed_api_level, verified_library_template),
     );
     if prepared
         .binding_resolution
@@ -1853,7 +1887,7 @@ fn prepare_configuration_with_restriction(
         saved,
         recipes,
         parts,
-        false,
+        (false, None),
     ))
 }
 
@@ -1866,8 +1900,9 @@ fn prepare_loaded_configuration(
     saved: Option<UserConfiguration>,
     recipes: Vec<Recipe>,
     parts: Result<PlannerInputParts, PlannerLoadError>,
-    clear_unknown_confirmed_api_level: bool,
+    confirmed_template_context: (bool, Option<&ConfirmedExternalTemplateCapture>),
 ) -> PreparedConfiguration {
+    let (clear_unknown_confirmed_api_level, verified_library_template) = confirmed_template_context;
     let parts = parts.map(|mut parts| {
         if clear_unknown_confirmed_api_level {
             parts.device_context.android_api_level = None;
@@ -1931,13 +1966,40 @@ fn prepare_loaded_configuration(
         .as_ref()
         .map(|parts| parts.device_plan_input_bindings.clone())
         .unwrap_or_default();
-    let binding_resolution = resolve_runtime_bindings(
+    let mut binding_resolution = resolve_runtime_bindings(
         &recipe_map,
         &expanded_recipe_refs,
         &request.explicit_bindings,
         &user_configuration_bindings,
         &device_plan_input_bindings,
     );
+    if let Some(capture) = verified_library_template.filter(|capture| {
+        capture.verified_library_payload
+            && matches!(
+                recipe_map
+                    .get(&capture.recipe_id)
+                    .and_then(|recipe| recipe.inputs.get(&capture.input_id))
+                    .map(|input| input.type_name.as_str()),
+                Some("file" | "path")
+            )
+    }) {
+        let key = format!("{}/{}", capture.recipe_id, capture.input_id);
+        let payload_path = capture.original_path.to_str();
+        let is_current_binding = binding_resolution.resolved_inputs.iter().any(|binding| {
+            binding.recipe_id == capture.recipe_id
+                && binding.input_id == capture.input_id
+                && binding.source == Some(BindingSource::UserConfiguration)
+                && binding.value.as_ref().and_then(Value::as_str) == payload_path
+        });
+        if is_current_binding {
+            let prefix_error = format!("Input '{key}' is outside its allowed path prefixes.");
+            binding_resolution.diagnostics.retain(|diagnostic| {
+                !(diagnostic.key == key
+                    && diagnostic.code == "binding_validation_failed"
+                    && diagnostic.message == prefix_error)
+            });
+        }
+    }
     diagnostics.extend(
         binding_resolution
             .diagnostics
@@ -5273,6 +5335,7 @@ fn test_prepared_retroarch_apply_context_for(
         saved,
         &confirmation,
         &admitted,
+        None,
         None,
     )
     .expect("the current saved setup should retain admitted App Definitions");

@@ -203,7 +203,7 @@ fn key_value_value_span(
     document: &[u8],
     path: &[String],
 ) -> Result<Option<Range<usize>>, ComposeError> {
-    if path.len() != 1 || !retroarch_key_is_representable(&path[0]) {
+    if path.len() != 1 || !key_value_key_is_supported(&path[0]) {
         return Err(ComposeError::UnsupportedPath);
     }
     let text = std::str::from_utf8(document).map_err(|_| ComposeError::InvalidDocument)?;
@@ -242,6 +242,16 @@ fn key_value_value_span(
         line_start = end;
     }
     Ok(found)
+}
+
+/// Reject comment-prefixed keys while preserving internal `#` characters as keys.
+fn key_value_key_is_supported(key: &str) -> bool {
+    !key.starts_with('#')
+        && crate::authored_models::configuration_property_path_tokens(
+            crate::authored_models::AppConfigurationFormatV1::KeyValueV1,
+            &[key.to_owned()],
+        )
+        .is_some()
 }
 
 fn json_value_span(document: &[u8], path: &[String]) -> Result<Option<Range<usize>>, ComposeError> {
@@ -363,6 +373,28 @@ pub(super) fn retroarch_key_is_representable(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()) && !key.contains(['#', '='])
 }
 
+/// RetroArch may read JSON string escapes literally, so quotes, backslashes, and control characters are unsafe.
+pub(super) fn retroarch_key_value_string_is_representable(value: &str) -> bool {
+    !value.contains(['\\', '"']) && !value.chars().any(char::is_control)
+}
+
+/// Checks only winning writes against RetroArch's string escape rules.
+pub(super) fn validate_retroarch_key_value_winning_values(
+    writes: &[ManagedWrite],
+) -> Result<(), ComposeError> {
+    for write in select_winners(writes)? {
+        if let WriteOperation::Set(value) | WriteOperation::Reset(value) = &write.operation {
+            if value
+                .as_str()
+                .is_some_and(|text| !retroarch_key_value_string_is_representable(text))
+            {
+                return Err(ComposeError::InvalidValue);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>, ComposeError> {
     std::str::from_utf8(source).map_err(|_| ComposeError::InvalidDocument)?;
     let mut targets = BTreeMap::<String, &ManagedWrite>::new();
@@ -371,18 +403,11 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
             return Err(ComposeError::UnsupportedPath);
         }
         let key = &write.path[0];
-        if !retroarch_key_is_representable(key) {
+        if !key_value_key_is_supported(key) {
             return Err(ComposeError::UnsupportedPath);
         }
         if let WriteOperation::Set(value) | WriteOperation::Reset(value) = &write.operation {
-            // RetroArch does not consistently decode JSON escapes. Only write
-            // strings whose quoted contents both readers interpret literally.
-            if value.is_array()
-                || value.is_object()
-                || value.as_str().is_some_and(|text| {
-                    text.contains(['\\', '"']) || text.chars().any(char::is_control)
-                })
-            {
+            if value.is_array() || value.is_object() {
                 return Err(ComposeError::InvalidValue);
             }
         }
@@ -516,8 +541,8 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
     apply_patches(source, patches)
 }
 
-/// Returns a key-value scalar's content before its first unquoted comment marker.
-fn key_value_content(value: &str) -> &str {
+/// Returns a setting's scalar content before its first unquoted `#` marker.
+pub(crate) fn key_value_content(value: &str) -> &str {
     let bytes = value.as_bytes();
     let mut in_quotes = false;
     let mut escaped = false;
@@ -1208,10 +1233,10 @@ mod tests {
             "#comment",
             "a=b",
             " spaced",
-            "video threaded",
+            "trailing ",
             "a\tb",
-            "a#b",
-            "vidéo",
+            "a/b",
+            r"a\b",
         ] {
             let error = compose_document(
                 ConfigurationFormat::KeyValueV1,
@@ -1240,7 +1265,7 @@ mod tests {
                 b"video threaded = true\n",
                 std::slice::from_ref(&literal.path)
             ),
-            Err(ComposeError::UnsupportedPath)
+            Ok(())
         );
         assert_eq!(
             compose_document(
@@ -1251,6 +1276,77 @@ mod tests {
             .unwrap(),
             br#"{"video threaded":true}"#
         );
+    }
+
+    #[test]
+    fn key_value_uses_generic_key_contract_for_composition_and_review() {
+        let unicode = write(
+            "unicode",
+            &["vidéo réglage"],
+            WritePriority::User,
+            0,
+            WriteOperation::Set(json!("new")),
+        );
+        let source = "# keep = comment\nvidéo réglage = old\n".as_bytes();
+        let writes = [unicode];
+        let output = compose_document(ConfigurationFormat::KeyValueV1, source, &writes).unwrap();
+        assert_eq!(
+            output,
+            "# keep = comment\nvidéo réglage = \"new\"\n".as_bytes()
+        );
+        validate_required_properties(
+            ConfigurationFormat::KeyValueV1,
+            &output,
+            &writes
+                .iter()
+                .map(|write| write.path.clone())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let changes = review_changes(
+            ConfigurationFormat::KeyValueV1,
+            source,
+            &output,
+            &writes,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].source.as_ref().unwrap().text, "old");
+        assert_eq!(changes[0].output.as_ref().unwrap().text, "\"new\"");
+    }
+
+    #[test]
+    fn key_value_preserves_internal_hash_keys_and_comment_lines() {
+        let hash_key = write(
+            "hash",
+            &["a#b"],
+            WritePriority::User,
+            0,
+            WriteOperation::Set(json!(1)),
+        );
+        let source = b"# keep = comment\na#b=0\n";
+        let writes = [hash_key];
+        let output = compose_document(ConfigurationFormat::KeyValueV1, source, &writes).unwrap();
+        assert_eq!(output, b"# keep = comment\na#b = 1\n");
+        validate_required_properties(
+            ConfigurationFormat::KeyValueV1,
+            &output,
+            &[writes[0].path.clone()],
+        )
+        .unwrap();
+        let changes = review_changes(
+            ConfigurationFormat::KeyValueV1,
+            source,
+            &output,
+            &writes,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].source.as_ref().unwrap().text, "0");
+        assert_eq!(changes[0].output.as_ref().unwrap().text, "1");
+        assert!(!retroarch_key_is_representable("a#b"));
     }
 
     #[test]
@@ -1286,7 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn key_value_refuses_new_strings_that_depend_on_json_escape_decoding() {
+    fn key_value_composer_accepts_json_encoded_strings_for_generic_targets() {
         for value in [r"a\b", "a\"b", "a\nb", "a\tb", "a\0b"] {
             for operation in [
                 WriteOperation::Set(json!(value)),
@@ -1294,9 +1390,29 @@ mod tests {
             ] {
                 let writes = [write("a", &["a"], WritePriority::User, 0, operation)];
                 for source in [b"a=old".as_slice(), b""] {
+                    let output =
+                        compose_document(ConfigurationFormat::KeyValueV1, source, &writes).unwrap();
+                    let rendered = std::str::from_utf8(&output).unwrap();
+                    let encoded = rendered
+                        .split_once('=')
+                        .expect("composed key-value assignment")
+                        .1
+                        .trim();
                     assert_eq!(
-                        compose_document(ConfigurationFormat::KeyValueV1, source, &writes),
-                        Err(ComposeError::InvalidValue)
+                        serde_json::from_str::<Value>(encoded).unwrap(),
+                        json!(value)
+                    );
+                    assert_eq!(
+                        review_changes(
+                            ConfigurationFormat::KeyValueV1,
+                            source,
+                            &output,
+                            &writes,
+                            &[],
+                        )
+                        .unwrap()
+                        .len(),
+                        1
                     );
                 }
                 let json = compose_document(ConfigurationFormat::JsonV1, b"{}", &writes).unwrap();

@@ -13,12 +13,15 @@ use crate::executor::adb::{
     probe_root_with_route, ProcessAdbCommandExecutor, RootProbeEvidence, RootProbeOutcome,
 };
 use crate::planner_device_plan::DevicePlanInventory;
+use crate::runtime_configuration::UserConfigurationSource;
 use crate::storage_targets::StorageTargetVolumeKind;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod library;
 
 const GETPROP_STDOUT_LIMIT: usize = 1024 * 1024;
 const GETPROP_STDERR_LIMIT: usize = 16 * 1024;
@@ -41,6 +44,9 @@ fn run_setup_cli_with_io<R: BufRead, W: Write>(
         stderr: format!("{message}\n"),
     };
     if args.first().map(String::as_str) == Some("config") {
+        if args.get(1).map(String::as_str) == Some("library") {
+            return library::run(&args[2..], input, output);
+        }
         if args.get(1).map(String::as_str) != Some("apply") {
             return error(crate::engine::configuration_apply::USAGE.to_string(), 2);
         }
@@ -160,11 +166,11 @@ fn run_configuration_apply_cli_with_io<R: BufRead, W: Write>(
     };
     let prepared = match prepare_confirmed_setup_from_admitted_session(
         options.configuration_root.clone(),
-        options.saved_reference.clone(),
+        UserConfigurationSource::Reference(options.saved_reference.clone()),
         &catalog,
         &admitted,
         session,
-        (input, output),
+        (input, output, None),
         &mut observations,
     ) {
         Ok(PreparedSetupResult::Ready(prepared)) => *prepared,
@@ -572,25 +578,7 @@ fn describe_saved_setup<R: BufRead, W: Write>(
             .map_err(|_| SessionError::AdmissionBlocked)?;
         Ok(observation)
     };
-    let mut observe_storage = || {
-        let transport = server
-            .select_transport_for_serial(&serial)
-            .map_err(|_| SessionError::ObservationUnavailable)?;
-        if transport.transport_id != expected_transport_id {
-            return Err(SessionError::SessionChanged);
-        }
-        let volumes = super::rom::inspect_device_volumes(&server, &transport)
-            .map_err(|_| SessionError::StorageEvidenceUnavailable)?;
-        let current_transport = server
-            .select_transport_for_serial(&serial)
-            .map_err(|_| SessionError::ObservationUnavailable)?;
-        if current_transport.serial != serial
-            || current_transport.transport_id != expected_transport_id
-        {
-            return Err(SessionError::SessionChanged);
-        }
-        Ok(volumes)
-    };
+    let mut observe_storage = || observe_setup_storage(&server, &serial, expected_transport_id);
     let mut observations = SetupObservationCallbacks {
         session: &mut observe,
         storage: &mut observe_storage,
@@ -604,6 +592,29 @@ fn describe_saved_setup<R: BufRead, W: Write>(
         output,
         &mut observations,
     )
+}
+
+fn observe_setup_storage(
+    server: &DirectAdbServer,
+    serial: &str,
+    expected_transport_id: u64,
+) -> Result<Vec<DeviceVolume>, SessionError> {
+    let transport = server
+        .select_transport_for_serial(serial)
+        .map_err(|_| SessionError::ObservationUnavailable)?;
+    if transport.transport_id != expected_transport_id {
+        return Err(SessionError::SessionChanged);
+    }
+    let volumes = super::rom::inspect_device_volumes(server, &transport)
+        .map_err(|_| SessionError::StorageEvidenceUnavailable)?;
+    let current_transport = server
+        .select_transport_for_serial(serial)
+        .map_err(|_| SessionError::ObservationUnavailable)?;
+    if current_transport.serial != serial || current_transport.transport_id != expected_transport_id
+    {
+        return Err(SessionError::SessionChanged);
+    }
+    Ok(volumes)
 }
 
 /// Supplies fresh device and storage evidence during one CLI invocation.
@@ -629,11 +640,11 @@ where
 {
     let prepared = prepare_confirmed_setup_from_admitted_session(
         options.configuration_root,
-        options.saved_reference,
+        UserConfigurationSource::Reference(options.saved_reference),
         catalog,
         admitted,
         session,
-        (input, output),
+        (input, output, None),
         observations,
     )?;
     let prepared = match prepared {
@@ -681,11 +692,15 @@ enum PreparedSetupResult {
 
 fn prepare_confirmed_setup_from_admitted_session<R, W, F, G>(
     configuration_root: Option<PathBuf>,
-    saved_reference: String,
+    setup_input: UserConfigurationSource,
     catalog: &CatalogSnapshot,
     admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
     mut session: SetupSession,
-    io: (&mut R, &mut W),
+    io: (
+        &mut R,
+        &mut W,
+        Option<&crate::runtime_configuration::ConfirmedExternalTemplateCapture>,
+    ),
     observations: &mut SetupObservationCallbacks<'_, F, G>,
 ) -> Result<PreparedSetupResult, (&'static str, String, Value)>
 where
@@ -694,7 +709,7 @@ where
     F: FnMut() -> Result<SessionObservation, SessionError>,
     G: FnMut() -> Result<Vec<DeviceVolume>, SessionError>,
 {
-    let (input, output) = io;
+    let (input, output, verified_library_template) = io;
     let selection = match session.accept_automatic_after_observation((observations.session)()) {
         Ok(selection) => selection.clone(),
         Err(SessionError::ChoiceRequired) => {
@@ -706,17 +721,23 @@ where
         }
         Err(error) => return Err(setup_session_error(error)),
     };
-    let (_, saved) = crate::user_configuration::load_user_configuration_reference(
-        configuration_root.as_deref(),
-        &saved_reference,
-    )
-    .map_err(|error| {
-        (
-            error.code,
-            "Saved setup could not be loaded.".to_string(),
-            Value::Null,
-        )
-    })?;
+    let saved = match setup_input {
+        UserConfigurationSource::Inline(saved) => *saved,
+        UserConfigurationSource::Reference(saved_reference) => {
+            crate::user_configuration::load_user_configuration_reference(
+                configuration_root.as_deref(),
+                &saved_reference,
+            )
+            .map_err(|error| {
+                (
+                    error.code,
+                    "Saved setup could not be loaded.".to_string(),
+                    Value::Null,
+                )
+            })?
+            .1
+        }
+    };
     let facts = session.facts().clone();
     let confirmation = crate::runtime_configuration::CurrentProfileConfirmation {
         profile_id: selection.profile_id.clone(),
@@ -749,11 +770,13 @@ where
         runtime_capability_availability: None,
     };
     let initial_prepared =
-        crate::runtime_configuration::prepare_confirmed_saved_configuration_from_catalog(
+        crate::runtime_configuration::prepare_confirmed_saved_configuration_from_catalog_with_templates(
             request.clone(),
             saved.clone(),
             &confirmation,
             admitted,
+            None,
+            verified_library_template,
         );
     let initial_prepared = match initial_prepared {
         Ok(prepared) => prepared,
@@ -811,6 +834,7 @@ where
             &confirmation,
             admitted,
             Some(&retained_templates),
+            verified_library_template,
         ) {
             Ok(prepared) => prepared,
             Err("saved_setup_blank") => {
@@ -975,6 +999,9 @@ fn read_offer_choice<R: BufRead, W: Write>(
 }
 
 fn terminal_safe_display_text(value: &str) -> String {
+    if contains_absolute_path(value) {
+        return "[omitted]".to_string();
+    }
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         if character.is_control() {
@@ -1214,7 +1241,7 @@ fn read_setup_location_selections<R: BufRead, W: Write>(
     Ok(selected)
 }
 
-/// Labels removable volumes with their current mount name while keeping full paths internal.
+/// Show indexed removable-volume choices without displaying their mount identifiers.
 fn setup_volume_labels(candidates: &[&DeviceVolume]) -> Option<Vec<String>> {
     let mut removable_index = 0;
     let mut removable_names = std::collections::BTreeSet::new();
@@ -1239,9 +1266,7 @@ fn setup_volume_labels(candidates: &[&DeviceVolume]) -> Option<Vec<String>> {
                 {
                     return None;
                 }
-                Some(format!(
-                    "Removable SD storage {removable_index} ({mount_name})"
-                ))
+                Some(format!("Removable SD storage {removable_index}"))
             }
             _ => None,
         })
@@ -1783,15 +1808,62 @@ fn sanitize_json(value: Value, serial: Option<&str>) -> Value {
 }
 
 fn contains_absolute_path(value: &str) -> bool {
-    value.char_indices().any(|(index, _)| {
+    let mut previous = None;
+    let mut previous_non_whitespace = None;
+    let mut previous_non_whitespace_index = None;
+    let mut whitespace_root_pending = false;
+    value.char_indices().any(|(index, character)| {
+        if whitespace_root_pending && character == '/' {
+            let next_is_whitespace = value[index + 1..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace);
+            if next_is_whitespace {
+                whitespace_root_pending = false;
+            } else {
+                return true;
+            }
+        }
         let path_boundary = index == 0
-            || value[..index].chars().next_back().is_some_and(|previous| {
+            || previous.is_some_and(|previous: char| {
                 previous.is_whitespace()
                     || ['=', ':', '(', '[', '{', '\'', '"', '`', ',', ';'].contains(&previous)
             });
-        path_boundary
-            && !is_non_file_uri_authority_separator(value, index)
-            && looks_like_absolute_path(&value[index..])
+        let standalone_path_context = character == '/'
+            && previous.is_some_and(char::is_whitespace)
+            && previous_non_whitespace_index.is_some_and(|end| {
+                end > 0
+                    && value.get(end - 1..end + 1).is_some_and(|word| {
+                        word.eq_ignore_ascii_case("to") || word.eq_ignore_ascii_case("at")
+                    })
+                    && (end == 1
+                        || value[..end - 1]
+                            .chars()
+                            .next_back()
+                            .is_some_and(char::is_whitespace))
+            });
+        let explicit_path_context = index == 0
+            || (character == '/' && previous_non_whitespace.is_none())
+            || previous_non_whitespace.is_some_and(|previous| {
+                matches!(previous, '=' | ':' | '(' | '[' | '{' | '\'' | '"' | '`')
+            })
+            || standalone_path_context;
+        let path_candidate = path_boundary && !is_non_file_uri_authority_separator(value, index);
+        let suffix = &value[index..];
+        let whitespace_root = path_candidate
+            && suffix.starts_with('/')
+            && !explicit_path_context
+            && suffix[1..].chars().next().is_some_and(char::is_whitespace);
+        let found = path_candidate
+            && !whitespace_root
+            && looks_like_absolute_path(suffix, explicit_path_context);
+        whitespace_root_pending |= whitespace_root;
+        previous = Some(character);
+        if !character.is_whitespace() {
+            previous_non_whitespace = Some(character);
+            previous_non_whitespace_index = Some(index);
+        }
+        found
     })
 }
 
@@ -1821,8 +1893,9 @@ fn is_non_file_uri_authority_separator(value: &str, index: usize) -> bool {
         && !scheme.eq_ignore_ascii_case("file")
 }
 
-fn looks_like_absolute_path(value: &str) -> bool {
-    value.starts_with('/')
+fn looks_like_absolute_path(value: &str, explicit_path_context: bool) -> bool {
+    (value.starts_with('/')
+        && (explicit_path_context || !value[1..].chars().next().is_some_and(char::is_whitespace)))
         || value.starts_with("\\\\")
         || (value.len() >= 3
             && value.as_bytes()[0].is_ascii_alphabetic()
@@ -2461,7 +2534,7 @@ mod tests {
     }
 
     #[test]
-    fn removable_storage_prompt_distinguishes_mounts_without_showing_full_paths() {
+    fn removable_storage_prompt_distinguishes_mounts_without_showing_identifiers() {
         let setup_input = SetupLocationInput {
             key: "shared.recipe/destination".to_string(),
             label: "ROM destination".to_string(),
@@ -2477,8 +2550,10 @@ mod tests {
                 .unwrap();
 
         let prompt = String::from_utf8(output).unwrap();
-        assert!(prompt.contains("Removable SD storage 1 (ABCD-1234)"));
-        assert!(prompt.contains("Removable SD storage 2 (5678-EFAB)"));
+        assert!(prompt.contains("Removable SD storage 1"));
+        assert!(prompt.contains("Removable SD storage 2"));
+        assert!(!prompt.contains("ABCD-1234"));
+        assert!(!prompt.contains("5678-EFAB"));
         assert!(!prompt.contains("/storage/"));
         assert_eq!(
             selected[0].observed_volume.mount_root.as_deref(),
@@ -2503,6 +2578,86 @@ mod tests {
         let prompt = String::from_utf8(output).unwrap();
         assert!(prompt.contains("Choose current storage for ROM \\u{1b}[2Jdestination:"));
         assert!(!prompt.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn storage_choice_prompt_omits_path_like_authored_input_labels() {
+        let setup_input = SetupLocationInput {
+            key: "shared.recipe/destination".to_string(),
+            label: "/private/secret-label".to_string(),
+        };
+        let volumes = vec![available_internal_volume('a', 'b')];
+        let mut input = io::Cursor::new(b"1\nSavegames\n".to_vec());
+        let mut output = Vec::new();
+
+        read_setup_location_selections(&[setup_input], &volumes, 1, &mut input, &mut output)
+            .unwrap();
+
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(prompt.contains("Choose current storage for [omitted]:"));
+        assert!(!prompt.contains("/private/"));
+        assert!(!prompt.contains("secret-label"));
+    }
+
+    #[test]
+    fn storage_choice_prompt_preserves_slash_separated_prose() {
+        let setup_input = SetupLocationInput {
+            key: "shared.recipe/destination".to_string(),
+            label: "ROM / SD / USB destination".to_string(),
+        };
+        let volumes = vec![available_internal_volume('a', 'b')];
+        let mut input = io::Cursor::new(b"1\nSavegames\n".to_vec());
+        let mut output = Vec::new();
+
+        read_setup_location_selections(&[setup_input], &volumes, 1, &mut input, &mut output)
+            .unwrap();
+
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(prompt.contains("Choose current storage for ROM / SD / USB destination:"));
+        assert_eq!(
+            terminal_safe_display_text("Potato / ROM / SD destination"),
+            "Potato / ROM / SD destination"
+        );
+        assert_eq!(
+            terminal_safe_display_text("Format / ROM / SD destination"),
+            "Format / ROM / SD destination"
+        );
+        assert_eq!(
+            terminal_safe_display_text("/private/secret-label"),
+            "[omitted]"
+        );
+        assert_eq!(terminal_safe_display_text(" / private/ROMs"), "[omitted]");
+        assert_eq!(terminal_safe_display_text(" / private / ROMs"), "[omitted]");
+        assert_eq!(terminal_safe_display_text("/ private/ROMs"), "[omitted]");
+        assert_eq!(terminal_safe_display_text("Path: / private"), "[omitted]");
+        assert_eq!(
+            terminal_safe_display_text("Install to / private / ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text("Install at / private / ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text("Install to / private/ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text(r"C:\ROM Library\Disc 1"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text(r"\\server\share\ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text("file:///private/ROMs"),
+            "[omitted]"
+        );
+        assert_eq!(
+            terminal_safe_display_text("https://example.test/storage/guide"),
+            "https://example.test/storage/guide"
+        );
     }
 
     #[test]
@@ -2634,7 +2789,7 @@ mod tests {
         assert_eq!(result.unwrap_err().0, "setup_storage_reselection_required");
         assert!(String::from_utf8(prompt)
             .unwrap()
-            .contains("Removable SD storage 1 (ABCD-1234)"));
+            .contains("Removable SD storage 1"));
         assert_eq!(storage_calls, 2);
         assert_eq!(fs::read(saved_path).unwrap(), saved_bytes);
     }
@@ -6007,7 +6162,7 @@ mod tests {
         assert_eq!(details["inputKey"], "[omitted]");
         assert!(details["choices"].is_array());
         assert_eq!(details["choices"][0], "Internal shared storage");
-        assert_eq!(details["choices"][1], "[omitted]");
+        assert_eq!(details["choices"][1], "Removable SD storage 1");
         assert!(!details
             .to_string()
             .contains("shared.recipe/destination-choices"));

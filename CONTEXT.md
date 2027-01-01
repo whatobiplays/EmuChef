@@ -258,6 +258,14 @@ _Avoid_: Current execution snapshot
 A user-controlled collection of reusable configuration templates and explicitly saved rendered configuration files; it does not authorize automatic deployment.
 _Avoid_: Reviewed Execution Plan
 
+Library payloads are limited to 2 MiB. A catalog template remains catalog-owned and reopens only while its source identity, selected App Definition, and template bytes match. A user template is captured as bounded bytes with sanitized origin metadata; its source path is discarded.
+
+A saved generated configuration keeps its exact bytes, whole-content SHA-256, logical provenance, and a reference to its verified catalog template or captured user-template record. Reuse verifies that source and renders it again with current profile confirmation, plan session, Setup Location bindings, and Recipe inputs. The renderer uses the original template bytes because saved output may contain a resolved path from an earlier session. The handoff returns an in-memory artifact and does not deploy it. Metadata omits user-selected and absolute source paths, along with device, session, and volume authority. It retains the catalog-relative template path to verify ownership when reopening. Payload bytes may contain resolved paths, so they stay in a private directory under the already resolved per-user Engine state root. Unix uses `0700` directories and `0600` files; other platforms return unsupported.
+
+The internal `engine config library` command supports `import-catalog`, `import-user` and `list`. A local catalog's canonical directory identifies its source. The Engine checks the selected App Definition and template against the admitted catalog. Moving the catalog requires a fresh import. Listing and review leave the store unchanged.
+
+Only the isolated host fixture supplies a current session for `review` and `save-generated`. Both commands require a compatible saved setup for the confirmed profile and plan. Selecting a library input changes only the in-memory copy of that setup. The Engine checks the original saved inputs, catalog, session, storage and template again before review and immediately before an explicit save. Review composes managed changes in memory and reports counts without exposing configuration values. Only the explicit save archives the rendered bytes. Neither command grants consent or writes to a device.
+
 **Template Variable**:
 A declared, typed value that a Configuration Template uses during rendering.
 _Avoid_: Unvalidated textual substitution
@@ -1705,10 +1713,12 @@ write saved setup intent.
 
 When a selected recipe requires a `setup_location_ref`, the CLI asks for a
 current supported storage volume and relative folder. Removable volume choices
-show the current mount-name component so an operator can distinguish cards;
-full mount paths stay in the invocation and are omitted from the result. The
-Engine checks the observed selected volume record after the prompt and
-before returning the description. A missing, ambiguous, or changed observed
+use numbered labels without displaying mount names. The CLI replaces input
+labels containing absolute paths with an omission marker. Full mount paths stay
+in the invocation and are omitted from the result. The Engine checks the
+observed selected volume record after the prompt and before returning the
+description. A missing,
+ambiguous, or changed observed
 record stops the description and requires a fresh selection. A replacement
 presenting identical observed identity and continuity evidence is
 indistinguishable; the description grants no reusable execution authority.

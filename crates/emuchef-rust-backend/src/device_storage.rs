@@ -2151,7 +2151,7 @@ fn identity_token(kind: VolumeKind, fs_uuid: Option<&str>) -> String {
     )
 }
 
-fn observation_token(volumes: &[DeviceVolume]) -> String {
+pub(crate) fn observation_token(volumes: &[DeviceVolume]) -> String {
     let mut parts = Vec::with_capacity(volumes.len());
     for volume in volumes {
         parts.push(format!(
