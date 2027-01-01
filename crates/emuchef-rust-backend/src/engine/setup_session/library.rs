@@ -141,6 +141,24 @@ fn dispatch(
     review_entry(action, options, input, output, &catalog, &admitted)
 }
 
+fn validate_original_template_binding(
+    binding: Option<&Value>,
+    allowed_prefixes: &[String],
+) -> Result<(), LibraryError> {
+    let Some(value) = binding else {
+        return Ok(());
+    };
+    let path = value.as_str().ok_or(LibraryError::CurrentBindingInvalid)?;
+    if !allowed_prefixes.is_empty()
+        && !allowed_prefixes
+            .iter()
+            .any(|prefix| crate::user_configuration::path_has_prefix(path, prefix))
+    {
+        return Err(LibraryError::CurrentBindingInvalid);
+    }
+    Ok(())
+}
+
 fn classify_setup_error(code: &str) -> LibraryError {
     match code {
         "setup_storage_reselection_required"
@@ -196,23 +214,11 @@ fn review_entry(
             .get(input_id)
             .filter(|input| !input.multiple && matches!(input.type_name.as_str(), "file" | "path"))
             .ok_or(LibraryError::CurrentBindingInvalid)?;
-        if !declaration.validation.allowed_prefixes.is_empty() {
-            let binding_key = format!("{}/{}", recipe.id, input_id);
-            let selected_path = original
-                .1
-                .bindings
-                .get(&binding_key)
-                .and_then(Value::as_str)
-                .ok_or(LibraryError::CurrentBindingInvalid)?;
-            if !declaration
-                .validation
-                .allowed_prefixes
-                .iter()
-                .any(|prefix| crate::user_configuration::path_has_prefix(selected_path, prefix))
-            {
-                return Err(LibraryError::CurrentBindingInvalid);
-            }
-        }
+        let binding_key = format!("{}/{}", recipe.id, input_id);
+        validate_original_template_binding(
+            original.1.bindings.get(&binding_key),
+            &declaration.validation.allowed_prefixes,
+        )?;
         Some(
             crate::runtime_configuration::ConfirmedExternalTemplateCapture::capture_verified_library_payload(
                 &recipe.id,
@@ -494,6 +500,46 @@ fn review(
 
 #[cfg(test)]
 mod tests {
+    use super::validate_original_template_binding;
+    use crate::configuration_library::LibraryError;
+    use serde_json::Value;
+
+    #[test]
+    fn absent_optional_template_binding_is_allowed() {
+        assert!(
+            validate_original_template_binding(None, &["/selected/source".to_string()]).is_ok()
+        );
+    }
+
+    #[test]
+    fn present_template_binding_must_be_a_path_without_prefix_rules() {
+        assert_eq!(
+            validate_original_template_binding(Some(&Value::Bool(true)), &[]),
+            Err(LibraryError::CurrentBindingInvalid)
+        );
+        assert!(validate_original_template_binding(
+            Some(&Value::String("/outside/source.cfg".to_string())),
+            &[]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn present_template_binding_still_obeys_authored_prefixes() {
+        assert_eq!(
+            validate_original_template_binding(
+                Some(&Value::String("/outside/source.cfg".to_string())),
+                &["/selected/source".to_string()]
+            ),
+            Err(LibraryError::CurrentBindingInvalid)
+        );
+        assert!(validate_original_template_binding(
+            Some(&Value::String("/selected/source/file.cfg".to_string())),
+            &["/selected/source".to_string()]
+        )
+        .is_ok());
+    }
+
     #[test]
     fn unavailable_setup_choice_is_a_current_binding_error() {
         assert!(matches!(

@@ -2608,6 +2608,7 @@ configurations:
         let archive = store.join(id).join("payload.cfg");
         assert!(!archive.starts_with(temp.path().join("source-root")));
         let first = fs::read_to_string(&archive).unwrap();
+        assert!(first.starts_with("\t# fixture header\n"));
         assert!(
             first.contains("/storage/emulated/0/First")
                 && first.contains("saved-value")
@@ -2672,6 +2673,67 @@ configurations:
         fs::write(&archive, first).unwrap();
         fs::remove_file(store.join(source).join("payload.cfg")).unwrap();
         assert_eq!(command("review", id, fresh, 1), "library_entry_corrupt\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_cli_rebinds_optional_template_without_saved_file_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let saved = library_setup(&temp, true);
+        let source_path = temp.path().join("source-root/private-template.cfg");
+        let mut configuration = crate::user_configuration::parse_user_configuration(
+            &fs::read_to_string(&saved).unwrap(),
+        )
+        .unwrap();
+        assert!(configuration
+            .bindings
+            .shift_remove("shared.recipe/file")
+            .is_some());
+        crate::user_configuration::prepare_configuration_for_v3_write(
+            &mut configuration,
+            &saved,
+            &temp.path().join("catalog"),
+        )
+        .unwrap();
+        let without_binding =
+            crate::user_configuration::emit_user_configuration_yaml(&configuration).unwrap();
+        fs::write(&saved, &without_binding).unwrap();
+
+        let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
+        let imported = library_command(&temp, &server, "import-user", "", b"", 0);
+        let source = imported["id"].as_str().unwrap();
+        let store = library_store(&temp);
+        assert_eq!(
+            fs::read(store.join(source).join("payload.cfg")).unwrap(),
+            fs::read(&source_path).unwrap()
+        );
+        fs::remove_file(&source_path).unwrap();
+
+        let generated = library_command(
+            &temp,
+            &server,
+            "save-generated",
+            source,
+            b"profile.alpha plan.alpha\n1\nFirst\n",
+            0,
+        );
+        assert_eq!(generated["changes"], 1);
+        let generated_bytes = fs::read(
+            store
+                .join(generated["id"].as_str().unwrap())
+                .join("payload.cfg"),
+        )
+        .unwrap();
+        let generated_text = String::from_utf8(generated_bytes).unwrap();
+        assert!(
+            generated_text.contains("/storage/emulated/0/First")
+                && generated_text.contains("saved-value")
+                && generated_text.contains("keep")
+        );
+        assert_eq!(fs::read_to_string(&saved).unwrap(), without_binding);
+        assert!(!fs::read_to_string(&saved)
+            .unwrap()
+            .contains(source_path.to_str().unwrap()));
     }
 
     #[cfg(unix)]
