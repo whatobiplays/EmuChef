@@ -170,7 +170,7 @@ fn run_configuration_apply_cli_with_io<R: BufRead, W: Write>(
         &catalog,
         &admitted,
         session,
-        (input, output),
+        (input, output, None),
         &mut observations,
     ) {
         Ok(PreparedSetupResult::Ready(prepared)) => *prepared,
@@ -644,7 +644,7 @@ where
         catalog,
         admitted,
         session,
-        (input, output),
+        (input, output, None),
         observations,
     )?;
     let prepared = match prepared {
@@ -696,7 +696,11 @@ fn prepare_confirmed_setup_from_admitted_session<R, W, F, G>(
     catalog: &CatalogSnapshot,
     admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
     mut session: SetupSession,
-    io: (&mut R, &mut W),
+    io: (
+        &mut R,
+        &mut W,
+        Option<&crate::runtime_configuration::ConfirmedExternalTemplateCapture>,
+    ),
     observations: &mut SetupObservationCallbacks<'_, F, G>,
 ) -> Result<PreparedSetupResult, (&'static str, String, Value)>
 where
@@ -705,7 +709,7 @@ where
     F: FnMut() -> Result<SessionObservation, SessionError>,
     G: FnMut() -> Result<Vec<DeviceVolume>, SessionError>,
 {
-    let (input, output) = io;
+    let (input, output, verified_library_template) = io;
     let selection = match session.accept_automatic_after_observation((observations.session)()) {
         Ok(selection) => selection.clone(),
         Err(SessionError::ChoiceRequired) => {
@@ -766,11 +770,13 @@ where
         runtime_capability_availability: None,
     };
     let initial_prepared =
-        crate::runtime_configuration::prepare_confirmed_saved_configuration_from_catalog(
+        crate::runtime_configuration::prepare_confirmed_saved_configuration_from_catalog_with_templates(
             request.clone(),
             saved.clone(),
             &confirmation,
             admitted,
+            None,
+            verified_library_template,
         );
     let initial_prepared = match initial_prepared {
         Ok(prepared) => prepared,
@@ -828,6 +834,7 @@ where
             &confirmation,
             admitted,
             Some(&retained_templates),
+            verified_library_template,
         ) {
             Ok(prepared) => prepared,
             Err("saved_setup_blank") => {

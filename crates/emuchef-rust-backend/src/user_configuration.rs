@@ -1900,7 +1900,8 @@ fn validate_saved_value(key: &str, input: &InputDeclaration, value: &JsonValue) 
     diagnostics
 }
 
-fn path_has_prefix(path: &str, prefix: &str) -> bool {
+/// Matches one input path against an authored prefix with path boundaries.
+pub(crate) fn path_has_prefix(path: &str, prefix: &str) -> bool {
     prefix == "/" && path.starts_with('/')
         || path == prefix
         || path

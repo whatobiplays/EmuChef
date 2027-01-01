@@ -187,6 +187,44 @@ fn review_entry(
     // Keep the original for the final comparison. Only the private copy
     // used for this preparation points at the protected template.
     let original = load()?;
+    let verified_library_template = if let Some((payload_path, content_sha256)) = &original_source {
+        let RecipeConfigurationBaseV1::Input(input_id) = &config.base else {
+            return Err(LibraryError::SourceMismatch);
+        };
+        let declaration = recipe
+            .inputs
+            .get(input_id)
+            .filter(|input| !input.multiple && matches!(input.type_name.as_str(), "file" | "path"))
+            .ok_or(LibraryError::CurrentBindingInvalid)?;
+        if !declaration.validation.allowed_prefixes.is_empty() {
+            let binding_key = format!("{}/{}", recipe.id, input_id);
+            let selected_path = original
+                .1
+                .bindings
+                .get(&binding_key)
+                .and_then(Value::as_str)
+                .ok_or(LibraryError::CurrentBindingInvalid)?;
+            if !declaration
+                .validation
+                .allowed_prefixes
+                .iter()
+                .any(|prefix| crate::user_configuration::path_has_prefix(selected_path, prefix))
+            {
+                return Err(LibraryError::CurrentBindingInvalid);
+            }
+        }
+        Some(
+            crate::runtime_configuration::ConfirmedExternalTemplateCapture::capture_verified_library_payload(
+                &recipe.id,
+                input_id,
+                payload_path.clone(),
+                content_sha256,
+            )
+            .map_err(|_| LibraryError::EntryCorrupt)?,
+        )
+    } else {
+        None
+    };
     let mut saved = original.1.clone();
     if let Some((path, _)) = &original_source {
         let RecipeConfigurationBaseV1::Input(key) = &config.base else {
@@ -217,7 +255,7 @@ fn review_entry(
         catalog,
         admitted,
         session,
-        (input, output),
+        (input, output, verified_library_template.as_ref()),
         &mut callbacks,
     )
     .map_err(|(code, _, _)| classify_setup_error(code))?
@@ -274,19 +312,24 @@ fn review_entry(
     let state = existing_state()?;
     let library = ConfigurationLibrary::open_existing(state._root.state_root())?;
     let render = |recipe: &crate::model::Recipe| {
-        library.render_handoff(
-            &id,
-            &context.confirmation,
-            ConfigurationRenderRequest {
-                app,
-                recipe,
-                authored_root: catalog.root(),
-                inputs: &prepared.binding_resolution.resolved_inputs,
-                authority: Some(&authority),
-                setup_locations: &locations,
-                resolved_resets: &resets,
-            },
-        )
+        let request = ConfigurationRenderRequest {
+            app,
+            recipe,
+            authored_root: catalog.root(),
+            inputs: &prepared.binding_resolution.resolved_inputs,
+            authority: Some(&authority),
+            setup_locations: &locations,
+            resolved_resets: &resets,
+        };
+        match verified_library_template.as_ref() {
+            Some(capture) => library.render_handoff_with_verified_template(
+                &id,
+                &context.confirmation,
+                request,
+                Some(capture),
+            ),
+            None => library.render_handoff(&id, &context.confirmation, request),
+        }
     };
     let handoff = render(recipe)?;
     // The renderer has already applied the Recipe edits. Compose against

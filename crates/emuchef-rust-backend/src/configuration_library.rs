@@ -22,11 +22,13 @@ use crate::app_definition_persistence::{
 use crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT;
 use crate::catalog_source::{CapturedCatalog, CatalogSnapshot, CatalogSourceKind};
 use crate::configuration_renderer::{
-    render_recipe_configuration_with_capture, ConfigurationRenderRequest, RenderedConfiguration,
+    render_recipe_configuration_with_capture,
+    render_recipe_configuration_with_verified_input_capture, ConfigurationRenderRequest,
+    RenderedConfiguration,
 };
 use crate::model::RecipeConfigurationBaseV1;
 use crate::planner::{BindingSource, ResolvedInputBinding};
-use crate::runtime_configuration::CurrentProfileConfirmation;
+use crate::runtime_configuration::{ConfirmedExternalTemplateCapture, CurrentProfileConfirmation};
 
 #[cfg(unix)]
 const LIBRARY_DIRECTORY_NAME: &str = "configuration-library";
@@ -539,6 +541,17 @@ impl ConfigurationLibrary {
         confirmation: &CurrentProfileConfirmation,
         request: ConfigurationRenderRequest<'_>,
     ) -> Result<ConfigurationLibraryHandoff, LibraryError> {
+        self.render_handoff_with_verified_template(id, confirmation, request, None)
+    }
+
+    /// Renders a library item with an optional verified protected template capture.
+    pub(crate) fn render_handoff_with_verified_template(
+        &self,
+        id: &LibraryEntryId,
+        confirmation: &CurrentProfileConfirmation,
+        request: ConfigurationRenderRequest<'_>,
+        verified_library_template: Option<&ConfirmedExternalTemplateCapture>,
+    ) -> Result<ConfigurationLibraryHandoff, LibraryError> {
         validate_current_context(confirmation, &request)?;
         let recipe_config = request
             .recipe
@@ -551,6 +564,11 @@ impl ConfigurationLibrary {
             return Err(LibraryError::CatalogChanged);
         }
         let source = self.source_for_recipe(id, &confirmation.catalog, recipe_config)?;
+        if verified_library_template.is_some()
+            && !matches!(&source, StoredRenderSource::UserTemplate { .. })
+        {
+            return Err(LibraryError::SourceMismatch);
+        }
 
         let (rendered, source_kind) = match &source {
             StoredRenderSource::CatalogTemplate {
@@ -615,6 +633,20 @@ impl ConfigurationLibrary {
                     .payload_path
                     .as_ref()
                     .ok_or(LibraryError::EntryCorrupt)?;
+                let verified_input = match verified_library_template {
+                    Some(capture)
+                        if capture.is_verified_library_payload()
+                            && capture.recipe_id == request.recipe.id
+                            && capture.input_id == *current_input_id
+                            && capture.original_path == *payload_path
+                            && capture.opened.raw_bytes() == opened.bytes.as_slice()
+                            && digest(capture.opened.raw_bytes()) == *content_sha256 =>
+                    {
+                        Some(current_input_id.as_str())
+                    }
+                    Some(_) => return Err(LibraryError::SourceMismatch),
+                    None => None,
+                };
                 let mut inputs = request.inputs.to_vec();
                 let matching = inputs
                     .iter_mut()
@@ -655,18 +687,26 @@ impl ConfigurationLibrary {
                 {
                     return Err(LibraryError::CurrentBindingInvalid);
                 }
-                let rendered = render_recipe_configuration_with_capture(
-                    ConfigurationRenderRequest {
-                        app: request.app,
-                        recipe: request.recipe,
-                        authored_root: request.authored_root,
-                        inputs: &inputs,
-                        authority: request.authority,
-                        setup_locations: request.setup_locations,
-                        resolved_resets: request.resolved_resets,
-                    },
-                    Some(&opened.bytes),
-                )
+                let render_request = ConfigurationRenderRequest {
+                    app: request.app,
+                    recipe: request.recipe,
+                    authored_root: request.authored_root,
+                    inputs: &inputs,
+                    authority: request.authority,
+                    setup_locations: request.setup_locations,
+                    resolved_resets: request.resolved_resets,
+                };
+                let rendered = match verified_input {
+                    Some(input_id) => render_recipe_configuration_with_verified_input_capture(
+                        render_request,
+                        &opened.bytes,
+                        input_id,
+                    ),
+                    None => render_recipe_configuration_with_capture(
+                        render_request,
+                        Some(&opened.bytes),
+                    ),
+                }
                 .map_err(|_| LibraryError::CurrentConfigurationInvalid)?;
                 let (current_app_after_render, _, _) =
                     capture_catalog_app_definition(&confirmation.catalog, &app_id)?;

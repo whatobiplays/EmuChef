@@ -541,8 +541,8 @@ fn compose_key_value(source: &[u8], writes: &[&ManagedWrite]) -> Result<Vec<u8>,
     apply_patches(source, patches)
 }
 
-/// Returns a key-value scalar's content before its first unquoted comment marker.
-fn key_value_content(value: &str) -> &str {
+/// Returns a setting's scalar content before its first unquoted `#` marker.
+pub(crate) fn key_value_content(value: &str) -> &str {
     let bytes = value.as_bytes();
     let mut in_quotes = false;
     let mut escaped = false;

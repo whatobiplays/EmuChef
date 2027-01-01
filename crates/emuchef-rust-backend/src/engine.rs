@@ -409,7 +409,7 @@ mod adb_protocol;
 mod adb_server;
 mod cancellation;
 mod configuration_apply;
-mod configuration_document;
+pub(crate) mod configuration_document;
 #[cfg(all(
     test,
     any(

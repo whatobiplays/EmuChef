@@ -2406,6 +2406,9 @@ mod setup_session_engine_entry_tests {
     #[cfg(unix)]
     fn library_setup(temp: &tempfile::TempDir, user: bool) -> PathBuf {
         let root = temp.path().join("catalog");
+        let source_root = temp.path().join("source-root");
+        fs::create_dir_all(&source_root).unwrap();
+        let source_path = source_root.join("private-template.cfg");
         let (saved, _, recipe, _) =
             write_setup_location_fixture(&root, &temp.path().join("user-configurations"));
         fs::create_dir(root.join("apps/example")).unwrap();
@@ -2435,10 +2438,16 @@ configurations:
 "#,
         )
         .unwrap();
-        let template =
-            "driver={{emuchef:driver}}\nfolder={{emuchef:destination}}\nmode=false\nunknown=keep\n";
+        let template = concat!(
+            "\t# fixture header\r\n",
+            " \t\r\n",
+            "driver \t= \t{{emuchef:driver}} # driver note\r\n",
+            "folder\t=\t{{emuchef:destination}}\r\n",
+            "mode = false # default mode\r\n",
+            "unknown=keep # literal note\r\n",
+        );
         fs::write(root.join("apps/example/default.cfg"), template).unwrap();
-        fs::write(temp.path().join("private-template.cfg"), template).unwrap();
+        fs::write(&source_path, template).unwrap();
         let base = if user {
             "{input: file, variables: {driver: string, destination: device_path}}"
         } else {
@@ -2448,7 +2457,10 @@ configurations:
             .unwrap()
             .replace(
                 "inputs:\n",
-                "inputs:\n  file: {type: file, required: false}\n",
+                &format!(
+                    "inputs:\n  file: {{type: file, required: false, validation: {{allowed_prefixes: [{}]}}}}\n",
+                    serde_json::to_string(source_root.to_str().unwrap()).unwrap()
+                ),
             )
             .replace(
                 "type: setup_location_ref",
@@ -2460,9 +2472,10 @@ configurations:
         }
         fs::write(recipe, text).unwrap();
         if user {
+            let value = serde_json::to_string(source_path.to_str().unwrap()).unwrap();
             let text = fs::read_to_string(&saved).unwrap().replace(
                 "bindings:\n",
-                "bindings:\n  shared.recipe/file: {value: /old/private-template.cfg}\n",
+                &format!("bindings:\n  shared.recipe/file: {{value: {value}}}\n"),
             );
             fs::write(&saved, text).unwrap();
         }
@@ -2481,7 +2494,7 @@ configurations:
     ) -> serde_json::Value {
         let catalog = temp.path().join("catalog");
         let config = temp.path().join("user-configurations");
-        let file = temp.path().join("private-template.cfg");
+        let file = temp.path().join("source-root/private-template.cfg");
         let executable = std::env::current_exe().unwrap();
         let mut args = vec!["config", "library", action];
         if action != "list" {
@@ -2571,8 +2584,9 @@ configurations:
     fn library_cli_reopens_generated_bytes_with_current_inputs_and_volume() {
         let temp = tempfile::tempdir().unwrap();
         let saved = library_setup(&temp, true);
+        let source_path = temp.path().join("source-root/private-template.cfg");
         let original = fs::read_to_string(&saved).unwrap();
-        assert!(original.contains("/old/private-template.cfg"));
+        assert!(original.contains(source_path.to_str().unwrap()));
         let server = FakeAdbServer::start("device-1", ServerBehavior::Stable, Vec::new());
         let command = |action, id, input: &[u8], exit| {
             library_command(&temp, &server, action, id, input, exit)
@@ -2580,13 +2594,19 @@ configurations:
         assert_eq!(command("list", "", b"", 1), "library_storage_unavailable\n");
         let imported = command("import-user", "", b"", 0);
         let source = imported["id"].as_str().unwrap();
-        fs::remove_file(temp.path().join("private-template.cfg")).unwrap();
+        let store = library_store(&temp);
+        let imported_archive = store.join(source).join("payload.cfg");
+        assert_eq!(
+            fs::read(&imported_archive).unwrap(),
+            fs::read(&source_path).unwrap()
+        );
+        fs::remove_file(&source_path).unwrap();
         let choice = b"profile.alpha plan.alpha\n1\nFirst\n";
         let saved_id = command("save-generated", source, choice, 0);
         assert_eq!(saved_id["changes"], 1);
         let id = saved_id["id"].as_str().unwrap();
-        let store = library_store(&temp);
         let archive = store.join(id).join("payload.cfg");
+        assert!(!archive.starts_with(temp.path().join("source-root")));
         let first = fs::read_to_string(&archive).unwrap();
         assert!(
             first.contains("/storage/emulated/0/First")
@@ -2636,6 +2656,17 @@ configurations:
         assert!(!next.contains("saved-value") && !next.contains("/First"));
         assert_eq!(fs::read_to_string(&archive).unwrap(), first);
         assert_eq!(fs::read_to_string(&saved).unwrap(), updated);
+        let outside_path = temp.path().join("outside/private-template.cfg");
+        let outside_binding = updated.replace(
+            source_path.to_str().unwrap(),
+            outside_path.to_str().unwrap(),
+        );
+        fs::write(&saved, &outside_binding).unwrap();
+        assert_eq!(
+            command("review", id, fresh, 1),
+            "library_current_binding_invalid\n"
+        );
+        fs::write(&saved, &updated).unwrap();
         fs::write(&archive, "tampered").unwrap();
         assert_eq!(command("review", id, fresh, 1), "library_entry_corrupt\n");
         fs::write(&archive, first).unwrap();

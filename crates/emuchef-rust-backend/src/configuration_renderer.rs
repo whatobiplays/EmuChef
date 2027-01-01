@@ -311,6 +311,27 @@ pub(crate) fn render_recipe_configuration_with_capture(
     request: ConfigurationRenderRequest<'_>,
     admitted_template: Option<&[u8]>,
 ) -> Result<RenderedConfiguration, ConfigurationRenderError> {
+    render_recipe_configuration_with_verified_input(request, admitted_template, None)
+}
+
+/// Renders captured library bytes after the library verifies their source input.
+pub(crate) fn render_recipe_configuration_with_verified_input_capture(
+    request: ConfigurationRenderRequest<'_>,
+    admitted_template: &[u8],
+    input_id: &str,
+) -> Result<RenderedConfiguration, ConfigurationRenderError> {
+    render_recipe_configuration_with_verified_input(
+        request,
+        Some(admitted_template),
+        Some(input_id),
+    )
+}
+
+fn render_recipe_configuration_with_verified_input(
+    request: ConfigurationRenderRequest<'_>,
+    admitted_template: Option<&[u8]>,
+    verified_library_input: Option<&str>,
+) -> Result<RenderedConfiguration, ConfigurationRenderError> {
     let recipe_config =
         request.recipe.config.as_ref().ok_or_else(|| {
             ConfigurationRenderError::new("render_configuration_missing", "config")
@@ -410,7 +431,14 @@ pub(crate) fn render_recipe_configuration_with_capture(
             let input_source = resolved.source.ok_or_else(|| {
                 ConfigurationRenderError::new("render_input_source_missing", "config.base.input")
             })?;
-            validate_input_value(input_id, declaration, resolved_value, "config.base.input")?;
+            validate_input_value(
+                input_id,
+                declaration,
+                resolved_value,
+                "config.base.input",
+                verified_library_input == Some(input_id)
+                    && resolved.source == Some(BindingSource::UserConfiguration),
+            )?;
             let path = resolved_value.as_str().ok_or_else(|| {
                 ConfigurationRenderError::new("render_base_input_invalid", "config.base.input")
             })?;
@@ -511,6 +539,7 @@ pub(crate) fn render_recipe_configuration_with_capture(
             input_declaration,
             resolved_value,
             &format!("config.variables[{variable_id}]"),
+            false,
         )?;
         let value = if input_declaration.type_name == "setup_location_ref" {
             let location_id = resolved_value.as_str().ok_or_else(|| {
@@ -864,10 +893,16 @@ fn validate_input_value(
     declaration: &InputDeclaration,
     value: &Value,
     field: &str,
+    verified_library_payload: bool,
 ) -> Result<(), ConfigurationRenderError> {
-    if declaration.multiple
-        || !declaration.value_matches_type(value)
-        || !crate::planner::validate_binding_value(input_id, declaration, value).is_empty()
+    let mut binding_errors = crate::planner::validate_binding_value(input_id, declaration, value);
+    if verified_library_payload {
+        let prefix_error = format!("Input '{input_id}' is outside its allowed path prefixes.");
+        binding_errors.retain(|error| {
+            !(error.code == "binding_validation_failed" && error.message == prefix_error)
+        });
+    }
+    if declaration.multiple || !declaration.value_matches_type(value) || !binding_errors.is_empty()
     {
         return Err(ConfigurationRenderError::new(
             "render_input_value_invalid",
@@ -1760,11 +1795,14 @@ fn parse_key_value_document(
     })?;
     let mut document = KeyValueDocument::default();
     for line in source.lines() {
-        if line.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        if line.starts_with('#') {
-            if line.chars().any(char::is_control) {
+        if line.trim_start().starts_with('#') {
+            if line
+                .chars()
+                .any(|character| character.is_control() && character != '\t')
+            {
                 return Err(ConfigurationRenderError::new(
                     "render_template_malformed",
                     "config.base",
@@ -1773,24 +1811,20 @@ fn parse_key_value_document(
             document.comments.push(line.to_string());
             continue;
         }
-        if line.chars().any(char::is_control) {
-            return Err(ConfigurationRenderError::new(
-                "render_template_malformed",
-                "config.base",
-            ));
-        }
-        let Some((key, raw_value)) = line.split_once('=') else {
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
             return Err(ConfigurationRenderError::new(
                 "render_template_malformed",
                 "config.base",
             ));
         };
+        let key = raw_key.trim();
         if !is_key_value_key_safe(key) {
             return Err(ConfigurationRenderError::new(
                 "render_template_malformed",
                 "config.base",
             ));
         }
+        let raw_value = crate::engine::configuration_document::key_value_content(raw_value).trim();
         let value = parse_key_value_scalar(raw_value)?;
         if document.entries.insert(key.to_string(), value).is_some() {
             return Err(ConfigurationRenderError::new(
@@ -2339,5 +2373,58 @@ mod expansion_tests {
             .expect_err("aggregate escaped expansion must exceed the smaller limit");
         assert_eq!(error.code(), "render_expanded_configuration_too_large");
         assert!(oversized.variable_references().unwrap().contains("value"));
+    }
+}
+
+#[cfg(test)]
+mod key_value_parser_tests {
+    use super::{parse_key_value_document, ConfigurationDocument};
+    use serde_json::json;
+
+    #[test]
+    fn renderer_accepts_composer_spacing_and_comment_rules() {
+        let source = concat!(
+            "\t# header\r\n",
+            " \t\r\n",
+            "video threaded \t= \t true # old note\r\n",
+            "quote=\"left # stays in value\" # old note\r\n",
+            "escaped=\"quoted \\\"# literal\" # old note\r\n",
+            "path=\"C:\\\\# literal\" # old note\r\n",
+            "compact=  7   \r\n",
+        );
+        let parsed = parse_key_value_document(source.as_bytes())
+            .expect("ordinary key-value spacing should parse");
+        let ConfigurationDocument::KeyValue(document) = parsed else {
+            panic!("key-value source should produce a key-value document");
+        };
+
+        assert_eq!(document.comments, vec!["\t# header"]);
+        assert_eq!(document.entries.get("video threaded"), Some(&json!(true)));
+        assert_eq!(
+            document.entries.get("quote"),
+            Some(&json!("left # stays in value"))
+        );
+        assert_eq!(
+            document.entries.get("escaped"),
+            Some(&json!("quoted \"# literal"))
+        );
+        assert_eq!(document.entries.get("path"), Some(&json!("C:\\# literal")));
+        assert_eq!(document.entries.get("compact"), Some(&json!(7)));
+    }
+
+    #[test]
+    fn renderer_rejects_duplicate_normalized_keys_and_malformed_scalars() {
+        assert_eq!(
+            parse_key_value_document(b"mode=1\n mode \t=2\n")
+                .unwrap_err()
+                .code(),
+            "render_template_duplicate_key"
+        );
+        assert_eq!(
+            parse_key_value_document(b"mode = \"unterminated\n")
+                .unwrap_err()
+                .code(),
+            "render_template_malformed"
+        );
     }
 }
