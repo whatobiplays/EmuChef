@@ -1077,6 +1077,14 @@ fn prepare_effect_with_identity(
         crate::executor::retroarch_config_write_artifact_bytes(&artifact)
             .map_err(|_| "generated configuration base bytes are invalid")?
     };
+    if format == RequestFormat::KeyValueV1
+        && request.required_paths.iter().any(|path| {
+            path.len() != 1
+                || !super::configuration_document::retroarch_key_is_representable(&path[0])
+        })
+    {
+        return Err("required configuration path cannot be represented in key_value/v1");
+    }
     let composed = super::configuration_document::compose_document(
         format.composer_format(),
         &base,
@@ -1897,6 +1905,59 @@ mod tests {
         let output = crate::executor::retroarch_config_write_artifact_bytes(artifact)
             .expect("read composed required property");
         assert_eq!(output, b"video_threaded = true\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn required_key_value_paths_must_match_retroarch_syntax_at_apply_boundary() {
+        use crate::planner::TargetDeviceBinding;
+
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        plan.target_device = Some(TargetDeviceBinding {
+            serial: "configuration-fake-device".to_owned(),
+            manufacturer: None,
+            model: None,
+            android_api_level: None,
+        });
+        crate::executor::update_retroarch_config_write_artifact_bytes(
+            plan.steps.first_mut().expect("one config step"),
+            b"video threaded = true\n",
+        )
+        .expect("freeze a source with the generic key");
+        let request = ApplyRequest {
+            format: "key_value/v1".to_owned(),
+            plan: serde_json::to_value(&plan).expect("serialize frozen plan"),
+            authority_digest: "test-authority".to_owned(),
+            required_paths: vec![vec!["video threaded".to_owned()]],
+            writers: vec![WriterRequest {
+                recipe_id: "app.retroarch.provision".to_owned(),
+                app_id: "retroarch".to_owned(),
+                target_id: "config".to_owned(),
+                configuration_id: "retroarch-main".to_owned(),
+                property_id: "video-threaded".to_owned(),
+                path: vec!["video_threaded".to_owned()],
+                priority: super::super::configuration_document::WritePriority::User,
+                writer_order: 0,
+                sensitive: false,
+                operation: WriterOperation::Set { value: json!(true) },
+            }],
+        };
+
+        let result = prepare_effect_with_identity(
+            request,
+            PathBuf::from("test-only-adb"),
+            None,
+            Some(&temporary.path().join("unrepresentable-required-key")),
+        );
+        let error = match result {
+            Ok(_) => panic!("unrepresentable required key must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            "required configuration path cannot be represented in key_value/v1"
+        );
     }
 
     #[test]

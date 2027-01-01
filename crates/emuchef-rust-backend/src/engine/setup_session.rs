@@ -1801,23 +1801,37 @@ fn sanitize_json(value: Value, serial: Option<&str>) -> Value {
 }
 
 fn contains_absolute_path(value: &str) -> bool {
-    value.char_indices().any(|(index, _)| {
+    let mut previous = None;
+    let mut previous_non_whitespace = None;
+    let mut whitespace_root_pending = false;
+    value.char_indices().any(|(index, character)| {
+        if whitespace_root_pending && character == '/' {
+            return true;
+        }
         let path_boundary = index == 0
-            || value[..index].chars().next_back().is_some_and(|previous| {
+            || previous.is_some_and(|previous: char| {
                 previous.is_whitespace()
                     || ['=', ':', '(', '[', '{', '\'', '"', '`', ',', ';'].contains(&previous)
             });
         let explicit_path_context = index == 0
-            || value[..index]
-                .trim_end()
-                .chars()
-                .next_back()
-                .is_some_and(|previous| {
-                    matches!(previous, '=' | ':' | '(' | '[' | '{' | '\'' | '"' | '`')
-                });
-        path_boundary
-            && !is_non_file_uri_authority_separator(value, index)
-            && looks_like_absolute_path(&value[index..], explicit_path_context)
+            || previous_non_whitespace.is_some_and(|previous| {
+                matches!(previous, '=' | ':' | '(' | '[' | '{' | '\'' | '"' | '`')
+            });
+        let path_candidate = path_boundary && !is_non_file_uri_authority_separator(value, index);
+        let suffix = &value[index..];
+        let whitespace_root = path_candidate
+            && suffix.starts_with('/')
+            && !explicit_path_context
+            && suffix[1..].chars().next().is_some_and(char::is_whitespace);
+        let found = path_candidate
+            && !whitespace_root
+            && looks_like_absolute_path(suffix, explicit_path_context);
+        whitespace_root_pending |= whitespace_root;
+        previous = Some(character);
+        if !character.is_whitespace() {
+            previous_non_whitespace = Some(character);
+        }
+        found
     })
 }
 
@@ -1849,9 +1863,7 @@ fn is_non_file_uri_authority_separator(value: &str, index: usize) -> bool {
 
 fn looks_like_absolute_path(value: &str, explicit_path_context: bool) -> bool {
     (value.starts_with('/')
-        && (explicit_path_context
-            || !value[1..].chars().next().is_some_and(char::is_whitespace)
-            || value[1..].contains('/')))
+        && (explicit_path_context || !value[1..].chars().next().is_some_and(char::is_whitespace)))
         || value.starts_with("\\\\")
         || (value.len() >= 3
             && value.as_bytes()[0].is_ascii_alphabetic()
