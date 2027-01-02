@@ -9115,6 +9115,7 @@ impl ExecutorDevice for FakeDryRunDevice {
         };
         if self.retroarch_configuration.is_none()
             || !self.remote_dirs.contains(path)
+            || self.remote_symlinks.contains(path)
             || has_descendants(&self.remote_paths)
             || has_descendants(&self.remote_dirs)
             || has_descendants(&self.remote_symlinks)
@@ -9267,6 +9268,20 @@ mod fake_copy_commit_directory_tests {
         assert!(!device.remote_dirs.contains(path));
         assert!(!device.remote_paths.contains(path));
         assert!(device.remote_paths.contains(&sibling_file));
+    }
+
+    #[test]
+    fn copy_commit_directory_cleanup_rejects_a_symlink_at_the_root() {
+        let mut device = device_with_configuration();
+        let path = "/storage/emulated/0/RetroArch/.emuchef-stage";
+        device.remote_dirs.insert(path.to_owned());
+        device.remote_paths.insert(path.to_owned());
+        device.remote_symlinks.insert(path.to_owned());
+
+        assert!(device.copy_commit_remove_empty_directory(path).is_err());
+        assert!(device.remote_dirs.contains(path));
+        assert!(device.remote_paths.contains(path));
+        assert!(device.remote_symlinks.contains(path));
     }
 }
 
