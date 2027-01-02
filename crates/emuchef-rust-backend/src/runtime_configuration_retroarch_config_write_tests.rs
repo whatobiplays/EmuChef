@@ -121,7 +121,12 @@ fn restore_plan_forces_replace_for_saved_create_mode() {
 #[cfg(unix)]
 #[test]
 fn restore_plan_uses_verified_original_when_saved_source_is_absent() {
-    let (mut prepared, confirmation, _) = super::test_prepared_retroarch_configure_apply_context();
+    let (mut prepared, confirmation, ordinary_source_plan) =
+        super::test_prepared_retroarch_configure_apply_context();
+    assert!(ordinary_source_plan
+        .steps
+        .iter()
+        .any(|step| crate::executor::retroarch_config_write_artifact_for_review(step).is_some()));
     prepared.explicit_bindings = OrderedMap::new();
     prepared.user_configuration_bindings = OrderedMap::new();
     prepared.binding_resolution.resolved_inputs.clear();
@@ -136,12 +141,11 @@ fn restore_plan_uses_verified_original_when_saved_source_is_absent() {
         true,
         None,
     )
-    .expect("a setup with no configuration source remains planable");
-    assert!(normal.plan.as_ref().is_none_or(|plan| {
-        plan.steps
-            .iter()
-            .all(|step| crate::executor::retroarch_config_write_artifact_for_review(step).is_none())
-    }));
+    .expect("ordinary planning should report its result");
+    assert!(
+        normal.plan.is_none(),
+        "a configuration-only setup without its source has no ordinary plan"
+    );
 
     let restore = super::plan_confirmed_saved_configuration_for_apply(
         &prepared,

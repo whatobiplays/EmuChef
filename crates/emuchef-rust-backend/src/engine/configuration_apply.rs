@@ -1231,6 +1231,52 @@ fn prepare_effect_with_preference(
     external_sandbox_root: Option<&Path>,
     backup_preference: BackupPreference,
 ) -> Result<ConfigurationApplyEffect, &'static str> {
+    prepare_effect_with_runner_override(
+        request,
+        adb_path,
+        adb_identity,
+        external_sandbox_root,
+        backup_preference,
+        None,
+    )
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )
+))]
+fn prepare_effect_with_test_device(
+    request: ApplyRequest,
+    adb_path: PathBuf,
+    adb_identity: Option<AdbIdentity>,
+    external_sandbox_root: Option<&Path>,
+    backup_preference: BackupPreference,
+    fake_device: crate::executor::FakeDryRunDevice,
+) -> Result<ConfigurationApplyEffect, &'static str> {
+    prepare_effect_with_runner_override(
+        request,
+        adb_path,
+        adb_identity,
+        external_sandbox_root,
+        backup_preference,
+        Some(fake_device),
+    )
+}
+
+fn prepare_effect_with_runner_override(
+    request: ApplyRequest,
+    adb_path: PathBuf,
+    adb_identity: Option<AdbIdentity>,
+    external_sandbox_root: Option<&Path>,
+    backup_preference: BackupPreference,
+    fake_device_override: Option<crate::executor::FakeDryRunDevice>,
+) -> Result<ConfigurationApplyEffect, &'static str> {
+    #[cfg(not(test))]
+    let _ = fake_device_override;
+
     let restoring_original = request.restore_original_operation_id.is_some();
     let format = RequestFormat::parse(&request.format).ok_or("unsupported configuration format")?;
     if request.writers.len() > MAX_WRITERS
@@ -1316,12 +1362,23 @@ fn prepare_effect_with_preference(
     } else {
         #[cfg(test)]
         {
-            let adapters = ExecutorAdapters::with_sandbox_roots(
-                runtime_root,
-                cache_root,
-                fake_device_root,
-                Vec::new(),
-            );
+            let adapters = if let Some(device) = fake_device_override {
+                ExecutorAdapters::with_device_and_sandbox_roots(
+                    device,
+                    runtime_root,
+                    cache_root,
+                    fake_device_root,
+                    Vec::new(),
+                    true,
+                )
+            } else {
+                ExecutorAdapters::with_sandbox_roots(
+                    runtime_root,
+                    cache_root,
+                    fake_device_root,
+                    Vec::new(),
+                )
+            };
             ConfigurationApplyRunner::Fake(ExecutorRunner::new(adapters))
         }
         #[cfg(not(test))]
@@ -4437,6 +4494,151 @@ value"
             .expect("reopen settled Engine state")
             .ensure_admission_clear()
             .expect("verified no-change receipt clears admission");
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn matching_verified_backup_settles_staging_failure_as_not_dispatched() {
+        use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
+        use crate::planner::{ExecutionParamValue, TargetDeviceBinding};
+
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        plan.target_device = Some(TargetDeviceBinding {
+            serial: "configuration-fake-device".to_owned(),
+            manufacturer: None,
+            model: None,
+            android_api_level: None,
+        });
+        let step = plan.steps.first_mut().expect("one configuration step");
+        let destination = match step.params.get("dest").expect("configuration destination") {
+            ExecutionParamValue::Literal { value } => value
+                .as_str()
+                .expect("configuration destination is text")
+                .to_owned(),
+            ExecutionParamValue::Ref { .. } => panic!("configuration destination is literal"),
+        };
+        let crate::planner::ExecutionParamValue::Literal { value } =
+            step.params.get_mut("source").expect("configuration source")
+        else {
+            panic!("configuration source is a literal artifact");
+        };
+        let package_id = value["targetIdentity"]["packageId"]
+            .as_str()
+            .expect("configuration artifact has a package identity")
+            .to_owned();
+        value["operation"] = Value::String("replace".to_owned());
+        value["backupMode"] = Value::String("verified".to_owned());
+        value["backupWaiverDigest"] = Value::Null;
+        let crate::planner::ExecutionParamValue::Literal { value: copy_policy } = step
+            .params
+            .get_mut("copy_policy")
+            .expect("configuration copy policy")
+        else {
+            panic!("configuration copy policy is a literal");
+        };
+        *copy_policy = Value::String("replace".to_owned());
+
+        let original_bytes = b"video_threaded = false\n".to_vec();
+        let fake_device = crate::executor::FakeDryRunDevice::with_existing_retroarch_configuration(
+            destination,
+            package_id,
+            0,
+            original_bytes.clone(),
+        );
+        let request = ApplyRequest {
+            format: "key_value/v1".to_owned(),
+            plan: serde_json::to_value(plan).expect("serialize frozen replacement plan"),
+            authority_digest: "test-authority".to_owned(),
+            required_paths: Vec::new(),
+            restore_original_operation_id: None,
+            writers: vec![WriterRequest {
+                recipe_id: "app.retroarch.provision".to_owned(),
+                app_id: "retroarch".to_owned(),
+                target_id: "config".to_owned(),
+                configuration_id: "retroarch-main".to_owned(),
+                property_id: "video-threaded".to_owned(),
+                path: vec!["video_threaded".to_owned()],
+                priority: super::super::configuration_document::WritePriority::User,
+                writer_order: 0,
+                sensitive: false,
+                operation: WriterOperation::Set { value: json!(true) },
+            }],
+        };
+        let sandbox_root = temporary.path().join("configuration-sandbox");
+        let backup_preference = BackupPreference {
+            enabled: true,
+            revision: 0,
+        };
+        let effect = prepare_effect_with_test_device(
+            request,
+            PathBuf::from("test-only-adb"),
+            None,
+            Some(&sandbox_root),
+            backup_preference,
+            fake_device,
+        )
+        .expect("prepare backup-enabled replacement against the fake existing target");
+        let mut engine = crate::engine::Engine::open_read_only();
+        let review = engine
+            .review_effect(crate::engine::reviewed::Effect::Configuration(Box::new(
+                effect,
+            )))
+            .expect("review exact backup-enabled replacement");
+        let mut consent = engine.consent_to(review).expect("consent to exact review");
+
+        let state_root = temporary.path().join("engine-state");
+        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700))
+            .expect("make the fake Engine root private");
+        assert_eq!(
+            super::super::recovery_originals::update_preference(&state_root, true, false)
+                .expect("retain the enabled backup preference"),
+            backup_preference
+        );
+        let locked = crate::engine::LockedState {
+            safety,
+            _root: ResolvedRoot::for_test(state_root.clone(), false),
+            legacy_roots: Vec::new(),
+        };
+        let finished = engine
+            .admit_under_exclusion(locked, &mut consent)
+            .expect("settle staging failure using the verified backup fence");
+        assert_eq!(
+            finished.outcome(),
+            crate::engine::reviewed::ExecutionResult::NotDispatched,
+            "diagnostic: {:?}",
+            finished.execution_diagnostic()
+        );
+        assert_eq!(
+            finished.execution_diagnostic(),
+            Some("configuration_target_write_refused_without_change")
+        );
+
+        let operation_id = finished.operation().operation_id();
+        let backup_directory =
+            crate::configuration_backups::configuration_backup_directory(&state_root, operation_id)
+                .expect("open the durable backup for the settled operation");
+        assert_eq!(
+            fs::read(backup_directory.join("original.cfg")).expect("read stored original bytes"),
+            original_bytes
+        );
+        let receipt_path = state_root
+            .join("receipts")
+            .join(format!("{operation_id}.json"));
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(receipt_path).expect("read not-dispatched receipt"))
+                .expect("parse not-dispatched receipt");
+        assert_eq!(receipt["version"], 2);
+        assert_eq!(receipt["evidence"]["kind"], "notDispatched");
+        SafetyState::open_existing(&state_root)
+            .expect("reopen settled Engine state")
+            .ensure_admission_clear()
+            .expect("verified matching backup receipt clears admission");
     }
 
     #[test]

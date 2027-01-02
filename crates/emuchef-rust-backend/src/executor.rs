@@ -8759,12 +8759,54 @@ pub struct FakeDryRunDevice {
     force_stop_failures: HashMap<String, String>,
     root_preflight_result: Option<Result<(), String>>,
     root_preflight_calls: usize,
+    #[cfg(test)]
+    retroarch_configuration: Option<FakeRetroArchConfiguration>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct FakeRetroArchConfiguration {
+    parent: String,
+    package_id: String,
+    user_id: u32,
+    parent_binding: String,
+    original_bytes: Vec<u8>,
 }
 
 #[cfg(test)]
 mod copy_commit_helper_tests;
 
 impl FakeDryRunDevice {
+    /// Models an existing target and fails staged upload before helper dispatch.
+    #[cfg(all(
+        test,
+        any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        )
+    ))]
+    pub(crate) fn with_existing_retroarch_configuration(
+        destination: String,
+        package_id: String,
+        user_id: u32,
+        original_bytes: Vec<u8>,
+    ) -> Self {
+        let parent = device_parent(&destination)
+            .expect("the test configuration destination must have a parent")
+            .to_owned();
+        let mut device = Self::default();
+        device.remote_paths.insert(destination.clone());
+        device.remote_dirs.insert(parent.clone());
+        device.retroarch_configuration = Some(FakeRetroArchConfiguration {
+            parent,
+            package_id,
+            user_id,
+            parent_binding: "fake-retroarch-parent-binding-v1".to_owned(),
+            original_bytes,
+        });
+        device
+    }
+
     #[cfg(test)]
     pub fn installed_packages_mut(&mut self) -> &mut HashSet<String> {
         &mut self.installed_packages
@@ -8927,7 +8969,14 @@ impl ExecutorDevice for FakeDryRunDevice {
     }
 
     fn uses_fake_device_filesystem(&self) -> bool {
-        true
+        #[cfg(test)]
+        {
+            self.retroarch_configuration.is_none()
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 
     fn install_apk(
@@ -8949,6 +8998,12 @@ impl ExecutorDevice for FakeDryRunDevice {
             source.to_string_lossy().to_string(),
             dest.to_string(),
         ]);
+        #[cfg(test)]
+        if self.retroarch_configuration.is_some() {
+            return Err(DeviceOperationError::other(
+                "fake RetroArch fixture refused staged source upload before helper dispatch",
+            ));
+        }
         self.remote_paths.insert(dest.to_string());
         if source.is_dir() {
             self.remote_dirs.insert(dest.to_string());
@@ -9022,6 +9077,90 @@ impl ExecutorDevice for FakeDryRunDevice {
             path.to_string(),
         ]);
         Ok(self.remote_symlinks.contains(path))
+    }
+
+    #[cfg(test)]
+    fn copy_commit_create_directory(&mut self, path: &str) -> Result<(), DeviceOperationError> {
+        self.commands.push(vec![
+            "copy_commit_create_directory".to_owned(),
+            path.to_owned(),
+        ]);
+        if self.retroarch_configuration.is_none() || !self.remote_dirs.insert(path.to_owned()) {
+            return Err(DeviceOperationError::other(
+                "fake staging directory could not be created exclusively",
+            ));
+        }
+        self.remote_paths.insert(path.to_owned());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn copy_commit_remove_empty_directory(
+        &mut self,
+        path: &str,
+    ) -> Result<(), DeviceOperationError> {
+        self.commands.push(vec![
+            "copy_commit_remove_empty_directory".to_owned(),
+            path.to_owned(),
+        ]);
+        if self.retroarch_configuration.is_none() || !self.remote_dirs.remove(path) {
+            return Err(DeviceOperationError::other(
+                "fake staging directory could not be removed exactly",
+            ));
+        }
+        self.remote_paths.remove(path);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn copy_commit_path_binding(&mut self, path: &str) -> Result<String, DeviceOperationError> {
+        let configuration = self.retroarch_configuration.as_ref().ok_or_else(|| {
+            DeviceOperationError::other("adapter does not support selected-path identity binding")
+        })?;
+        if path != configuration.parent {
+            return Err(DeviceOperationError::other(
+                "fake RetroArch configuration parent does not match the reviewed path",
+            ));
+        }
+        Ok(configuration.parent_binding.clone())
+    }
+
+    #[cfg(test)]
+    fn app_process_running_for_user(
+        &mut self,
+        package_name: &str,
+        user_id: u32,
+    ) -> Result<bool, DeviceOperationError> {
+        let configuration = self.retroarch_configuration.as_ref().ok_or_else(|| {
+            DeviceOperationError::other(
+                "adapter does not support Android process inspection for an exact user",
+            )
+        })?;
+        if package_name != configuration.package_id || user_id != configuration.user_id {
+            return Err(DeviceOperationError::other(
+                "fake RetroArch process identity does not match the reviewed target",
+            ));
+        }
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    fn copy_commit_read_retroarch_config(
+        &mut self,
+        parent: &str,
+        parent_binding: &str,
+    ) -> Result<Vec<u8>, DeviceOperationError> {
+        let configuration = self.retroarch_configuration.as_ref().ok_or_else(|| {
+            DeviceOperationError::other(
+                "adapter does not support no-follow RetroArch configuration reads",
+            )
+        })?;
+        if parent != configuration.parent || parent_binding != configuration.parent_binding {
+            return Err(DeviceOperationError::other(
+                "fake RetroArch configuration parent identity changed",
+            ));
+        }
+        Ok(configuration.original_bytes.clone())
     }
 
     fn apply_permission_operation(
