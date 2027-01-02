@@ -9085,7 +9085,11 @@ impl ExecutorDevice for FakeDryRunDevice {
             "copy_commit_create_directory".to_owned(),
             path.to_owned(),
         ]);
-        if self.retroarch_configuration.is_none() || !self.remote_dirs.insert(path.to_owned()) {
+        if self.retroarch_configuration.is_none()
+            || self.remote_paths.contains(path)
+            || self.remote_symlinks.contains(path)
+            || !self.remote_dirs.insert(path.to_owned())
+        {
             return Err(DeviceOperationError::other(
                 "fake staging directory could not be created exclusively",
             ));
@@ -9103,11 +9107,23 @@ impl ExecutorDevice for FakeDryRunDevice {
             "copy_commit_remove_empty_directory".to_owned(),
             path.to_owned(),
         ]);
-        if self.retroarch_configuration.is_none() || !self.remote_dirs.remove(path) {
+        let directory_prefix = format!("{}/", path.trim_end_matches('/'));
+        let has_descendants = |paths: &HashSet<String>| {
+            paths
+                .iter()
+                .any(|candidate| candidate != path && candidate.starts_with(&directory_prefix))
+        };
+        if self.retroarch_configuration.is_none()
+            || !self.remote_dirs.contains(path)
+            || has_descendants(&self.remote_paths)
+            || has_descendants(&self.remote_dirs)
+            || has_descendants(&self.remote_symlinks)
+        {
             return Err(DeviceOperationError::other(
                 "fake staging directory could not be removed exactly",
             ));
         }
+        self.remote_dirs.remove(path);
         self.remote_paths.remove(path);
         Ok(())
     }
@@ -9186,6 +9202,71 @@ impl ExecutorDevice for FakeDryRunDevice {
 
     fn force_stop_app(&mut self, package_name: &str) -> Result<(), DeviceOperationError> {
         FakeDryRunDevice::force_stop_app(self, package_name).map_err(DeviceOperationError::from)
+    }
+}
+
+#[cfg(test)]
+mod fake_copy_commit_directory_tests {
+    use super::*;
+
+    fn device_with_configuration() -> FakeDryRunDevice {
+        FakeDryRunDevice {
+            retroarch_configuration: Some(FakeRetroArchConfiguration {
+                parent: "/storage/emulated/0/RetroArch".to_owned(),
+                package_id: "com.example.retroarch".to_owned(),
+                user_id: 0,
+                parent_binding: "fake-retroarch-parent-binding-v1".to_owned(),
+                original_bytes: Vec::new(),
+            }),
+            ..FakeDryRunDevice::default()
+        }
+    }
+
+    #[test]
+    fn copy_commit_directory_creation_rejects_an_existing_file() {
+        let mut device = device_with_configuration();
+        let path = "/storage/emulated/0/RetroArch/.emuchef-stage";
+        device.remote_paths.insert(path.to_owned());
+
+        assert!(device.copy_commit_create_directory(path).is_err());
+        assert!(device.remote_paths.contains(path));
+        assert!(!device.remote_dirs.contains(path));
+    }
+
+    #[test]
+    fn copy_commit_directory_cleanup_rejects_descendants_without_removing_state() {
+        let mut device = device_with_configuration();
+        let path = "/storage/emulated/0/RetroArch/.emuchef-stage";
+        let nested_directory = format!("{path}/nested");
+        let nested_file = format!("{nested_directory}/artifact");
+        let nested_symlink = format!("{path}/nested-link");
+        let sibling_file = format!("{path}-sibling/artifact");
+        device
+            .remote_dirs
+            .extend([path.to_owned(), nested_directory.clone()]);
+        device.remote_paths.extend([
+            path.to_owned(),
+            nested_directory.clone(),
+            nested_file.clone(),
+            sibling_file.clone(),
+        ]);
+        device.remote_symlinks.insert(nested_symlink.clone());
+
+        assert!(device.copy_commit_remove_empty_directory(path).is_err());
+        assert!(device.remote_dirs.contains(path));
+        assert!(device.remote_paths.contains(path));
+        assert!(device.remote_dirs.contains(&nested_directory));
+        assert!(device.remote_paths.contains(&nested_file));
+        assert!(device.remote_symlinks.contains(&nested_symlink));
+
+        device.remote_dirs.remove(&nested_directory);
+        device.remote_paths.remove(&nested_directory);
+        device.remote_paths.remove(&nested_file);
+        device.remote_symlinks.remove(&nested_symlink);
+        assert!(device.copy_commit_remove_empty_directory(path).is_ok());
+        assert!(!device.remote_dirs.contains(path));
+        assert!(!device.remote_paths.contains(path));
+        assert!(device.remote_paths.contains(&sibling_file));
     }
 }
 
