@@ -368,7 +368,7 @@ impl FinishedOperation {
     }
 
     /// Builds a no-change result for testing the backup-waiver review lifecycle.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn test_backup_failure(
         operation_id: &str,
         evidence: super::configuration_apply::ConfigurationBackupFailureEvidence,

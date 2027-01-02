@@ -2,9 +2,12 @@
 
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::Path,
 };
+
+#[cfg(unix)]
+use std::io::Read;
 
 use serde::{Deserialize, Serialize};
 
@@ -167,7 +170,7 @@ pub(super) fn capture_original(
 }
 
 /// Reopens an original only after its exact operation, target identity, and bytes verify.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn reopen_original(
     state_root: &Path,
     operation_id: &str,

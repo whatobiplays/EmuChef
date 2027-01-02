@@ -1197,7 +1197,7 @@ fn configuration_finished_output(
 
 /// Prepares a reviewed configuration effect from the frozen plan and selected device identity.
 /// Tests may omit the identity only when they use the isolated fake adapter.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn prepare_effect_with_identity(
     request: ApplyRequest,
     adb_path: PathBuf,
@@ -1223,6 +1223,7 @@ fn prepare_effect_with_preference(
     external_sandbox_root: Option<&Path>,
     backup_preference: BackupPreference,
 ) -> Result<ConfigurationApplyEffect, &'static str> {
+    let restoring_original = request.restore_original_operation_id.is_some();
     let format = RequestFormat::parse(&request.format).ok_or("unsupported configuration format")?;
     if request.writers.len() > MAX_WRITERS
         || (request.restore_original_operation_id.is_some() && !request.writers.is_empty())
@@ -1416,15 +1417,6 @@ fn prepare_effect_with_preference(
         return Err("writer provenance conflicts with the prepared configuration target");
     }
 
-    let base = if prepared.operation == "replace" {
-        prepared
-            .original_bytes
-            .clone()
-            .ok_or("captured existing configuration bytes are missing")?
-    } else {
-        crate::executor::retroarch_config_write_artifact_bytes(&artifact)
-            .map_err(|_| "generated configuration base bytes are invalid")?
-    };
     if format == RequestFormat::KeyValueV1
         && request.required_paths.iter().any(|path| {
             path.len() != 1
@@ -1438,18 +1430,32 @@ fn prepare_effect_with_preference(
             .map_err(compose_error_message)?;
     }
 
-    let composed = super::configuration_document::compose_document(
-        format.composer_format(),
-        &base,
-        &compose_writes,
-    )
-    .map_err(compose_error_message)?;
-    super::configuration_document::validate_required_properties(
-        format.composer_format(),
-        &composed,
-        &request.required_paths,
-    )
-    .map_err(compose_error_message)?;
+    let base = if prepared.operation == "replace" {
+        prepared
+            .original_bytes
+            .clone()
+            .ok_or("captured existing configuration bytes are missing")?
+    } else {
+        crate::executor::retroarch_config_write_artifact_bytes(&artifact)
+            .map_err(|_| "generated configuration base bytes are invalid")?
+    };
+    let composed = if restoring_original {
+        base.clone()
+    } else {
+        let composed = super::configuration_document::compose_document(
+            format.composer_format(),
+            &base,
+            &compose_writes,
+        )
+        .map_err(compose_error_message)?;
+        super::configuration_document::validate_required_properties(
+            format.composer_format(),
+            &composed,
+            &request.required_paths,
+        )
+        .map_err(compose_error_message)?;
+        composed
+    };
 
     let step = plan
         .steps
@@ -1501,14 +1507,18 @@ fn prepare_effect_with_preference(
         .filter(|writer| writer.sensitive)
         .map(|writer| writer.write.path.clone())
         .collect::<Vec<_>>();
-    let changes = super::configuration_document::review_changes(
-        format.composer_format(),
-        &base,
-        &composed,
-        &compose_writes,
-        &sensitive_paths,
-    )
-    .map_err(compose_error_message)?;
+    let changes = if restoring_original {
+        Vec::new()
+    } else {
+        super::configuration_document::review_changes(
+            format.composer_format(),
+            &base,
+            &composed,
+            &compose_writes,
+            &sensitive_paths,
+        )
+        .map_err(compose_error_message)?
+    };
     let preview_spans = changes
         .iter()
         .map(|change| {
@@ -3270,7 +3280,30 @@ value"
     }
 
     #[cfg(unix)]
+    fn fake_configuration_effect_with_preference(
+        backup_preference: BackupPreference,
+    ) -> (tempfile::TempDir, ConfigurationApplyEffect) {
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let effect = fake_configuration_effect_in_with_preference(&temporary, backup_preference);
+        (temporary, effect)
+    }
+
+    #[cfg(unix)]
     fn fake_configuration_effect_in(temporary: &tempfile::TempDir) -> ConfigurationApplyEffect {
+        fake_configuration_effect_in_with_preference(
+            temporary,
+            BackupPreference {
+                enabled: false,
+                revision: 0,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    fn fake_configuration_effect_in_with_preference(
+        temporary: &tempfile::TempDir,
+        backup_preference: BackupPreference,
+    ) -> ConfigurationApplyEffect {
         use crate::planner::TargetDeviceBinding;
 
         let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
@@ -3300,11 +3333,12 @@ value"
             }],
         };
         let sandbox_root = temporary.path().join("configuration-sandbox");
-        prepare_effect_with_identity(
+        prepare_effect_with_preference(
             request,
             PathBuf::from("test-only-adb"),
             None,
             Some(&sandbox_root),
+            backup_preference,
         )
         .expect("prepare fake configuration target")
     }
@@ -3832,10 +3866,25 @@ value"
     fn composed_configuration_is_reviewed_staged_and_receipted_from_verified_fake_readback() {
         use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
         use crate::planner::TargetDeviceBinding;
+        use std::os::unix::fs::PermissionsExt;
 
         const RECIPE_ID: &str = "app.retroarch.provision";
 
         let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let state_root = temporary.path().join("engine-state");
+        fs::create_dir(&state_root).expect("create Engine state root");
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700))
+            .expect("make the test Engine root private");
+        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
+        let backup_preference = BackupPreference {
+            enabled: false,
+            revision: 1,
+        };
+        assert_eq!(
+            super::super::recovery_originals::update_preference(&state_root, false, true)
+                .expect("persist the matching backup opt-out"),
+            backup_preference
+        );
         let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
         plan.target_device = Some(TargetDeviceBinding {
             serial: "configuration-fake-device".to_owned(),
@@ -3936,11 +3985,12 @@ value"
             }],
         };
         let sandbox_root = temporary.path().join("configuration-sandbox");
-        let effect = prepare_effect_with_identity(
+        let effect = prepare_effect_with_preference(
             request,
             PathBuf::from("test-only-adb"),
             None,
             Some(&sandbox_root),
+            backup_preference,
         )
         .expect("compose the frozen plan through the normal preparation path");
         let destination = effect.destination.clone();
@@ -4027,8 +4077,6 @@ value"
             )
             .is_ok()
         );
-        let state_root = temporary.path().join("engine-state");
-        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
         let locked = crate::engine::LockedState {
             safety,
             _root: ResolvedRoot::for_test(state_root.clone(), false),
@@ -4506,18 +4554,185 @@ value"
 
     #[cfg(unix)]
     #[test]
+    fn verified_restore_uses_saved_original_and_rejects_a_stale_target() {
+        use crate::configuration_backups::ConfigurationBackupContext;
+        use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temporary, seed) = fake_configuration_effect();
+        let sandbox_root = temporary.path().join("configuration-sandbox");
+        let target = sandbox_root
+            .join("device")
+            .join(seed.destination.trim_start_matches('/'));
+        fs::create_dir_all(target.parent().expect("configuration target parent"))
+            .expect("create fake configuration target parent");
+        let malformed_current = b"this is not a configuration assignment\n";
+        fs::write(&target, malformed_current).expect("write malformed current target");
+
+        let state_root = temporary.path().join("engine-state");
+        fs::create_dir(&state_root).expect("create Engine state root");
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700))
+            .expect("make the test Engine root private");
+        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
+        let backup_preference = BackupPreference {
+            enabled: false,
+            revision: 1,
+        };
+        assert_eq!(
+            super::super::recovery_originals::update_preference(&state_root, false, true)
+                .expect("persist the matching backup opt-out"),
+            backup_preference
+        );
+
+        let mut restore_plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        restore_plan.target_device = Some(crate::planner::TargetDeviceBinding {
+            serial: "configuration-fake-device".to_owned(),
+            manufacturer: None,
+            model: None,
+            android_api_level: None,
+        });
+        let step = restore_plan
+            .steps
+            .first_mut()
+            .expect("one configuration step");
+        let crate::planner::ExecutionParamValue::Literal { value } =
+            step.params.get_mut("source").expect("configuration source")
+        else {
+            panic!("configuration source is a literal");
+        };
+        value["operation"] = Value::String("replace".to_owned());
+        let crate::planner::ExecutionParamValue::Literal { value: policy } = step
+            .params
+            .get_mut("copy_policy")
+            .expect("configuration copy policy")
+        else {
+            panic!("configuration copy policy is a literal");
+        };
+        *policy = Value::String("replace".to_owned());
+
+        let restore_operation_id = "restore-original-test";
+        let request = ApplyRequest {
+            format: "key_value/v1".to_owned(),
+            plan: serde_json::to_value(&restore_plan).expect("serialize reviewed plan"),
+            authority_digest: "test-authority".to_owned(),
+            required_paths: Vec::new(),
+            restore_original_operation_id: Some(restore_operation_id.to_owned()),
+            writers: Vec::new(),
+        };
+        let mut effect = prepare_effect_with_preference(
+            request,
+            PathBuf::from("test-only-adb"),
+            None,
+            Some(&sandbox_root),
+            backup_preference,
+        )
+        .expect("prepare restore without parsing the current target");
+        assert_eq!(effect.operation, "replace");
+        assert_eq!(
+            effect.precondition["sha256"],
+            crate::runtime_configuration::sha256_hex(malformed_current)
+        );
+        assert_eq!(
+            effect.precondition["byteLength"],
+            malformed_current.len() as u64
+        );
+
+        let original = b"video_threaded = true\n";
+        let context = ConfigurationBackupContext {
+            device_handle: &effect.device_serial,
+            runtime_generation: 1,
+            attempt_sequence: 1,
+            package_id: &effect.package_id,
+            target_path: &effect.destination,
+            operation: "replace",
+        };
+        super::super::recovery_originals::capture_original(
+            &state_root,
+            restore_operation_id,
+            &context,
+            original,
+        )
+        .expect("store the verified restore source");
+        let verified = super::super::recovery_originals::reopen_original_for_target(
+            &state_root,
+            restore_operation_id,
+            &effect.recovery_original_target(),
+        )
+        .expect("verify the restore source against the selected target");
+        effect
+            .use_recovery_original(verified)
+            .expect("bind the verified original to the restore review");
+        let artifact = effect
+            .plan
+            .steps
+            .first()
+            .expect("one configuration step")
+            .params
+            .get("source")
+            .and_then(|source| match source {
+                crate::planner::ExecutionParamValue::Literal { value } => Some(value),
+                _ => None,
+            })
+            .expect("frozen restore artifact");
+        assert_eq!(
+            crate::executor::retroarch_config_write_artifact_bytes(artifact)
+                .expect("read frozen restore bytes"),
+            original
+        );
+
+        let mut engine = Engine::open_read_only();
+        let review = engine
+            .review_effect(Effect::Configuration(Box::new(effect)))
+            .expect("review the verified original");
+        let mut consent = engine
+            .consent_to(review)
+            .expect("consent to the restore review");
+        let stale_target = b"changed after restore review\n";
+        fs::write(&target, stale_target).expect("change target after consent");
+        let locked = crate::engine::LockedState {
+            safety,
+            _root: ResolvedRoot::for_test(state_root, false),
+            legacy_roots: Vec::new(),
+        };
+        let finished = engine
+            .admit_under_exclusion(locked, &mut consent)
+            .expect("settle stale target rejection");
+        assert_eq!(
+            finished.outcome(),
+            crate::engine::reviewed::ExecutionResult::NotDispatched
+        );
+        assert!(finished.configuration_readback().is_none());
+        assert_eq!(fs::read(&target).expect("read stale target"), stale_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn configuration_local_admission_failure_reconciles_the_initial_fence() {
         use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
-        let (temporary, mut effect) = fake_configuration_effect();
+        use std::os::unix::fs::PermissionsExt;
+
+        let backup_preference = BackupPreference {
+            enabled: false,
+            revision: 1,
+        };
+        let (temporary, mut effect) = fake_configuration_effect_with_preference(backup_preference);
         add_missing_local_artifact(&mut effect.plan, &temporary.path().join("missing.apk"));
         let root = temporary.path().join("engine-state");
+        fs::create_dir(&root).expect("create Engine state root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .expect("make the test Engine root private");
+        let safety = SafetyState::initialize(&root).unwrap();
+        assert_eq!(
+            super::super::recovery_originals::update_preference(&root, false, true).unwrap(),
+            backup_preference
+        );
         let mut engine = Engine::open_read_only();
         let review = engine
             .review_effect(Effect::Configuration(Box::new(effect)))
             .unwrap();
         let mut consent = engine.consent_to(review).unwrap();
         let locked = crate::engine::LockedState {
-            safety: SafetyState::initialize(&root).unwrap(),
+            safety,
             _root: ResolvedRoot::for_test(root.clone(), false),
             legacy_roots: Vec::new(),
         };
