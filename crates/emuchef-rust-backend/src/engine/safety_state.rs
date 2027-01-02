@@ -750,6 +750,10 @@ pub(crate) struct SafetyState {
 }
 
 impl SafetyState {
+    pub(super) fn root_path(&self) -> &Path {
+        &self.root
+    }
+
     /// Creates the initial record layout before the account anchor is marked initialized.
     pub(crate) fn initialize(root: &Path) -> Result<Self, SafetyStateError> {
         create_directory_tree_durably(root)?;

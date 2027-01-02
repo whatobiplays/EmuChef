@@ -125,6 +125,11 @@ impl Engine {
 
     /// Runs an internal Engine command and keeps mutation authority inside the Engine.
     pub(crate) fn run_rom_cli(args: &[String]) -> crate::ProcessOutput {
+        if args.first().map(String::as_str) == Some("config")
+            && args.get(1).map(String::as_str) == Some("backup-preference")
+        {
+            return recovery_originals::run_preference_cli(&args[2..]);
+        }
         if args.first().map(String::as_str) == Some("setup") {
             return setup_session::run_setup_cli(&args[1..]);
         }
@@ -132,6 +137,49 @@ impl Engine {
             return setup_session::run_setup_cli(args);
         }
         rom::run_cli(args)
+    }
+
+    /// Reads the Engine-owned backup preference under the stable account lock.
+    fn configuration_backup_preference(
+        &self,
+    ) -> Result<recovery_originals::BackupPreference, EngineError> {
+        let Some(root) = root::resolve_existing_engine_root().map_err(EngineError::root)? else {
+            return Ok(recovery_originals::BackupPreference {
+                enabled: true,
+                revision: 0,
+            });
+        };
+        let locked = LockedState::open_existing(root, self.legacy_roots.clone())?;
+        recovery_originals::read_preference(locked._root.state_root())
+            .map_err(EngineError::recovery_original)
+    }
+
+    /// Changes the Engine preference only after outstanding mutation state is clear.
+    fn set_configuration_backup_preference(
+        &self,
+        enabled: bool,
+        confirmed_opt_out: bool,
+    ) -> Result<recovery_originals::BackupPreference, EngineError> {
+        let locked = self.lock_state()?;
+        locked.ensure_admission_clear()?;
+        recovery_originals::update_preference(locked._root.state_root(), enabled, confirmed_opt_out)
+            .map_err(EngineError::recovery_original)
+    }
+
+    /// Reopens one Recovery Original after matching the current device and App Target.
+    pub(super) fn read_configuration_backup_for_target(
+        &self,
+        operation_id: &str,
+        target: &crate::configuration_backups::ConfigurationBackupTarget<'_>,
+    ) -> Result<crate::configuration_backups::VerifiedConfigurationBackup, EngineError> {
+        let locked = self.lock_existing_state()?;
+        locked.ensure_admission_clear()?;
+        recovery_originals::reopen_original_for_target(
+            locked._root.state_root(),
+            operation_id,
+            target,
+        )
+        .map_err(EngineError::recovery_original)
     }
 
     /// Returns a token that execution code can poll while Engine-owned work is active.
@@ -233,6 +281,13 @@ impl EngineError {
     fn legacy_state(error: legacy_state::LegacyStateError) -> Self {
         Self {
             context: "legacy execution state is unresolved",
+            source: Box::new(error),
+        }
+    }
+
+    fn recovery_original(error: std::io::Error) -> Self {
+        Self {
+            context: "Engine configuration recovery state is unavailable",
             source: Box::new(error),
         }
     }
@@ -423,6 +478,7 @@ mod direct_copy_windows_tests;
 mod legacy_state;
 #[cfg(windows)]
 pub(crate) mod platform_sync;
+mod recovery_originals;
 mod reviewed;
 mod rom;
 mod rom_approval;

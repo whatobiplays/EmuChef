@@ -101,6 +101,12 @@ fn run_configuration_apply_cli_with_io<R: BufRead, W: Write>(
     if engine.ensure_admission_clear().is_err() {
         return setup_apply_failure(1, "Engine admission is blocked by unresolved work");
     }
+    let backup_preference = match engine.configuration_backup_preference() {
+        Ok(preference) => preference,
+        Err(_) => {
+            return setup_apply_failure(1, "Engine configuration backup preference is unavailable")
+        }
+    };
     let catalog = match CatalogSnapshot::legacy_local(&options.catalog_root) {
         Ok(catalog) => catalog,
         Err(_) => return setup_apply_failure(1, "Catalog source is unavailable"),
@@ -164,12 +170,13 @@ fn run_configuration_apply_cli_with_io<R: BufRead, W: Write>(
         session: &mut observe,
         storage: &mut observe_storage,
     };
-    let prepared = match prepare_confirmed_setup_from_admitted_session(
+    let prepared = match prepare_confirmed_setup_from_admitted_session_with_restore(
         options.configuration_root.clone(),
         UserConfigurationSource::Reference(options.saved_reference.clone()),
         &catalog,
         &admitted,
         session,
+        request.restore_original_operation_id.as_deref(),
         (input, output, None),
         &mut observations,
     ) {
@@ -215,6 +222,7 @@ fn run_configuration_apply_cli_with_io<R: BufRead, W: Write>(
         &selected_serial,
         &catalog_sha256,
         &options,
+        backup_preference,
         &mut root_probe,
         &mut revalidate_setup,
         &mut app_process_probe,
@@ -239,10 +247,11 @@ pub(super) fn run_prepared_configuration_apply_with<P, R, Q, B, C, A, CE, AE>(
     selected_serial: &str,
     catalog_sha256: &str,
     options: &crate::engine::configuration_apply::ApplyOptions,
+    backup_preference: super::recovery_originals::BackupPreference,
     mut root_probe: P,
     mut revalidate_setup: R,
     mut app_process_probe: Q,
-    prepare_effect: B,
+    mut prepare_effect: B,
     consent_to: C,
     admit_reviewed: A,
 ) -> crate::ProcessOutput
@@ -250,13 +259,14 @@ where
     P: FnMut(&str, &str) -> RootProbeEvidence,
     R: FnMut() -> Result<(), (&'static str, String, Value)>,
     Q: FnMut(&str, &str, u32, &crate::planner::TargetDeviceBinding) -> Result<bool, String>,
-    B: FnOnce(
+    B: FnMut(
         crate::engine::configuration_apply::ConfigurationApplyRequest,
         crate::planner::ExecutionPlan,
         &crate::runtime_configuration::PreparedConfiguration,
         &crate::runtime_configuration::CurrentProfileConfirmation,
         &str,
         PathBuf,
+        super::recovery_originals::BackupPreference,
     )
         -> Result<crate::engine::configuration_apply::ConfigurationApplyEffect, &'static str>,
     C: FnMut(
@@ -268,6 +278,7 @@ where
         &mut super::reviewed::Consent,
     ) -> Result<super::reviewed::FinishedOperation, AE>,
 {
+    let restore_original_operation_id = request.restore_original_operation_id.clone();
     let Some(device_plan_parts) = prepared.device_plan_parts.as_ref() else {
         return setup_apply_failure(1, "configuration_write_route_unavailable");
     };
@@ -299,6 +310,8 @@ where
         prepared,
         confirmation,
         runtime_availability.clone(),
+        backup_preference.enabled,
+        restore_original_operation_id.as_deref(),
     ) {
         Ok(planned) => planned,
         Err(error) => return setup_apply_failure(1, error.code()),
@@ -334,17 +347,30 @@ where
     if target_device.serial != selected_serial {
         return setup_apply_failure(1, "configuration_write_route_unavailable");
     }
-    let effect = match prepare_effect(
+    let request_for_waiver = request.clone();
+    let plan_for_waiver = plan.clone();
+    let mut effect = match prepare_effect(
         request,
         plan,
         prepared,
         confirmation,
         catalog_sha256,
         options.adb_path.clone(),
+        backup_preference,
     ) {
         Ok(effect) => effect,
         Err(message) => return setup_apply_failure(1, message),
     };
+    if let Some(operation_id) = restore_original_operation_id.as_deref() {
+        let target = effect.recovery_original_target();
+        let original = match engine.read_configuration_backup_for_target(operation_id, &target) {
+            Ok(original) => original,
+            Err(_) => return setup_apply_failure(1, "configuration_recovery_original_unavailable"),
+        };
+        if effect.use_recovery_original(original).is_err() {
+            return setup_apply_failure(1, "configuration_recovery_original_incompatible");
+        }
+    }
     let (package_id, android_user_id) = effect.target_app_process_binding();
     let package_id = package_id.to_owned();
     if let Err((code, message, details)) = revalidate_setup() {
@@ -382,11 +408,40 @@ where
         }
         Ok(())
     };
+    let mut prepare_backup_waiver =
+        |engine: &mut crate::engine::Engine,
+         evidence: crate::engine::configuration_apply::ConfigurationBackupFailureEvidence,
+         failed_review_digest: &str| {
+            let mut effect = prepare_effect(
+                request_for_waiver.clone(),
+                plan_for_waiver.clone(),
+                prepared,
+                confirmation,
+                catalog_sha256,
+                options.adb_path.clone(),
+                backup_preference,
+            )?;
+            if let Some(operation_id) = restore_original_operation_id.as_deref() {
+                let target = effect.recovery_original_target();
+                let original = engine
+                    .read_configuration_backup_for_target(operation_id, &target)
+                    .map_err(|_| "configuration recovery original is unavailable")?;
+                effect.use_recovery_original(original)?;
+            }
+            effect.apply_backup_failure_waiver(evidence, failed_review_digest)?;
+            Ok(effect)
+        };
     crate::engine::configuration_apply::review_and_apply_with_hooks(
         engine,
         effect,
         options,
         revalidate,
+        (
+            |review, approved_digest| {
+                super::rom::confirm_configuration_review(review, approved_digest).map_err(|_| ())
+            },
+            &mut prepare_backup_waiver,
+        ),
         consent_to,
         admit_reviewed,
     )
@@ -695,7 +750,40 @@ fn prepare_confirmed_setup_from_admitted_session<R, W, F, G>(
     setup_input: UserConfigurationSource,
     catalog: &CatalogSnapshot,
     admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
+    session: SetupSession,
+    io: (
+        &mut R,
+        &mut W,
+        Option<&crate::runtime_configuration::ConfirmedExternalTemplateCapture>,
+    ),
+    observations: &mut SetupObservationCallbacks<'_, F, G>,
+) -> Result<PreparedSetupResult, (&'static str, String, Value)>
+where
+    R: BufRead,
+    W: Write,
+    F: FnMut() -> Result<SessionObservation, SessionError>,
+    G: FnMut() -> Result<Vec<DeviceVolume>, SessionError>,
+{
+    prepare_confirmed_setup_from_admitted_session_with_restore(
+        configuration_root,
+        setup_input,
+        catalog,
+        admitted,
+        session,
+        None,
+        io,
+        observations,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_confirmed_setup_from_admitted_session_with_restore<R, W, F, G>(
+    configuration_root: Option<PathBuf>,
+    setup_input: UserConfigurationSource,
+    catalog: &CatalogSnapshot,
+    admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
     mut session: SetupSession,
+    restore_original_operation_id: Option<&str>,
     io: (
         &mut R,
         &mut W,
@@ -777,6 +865,7 @@ where
             admitted,
             None,
             verified_library_template,
+            restore_original_operation_id,
         );
     let initial_prepared = match initial_prepared {
         Ok(prepared) => prepared,
@@ -835,6 +924,7 @@ where
             admitted,
             Some(&retained_templates),
             verified_library_template,
+            restore_original_operation_id,
         ) {
             Ok(prepared) => prepared,
             Err("saved_setup_blank") => {

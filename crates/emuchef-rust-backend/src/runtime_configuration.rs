@@ -353,6 +353,10 @@ pub(crate) enum RetroArchConfigurationSource {
         binding_source: BindingSource,
         operation: String,
     },
+    RecoveryOriginal {
+        recipe_id: String,
+        operation_id: String,
+    },
 }
 
 const RETROARCH_CONFIGURATION_RECIPE_IDS: [&str; 2] =
@@ -361,7 +365,9 @@ const RETROARCH_CONFIGURATION_RECIPE_IDS: [&str; 2] =
 impl RetroArchConfigurationSource {
     fn recipe_id(&self) -> &str {
         match self {
-            Self::Generated { recipe_id, .. } | Self::Uploaded { recipe_id, .. } => recipe_id,
+            Self::Generated { recipe_id, .. }
+            | Self::Uploaded { recipe_id, .. }
+            | Self::RecoveryOriginal { recipe_id, .. } => recipe_id,
         }
     }
 }
@@ -439,6 +445,9 @@ impl std::fmt::Debug for RetroArchConfigurationSource {
                 .field("path", &"[redacted]")
                 .field("binding_source", binding_source)
                 .field("operation", operation)
+                .finish(),
+            Self::RecoveryOriginal { .. } => formatter
+                .debug_struct("RecoveryOriginalRetroArchConfiguration")
                 .finish(),
         }
     }
@@ -1170,7 +1179,20 @@ fn frozen_configuration_value(
     } else {
         "disabled"
     };
-    json!({
+    let recovery_original_operation_id = if frozen
+        .source_identity
+        .get("kind")
+        .and_then(Value::as_str)
+        == Some("recovery_original")
+    {
+        frozen
+            .source_identity
+            .get("operationId")
+            .and_then(Value::as_str)
+    } else {
+        None
+    };
+    let mut artifact = json!({
         "type": "configuration_artifact",
         "schemaVersion": 1,
         "bytes": frozen.bytes,
@@ -1187,7 +1209,11 @@ fn frozen_configuration_value(
         } else {
             None
         },
-    })
+    });
+    if let Some(operation_id) = recovery_original_operation_id {
+        artifact["recoveryOriginalOperationId"] = json!(operation_id);
+    }
+    artifact
 }
 
 fn bind_frozen_configuration_to_plan(
@@ -1217,6 +1243,8 @@ fn bind_frozen_configuration_to_plan(
         Some("replace") => "replace",
         _ => return Err("configuration_operation_invalid"),
     };
+    let recovery_original =
+        artifact["sourceIdentity"]["kind"].as_str() == Some("recovery_original");
     seed_step.params.insert(
         "source".to_string(),
         crate::planner::ExecutionParamValue::Literal { value: artifact },
@@ -1228,14 +1256,20 @@ fn bind_frozen_configuration_to_plan(
         },
     );
 
+    let configuration_input_id = format!("{recipe_id}/retroarch_cfg");
+    let source_mode_input_id = format!("{recipe_id}/retroarch_cfg_source");
     for input in &mut plan.inputs {
-        if input.id == format!("{recipe_id}/retroarch_cfg") {
+        if input.id == configuration_input_id
+            || (recovery_original && input.id == source_mode_input_id)
+        {
             input.value.value = Value::Null;
             input.value.location = None;
         }
     }
     for input in &mut plan.resolved_inputs {
-        if input.key == format!("{recipe_id}/retroarch_cfg") {
+        if input.key == configuration_input_id
+            || (recovery_original && input.key == source_mode_input_id)
+        {
             input.value = None;
         }
     }
@@ -1334,17 +1368,35 @@ pub(crate) fn prepare_confirmed_saved_configuration_from_catalog(
         admitted,
         None,
         None,
+        None,
     )
 }
 
 pub(crate) fn prepare_confirmed_saved_configuration_from_catalog_with_templates(
     mut request: ConfigurationContextRequest,
-    saved: UserConfiguration,
+    mut saved: UserConfiguration,
     confirmation: &CurrentProfileConfirmation,
     admitted: &ConfirmedSavedCatalog,
     retained_templates: Option<&[ConfirmedExternalTemplateCapture]>,
     verified_library_template: Option<&ConfirmedExternalTemplateCapture>,
+    restore_original_operation_id: Option<&str>,
 ) -> Result<PreparedConfiguration, &'static str> {
+    if restore_original_operation_id.is_some() {
+        for recipe_id in RETROARCH_CONFIGURATION_RECIPE_IDS {
+            request
+                .explicit_bindings
+                .shift_remove(&format!("{recipe_id}/retroarch_cfg"));
+            request
+                .explicit_bindings
+                .shift_remove(&format!("{recipe_id}/retroarch_cfg_source"));
+            saved
+                .bindings
+                .shift_remove(&format!("{recipe_id}/retroarch_cfg"));
+            saved
+                .bindings
+                .shift_remove(&format!("{recipe_id}/retroarch_cfg_source"));
+        }
+    }
     let clear_unknown_confirmed_api_level = confirmation.facts.android_api_level.is_none();
     if clear_unknown_confirmed_api_level {
         let context = request
@@ -2110,14 +2162,17 @@ pub(crate) fn plan_configuration_with_restriction(
         configuration_backup_enabled,
         backup_waiver_digest,
         None,
+        None,
     )
 }
 
-/// Plans the current, confirmed setup with its admitted catalog and session facts.
+/// Plans the confirmed setup, using verified Recovery Original bytes for a restore.
 pub(crate) fn plan_confirmed_saved_configuration_for_apply(
     prepared: &PreparedConfiguration,
     confirmation: &CurrentProfileConfirmation,
     runtime_availability: RuntimeCapabilityAvailability,
+    configuration_backup_enabled: bool,
+    restore_original_operation_id: Option<&str>,
 ) -> Result<PlanConfigurationResult, ConfigurationContextError> {
     let mut prepared = prepared.clone();
     prepared.runtime_capability_availability = Some(runtime_availability.clone());
@@ -2126,7 +2181,48 @@ pub(crate) fn plan_confirmed_saved_configuration_for_apply(
         Some(&runtime_availability),
         false,
     );
-    plan_prepared_configuration_with_restriction(&prepared, false, false, None, Some(confirmation))
+    plan_prepared_configuration_with_restriction(
+        &prepared,
+        false,
+        configuration_backup_enabled,
+        None,
+        Some(confirmation),
+        restore_original_operation_id,
+    )
+}
+
+fn select_recovery_original_configuration_source(
+    prepared: &PreparedConfiguration,
+    operation_id: &str,
+) -> Result<RetroArchConfigurationSource, &'static str> {
+    if operation_id.trim().is_empty() {
+        return Err("configuration_recovery_original_unavailable");
+    }
+    let selected_recipe_ids = prepared
+        .selected_recipe_refs
+        .iter()
+        .filter(|recipe_id| RETROARCH_CONFIGURATION_RECIPE_IDS.contains(&recipe_id.as_str()))
+        .filter(|recipe_id| {
+            prepared
+                .expanded_recipe_refs
+                .iter()
+                .any(|expanded| expanded == *recipe_id)
+        })
+        .collect::<Vec<_>>();
+    let [recipe_id] = selected_recipe_ids.as_slice() else {
+        return Err("configuration_apply_plan_unavailable");
+    };
+    if !prepared
+        .recipes
+        .iter()
+        .any(|recipe| recipe.id == **recipe_id)
+    {
+        return Err("configuration_recipe_missing");
+    }
+    Ok(RetroArchConfigurationSource::RecoveryOriginal {
+        recipe_id: (*recipe_id).clone(),
+        operation_id: operation_id.to_owned(),
+    })
 }
 
 fn plan_prepared_configuration_with_restriction(
@@ -2135,6 +2231,7 @@ fn plan_prepared_configuration_with_restriction(
     configuration_backup_enabled: bool,
     backup_waiver_digest: Option<&str>,
     confirmation: Option<&CurrentProfileConfirmation>,
+    restore_original_operation_id: Option<&str>,
 ) -> Result<PlanConfigurationResult, ConfigurationContextError> {
     let resolved_inputs = prepared.binding_resolution.resolved_inputs.clone();
     if prepared
@@ -2153,7 +2250,13 @@ fn plan_prepared_configuration_with_restriction(
             ..Default::default()
         });
     }
-    let selected_configuration = match select_retroarch_configuration_source(&resolved_inputs) {
+    let selected_configuration = match restore_original_operation_id {
+        Some(operation_id) => {
+            select_recovery_original_configuration_source(prepared, operation_id).map(Some)
+        }
+        None => select_retroarch_configuration_source(&resolved_inputs),
+    };
+    let selected_configuration = match selected_configuration {
         Ok(source) => source,
         Err(code) => {
             let mut diagnostics = prepared.diagnostics.clone();
@@ -2233,6 +2336,25 @@ fn plan_prepared_configuration_with_restriction(
                 });
             }
         },
+        Some(RetroArchConfigurationSource::RecoveryOriginal {
+            recipe_id,
+            operation_id,
+        }) => {
+            let bytes = Vec::new();
+            let sha256 = sha256_hex(&bytes);
+            Some(FrozenRetroArchConfiguration {
+                source_identity: json!({
+                    "kind": "recovery_original",
+                    "recipeId": recipe_id,
+                    "operationId": operation_id,
+                    "sha256": sha256,
+                    "byteLength": 0,
+                }),
+                bytes,
+                sha256,
+                operation: "replace".to_owned(),
+            })
+        }
         None => None,
     };
 
@@ -2342,13 +2464,31 @@ fn plan_prepared_configuration_with_restriction(
         ));
     }
     let mut generated_input_file = None;
-    if let (Some(RetroArchConfigurationSource::Generated { recipe_id, .. }), Some(frozen)) =
-        (&selected_configuration, &frozen_configuration)
-    {
-        let temporary = create_configuration_planner_input_file(&frozen.bytes).map_err(|code| {
+    let planner_recipe = match selected_configuration.as_ref() {
+        Some(RetroArchConfigurationSource::Generated { recipe_id, .. })
+        | Some(RetroArchConfigurationSource::RecoveryOriginal { recipe_id, .. }) => Some(recipe_id),
+        _ => None,
+    };
+    if let (Some(recipe_id), Some(frozen)) = (planner_recipe, frozen_configuration.as_ref()) {
+        let recovery_original = matches!(
+            selected_configuration.as_ref(),
+            Some(RetroArchConfigurationSource::RecoveryOriginal { .. })
+        );
+        if recovery_original {
+            input.explicit_input_bindings.insert(
+                format!("{recipe_id}/retroarch_cfg_source"),
+                json!("managed"),
+            );
+        }
+        let planner_bytes: &[u8] = if recovery_original {
+            &[]
+        } else {
+            frozen.bytes.as_slice()
+        };
+        let temporary = create_configuration_planner_input_file(planner_bytes).map_err(|code| {
             ConfigurationContextError::Catalog(PlannerLoadError::new(
                 code,
-                "Generated RetroArch configuration could not be staged for planning.".to_string(),
+                "RetroArch configuration artifact could not be staged for planning.".to_string(),
             ))
         })?;
         input.explicit_input_bindings.insert(
@@ -2503,6 +2643,7 @@ fn retroarch_config_write_target_identity(
     let expected_source_kind = match selected {
         RetroArchConfigurationSource::Generated { .. } => "generated",
         RetroArchConfigurationSource::Uploaded { .. } => "uploaded",
+        RetroArchConfigurationSource::RecoveryOriginal { .. } => "recovery_original",
     };
     let frozen = frozen.ok_or("retroarch_config_create_artifact_invalid")?;
     if frozen
@@ -2513,6 +2654,18 @@ fn retroarch_config_write_target_identity(
         || frozen.source_identity.get("kind").and_then(Value::as_str) != Some(expected_source_kind)
     {
         return Err("retroarch_config_create_artifact_invalid");
+    }
+    if let RetroArchConfigurationSource::RecoveryOriginal { operation_id, .. } = selected {
+        if frozen.operation != "replace"
+            || operation_id.trim().is_empty()
+            || frozen
+                .source_identity
+                .get("operationId")
+                .and_then(Value::as_str)
+                != Some(operation_id)
+        {
+            return Err("retroarch_config_create_artifact_invalid");
+        }
     }
 
     let target_identity = retroarch_target_identity(&retroarch_app_definition(prepared)?)?;
@@ -5337,6 +5490,7 @@ fn test_prepared_retroarch_apply_context_for(
         &admitted,
         None,
         None,
+        None,
     )
     .expect("the current saved setup should retain admitted App Definitions");
     let planned = plan_prepared_configuration_with_restriction(
@@ -5345,6 +5499,7 @@ fn test_prepared_retroarch_apply_context_for(
         false,
         None,
         Some(&confirmation),
+        None,
     )
     .expect("the current prepared setup should plan");
     let mut plan = planned

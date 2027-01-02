@@ -45,7 +45,7 @@ use futures_lite::io::{AsyncRead, AsyncReadExt};
 mod windows_process;
 
 pub(crate) const OUTPUT_CAPTURE_LIMIT: usize = 4 * 1024 * 1024;
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAM_BUFFER_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]

@@ -467,10 +467,18 @@ fn configuration_write_review(step: &ExecutionStep) -> Option<ReviewConfiguratio
         "replace" => "replace",
         _ => return None,
     };
-    let source = match artifact.get("sourceIdentity")?.get("kind")?.as_str()? {
-        "generated" => "EmuChef-generated",
-        "uploaded" => "Uploaded file",
-        _ => return None,
+    let source = if artifact
+        .get("recoveryOriginalOperationId")
+        .and_then(|value| value.as_str())
+        .is_some()
+    {
+        "Verified recovery original"
+    } else {
+        match artifact.get("sourceIdentity")?.get("kind")?.as_str()? {
+            "generated" => "EmuChef-generated",
+            "uploaded" => "Uploaded file",
+            _ => return None,
+        }
     };
     let sha256 = artifact.get("sha256")?.as_str()?.to_string();
     let byte_length = artifact.get("bytes")?.as_array()?.len();
@@ -943,6 +951,31 @@ mod tests {
         assert!(!serialized.contains("private-parent-identity"));
         assert!(!serialized.contains("uploaded settings"));
         assert!(serialized.contains(&sha256));
+
+        let mut recovery_plan = plan.clone();
+        let Some(ExecutionParamValue::Literal { value }) =
+            recovery_plan.steps[0].params.get_mut("source")
+        else {
+            panic!("configuration source is not a literal artifact");
+        };
+        value["recoveryOriginalOperationId"] = serde_json::json!("config-test-1");
+        let recovery_review = project_review(&recovery_plan, &[]);
+        let recovery_action = recovery_review.features[0]
+            .sections
+            .iter()
+            .find(|section| section.kind == "copies")
+            .unwrap()
+            .actions
+            .first()
+            .unwrap();
+        assert_eq!(
+            recovery_action
+                .configuration_create
+                .as_ref()
+                .unwrap()
+                .source,
+            "Verified recovery original"
+        );
     }
 
     #[test]

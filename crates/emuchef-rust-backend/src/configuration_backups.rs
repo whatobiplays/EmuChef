@@ -1,7 +1,7 @@
 //! Private storage for original configuration files before an authorized replacement.
 
 #[cfg(unix)]
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,7 +11,7 @@ use std::{
 #[cfg(unix)]
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,6 +24,10 @@ const BACKUP_FILE_NAME: &str = "original.cfg";
 #[cfg(unix)]
 const METADATA_FILE_NAME: &str = "metadata.v2.json";
 const MAX_OPERATION_ID_LENGTH: usize = 128;
+#[cfg(unix)]
+const MAX_BACKUP_METADATA_BYTES: u64 = 16 * 1024;
+#[cfg(unix)]
+const MAX_BACKUP_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Identifies the device target and execution attempt for a replacement backup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,6 +57,23 @@ struct ConfigurationBackupMetadata<'a> {
     original_length: u64,
 }
 
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredConfigurationBackupMetadata {
+    version: u8,
+    operation_id: String,
+    operation: String,
+    device_handle: String,
+    runtime_generation: u64,
+    attempt_sequence: u64,
+    package_id: String,
+    target_path: String,
+    captured_at_unix_ms: u64,
+    original_sha256: String,
+    original_length: u64,
+}
+
 /// Stores a verified copy of the original configuration in a private,
 /// operation-specific directory. The copy and its metadata are synced before
 /// the caller can begin a replacement write.
@@ -66,6 +87,12 @@ pub fn store_configuration_backup(
 ) -> io::Result<ConfigurationBackup> {
     validate_operation_id(operation_id)?;
     validate_backup_context(context)?;
+    if original_config.len() as u64 > MAX_BACKUP_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configuration exceeds the supported backup size",
+        ));
+    }
     require_directory(app_data_root)?;
 
     let backup_root = app_data_root.join(BACKUP_DIRECTORY_NAME);
@@ -117,6 +144,12 @@ pub fn store_configuration_backup(
                 original_length: length,
             })
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if metadata.len() as u64 > MAX_BACKUP_METADATA_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "configuration backup metadata exceeds the supported size",
+                ));
+            }
             let mut metadata_file = create_private_file(&staged_metadata_path)?;
             metadata_file.write_all(&metadata)?;
             metadata_file.sync_all()?;
@@ -184,6 +217,213 @@ pub struct ConfigurationBackup {
     pub sha256: String,
     pub length: u64,
     pub captured_at_unix_ms: u64,
+}
+
+/// Original bytes whose stored metadata and digest match the requested target.
+pub struct VerifiedConfigurationBackup {
+    pub backup: ConfigurationBackup,
+    original_bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for VerifiedConfigurationBackup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VerifiedConfigurationBackup")
+            .field("operation_id", &self.backup.operation_id)
+            .field("sha256", &self.backup.sha256)
+            .field("length", &self.backup.length)
+            .field("captured_at_unix_ms", &self.backup.captured_at_unix_ms)
+            .field("original_bytes", &"[omitted]")
+            .finish()
+    }
+}
+
+/// Current device and target constraints for reopening one retained original.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfigurationBackupTarget<'a> {
+    pub device_handle: &'a str,
+    pub package_id: &'a str,
+    pub target_path: &'a str,
+    pub operation: &'a str,
+}
+
+impl VerifiedConfigurationBackup {
+    /// Returns the original bytes after the store verifies their target and digest.
+    pub fn original_bytes(&self) -> &[u8] {
+        &self.original_bytes
+    }
+}
+
+/// Reopens one private backup after checking its complete target identity and bytes.
+#[cfg(unix)]
+pub fn read_configuration_backup(
+    app_data_root: &Path,
+    operation_id: &str,
+    context: &ConfigurationBackupContext<'_>,
+) -> io::Result<VerifiedConfigurationBackup> {
+    validate_operation_id(operation_id)?;
+    validate_backup_context(context)?;
+    require_private_directory(app_data_root)?;
+
+    let backup_root = app_data_root.join(BACKUP_DIRECTORY_NAME);
+    require_private_directory(&backup_root)?;
+    let operation_directory = backup_root.join(operation_id);
+    require_private_directory(&operation_directory)?;
+
+    let metadata_path = operation_directory.join(METADATA_FILE_NAME);
+    let metadata_bytes = read_private_file(&metadata_path, MAX_BACKUP_METADATA_BYTES)?;
+    let metadata: StoredConfigurationBackupMetadata = serde_json::from_slice(&metadata_bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if metadata.version != 2
+        || metadata.operation_id != operation_id
+        || metadata.operation != context.operation
+        || metadata.device_handle != context.device_handle
+        || metadata.runtime_generation != context.runtime_generation
+        || metadata.attempt_sequence != context.attempt_sequence
+        || metadata.package_id != context.package_id
+        || metadata.target_path != context.target_path
+        || metadata.captured_at_unix_ms == 0
+        || metadata.original_sha256.len() != 64
+        || !metadata
+            .original_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || metadata.original_length > MAX_BACKUP_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored configuration backup identity is invalid",
+        ));
+    }
+
+    let path = operation_directory.join(BACKUP_FILE_NAME);
+    let original_bytes = read_private_file(&path, MAX_BACKUP_BYTES)?;
+    if original_bytes.len() as u64 != metadata.original_length
+        || digest(&original_bytes) != metadata.original_sha256
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored configuration backup failed integrity verification",
+        ));
+    }
+
+    Ok(VerifiedConfigurationBackup {
+        backup: ConfigurationBackup {
+            path,
+            metadata_path,
+            operation_id: metadata.operation_id,
+            sha256: metadata.original_sha256,
+            length: metadata.original_length,
+            captured_at_unix_ms: metadata.captured_at_unix_ms,
+        },
+        original_bytes,
+    })
+}
+
+/// Reopens one original for a fresh session after matching its stable device and file target.
+#[cfg(unix)]
+pub fn read_configuration_backup_for_target(
+    app_data_root: &Path,
+    operation_id: &str,
+    target: &ConfigurationBackupTarget<'_>,
+) -> io::Result<VerifiedConfigurationBackup> {
+    validate_operation_id(operation_id)?;
+    if target.device_handle.is_empty()
+        || target.package_id.is_empty()
+        || target.target_path.is_empty()
+        || target.operation != "replace"
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configuration recovery target identity is invalid",
+        ));
+    }
+    require_private_directory(app_data_root)?;
+    let backup_root = app_data_root.join(BACKUP_DIRECTORY_NAME);
+    require_private_directory(&backup_root)?;
+    let operation_directory = backup_root.join(operation_id);
+    require_private_directory(&operation_directory)?;
+    let metadata_path = operation_directory.join(METADATA_FILE_NAME);
+    let metadata_bytes = read_private_file(&metadata_path, MAX_BACKUP_METADATA_BYTES)?;
+    let metadata: StoredConfigurationBackupMetadata = serde_json::from_slice(&metadata_bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    validate_backup_context(&ConfigurationBackupContext {
+        device_handle: target.device_handle,
+        runtime_generation: metadata.runtime_generation,
+        attempt_sequence: metadata.attempt_sequence,
+        package_id: target.package_id,
+        target_path: target.target_path,
+        operation: target.operation,
+    })?;
+    if metadata.version != 2
+        || metadata.operation_id != operation_id
+        || metadata.operation != target.operation
+        || metadata.device_handle != target.device_handle
+        || metadata.package_id != target.package_id
+        || metadata.target_path != target.target_path
+        || metadata.runtime_generation == 0
+        || metadata.attempt_sequence == 0
+        || metadata.captured_at_unix_ms == 0
+        || metadata.original_sha256.len() != 64
+        || !metadata
+            .original_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || metadata.original_length > MAX_BACKUP_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored configuration backup identity is invalid",
+        ));
+    }
+
+    let path = operation_directory.join(BACKUP_FILE_NAME);
+    let original_bytes = read_private_file(&path, MAX_BACKUP_BYTES)?;
+    if original_bytes.len() as u64 != metadata.original_length
+        || digest(&original_bytes) != metadata.original_sha256
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored configuration backup failed integrity verification",
+        ));
+    }
+
+    Ok(VerifiedConfigurationBackup {
+        backup: ConfigurationBackup {
+            path,
+            metadata_path,
+            operation_id: metadata.operation_id,
+            sha256: metadata.original_sha256,
+            length: metadata.original_length,
+            captured_at_unix_ms: metadata.captured_at_unix_ms,
+        },
+        original_bytes,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn read_configuration_backup_for_target(
+    _app_data_root: &Path,
+    _operation_id: &str,
+    _target: &ConfigurationBackupTarget<'_>,
+) -> io::Result<VerifiedConfigurationBackup> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "private durable configuration backups are unavailable on this platform",
+    ))
+}
+
+/// Refuses to read private backup records where durable protected storage is unavailable.
+#[cfg(not(unix))]
+pub fn read_configuration_backup(
+    _app_data_root: &Path,
+    _operation_id: &str,
+    _context: &ConfigurationBackupContext<'_>,
+) -> io::Result<VerifiedConfigurationBackup> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "private durable configuration backups are unavailable on this platform",
+    ))
 }
 
 /// Return the verified operation directory for opening an existing backup.
@@ -329,6 +569,55 @@ fn require_directory(path: &Path) -> io::Result<()> {
             "app-data root must be a directory",
         ))
     }
+}
+
+#[cfg(unix)]
+fn require_private_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration recovery directory is not private",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_private_file(path: &Path, maximum_length: u64) -> io::Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file()
+        || metadata.permissions().mode() & 0o777 != 0o600
+        || metadata.len() > maximum_length
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration recovery file is not a bounded private regular file",
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(path)?;
+    let opened_metadata = file.metadata()?;
+    if !opened_metadata.is_file()
+        || opened_metadata.permissions().mode() & 0o777 != 0o600
+        || opened_metadata.len() != metadata.len()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration recovery file changed while opening",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or_default());
+    file.take(maximum_length + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > maximum_length {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration recovery file exceeds its size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 #[cfg(unix)]
@@ -491,6 +780,30 @@ mod tests {
         assert!(metadata["capturedAtUnixMs"].as_u64().unwrap() > 0);
         assert_eq!(metadata["originalSha256"], ORIGINAL_SHA256);
         assert_eq!(metadata["originalLength"], 3);
+    }
+
+    #[test]
+    fn rejects_metadata_that_exceeds_the_supported_reader_size() {
+        let root = tempdir().unwrap();
+        let device_handle = "d".repeat(super::MAX_BACKUP_METADATA_BYTES as usize);
+        let context = ConfigurationBackupContext {
+            device_handle: &device_handle,
+            runtime_generation: 7,
+            attempt_sequence: 2,
+            package_id: "com.retroarch.aarch64",
+            target_path:
+                "/storage/emulated/0/Android/data/com.retroarch.aarch64/files/retroarch.cfg",
+            operation: "replace",
+        };
+
+        let error =
+            store_configuration_backup(root.path(), "op-oversized", &context, ORIGINAL_CONFIG)
+                .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let backup_root = root.path().join("configuration-backups");
+        assert!(!backup_root.join("op-oversized").exists());
+        assert!(!backup_root.join(".staging-op-oversized").exists());
     }
 
     #[test]

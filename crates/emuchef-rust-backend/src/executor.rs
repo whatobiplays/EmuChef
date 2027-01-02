@@ -965,6 +965,7 @@ pub struct ExecutorRunner<D: ExecutorDevice = FakeDryRunDevice> {
     adapters: ExecutorAdapters<D>,
     setup_location_lease: Option<Arc<SetupLocationMutationLease>>,
     operation_fence: Option<crate::operation_fence::OperationFenceBinding>,
+    configuration_backup_root: Option<PathBuf>,
     root_preflight: RootPreflightState,
     root_preflight_failure: Option<String>,
     configuration_write_readback: Option<ConfigurationWriteReadback>,
@@ -993,6 +994,7 @@ impl Default for ExecutorRunner<FakeDryRunDevice> {
             adapters: ExecutorAdapters::default(),
             setup_location_lease: None,
             operation_fence: None,
+            configuration_backup_root: None,
             root_preflight: RootPreflightState::NotRun,
             root_preflight_failure: None,
             configuration_write_readback: None,
@@ -1064,6 +1066,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             adapters,
             setup_location_lease,
             operation_fence: None,
+            configuration_backup_root: None,
             root_preflight: RootPreflightState::NotRun,
             root_preflight_failure: None,
             configuration_write_readback: None,
@@ -1077,6 +1080,10 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         operation_fence: Option<crate::operation_fence::OperationFenceBinding>,
     ) {
         self.operation_fence = operation_fence;
+    }
+
+    pub(crate) fn set_configuration_backup_root(&mut self, root: PathBuf) {
+        self.configuration_backup_root = Some(root);
     }
 
     /// Capture the source and selected destination state for each App Target
@@ -3809,10 +3816,12 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             let original_bytes = original_config_bytes
                 .as_deref()
                 .expect("replacement captured the reviewed original bytes");
-            let app_data_root =
-                crate::configuration_backups::app_data_root_from_cache_root(&sandbox.cache_root)
-                    .map_err(|_| {
-                        qualification_failure(
+            let app_data_root = match self.configuration_backup_root.as_deref() {
+                Some(root) => root.to_path_buf(),
+                None => {
+                    crate::configuration_backups::app_data_root_from_cache_root(&sandbox.cache_root)
+                        .map_err(|_| {
+                            qualification_failure(
                 "Private configuration backup storage is unavailable; no replacement was started.",
                 configuration_backup_report(
                     config_write_report(&report_artifact,
@@ -3828,7 +3837,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     None,
                 ),
             )
-                    })?;
+                        })?
+                }
+            };
             let backup_context = crate::configuration_backups::ConfigurationBackupContext {
                 device_handle: &operation_fence.record.device_handle,
                 runtime_generation: operation_fence.record.runtime_generation,
@@ -3900,18 +3911,10 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             .map_err(|_| {
                 qualification_failure(
                     "The verified private backup could not be attached to the durable operation record; no replacement was started.",
-                    configuration_backup_report(
-                        config_write_report(&report_artifact,
-                            "backup_fence_persistence_failed",
-                            expected_authority,
-                            true,
-                            false,
-                            "not_started",
-                            &[],
-                        ),
-                        &operation_id,
-                        "failed",
-                        Some(&backup),
+                    configuration_backup_fence_persistence_failure_report(
+                        &report_artifact,
+                        expected_authority,
+                        &backup,
                     ),
                 )
             })?;
@@ -4595,10 +4598,17 @@ pub(crate) fn plan_requires_retroarch_config_write(plan: &ExecutionPlan) -> bool
                 && target_identity["target"]["location"].as_str() == Some("external_app_data")
                 && target_identity["target"]["path"].as_str() == Some("files/retroarch.cfg")
                 && artifact["sourceIdentity"]["recipeId"].as_str() == Some(step.recipe_ref.as_str())
-                && matches!(
-                    artifact["sourceIdentity"]["kind"].as_str(),
-                    Some("generated" | "uploaded")
-                )
+                && {
+                    let source_kind = artifact["sourceIdentity"]["kind"].as_str();
+                    let recovery_operation_id = artifact["sourceIdentity"]["operationId"]
+                        .as_str()
+                        .filter(|operation_id| !operation_id.trim().is_empty());
+                    matches!(source_kind, Some("generated" | "uploaded"))
+                        || (source_kind == Some("recovery_original")
+                            && recovery_operation_id.is_some()
+                            && artifact["recoveryOriginalOperationId"].as_str()
+                                == recovery_operation_id)
+                }
         })
 }
 
@@ -4866,6 +4876,28 @@ fn config_write_report(
             "warnings": cleanup_warnings,
         },
     })
+}
+
+/// Builds a report when a verified backup cannot be attached to its fence before staging.
+pub(crate) fn configuration_backup_fence_persistence_failure_report(
+    artifact: &Value,
+    expected_authority: &str,
+    backup: &crate::configuration_backups::ConfigurationBackup,
+) -> Value {
+    configuration_backup_report(
+        config_write_report(
+            artifact,
+            "backup_fence_persistence_failed",
+            expected_authority,
+            false,
+            false,
+            "not_started",
+            &[],
+        ),
+        &backup.operation_id,
+        "failed",
+        Some(backup),
+    )
 }
 
 fn configuration_backup_report(
@@ -5855,8 +5887,23 @@ pub(crate) fn retroarch_config_write_artifact_bytes(artifact: &Value) -> Result<
     let source_kind = artifact["sourceIdentity"]["kind"]
         .as_str()
         .ok_or_else(|| "Frozen RetroArch configuration source identity is missing.".to_string())?;
-    if !matches!(source_kind, "generated" | "uploaded") {
-        return Err("Frozen RetroArch configuration source identity is unsupported.".to_string());
+    match source_kind {
+        "generated" | "uploaded" => {}
+        "recovery_original" => {
+            let operation_id = artifact["sourceIdentity"]["operationId"]
+                .as_str()
+                .filter(|operation_id| !operation_id.trim().is_empty());
+            if operation_id.is_none()
+                || artifact["recoveryOriginalOperationId"].as_str() != operation_id
+            {
+                return Err("Frozen Recovery Original operation identity is invalid.".to_string());
+            }
+        }
+        _ => {
+            return Err(
+                "Frozen RetroArch configuration source identity is unsupported.".to_string(),
+            );
+        }
     }
     Ok(bytes)
 }
@@ -8712,12 +8759,54 @@ pub struct FakeDryRunDevice {
     force_stop_failures: HashMap<String, String>,
     root_preflight_result: Option<Result<(), String>>,
     root_preflight_calls: usize,
+    #[cfg(test)]
+    retroarch_configuration: Option<FakeRetroArchConfiguration>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct FakeRetroArchConfiguration {
+    parent: String,
+    package_id: String,
+    user_id: u32,
+    parent_binding: String,
+    original_bytes: Vec<u8>,
 }
 
 #[cfg(test)]
 mod copy_commit_helper_tests;
 
 impl FakeDryRunDevice {
+    /// Models an existing target and fails staged upload before helper dispatch.
+    #[cfg(all(
+        test,
+        any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        )
+    ))]
+    pub(crate) fn with_existing_retroarch_configuration(
+        destination: String,
+        package_id: String,
+        user_id: u32,
+        original_bytes: Vec<u8>,
+    ) -> Self {
+        let parent = device_parent(&destination)
+            .expect("the test configuration destination must have a parent")
+            .to_owned();
+        let mut device = Self::default();
+        device.remote_paths.insert(destination.clone());
+        device.remote_dirs.insert(parent.clone());
+        device.retroarch_configuration = Some(FakeRetroArchConfiguration {
+            parent,
+            package_id,
+            user_id,
+            parent_binding: "fake-retroarch-parent-binding-v1".to_owned(),
+            original_bytes,
+        });
+        device
+    }
+
     #[cfg(test)]
     pub fn installed_packages_mut(&mut self) -> &mut HashSet<String> {
         &mut self.installed_packages
@@ -8880,7 +8969,14 @@ impl ExecutorDevice for FakeDryRunDevice {
     }
 
     fn uses_fake_device_filesystem(&self) -> bool {
-        true
+        #[cfg(test)]
+        {
+            self.retroarch_configuration.is_none()
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 
     fn install_apk(
@@ -8902,6 +8998,12 @@ impl ExecutorDevice for FakeDryRunDevice {
             source.to_string_lossy().to_string(),
             dest.to_string(),
         ]);
+        #[cfg(test)]
+        if self.retroarch_configuration.is_some() {
+            return Err(DeviceOperationError::other(
+                "fake RetroArch fixture refused staged source upload before helper dispatch",
+            ));
+        }
         self.remote_paths.insert(dest.to_string());
         if source.is_dir() {
             self.remote_dirs.insert(dest.to_string());
@@ -8977,6 +9079,107 @@ impl ExecutorDevice for FakeDryRunDevice {
         Ok(self.remote_symlinks.contains(path))
     }
 
+    #[cfg(test)]
+    fn copy_commit_create_directory(&mut self, path: &str) -> Result<(), DeviceOperationError> {
+        self.commands.push(vec![
+            "copy_commit_create_directory".to_owned(),
+            path.to_owned(),
+        ]);
+        if self.retroarch_configuration.is_none()
+            || self.remote_paths.contains(path)
+            || self.remote_symlinks.contains(path)
+            || !self.remote_dirs.insert(path.to_owned())
+        {
+            return Err(DeviceOperationError::other(
+                "fake staging directory could not be created exclusively",
+            ));
+        }
+        self.remote_paths.insert(path.to_owned());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn copy_commit_remove_empty_directory(
+        &mut self,
+        path: &str,
+    ) -> Result<(), DeviceOperationError> {
+        self.commands.push(vec![
+            "copy_commit_remove_empty_directory".to_owned(),
+            path.to_owned(),
+        ]);
+        let directory_prefix = format!("{}/", path.trim_end_matches('/'));
+        let has_descendants = |paths: &HashSet<String>| {
+            paths
+                .iter()
+                .any(|candidate| candidate != path && candidate.starts_with(&directory_prefix))
+        };
+        if self.retroarch_configuration.is_none()
+            || !self.remote_dirs.contains(path)
+            || self.remote_symlinks.contains(path)
+            || has_descendants(&self.remote_paths)
+            || has_descendants(&self.remote_dirs)
+            || has_descendants(&self.remote_symlinks)
+        {
+            return Err(DeviceOperationError::other(
+                "fake staging directory could not be removed exactly",
+            ));
+        }
+        self.remote_dirs.remove(path);
+        self.remote_paths.remove(path);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn copy_commit_path_binding(&mut self, path: &str) -> Result<String, DeviceOperationError> {
+        let configuration = self.retroarch_configuration.as_ref().ok_or_else(|| {
+            DeviceOperationError::other("adapter does not support selected-path identity binding")
+        })?;
+        if path != configuration.parent {
+            return Err(DeviceOperationError::other(
+                "fake RetroArch configuration parent does not match the reviewed path",
+            ));
+        }
+        Ok(configuration.parent_binding.clone())
+    }
+
+    #[cfg(test)]
+    fn app_process_running_for_user(
+        &mut self,
+        package_name: &str,
+        user_id: u32,
+    ) -> Result<bool, DeviceOperationError> {
+        let configuration = self.retroarch_configuration.as_ref().ok_or_else(|| {
+            DeviceOperationError::other(
+                "adapter does not support Android process inspection for an exact user",
+            )
+        })?;
+        if package_name != configuration.package_id || user_id != configuration.user_id {
+            return Err(DeviceOperationError::other(
+                "fake RetroArch process identity does not match the reviewed target",
+            ));
+        }
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    fn copy_commit_read_retroarch_config(
+        &mut self,
+        parent: &str,
+        parent_binding: &str,
+    ) -> Result<Vec<u8>, DeviceOperationError> {
+        let configuration = self.retroarch_configuration.as_ref().ok_or_else(|| {
+            DeviceOperationError::other(
+                "adapter does not support no-follow RetroArch configuration reads",
+            )
+        })?;
+        if parent != configuration.parent || parent_binding != configuration.parent_binding {
+            return Err(DeviceOperationError::other(
+                "fake RetroArch configuration parent identity changed",
+            ));
+        }
+        Ok(configuration.original_bytes.clone())
+    }
+
     fn apply_permission_operation(
         &mut self,
         operation: PermissionOperation,
@@ -9000,6 +9203,85 @@ impl ExecutorDevice for FakeDryRunDevice {
 
     fn force_stop_app(&mut self, package_name: &str) -> Result<(), DeviceOperationError> {
         FakeDryRunDevice::force_stop_app(self, package_name).map_err(DeviceOperationError::from)
+    }
+}
+
+#[cfg(test)]
+mod fake_copy_commit_directory_tests {
+    use super::*;
+
+    fn device_with_configuration() -> FakeDryRunDevice {
+        FakeDryRunDevice {
+            retroarch_configuration: Some(FakeRetroArchConfiguration {
+                parent: "/storage/emulated/0/RetroArch".to_owned(),
+                package_id: "com.example.retroarch".to_owned(),
+                user_id: 0,
+                parent_binding: "fake-retroarch-parent-binding-v1".to_owned(),
+                original_bytes: Vec::new(),
+            }),
+            ..FakeDryRunDevice::default()
+        }
+    }
+
+    #[test]
+    fn copy_commit_directory_creation_rejects_an_existing_file() {
+        let mut device = device_with_configuration();
+        let path = "/storage/emulated/0/RetroArch/.emuchef-stage";
+        device.remote_paths.insert(path.to_owned());
+
+        assert!(device.copy_commit_create_directory(path).is_err());
+        assert!(device.remote_paths.contains(path));
+        assert!(!device.remote_dirs.contains(path));
+    }
+
+    #[test]
+    fn copy_commit_directory_cleanup_rejects_descendants_without_removing_state() {
+        let mut device = device_with_configuration();
+        let path = "/storage/emulated/0/RetroArch/.emuchef-stage";
+        let nested_directory = format!("{path}/nested");
+        let nested_file = format!("{nested_directory}/artifact");
+        let nested_symlink = format!("{path}/nested-link");
+        let sibling_file = format!("{path}-sibling/artifact");
+        device
+            .remote_dirs
+            .extend([path.to_owned(), nested_directory.clone()]);
+        device.remote_paths.extend([
+            path.to_owned(),
+            nested_directory.clone(),
+            nested_file.clone(),
+            sibling_file.clone(),
+        ]);
+        device.remote_symlinks.insert(nested_symlink.clone());
+
+        assert!(device.copy_commit_remove_empty_directory(path).is_err());
+        assert!(device.remote_dirs.contains(path));
+        assert!(device.remote_paths.contains(path));
+        assert!(device.remote_dirs.contains(&nested_directory));
+        assert!(device.remote_paths.contains(&nested_file));
+        assert!(device.remote_symlinks.contains(&nested_symlink));
+
+        device.remote_dirs.remove(&nested_directory);
+        device.remote_paths.remove(&nested_directory);
+        device.remote_paths.remove(&nested_file);
+        device.remote_symlinks.remove(&nested_symlink);
+        assert!(device.copy_commit_remove_empty_directory(path).is_ok());
+        assert!(!device.remote_dirs.contains(path));
+        assert!(!device.remote_paths.contains(path));
+        assert!(device.remote_paths.contains(&sibling_file));
+    }
+
+    #[test]
+    fn copy_commit_directory_cleanup_rejects_a_symlink_at_the_root() {
+        let mut device = device_with_configuration();
+        let path = "/storage/emulated/0/RetroArch/.emuchef-stage";
+        device.remote_dirs.insert(path.to_owned());
+        device.remote_paths.insert(path.to_owned());
+        device.remote_symlinks.insert(path.to_owned());
+
+        assert!(device.copy_commit_remove_empty_directory(path).is_err());
+        assert!(device.remote_dirs.contains(path));
+        assert!(device.remote_paths.contains(path));
+        assert!(device.remote_symlinks.contains(path));
     }
 }
 

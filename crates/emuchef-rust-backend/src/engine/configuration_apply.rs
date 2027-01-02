@@ -19,6 +19,7 @@ use crate::{
 };
 
 use super::{
+    recovery_originals::BackupPreference,
     reviewed::{CompletionEvidence, Effect, ExecutionResult, TerminalObservation},
     safety_state::OperationObligation,
     AdbIdentity, Engine, EngineError,
@@ -119,12 +120,14 @@ impl ApplyOptions {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 /// User-selected property operations. Setup and catalog authority is resolved for each invocation.
 pub(super) struct ConfigurationApplyRequest {
     version: u8,
     pub(super) writers: Vec<WriterIntent>,
+    #[serde(default)]
+    pub(super) restore_original_operation_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -153,6 +156,7 @@ struct ApplyRequest {
     authority_digest: String,
     required_paths: Vec<Vec<String>>,
     writers: Vec<WriterRequest>,
+    restore_original_operation_id: Option<String>,
 }
 
 /// One property writer with provenance derived from admitted Recipe and App Definition data.
@@ -251,6 +255,14 @@ enum ConfigurationApplyRunner {
 }
 
 impl ConfigurationApplyRunner {
+    fn set_configuration_backup_root(&mut self, root: PathBuf) {
+        match self {
+            Self::Device(runner) => runner.set_configuration_backup_root(root),
+            #[cfg(test)]
+            Self::Fake(runner) => runner.set_configuration_backup_root(root),
+        }
+    }
+
     fn prepare_copy_commit_snapshots(
         &mut self,
         plan: &mut ExecutionPlan,
@@ -318,13 +330,226 @@ pub(super) struct ConfigurationApplyEffect {
     package_id: String,
     android_user_id: u32,
     backup_mode: String,
+    backup_preference: BackupPreference,
+    restore_original_operation_id: Option<String>,
     review_writers: Vec<Value>,
+}
+
+/// Evidence from a backup failure that the Engine proved left the target unchanged.
+///
+/// The record holds digests and operation identity only. It never retains the failed report,
+/// resolved paths, or configuration bytes.
+#[derive(Debug)]
+pub(super) struct ConfigurationBackupFailureEvidence {
+    failed_operation_id: String,
+    failure_code: String,
+    failure_report_sha256: String,
+    source_kind: String,
+    source_sha256: String,
+    source_byte_length: u64,
+    target_identity_digest: String,
+    precondition_digest: String,
+    setup_authority_digest: String,
+    device_session_identity_digest: String,
+    plan_digest: String,
+    backup_preference: BackupPreference,
+    restore_original_operation_id: Option<String>,
 }
 
 impl ConfigurationApplyEffect {
     /// Returns the exact package and user whose configuration target is reviewed.
     pub(super) fn target_app_process_binding(&self) -> (&str, u32) {
         (&self.package_id, self.android_user_id)
+    }
+
+    pub(super) fn recovery_original_target(
+        &self,
+    ) -> crate::configuration_backups::ConfigurationBackupTarget<'_> {
+        crate::configuration_backups::ConfigurationBackupTarget {
+            device_handle: &self.device_serial,
+            package_id: &self.package_id,
+            target_path: &self.destination,
+            operation: "replace",
+        }
+    }
+
+    /// Validates saved bytes and freezes them for a fresh target review.
+    pub(super) fn use_recovery_original(
+        &mut self,
+        backup: crate::configuration_backups::VerifiedConfigurationBackup,
+    ) -> Result<(), &'static str> {
+        if self.operation != "replace"
+            || self.android_user_id != 0
+            || self.restore_original_operation_id.as_deref()
+                != Some(backup.backup.operation_id.as_str())
+            || backup.original_bytes().len() as u64
+                > crate::authored_models::MAX_INLINE_CONFIG_LITERAL_BYTES_PER_DOCUMENT as u64
+        {
+            return Err("recovery original does not match the current configuration target");
+        }
+        super::configuration_document::compose_document(
+            self.format.composer_format(),
+            backup.original_bytes(),
+            &[],
+        )
+        .map_err(compose_error_message)?;
+        let step = self
+            .plan
+            .steps
+            .first_mut()
+            .ok_or("configuration step is missing")?;
+        let artifact = crate::executor::retroarch_config_write_artifact_for_review(step)
+            .ok_or("frozen configuration artifact is missing")?;
+        let operation_id = backup.backup.operation_id.as_str();
+        if artifact["sourceIdentity"]["kind"].as_str() != Some("recovery_original")
+            || artifact["sourceIdentity"]["operationId"].as_str() != Some(operation_id)
+            || artifact["recoveryOriginalOperationId"].as_str() != Some(operation_id)
+        {
+            return Err("recovery original does not match the reviewed source identity");
+        }
+        crate::executor::update_retroarch_config_write_artifact_bytes(
+            step,
+            backup.original_bytes(),
+        )
+        .map_err(|_| "recovery original could not be frozen for review")?;
+        crate::executor::retroarch_config_write_artifact_for_review(step)
+            .ok_or("frozen configuration artifact is missing")?;
+        let crate::planner::ExecutionParamValue::Literal { value } = step
+            .params
+            .get_mut("source")
+            .ok_or("frozen configuration source is missing")?
+        else {
+            return Err("frozen configuration source is not a literal artifact");
+        };
+        value["recoveryOriginalOperationId"] = Value::String(backup.backup.operation_id.clone());
+        self.expected_sha256 = backup.backup.sha256.clone();
+        self.expected_byte_length = backup.backup.length;
+        self.plan_digest = crate::plan_digest::execution_plan_digest(&self.plan)
+            .map_err(|_| "recovery original review could not be encoded")?;
+        self.preview = json!({
+            "kind": "verified_recovery_original",
+            "sourceOperationId": backup.backup.operation_id,
+            "sourceSha256": backup.backup.sha256,
+            "sourceByteLength": backup.backup.length,
+            "sourceKind": "recovery_original",
+            "currentTargetSha256": self.precondition["sha256"],
+            "currentTargetByteLength": self.precondition["byteLength"],
+        });
+        self.reviewed_input_digest = digest_json(&json!({
+            "planDigest": self.plan_digest,
+            "targetIdentityDigest": self.target_identity_digest,
+            "outputSha256": self.expected_sha256,
+            "outputByteLength": self.expected_byte_length,
+            "backupPreferenceRevision": self.backup_preference.revision,
+            "restoreOriginalOperationId": backup.backup.operation_id,
+            "restoreOriginalSha256": backup.backup.sha256,
+            "writerProvenance": self.review_writers,
+        }))?;
+        self.restore_original_operation_id = Some(backup.backup.operation_id);
+        Ok(())
+    }
+
+    /// Applies a one-time waiver to a new review after an exact backup failure.
+    ///
+    /// The current effect must still describe the same source bytes, target, precondition,
+    /// setup authority, preference revision, and plan that produced the failure. The new
+    /// review contains the failed operation and a digest of its bounded report.
+    pub(super) fn apply_backup_failure_waiver(
+        &mut self,
+        evidence: ConfigurationBackupFailureEvidence,
+        failed_review_digest: &str,
+    ) -> Result<(), &'static str> {
+        let precondition_digest = digest_json(&self.precondition)?;
+        let source_kind = self
+            .plan
+            .steps
+            .first()
+            .and_then(crate::executor::retroarch_config_write_artifact_for_review)
+            .and_then(|artifact| artifact["sourceIdentity"]["kind"].as_str())
+            .ok_or("configuration source identity is unavailable")?;
+        if self.operation != "replace"
+            || self.backup_mode != "verified"
+            || !self.backup_preference.enabled
+            || self.operation_id == evidence.failed_operation_id
+            || !is_lowercase_sha256(failed_review_digest)
+            || evidence.source_kind != source_kind
+            || evidence.source_sha256 != self.expected_sha256
+            || evidence.source_byte_length != self.expected_byte_length
+            || evidence.target_identity_digest != self.target_identity_digest
+            || evidence.precondition_digest != precondition_digest
+            || evidence.setup_authority_digest != self.authority_digest
+            || evidence.device_session_identity_digest != self.device_session_identity_digest
+            || evidence.plan_digest != self.plan_digest
+            || evidence.backup_preference != self.backup_preference
+            || evidence.restore_original_operation_id != self.restore_original_operation_id
+        {
+            return Err("backup failure waiver no longer matches the reviewed configuration");
+        }
+
+        let waiver_binding = json!({
+            "failedOperationId": evidence.failed_operation_id,
+            "failedReviewDigest": failed_review_digest,
+            "failureCode": evidence.failure_code,
+            "failureReportSha256": evidence.failure_report_sha256,
+            "sourceKind": evidence.source_kind,
+            "sourceSha256": evidence.source_sha256,
+            "sourceByteLength": evidence.source_byte_length,
+            "targetIdentityDigest": evidence.target_identity_digest,
+            "preconditionDigest": evidence.precondition_digest,
+            "setupAuthorityDigest": evidence.setup_authority_digest,
+            "deviceSessionIdentityDigest": evidence.device_session_identity_digest,
+            "backupPreferenceRevision": evidence.backup_preference.revision,
+            "mode": "waived_for_this_write",
+        });
+        let waiver_digest = digest_json(&waiver_binding)?;
+        let step = self
+            .plan
+            .steps
+            .first_mut()
+            .ok_or("configuration step is missing")?;
+        let artifact = crate::executor::retroarch_config_write_artifact_for_review(step)
+            .ok_or("frozen configuration artifact is missing")?;
+        if artifact["operation"] != "replace"
+            || artifact["backupMode"] != "verified"
+            || !artifact["backupWaiverDigest"].is_null()
+        {
+            return Err("configuration backup mode changed before waiver review");
+        }
+        let crate::planner::ExecutionParamValue::Literal { value } = step
+            .params
+            .get_mut("source")
+            .ok_or("frozen configuration source is missing")?
+        else {
+            return Err("frozen configuration source is not a literal artifact");
+        };
+        value["backupMode"] = Value::String("waived".to_owned());
+        value["backupWaiverDigest"] = Value::String(waiver_digest.clone());
+
+        self.backup_mode = "waived".to_owned();
+        self.plan_digest = crate::plan_digest::execution_plan_digest(&self.plan)
+            .map_err(|_| "frozen plan could not be encoded")?;
+        let preview = self
+            .preview
+            .as_object_mut()
+            .ok_or("configuration preview is invalid")?;
+        let mut reviewed_waiver = waiver_binding;
+        reviewed_waiver["waiverDigest"] = Value::String(waiver_digest.clone());
+        preview.insert("backupFailureWaiver".to_owned(), reviewed_waiver);
+
+        let mut reviewed_input = json!({
+            "planDigest": self.plan_digest,
+            "targetIdentityDigest": self.target_identity_digest,
+            "backupPreferenceRevision": self.backup_preference.revision,
+            "outputSha256": self.expected_sha256,
+            "outputByteLength": self.expected_byte_length,
+            "writerProvenance": self.review_writers,
+            "backupFailureWaiverDigest": waiver_digest,
+        });
+        if let Some(operation_id) = &self.restore_original_operation_id {
+            reviewed_input["restoreOriginalOperationId"] = Value::String(operation_id.clone());
+        }
+        self.reviewed_input_digest = digest_json(&reviewed_input)?;
+        Ok(())
     }
 }
 
@@ -516,8 +741,10 @@ pub(super) fn prepare_effect_from_confirmed_setup(
     confirmation: &crate::runtime_configuration::CurrentProfileConfirmation,
     catalog_sha256: &str,
     adb_path: PathBuf,
+    backup_preference: BackupPreference,
 ) -> Result<ConfigurationApplyEffect, &'static str> {
-    let request = derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
+    let mut request = derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
+    bind_backup_preference(&mut request, backup_preference)?;
     let device_serial = crate::cli::parse_execution_plan_json(&request.plan)
         .map_err(|_| "frozen execution plan is invalid")?
         .target_device
@@ -527,7 +754,34 @@ pub(super) fn prepare_effect_from_confirmed_setup(
         .ok_or("frozen plan has no exact target device serial")?;
     let identity = AdbIdentity::observe(Some(&adb_path), &device_serial)
         .map_err(|_| "the selected ADB and device identity could not be verified")?;
-    prepare_effect_with_identity(request, adb_path, Some(identity), None)
+    prepare_effect_with_preference(request, adb_path, Some(identity), None, backup_preference)
+}
+
+fn bind_backup_preference(
+    request: &mut ApplyRequest,
+    preference: BackupPreference,
+) -> Result<(), &'static str> {
+    let steps = request
+        .plan
+        .get_mut("steps")
+        .and_then(Value::as_array_mut)
+        .ok_or("frozen execution plan is invalid")?;
+    let step = steps.first_mut().ok_or("configuration step is missing")?;
+    let artifact = step
+        .get_mut("params")
+        .and_then(|params| params.get_mut("source"))
+        .and_then(|source| source.get_mut("value"))
+        .filter(|artifact| artifact["type"].as_str() == Some("configuration_artifact"))
+        .ok_or("frozen configuration artifact is missing")?;
+    if artifact["operation"].as_str() == Some("replace") {
+        artifact["backupMode"] = serde_json::Value::String(if preference.enabled {
+            "verified".to_owned()
+        } else {
+            "disabled".to_owned()
+        });
+        artifact["backupWaiverDigest"] = serde_json::Value::Null;
+    }
+    Ok(())
 }
 
 fn derive_apply_request(
@@ -540,7 +794,11 @@ fn derive_apply_request(
     if !request_version_is_supported(&request) {
         return Err("unsupported configuration request version");
     }
-    if request.writers.is_empty() || request.writers.len() > MAX_WRITERS {
+    let restore_original_operation_id = request.restore_original_operation_id.clone();
+    if request.writers.len() > MAX_WRITERS
+        || (restore_original_operation_id.is_some() && !request.writers.is_empty())
+        || (restore_original_operation_id.is_none() && request.writers.is_empty())
+    {
         return Err("configuration writer set is empty or too large");
     }
     if plan.steps.len() != 1 || plan.source.expanded_recipe_refs != prepared.expanded_recipe_refs {
@@ -744,6 +1002,7 @@ fn derive_apply_request(
         authority_digest,
         required_paths,
         writers,
+        restore_original_operation_id,
     })
 }
 
@@ -779,11 +1038,20 @@ fn unique_app_definition<'a>(
 }
 
 /// Runs the production review lifecycle with injectable Engine boundaries for host tests.
+/// The confirmation callback keeps digest approval deterministic in those tests.
 pub(super) fn review_and_apply_with_hooks<C, A, CE, AE>(
     engine: &mut Engine,
     effect: ConfigurationApplyEffect,
     options: &ApplyOptions,
     mut revalidate_setup: impl FnMut() -> Result<(), String>,
+    review_hooks: (
+        impl FnMut(&super::reviewed::Review, Option<&str>) -> Result<(), ()>,
+        impl FnMut(
+            &mut Engine,
+            ConfigurationBackupFailureEvidence,
+            &str,
+        ) -> Result<ConfigurationApplyEffect, &'static str>,
+    ),
     mut consent_to: C,
     mut admit_reviewed: A,
 ) -> ProcessOutput
@@ -794,6 +1062,7 @@ where
         &mut super::reviewed::Consent,
     ) -> Result<super::reviewed::FinishedOperation, AE>,
 {
+    let (mut confirm_review, mut prepare_backup_waiver) = review_hooks;
     let review = match engine.review_effect(Effect::Configuration(Box::new(effect))) {
         Ok(review) => review,
         Err(_) => return failure(1, "configuration review could not be established"),
@@ -822,9 +1091,7 @@ where
         );
     }
 
-    if super::rom::confirm_configuration_review(&review, options.approved_digest.as_deref())
-        .is_err()
-    {
+    if confirm_review(&review, options.approved_digest.as_deref()).is_err() {
         return failure(2, "configuration review consent was not confirmed");
     }
     let mut consent = match consent_to(engine, review) {
@@ -841,7 +1108,7 @@ where
         };
         return failure(1, message);
     }
-    let finished = match admit_reviewed(engine, &mut consent) {
+    let mut finished = match admit_reviewed(engine, &mut consent) {
         Ok(finished) => finished,
         Err(_) => {
             return failure(
@@ -850,6 +1117,63 @@ where
             )
         }
     };
+    if let Some(evidence) = finished.take_backup_failure_evidence() {
+        if revalidate_setup().is_err() {
+            return failure(1, "configuration setup changed before backup waiver review");
+        }
+        let waiver_effect = match prepare_backup_waiver(engine, evidence, &review_digest) {
+            Ok(effect) => effect,
+            Err(_) => {
+                return failure(
+                    1,
+                    "backup failure waiver no longer matches the reviewed configuration",
+                )
+            }
+        };
+        if revalidate_setup().is_err() {
+            return failure(1, "configuration setup changed before backup waiver review");
+        }
+        let waiver_review =
+            match engine.review_effect(Effect::Configuration(Box::new(waiver_effect))) {
+                Ok(review) => review,
+                Err(_) => return failure(1, "configuration backup waiver review is stale"),
+            };
+        let waiver_operation_id = waiver_review.operation().operation_id().to_owned();
+        let waiver_review_digest = waiver_review.digest().to_owned();
+        if confirm_review(&waiver_review, None).is_err() {
+            return failure(2, "configuration backup waiver was not confirmed");
+        }
+        let mut waiver_consent = match consent_to(engine, waiver_review) {
+            Ok(consent) => consent,
+            Err(_) => return failure(1, "configuration backup waiver review is stale"),
+        };
+        if revalidate_setup().is_err() {
+            return failure(1, "configuration setup changed after backup waiver consent");
+        }
+        let waiver_finished = match admit_reviewed(engine, &mut waiver_consent) {
+            Ok(finished) => finished,
+            Err(_) => {
+                return failure(
+                    1,
+                    "configuration backup waiver operation could not be admitted or settled",
+                )
+            }
+        };
+        return configuration_finished_output(
+            waiver_finished,
+            &waiver_operation_id,
+            &waiver_review_digest,
+        );
+    }
+
+    configuration_finished_output(finished, &operation_id, &review_digest)
+}
+
+fn configuration_finished_output(
+    finished: super::reviewed::FinishedOperation,
+    operation_id: &str,
+    review_digest: &str,
+) -> ProcessOutput {
     match (finished.outcome(), finished.configuration_readback()) {
         (ExecutionResult::Settled, Some(readback)) => json_output(
             0,
@@ -881,14 +1205,84 @@ where
 
 /// Prepares a reviewed configuration effect from the frozen plan and selected device identity.
 /// Tests may omit the identity only when they use the isolated fake adapter.
+#[cfg(all(test, unix))]
 fn prepare_effect_with_identity(
     request: ApplyRequest,
     adb_path: PathBuf,
     adb_identity: Option<AdbIdentity>,
     external_sandbox_root: Option<&Path>,
 ) -> Result<ConfigurationApplyEffect, &'static str> {
+    prepare_effect_with_preference(
+        request,
+        adb_path,
+        adb_identity,
+        external_sandbox_root,
+        BackupPreference {
+            enabled: false,
+            revision: 0,
+        },
+    )
+}
+
+fn prepare_effect_with_preference(
+    request: ApplyRequest,
+    adb_path: PathBuf,
+    adb_identity: Option<AdbIdentity>,
+    external_sandbox_root: Option<&Path>,
+    backup_preference: BackupPreference,
+) -> Result<ConfigurationApplyEffect, &'static str> {
+    prepare_effect_with_runner_override(
+        request,
+        adb_path,
+        adb_identity,
+        external_sandbox_root,
+        backup_preference,
+        None,
+    )
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )
+))]
+fn prepare_effect_with_test_device(
+    request: ApplyRequest,
+    adb_path: PathBuf,
+    adb_identity: Option<AdbIdentity>,
+    external_sandbox_root: Option<&Path>,
+    backup_preference: BackupPreference,
+    fake_device: crate::executor::FakeDryRunDevice,
+) -> Result<ConfigurationApplyEffect, &'static str> {
+    prepare_effect_with_runner_override(
+        request,
+        adb_path,
+        adb_identity,
+        external_sandbox_root,
+        backup_preference,
+        Some(fake_device),
+    )
+}
+
+fn prepare_effect_with_runner_override(
+    request: ApplyRequest,
+    adb_path: PathBuf,
+    adb_identity: Option<AdbIdentity>,
+    external_sandbox_root: Option<&Path>,
+    backup_preference: BackupPreference,
+    fake_device_override: Option<crate::executor::FakeDryRunDevice>,
+) -> Result<ConfigurationApplyEffect, &'static str> {
+    #[cfg(not(test))]
+    let _ = fake_device_override;
+
+    let restoring_original = request.restore_original_operation_id.is_some();
     let format = RequestFormat::parse(&request.format).ok_or("unsupported configuration format")?;
-    if request.writers.is_empty() || request.writers.len() > MAX_WRITERS {
+    if request.writers.len() > MAX_WRITERS
+        || (request.restore_original_operation_id.is_some() && !request.writers.is_empty())
+        || (request.restore_original_operation_id.is_none() && request.writers.is_empty())
+    {
         return Err("configuration writer set is empty or too large");
     }
 
@@ -968,12 +1362,23 @@ fn prepare_effect_with_identity(
     } else {
         #[cfg(test)]
         {
-            let adapters = ExecutorAdapters::with_sandbox_roots(
-                runtime_root,
-                cache_root,
-                fake_device_root,
-                Vec::new(),
-            );
+            let adapters = if let Some(device) = fake_device_override {
+                ExecutorAdapters::with_device_and_sandbox_roots(
+                    device,
+                    runtime_root,
+                    cache_root,
+                    fake_device_root,
+                    Vec::new(),
+                    true,
+                )
+            } else {
+                ExecutorAdapters::with_sandbox_roots(
+                    runtime_root,
+                    cache_root,
+                    fake_device_root,
+                    Vec::new(),
+                )
+            };
             ConfigurationApplyRunner::Fake(ExecutorRunner::new(adapters))
         }
         #[cfg(not(test))]
@@ -1049,8 +1454,17 @@ fn prepare_effect_with_identity(
     let backup_mode = artifact
         .get("backupMode")
         .and_then(Value::as_str)
-        .filter(|mode| *mode == "disabled")
+        .filter(|mode| matches!(*mode, "disabled" | "verified" | "waived"))
         .ok_or("configuration backup behavior is outside this operation")?;
+    let waiver = artifact.get("backupWaiverDigest").and_then(Value::as_str);
+    if (backup_mode == "waived") != waiver.is_some()
+        || (backup_mode == "verified")
+            != (backup_preference.enabled && prepared.operation == "replace")
+        || (backup_mode == "disabled")
+            != (!backup_preference.enabled || prepared.operation == "create")
+    {
+        return Err("configuration backup preference does not match the frozen mode");
+    }
     if app_id != "retroarch" || target_id != "config" || android_user_id != 0 {
         return Err("prepared configuration target is not RetroArch config");
     }
@@ -1068,15 +1482,6 @@ fn prepare_effect_with_identity(
         return Err("writer provenance conflicts with the prepared configuration target");
     }
 
-    let base = if prepared.operation == "replace" {
-        prepared
-            .original_bytes
-            .clone()
-            .ok_or("captured existing configuration bytes are missing")?
-    } else {
-        crate::executor::retroarch_config_write_artifact_bytes(&artifact)
-            .map_err(|_| "generated configuration base bytes are invalid")?
-    };
     if format == RequestFormat::KeyValueV1
         && request.required_paths.iter().any(|path| {
             path.len() != 1
@@ -1090,18 +1495,32 @@ fn prepare_effect_with_identity(
             .map_err(compose_error_message)?;
     }
 
-    let composed = super::configuration_document::compose_document(
-        format.composer_format(),
-        &base,
-        &compose_writes,
-    )
-    .map_err(compose_error_message)?;
-    super::configuration_document::validate_required_properties(
-        format.composer_format(),
-        &composed,
-        &request.required_paths,
-    )
-    .map_err(compose_error_message)?;
+    let base = if prepared.operation == "replace" {
+        prepared
+            .original_bytes
+            .clone()
+            .ok_or("captured existing configuration bytes are missing")?
+    } else {
+        crate::executor::retroarch_config_write_artifact_bytes(&artifact)
+            .map_err(|_| "generated configuration base bytes are invalid")?
+    };
+    let composed = if restoring_original {
+        base.clone()
+    } else {
+        let composed = super::configuration_document::compose_document(
+            format.composer_format(),
+            &base,
+            &compose_writes,
+        )
+        .map_err(compose_error_message)?;
+        super::configuration_document::validate_required_properties(
+            format.composer_format(),
+            &composed,
+            &request.required_paths,
+        )
+        .map_err(compose_error_message)?;
+        composed
+    };
 
     let step = plan
         .steps
@@ -1153,14 +1572,18 @@ fn prepare_effect_with_identity(
         .filter(|writer| writer.sensitive)
         .map(|writer| writer.write.path.clone())
         .collect::<Vec<_>>();
-    let changes = super::configuration_document::review_changes(
-        format.composer_format(),
-        &base,
-        &composed,
-        &compose_writes,
-        &sensitive_paths,
-    )
-    .map_err(compose_error_message)?;
+    let changes = if restoring_original {
+        Vec::new()
+    } else {
+        super::configuration_document::review_changes(
+            format.composer_format(),
+            &base,
+            &composed,
+            &compose_writes,
+            &sensitive_paths,
+        )
+        .map_err(compose_error_message)?
+    };
     let preview_spans = changes
         .iter()
         .map(|change| {
@@ -1197,6 +1620,7 @@ fn prepare_effect_with_identity(
     let reviewed_input_digest = digest_json(&json!({
         "planDigest": plan_digest,
         "targetIdentityDigest": target_identity_digest,
+        "backupPreferenceRevision": backup_preference.revision,
         "outputSha256": expected_sha256,
         "outputByteLength": expected_byte_length,
         "writerProvenance": provenance,
@@ -1227,6 +1651,8 @@ fn prepare_effect_with_identity(
         package_id: package_id.to_owned(),
         android_user_id,
         backup_mode: backup_mode.to_owned(),
+        backup_preference,
+        restore_original_operation_id: request.restore_original_operation_id,
         review_writers: provenance,
     })
 }
@@ -1364,6 +1790,50 @@ fn digest_json(value: &Value) -> Result<String, &'static str> {
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
+fn is_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Accepts only the four backup failures reported before a replacement could change its target.
+fn verified_backup_failure_report_digest(
+    report: &Value,
+    operation_id: &str,
+    expected_sha256: &str,
+    expected_byte_length: u64,
+) -> Option<(String, String)> {
+    let outcome = report["outcome"].as_str()?;
+    if report["schemaVersion"] != 1
+        || report["operationId"].as_str() != Some(operation_id)
+        || report["operation"].as_str() != Some("replace")
+        || report["backupMode"].as_str() != Some("verified")
+        || report["backupStatus"].as_str() != Some("failed")
+        || !report["backupWaiverDigest"].is_null()
+        || report["mayHaveChanged"] != false
+        || report["verified"] != false
+        || report["appliedToDevice"] != false
+        || report["target"]["appId"].as_str() != Some("retroarch")
+        || report["target"]["targetId"].as_str() != Some("config")
+        || !matches!(
+            outcome,
+            "backup_storage_unavailable"
+                | "backup_failed"
+                | "backup_verification_failed"
+                | "backup_fence_persistence_failed"
+        )
+        || report["sha256"].as_str() != Some(expected_sha256)
+        || report["byteLength"].as_u64() != Some(expected_byte_length)
+        || !report["sourceKind"]
+            .as_str()
+            .is_some_and(|kind| !kind.is_empty())
+    {
+        return None;
+    }
+    Some((outcome.to_owned(), digest_json(report).ok()?))
+}
+
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -1403,6 +1873,20 @@ impl ConfigurationApplyEffect {
         .map_err(EngineError::safety_state)
     }
 
+    pub(super) fn revalidate_backup_preference(
+        &self,
+        state_root: &Path,
+    ) -> Result<(), EngineError> {
+        let current = super::recovery_originals::read_preference(state_root)
+            .map_err(EngineError::recovery_original)?;
+        if current != self.backup_preference {
+            return Err(EngineError::review(
+                "configuration backup preference changed after review",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn review_document(
         &self,
         _obligation: &OperationObligation,
@@ -1429,6 +1913,8 @@ impl ConfigurationApplyEffect {
                 "baseRecipeId": self.base_recipe_id,
                 "precondition": self.precondition,
                 "backupMode": self.backup_mode,
+                "backupPreferenceRevision": self.backup_preference.revision,
+                "restoreOriginalOperationId": self.restore_original_operation_id,
             },
             "configuration": {
                 "sha256": self.expected_sha256,
@@ -1437,6 +1923,50 @@ impl ConfigurationApplyEffect {
             },
             "writers": self.review_writers,
         }))
+    }
+
+    fn capture_backup_failure_evidence(
+        &self,
+        failed_operation_id: &str,
+        report: &Value,
+    ) -> Option<ConfigurationBackupFailureEvidence> {
+        if self.operation != "replace"
+            || self.backup_mode != "verified"
+            || !self.backup_preference.enabled
+        {
+            return None;
+        }
+        let (failure_code, failure_report_sha256) = verified_backup_failure_report_digest(
+            report,
+            failed_operation_id,
+            &self.expected_sha256,
+            self.expected_byte_length,
+        )?;
+        let source_kind = report["sourceKind"].as_str()?.to_owned();
+        let artifact_source_kind = self
+            .plan
+            .steps
+            .first()
+            .and_then(crate::executor::retroarch_config_write_artifact_for_review)
+            .and_then(|artifact| artifact["sourceIdentity"]["kind"].as_str())?;
+        if source_kind != artifact_source_kind {
+            return None;
+        }
+        Some(ConfigurationBackupFailureEvidence {
+            failed_operation_id: failed_operation_id.to_owned(),
+            failure_code,
+            failure_report_sha256,
+            source_kind,
+            source_sha256: self.expected_sha256.clone(),
+            source_byte_length: self.expected_byte_length,
+            target_identity_digest: self.target_identity_digest.clone(),
+            precondition_digest: digest_json(&self.precondition).ok()?,
+            setup_authority_digest: self.authority_digest.clone(),
+            device_session_identity_digest: self.device_session_identity_digest.clone(),
+            plan_digest: self.plan_digest.clone(),
+            backup_preference: self.backup_preference,
+            restore_original_operation_id: self.restore_original_operation_id.clone(),
+        })
     }
 
     pub(super) fn execute(
@@ -1449,13 +1979,17 @@ impl ConfigurationApplyEffect {
         Option<ConfigurationWriteReadback>,
         Option<super::reviewed::TerminalObservation>,
         Option<String>,
+        Option<ConfigurationBackupFailureEvidence>,
     ) {
+        self.runner
+            .set_configuration_backup_root(safety.root_path().to_path_buf());
         if self.revalidate_device_identity().is_err() {
             return (
                 ExecutionResult::NotDispatched,
                 None,
                 Some(super::reviewed::TerminalObservation::ConfigurationNotDispatched),
                 Some("configuration_device_identity_changed".to_owned()),
+                None,
             );
         }
         let path = match safety.configuration_fence_path(obligation.operation_id()) {
@@ -1466,6 +2000,7 @@ impl ConfigurationApplyEffect {
                     None,
                     Some(super::reviewed::TerminalObservation::ConfigurationNotDispatched),
                     Some("configuration_fence_unavailable".to_owned()),
+                    None,
                 )
             }
         };
@@ -1489,6 +2024,7 @@ impl ConfigurationApplyEffect {
                 no_dispatch
                     .then_some(super::reviewed::TerminalObservation::ConfigurationNotDispatched),
                 Some("configuration_fence_persistence_failed".to_owned()),
+                None,
             );
         }
         let fence_path = binding.path.clone();
@@ -1521,6 +2057,7 @@ impl ConfigurationApplyEffect {
                 None,
                 Some(terminal),
                 Some(diagnostic.to_owned()),
+                None,
             );
         }
         let no_target_change = step_started
@@ -1542,11 +2079,19 @@ impl ConfigurationApplyEffect {
                 )
             });
         if no_target_change {
+            let backup_failure = result
+                .steps
+                .first()
+                .and_then(|record| record.outputs.get("configuration_create_report"))
+                .and_then(|report| {
+                    self.capture_backup_failure_evidence(obligation.operation_id(), &report.value)
+                });
             return (
                 ExecutionResult::NotDispatched,
                 None,
                 Some(super::reviewed::TerminalObservation::ConfigurationTargetUnchanged),
                 Some("configuration_target_write_refused_without_change".to_owned()),
+                backup_failure,
             );
         }
         let Some(readback) = readback.filter(|readback| {
@@ -1562,20 +2107,27 @@ impl ConfigurationApplyEffect {
                 None,
                 None,
                 Some("configuration_write_unresolved".to_owned()),
+                None,
             );
         };
-        (ExecutionResult::Settled, Some(readback), None, None)
+        (ExecutionResult::Settled, Some(readback), None, None, None)
     }
 
     pub(super) fn not_dispatched(
         self,
         _obligation: &OperationObligation,
-    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
+    ) -> (
+        ExecutionResult,
+        Option<CompletionEvidence>,
+        Option<String>,
+        Option<ConfigurationBackupFailureEvidence>,
+    ) {
         (
             ExecutionResult::NotDispatched,
             Some(CompletionEvidence::Terminal(
                 TerminalObservation::CancelledBeforeDispatch,
             )),
+            None,
             None,
         )
     }
@@ -1592,16 +2144,40 @@ struct ConfigurationFenceTargetExpectation<'a> {
     backup_mode: &'a str,
 }
 
+/// Accepts a terminal no-write fence only when its target and any recorded backup match the review.
 fn configuration_fence_proves_no_target_change(
     record: &OperationFenceRecord,
     expected: &OperationFenceRecord,
     expected_target: &ConfigurationFenceTargetExpectation<'_>,
 ) -> bool {
+    let backup_matches = match (record.backup.as_ref(), record.target.as_ref()) {
+        (None, _) => true,
+        (Some(backup), Some(target)) => {
+            expected_target.operation == "replace"
+                && expected_target.backup_mode == "verified"
+                && target.operation == "replace"
+                && backup.operation == target.operation
+                && backup.device_handle == record.device_handle
+                && backup.package_id == target.package_id
+                && backup.target_path == target.target_path
+                && expected_target
+                    .precondition
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sha256| backup.sha256.as_str() == sha256)
+                && expected_target
+                    .precondition
+                    .get("byteLength")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|length| backup.length == length)
+        }
+        (Some(_), None) => false,
+    };
     if !record.has_same_identity(expected)
         || record.plan_digest != expected.plan_digest
         || record.phase != OperationFencePhase::RemoteQuiescent
         || !record.host_cleanup_complete
-        || record.backup.is_some()
+        || !backup_matches
     {
         return false;
     }
@@ -1669,6 +2245,7 @@ mod tests {
                     property_id: property_id.to_owned(),
                     operation: WriterIntentOperation::Set { value },
                 }],
+                restore_original_operation_id: None,
             },
             plan,
             prepared,
@@ -1842,6 +2419,7 @@ mod tests {
             authority_digest: "test-authority".to_owned(),
             required_paths: vec![vec!["video_threaded".to_owned()]],
             writers,
+            restore_original_operation_id: None,
         };
         let writer = |writer_order, priority, operation| WriterRequest {
             recipe_id: "app.retroarch.provision".to_owned(),
@@ -1935,6 +2513,7 @@ mod tests {
             plan: serde_json::to_value(&plan).expect("serialize frozen plan"),
             authority_digest: "test-authority".to_owned(),
             required_paths: vec![vec!["video threaded".to_owned()]],
+            restore_original_operation_id: None,
             writers: vec![WriterRequest {
                 recipe_id: "app.retroarch.provision".to_owned(),
                 app_id: "retroarch".to_owned(),
@@ -2320,6 +2899,145 @@ value"
         ));
     }
 
+    #[test]
+    fn no_write_settlement_accepts_only_matching_recorded_backup() {
+        let destination = "/data/user/0/com.retroarch/files/retroarch.cfg";
+        let original = b"previous exact configuration";
+        let original_sha256 = crate::runtime_configuration::sha256_hex(original);
+        let precondition = json!({
+            "status": "confirmed_existing",
+            "targetPath": destination,
+            "sha256": original_sha256,
+            "byteLength": original.len(),
+        });
+        let expected = OperationFenceRecord {
+            version: 1,
+            operation_id: "config-no-write-backup-test".to_owned(),
+            runtime_generation: 1,
+            attempt_sequence: 1,
+            device_handle: "serial-test".to_owned(),
+            plan_digest: "a".repeat(64),
+            phase: OperationFencePhase::Dispatching,
+            outcome: None,
+            host_cleanup_complete: false,
+            target: None,
+            backup: None,
+        };
+        let output_sha256 = "b".repeat(64);
+        let target = crate::operation_fence::OperationFenceTarget {
+            operation: "replace".to_owned(),
+            app_id: "retroarch".to_owned(),
+            target_id: "config".to_owned(),
+            package_id: "com.retroarch".to_owned(),
+            android_user_id: 0,
+            target_path: destination.to_owned(),
+            source_sha256: output_sha256.clone(),
+            original_file_precondition: precondition.clone(),
+            backup_mode: "verified".to_owned(),
+        };
+        let backup = crate::operation_fence::OperationFenceBackup {
+            path: "/private/backups/config-no-write-backup-test/original.cfg".to_owned(),
+            metadata_path: "/private/backups/config-no-write-backup-test/metadata.json".to_owned(),
+            operation: "replace".to_owned(),
+            device_handle: expected.device_handle.clone(),
+            package_id: "com.retroarch".to_owned(),
+            target_path: destination.to_owned(),
+            captured_at_unix_ms: 1_800_000_000_000,
+            sha256: original_sha256,
+            length: original.len() as u64,
+        };
+        let terminal = OperationFenceRecord {
+            phase: OperationFencePhase::RemoteQuiescent,
+            outcome: Some(crate::operation_fence::OperationFenceOutcome::AbortedBeforeWrite),
+            host_cleanup_complete: true,
+            target: Some(target),
+            backup: Some(backup),
+            ..expected.clone()
+        };
+        let expectation = ConfigurationFenceTargetExpectation {
+            operation: "replace",
+            destination,
+            package_id: "com.retroarch",
+            android_user_id: 0,
+            output_sha256: &output_sha256,
+            precondition: &precondition,
+            backup_mode: "verified",
+        };
+
+        assert!(configuration_fence_proves_no_target_change(
+            &terminal,
+            &expected,
+            &expectation,
+        ));
+
+        let mut unresolved = terminal.clone();
+        unresolved.phase = OperationFencePhase::Dispatching;
+        unresolved.outcome = None;
+        unresolved.host_cleanup_complete = false;
+        assert!(!configuration_fence_proves_no_target_change(
+            &unresolved,
+            &expected,
+            &expectation,
+        ));
+
+        let mut wrong_digest = terminal.clone();
+        wrong_digest.backup.as_mut().unwrap().sha256 = "0".repeat(64);
+        assert!(!configuration_fence_proves_no_target_change(
+            &wrong_digest,
+            &expected,
+            &expectation,
+        ));
+
+        let mut wrong_length = terminal.clone();
+        wrong_length.backup.as_mut().unwrap().length += 1;
+        assert!(!configuration_fence_proves_no_target_change(
+            &wrong_length,
+            &expected,
+            &expectation,
+        ));
+
+        let mut wrong_device = terminal.clone();
+        wrong_device.backup.as_mut().unwrap().device_handle = "other-device".to_owned();
+        assert!(!configuration_fence_proves_no_target_change(
+            &wrong_device,
+            &expected,
+            &expectation,
+        ));
+
+        let mut wrong_package = terminal.clone();
+        wrong_package.backup.as_mut().unwrap().package_id = "other.package".to_owned();
+        assert!(!configuration_fence_proves_no_target_change(
+            &wrong_package,
+            &expected,
+            &expectation,
+        ));
+
+        let mut wrong_target = terminal.clone();
+        wrong_target.backup.as_mut().unwrap().target_path =
+            "/data/user/0/com.retroarch/files/other.cfg".to_owned();
+        assert!(!configuration_fence_proves_no_target_change(
+            &wrong_target,
+            &expected,
+            &expectation,
+        ));
+
+        let mut wrong_operation = terminal.clone();
+        wrong_operation.backup.as_mut().unwrap().operation = "create".to_owned();
+        assert!(!configuration_fence_proves_no_target_change(
+            &wrong_operation,
+            &expected,
+            &expectation,
+        ));
+
+        let mut targetless = terminal;
+        targetless.target = None;
+        assert!(!configuration_fence_proves_no_target_change(
+            &targetless,
+            &expected,
+            &expectation,
+        ));
+    }
+
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
@@ -2366,6 +3084,7 @@ value"
             plan: serde_json::to_value(plan).expect("serialize frozen plan"),
             authority_digest: "test-authority".to_owned(),
             required_paths: Vec::new(),
+            restore_original_operation_id: None,
             writers: vec![WriterRequest {
                 recipe_id: RECIPE_ID.to_owned(),
                 app_id: "retroarch".to_owned(),
@@ -2453,10 +3172,386 @@ value"
     }
 
     #[cfg(unix)]
+    fn fake_verified_replace_effect() -> (tempfile::TempDir, ConfigurationApplyEffect) {
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let effect = fake_verified_replace_effect_in(&temporary);
+        (temporary, effect)
+    }
+
+    #[cfg(unix)]
+    fn fake_verified_replace_effect_in(temporary: &tempfile::TempDir) -> ConfigurationApplyEffect {
+        let mut effect = fake_configuration_effect_in(temporary);
+        effect.operation = "replace".to_owned();
+        effect.backup_mode = "verified".to_owned();
+        effect.backup_preference = BackupPreference {
+            enabled: true,
+            revision: 7,
+        };
+        let step = effect
+            .plan
+            .steps
+            .first_mut()
+            .expect("one configuration step");
+        let crate::planner::ExecutionParamValue::Literal { value } =
+            step.params.get_mut("source").expect("configuration source")
+        else {
+            panic!("configuration source should be a literal artifact");
+        };
+        value["operation"] = Value::String("replace".to_owned());
+        value["backupMode"] = Value::String("verified".to_owned());
+        value["backupWaiverDigest"] = Value::Null;
+        effect.plan_digest = crate::plan_digest::execution_plan_digest(&effect.plan)
+            .expect("digest the exact replacement plan");
+        effect
+    }
+
+    #[cfg(unix)]
+    fn fake_backup_failure_report(
+        effect: &ConfigurationApplyEffect,
+        operation_id: &str,
+        outcome: &str,
+    ) -> Value {
+        let artifact = crate::executor::retroarch_config_write_artifact_for_review(
+            effect.plan.steps.first().expect("one configuration step"),
+        )
+        .expect("frozen configuration artifact");
+        json!({
+            "schemaVersion": 1,
+            "operationId": operation_id,
+            "operation": "replace",
+            "outcome": outcome,
+            "sourceKind": artifact["sourceIdentity"]["kind"],
+            "sha256": effect.expected_sha256,
+            "byteLength": effect.expected_byte_length,
+            "target": { "appId": "retroarch", "targetId": "config" },
+            "mayHaveChanged": false,
+            "verified": false,
+            "appliedToDevice": false,
+            "backupMode": "verified",
+            "backupStatus": "failed",
+            "backupWaiverDigest": Value::Null,
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_failure_evidence_accepts_only_exact_unchanged_target_reports() {
+        let (temporary, effect) = fake_verified_replace_effect();
+        let operation_id = "config-failed-operation";
+        let backup = crate::configuration_backups::ConfigurationBackup {
+            path: temporary.path().join("original.cfg"),
+            metadata_path: temporary.path().join("metadata.v2.json"),
+            operation_id: operation_id.to_owned(),
+            sha256: "d".repeat(64),
+            length: 12,
+            captured_at_unix_ms: 1_800_000_000_000,
+        };
+        let artifact = crate::executor::retroarch_config_write_artifact_for_review(
+            effect.plan.steps.first().expect("one configuration step"),
+        )
+        .expect("frozen configuration artifact");
+        for outcome in [
+            "backup_storage_unavailable",
+            "backup_failed",
+            "backup_verification_failed",
+            "backup_fence_persistence_failed",
+        ] {
+            let report = if outcome == "backup_fence_persistence_failed" {
+                crate::executor::configuration_backup_fence_persistence_failure_report(
+                    artifact, "device", &backup,
+                )
+            } else {
+                fake_backup_failure_report(&effect, operation_id, outcome)
+            };
+            assert_eq!(report["mayHaveChanged"], false);
+            let evidence = effect
+                .capture_backup_failure_evidence(operation_id, &report)
+                .expect("an allowed no-change backup failure has evidence");
+            assert_eq!(evidence.failed_operation_id, operation_id);
+            assert_eq!(evidence.failure_code, outcome);
+            assert_eq!(evidence.source_sha256, effect.expected_sha256);
+            assert_eq!(evidence.source_byte_length, effect.expected_byte_length);
+            assert_eq!(evidence.backup_preference, effect.backup_preference);
+            assert_eq!(evidence.failure_report_sha256.len(), 64);
+        }
+
+        let report = fake_backup_failure_report(&effect, operation_id, "backup_failed");
+        let mut rejected = Vec::new();
+        let mut changed = report.clone();
+        changed["operationId"] = json!("different-operation");
+        rejected.push(changed);
+        let mut changed = report.clone();
+        changed["sha256"] = json!("00".repeat(32));
+        rejected.push(changed);
+        let mut changed = report.clone();
+        changed["byteLength"] = json!(effect.expected_byte_length + 1);
+        rejected.push(changed);
+        let mut changed = report.clone();
+        changed["backupMode"] = json!("disabled");
+        rejected.push(changed);
+        let mut changed = report.clone();
+        changed["backupWaiverDigest"] = json!("11".repeat(32));
+        rejected.push(changed);
+        let mut changed = report.clone();
+        changed["mayHaveChanged"] = json!(true);
+        rejected.push(changed);
+        let mut changed = report.clone();
+        changed["verified"] = json!(true);
+        rejected.push(changed);
+        let mut changed = report.clone();
+        changed["target"]["targetId"] = json!("other");
+        rejected.push(changed);
+        let mut changed = report;
+        changed["outcome"] = json!("configuration_target_write_refused_without_change");
+        rejected.push(changed);
+
+        assert!(rejected.into_iter().all(|report| {
+            effect
+                .capture_backup_failure_evidence(operation_id, &report)
+                .is_none()
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_failure_waiver_rebinds_once_to_the_exact_source_target_and_preference() {
+        let (temporary, failed_effect) = fake_verified_replace_effect();
+        let failed_operation_id = "config-failed-operation";
+        let report =
+            fake_backup_failure_report(&failed_effect, failed_operation_id, "backup_failed");
+        let evidence = failed_effect
+            .capture_backup_failure_evidence(failed_operation_id, &report)
+            .expect("failure evidence binds to the first reviewed operation");
+        let mut fresh_effect = fake_verified_replace_effect_in(&temporary);
+        assert_ne!(fresh_effect.operation_id, failed_operation_id);
+        let prior_plan_digest = fresh_effect.plan_digest.clone();
+        fresh_effect
+            .apply_backup_failure_waiver(evidence, &"ab".repeat(32))
+            .expect("matching fresh operation may present a one-time waiver review");
+
+        let artifact = crate::executor::retroarch_config_write_artifact_for_review(
+            fresh_effect
+                .plan
+                .steps
+                .first()
+                .expect("one configuration step"),
+        )
+        .expect("waived configuration artifact");
+        assert_eq!(fresh_effect.backup_mode, "waived");
+        assert_eq!(artifact["backupMode"], "waived");
+        assert!(artifact["backupWaiverDigest"]
+            .as_str()
+            .is_some_and(is_lowercase_sha256));
+        assert_ne!(fresh_effect.plan_digest, prior_plan_digest);
+        let waiver = &fresh_effect.preview["backupFailureWaiver"];
+        assert_eq!(waiver["failedOperationId"], failed_operation_id);
+        assert_eq!(waiver["sourceSha256"], fresh_effect.expected_sha256);
+        assert_eq!(
+            waiver["sourceByteLength"],
+            fresh_effect.expected_byte_length
+        );
+        assert_eq!(waiver["backupPreferenceRevision"], 7);
+        assert_eq!(waiver["mode"], "waived_for_this_write");
+        assert_eq!(waiver["failureCode"], "backup_failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_failure_waiver_rejects_changed_source_target_or_preference() {
+        let (temporary, failed_effect) = fake_verified_replace_effect();
+        let failed_operation_id = "config-failed-operation";
+        let report =
+            fake_backup_failure_report(&failed_effect, failed_operation_id, "backup_failed");
+        let make_evidence = || {
+            failed_effect
+                .capture_backup_failure_evidence(failed_operation_id, &report)
+                .expect("exact failure report")
+        };
+
+        let mut changed_source = fake_verified_replace_effect_in(&temporary);
+        changed_source.expected_sha256 = "00".repeat(32);
+        assert!(changed_source
+            .apply_backup_failure_waiver(make_evidence(), &"cd".repeat(32))
+            .is_err());
+
+        let mut changed_target = fake_verified_replace_effect_in(&temporary);
+        changed_target.target_identity_digest = "00".repeat(32);
+        assert!(changed_target
+            .apply_backup_failure_waiver(make_evidence(), &"cd".repeat(32))
+            .is_err());
+
+        let mut changed_preference = fake_verified_replace_effect_in(&temporary);
+        changed_preference.backup_preference.revision += 1;
+        assert!(changed_preference
+            .apply_backup_failure_waiver(make_evidence(), &"cd".repeat(32))
+            .is_err());
+
+        let mut reused_operation = fake_verified_replace_effect_in(&temporary);
+        reused_operation.operation_id = failed_operation_id.to_owned();
+        assert!(reused_operation
+            .apply_backup_failure_waiver(make_evidence(), &"cd".repeat(32))
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    fn run_backup_failure_waiver_confirmation_flow(
+        accept_waiver: bool,
+        stale_after_waiver_confirmation: bool,
+    ) -> (crate::ProcessOutput, usize, usize, usize, Vec<String>) {
+        let (temporary, effect) = fake_verified_replace_effect();
+        let failed_operation_id = effect.operation_id.clone();
+        let failure_report =
+            fake_backup_failure_report(&effect, &failed_operation_id, "backup_storage_unavailable");
+        let mut failure_evidence = Some(
+            effect
+                .capture_backup_failure_evidence(&failed_operation_id, &failure_report)
+                .expect("the synthetic report matches an unchanged-target backup failure"),
+        );
+        let options = ApplyOptions {
+            request_path: PathBuf::from("request.json"),
+            catalog_root: temporary.path().to_path_buf(),
+            configuration_root: None,
+            saved_reference: "saved-test-setup".to_owned(),
+            serial: "configuration-fake-device".to_owned(),
+            adb_path: PathBuf::from("fake-adb"),
+            review_only: false,
+            approved_digest: None,
+        };
+        let mut revalidation_calls = 0;
+        let mut confirmation_calls = 0;
+        let mut admission_calls = 0;
+        let mut review_digests = Vec::new();
+        let mut engine = crate::engine::Engine::open_read_only();
+        let output = review_and_apply_with_hooks(
+            &mut engine,
+            effect,
+            &options,
+            || {
+                revalidation_calls += 1;
+                if stale_after_waiver_confirmation && revalidation_calls == 4 {
+                    Err("setup changed after waiver confirmation".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            (
+                |review, approved_digest| {
+                    confirmation_calls += 1;
+                    assert_eq!(approved_digest, None);
+                    review_digests.push(review.digest().to_owned());
+                    if confirmation_calls == 2 && !accept_waiver {
+                        return Err(());
+                    }
+                    let digest = review.digest().to_owned();
+                    super::super::rom::confirm_configuration_review(review, Some(&digest))
+                        .map_err(|_| ())
+                },
+                |_engine, evidence, failed_review_digest| {
+                    let mut waiver_effect = fake_verified_replace_effect_in(&temporary);
+                    waiver_effect
+                        .apply_backup_failure_waiver(evidence, failed_review_digest)
+                        .map_err(|_| "backup failure evidence must match the fresh effect")?;
+                    Ok(waiver_effect)
+                },
+            ),
+            |engine, review| engine.consent_to(review),
+            |_engine, _consent| -> Result<super::super::reviewed::FinishedOperation, String> {
+                admission_calls += 1;
+                if admission_calls == 1 {
+                    Ok(
+                        super::super::reviewed::FinishedOperation::test_backup_failure(
+                            &failed_operation_id,
+                            failure_evidence
+                                .take()
+                                .expect("the first admission supplies failure evidence once"),
+                        ),
+                    )
+                } else {
+                    Err("test stops at the second admission boundary".to_owned())
+                }
+            },
+        );
+
+        (
+            output,
+            revalidation_calls,
+            confirmation_calls,
+            admission_calls,
+            review_digests,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_failure_waiver_requires_fresh_confirmation_and_current_setup() {
+        let (
+            accepted,
+            accepted_revalidations,
+            accepted_confirmations,
+            accepted_admissions,
+            digests,
+        ) = run_backup_failure_waiver_confirmation_flow(true, false);
+        assert_eq!(accepted.exit_code, 1);
+        assert!(accepted
+            .stderr
+            .contains("configuration backup waiver operation could not be admitted or settled"));
+        assert_eq!(accepted_revalidations, 4);
+        assert_eq!(accepted_confirmations, 2);
+        assert_eq!(accepted_admissions, 2);
+        assert_eq!(digests.len(), 2);
+        assert_ne!(digests[0], digests[1]);
+
+        let (declined, _, declined_confirmations, declined_admissions, _) =
+            run_backup_failure_waiver_confirmation_flow(false, false);
+        assert_eq!(declined.exit_code, 2);
+        assert_eq!(declined_confirmations, 2);
+        assert_eq!(declined_admissions, 1);
+
+        let (stale, stale_revalidations, stale_confirmations, stale_admissions, _) =
+            run_backup_failure_waiver_confirmation_flow(true, true);
+        assert_eq!(stale.exit_code, 1);
+        assert!(stale
+            .stderr
+            .contains("configuration setup changed after backup waiver consent"));
+        assert_eq!(stale_revalidations, 4);
+        assert_eq!(stale_confirmations, 2);
+        assert_eq!(stale_admissions, 1);
+    }
+
+    #[cfg(unix)]
     fn fake_configuration_effect() -> (tempfile::TempDir, ConfigurationApplyEffect) {
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let effect = fake_configuration_effect_in(&temporary);
+        (temporary, effect)
+    }
+
+    #[cfg(unix)]
+    fn fake_configuration_effect_with_preference(
+        backup_preference: BackupPreference,
+    ) -> (tempfile::TempDir, ConfigurationApplyEffect) {
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let effect = fake_configuration_effect_in_with_preference(&temporary, backup_preference);
+        (temporary, effect)
+    }
+
+    #[cfg(unix)]
+    fn fake_configuration_effect_in(temporary: &tempfile::TempDir) -> ConfigurationApplyEffect {
+        fake_configuration_effect_in_with_preference(
+            temporary,
+            BackupPreference {
+                enabled: false,
+                revision: 0,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    fn fake_configuration_effect_in_with_preference(
+        temporary: &tempfile::TempDir,
+        backup_preference: BackupPreference,
+    ) -> ConfigurationApplyEffect {
         use crate::planner::TargetDeviceBinding;
 
-        let temporary = tempfile::tempdir().expect("temporary configuration test root");
         let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
         plan.target_device = Some(TargetDeviceBinding {
             serial: "configuration-fake-device".to_owned(),
@@ -2469,6 +3564,7 @@ value"
             plan: serde_json::to_value(plan).expect("serialize frozen plan"),
             authority_digest: "test-authority".to_owned(),
             required_paths: Vec::new(),
+            restore_original_operation_id: None,
             writers: vec![WriterRequest {
                 recipe_id: "app.retroarch.provision".to_owned(),
                 app_id: "retroarch".to_owned(),
@@ -2483,14 +3579,14 @@ value"
             }],
         };
         let sandbox_root = temporary.path().join("configuration-sandbox");
-        let effect = prepare_effect_with_identity(
+        prepare_effect_with_preference(
             request,
             PathBuf::from("test-only-adb"),
             None,
             Some(&sandbox_root),
+            backup_preference,
         )
-        .expect("prepare fake configuration target");
-        (temporary, effect)
+        .expect("prepare fake configuration target")
     }
 
     fn fake_root_probe_for_route(
@@ -2634,10 +3730,20 @@ value"
             selected_serial,
             &catalog_sha256,
             &review_options,
+            BackupPreference {
+                enabled: false,
+                revision: 0,
+            },
             review_probe,
             review_revalidate,
             review_process_probe,
-            |request, plan, prepared, confirmation, catalog_sha256, adb_path| {
+            |request,
+             plan,
+             prepared,
+             confirmation,
+             catalog_sha256,
+             adb_path,
+             _backup_preference| {
                 let derived =
                     derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
                 prepare_effect_with_identity(derived, adb_path, None, Some(&sandbox_root))
@@ -2711,10 +3817,20 @@ value"
             selected_serial,
             &catalog_sha256,
             &approval_options,
+            BackupPreference {
+                enabled: false,
+                revision: 0,
+            },
             approval_probe,
             revalidate,
             approval_process_probe,
-            |request, plan, prepared, confirmation, catalog_sha256, adb_path| {
+            |request,
+             plan,
+             prepared,
+             confirmation,
+             catalog_sha256,
+             adb_path,
+             _backup_preference| {
                 let derived =
                     derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
                 prepare_effect_with_identity(derived, adb_path, None, Some(&sandbox_root))
@@ -2789,10 +3905,20 @@ value"
             selected_serial,
             &catalog_sha256,
             &app_running_options,
+            BackupPreference {
+                enabled: false,
+                revision: 0,
+            },
             app_running_probe,
             revalidate,
             app_process_probe,
-            |request, plan, prepared, confirmation, catalog_sha256, adb_path| {
+            |request,
+             plan,
+             prepared,
+             confirmation,
+             catalog_sha256,
+             adb_path,
+             _backup_preference| {
                 let derived =
                     derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
                 prepare_effect_with_identity(derived, adb_path, None, Some(&sandbox_root))
@@ -2881,10 +4007,14 @@ value"
             selected_serial,
             &catalog_sha256,
             &options,
+            BackupPreference {
+                enabled: false,
+                revision: 0,
+            },
             root_probe,
             revalidate,
             process_probe,
-            |_, _, _, _, _, _| {
+            |_, _, _, _, _, _, _| {
                 prepare_effect_calls.set(prepare_effect_calls.get() + 1);
                 Err("unresolved prerequisite must stop before effect preparation")
             },
@@ -2949,10 +4079,20 @@ value"
             selected_serial,
             &catalog_sha256,
             &options,
+            BackupPreference {
+                enabled: false,
+                revision: 0,
+            },
             root_probe,
             revalidate,
             process_probe,
-            |request, plan, prepared, confirmation, catalog_sha256, adb_path| {
+            |request,
+             plan,
+             prepared,
+             confirmation,
+             catalog_sha256,
+             adb_path,
+             _backup_preference| {
                 let derived =
                     derive_apply_request(request, plan, prepared, confirmation, catalog_sha256)?;
                 prepare_effect_with_identity(derived, adb_path, None, Some(&sandbox_root))
@@ -2972,10 +4112,25 @@ value"
     fn composed_configuration_is_reviewed_staged_and_receipted_from_verified_fake_readback() {
         use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
         use crate::planner::TargetDeviceBinding;
+        use std::os::unix::fs::PermissionsExt;
 
         const RECIPE_ID: &str = "app.retroarch.provision";
 
         let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let state_root = temporary.path().join("engine-state");
+        fs::create_dir(&state_root).expect("create Engine state root");
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700))
+            .expect("make the test Engine root private");
+        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
+        let backup_preference = BackupPreference {
+            enabled: false,
+            revision: 1,
+        };
+        assert_eq!(
+            super::super::recovery_originals::update_preference(&state_root, false, true)
+                .expect("persist the matching backup opt-out"),
+            backup_preference
+        );
         let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
         plan.target_device = Some(TargetDeviceBinding {
             serial: "configuration-fake-device".to_owned(),
@@ -3059,6 +4214,7 @@ value"
             plan: serde_json::to_value(plan).expect("serialize frozen plan"),
             authority_digest: "test-authority".to_owned(),
             required_paths: Vec::new(),
+            restore_original_operation_id: None,
             writers: vec![WriterRequest {
                 recipe_id: RECIPE_ID.to_owned(),
                 app_id: "retroarch".to_owned(),
@@ -3075,11 +4231,12 @@ value"
             }],
         };
         let sandbox_root = temporary.path().join("configuration-sandbox");
-        let effect = prepare_effect_with_identity(
+        let effect = prepare_effect_with_preference(
             request,
             PathBuf::from("test-only-adb"),
             None,
             Some(&sandbox_root),
+            backup_preference,
         )
         .expect("compose the frozen plan through the normal preparation path");
         let destination = effect.destination.clone();
@@ -3166,8 +4323,6 @@ value"
             )
             .is_ok()
         );
-        let state_root = temporary.path().join("engine-state");
-        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
         let locked = crate::engine::LockedState {
             safety,
             _root: ResolvedRoot::for_test(state_root.clone(), false),
@@ -3255,6 +4410,7 @@ value"
             plan: serde_json::to_value(plan).expect("serialize frozen plan"),
             authority_digest: "test-authority".to_owned(),
             required_paths: Vec::new(),
+            restore_original_operation_id: None,
             writers: vec![WriterRequest {
                 recipe_id: RECIPE_ID.to_owned(),
                 app_id: "retroarch".to_owned(),
@@ -3269,11 +4425,16 @@ value"
             }],
         };
         let sandbox_root = temporary.path().join("configuration-sandbox");
-        let effect = prepare_effect_with_identity(
+        let backup_preference = BackupPreference {
+            enabled: false,
+            revision: 1,
+        };
+        let effect = prepare_effect_with_preference(
             request,
             PathBuf::from("test-only-adb"),
             None,
             Some(&sandbox_root),
+            backup_preference,
         )
         .expect("prepare fake configuration target");
         let destination = effect.destination.clone();
@@ -3295,6 +4456,14 @@ value"
 
         let state_root = temporary.path().join("engine-state");
         let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700))
+            .expect("make the fake Engine root private");
+        assert_eq!(
+            super::super::recovery_originals::update_preference(&state_root, false, true)
+                .expect("persist the matching backup opt-out"),
+            backup_preference
+        );
         let locked = crate::engine::LockedState {
             safety,
             _root: ResolvedRoot::for_test(state_root.clone(), false),
@@ -3325,6 +4494,151 @@ value"
             .expect("reopen settled Engine state")
             .ensure_admission_clear()
             .expect("verified no-change receipt clears admission");
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn matching_verified_backup_settles_staging_failure_as_not_dispatched() {
+        use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
+        use crate::planner::{ExecutionParamValue, TargetDeviceBinding};
+
+        let temporary = tempfile::tempdir().expect("temporary configuration test root");
+        let mut plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        plan.target_device = Some(TargetDeviceBinding {
+            serial: "configuration-fake-device".to_owned(),
+            manufacturer: None,
+            model: None,
+            android_api_level: None,
+        });
+        let step = plan.steps.first_mut().expect("one configuration step");
+        let destination = match step.params.get("dest").expect("configuration destination") {
+            ExecutionParamValue::Literal { value } => value
+                .as_str()
+                .expect("configuration destination is text")
+                .to_owned(),
+            ExecutionParamValue::Ref { .. } => panic!("configuration destination is literal"),
+        };
+        let crate::planner::ExecutionParamValue::Literal { value } =
+            step.params.get_mut("source").expect("configuration source")
+        else {
+            panic!("configuration source is a literal artifact");
+        };
+        let package_id = value["targetIdentity"]["packageId"]
+            .as_str()
+            .expect("configuration artifact has a package identity")
+            .to_owned();
+        value["operation"] = Value::String("replace".to_owned());
+        value["backupMode"] = Value::String("verified".to_owned());
+        value["backupWaiverDigest"] = Value::Null;
+        let crate::planner::ExecutionParamValue::Literal { value: copy_policy } = step
+            .params
+            .get_mut("copy_policy")
+            .expect("configuration copy policy")
+        else {
+            panic!("configuration copy policy is a literal");
+        };
+        *copy_policy = Value::String("replace".to_owned());
+
+        let original_bytes = b"video_threaded = false\n".to_vec();
+        let fake_device = crate::executor::FakeDryRunDevice::with_existing_retroarch_configuration(
+            destination,
+            package_id,
+            0,
+            original_bytes.clone(),
+        );
+        let request = ApplyRequest {
+            format: "key_value/v1".to_owned(),
+            plan: serde_json::to_value(plan).expect("serialize frozen replacement plan"),
+            authority_digest: "test-authority".to_owned(),
+            required_paths: Vec::new(),
+            restore_original_operation_id: None,
+            writers: vec![WriterRequest {
+                recipe_id: "app.retroarch.provision".to_owned(),
+                app_id: "retroarch".to_owned(),
+                target_id: "config".to_owned(),
+                configuration_id: "retroarch-main".to_owned(),
+                property_id: "video-threaded".to_owned(),
+                path: vec!["video_threaded".to_owned()],
+                priority: super::super::configuration_document::WritePriority::User,
+                writer_order: 0,
+                sensitive: false,
+                operation: WriterOperation::Set { value: json!(true) },
+            }],
+        };
+        let sandbox_root = temporary.path().join("configuration-sandbox");
+        let backup_preference = BackupPreference {
+            enabled: true,
+            revision: 0,
+        };
+        let effect = prepare_effect_with_test_device(
+            request,
+            PathBuf::from("test-only-adb"),
+            None,
+            Some(&sandbox_root),
+            backup_preference,
+            fake_device,
+        )
+        .expect("prepare backup-enabled replacement against the fake existing target");
+        let mut engine = crate::engine::Engine::open_read_only();
+        let review = engine
+            .review_effect(crate::engine::reviewed::Effect::Configuration(Box::new(
+                effect,
+            )))
+            .expect("review exact backup-enabled replacement");
+        let mut consent = engine.consent_to(review).expect("consent to exact review");
+
+        let state_root = temporary.path().join("engine-state");
+        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700))
+            .expect("make the fake Engine root private");
+        assert_eq!(
+            super::super::recovery_originals::update_preference(&state_root, true, false)
+                .expect("retain the enabled backup preference"),
+            backup_preference
+        );
+        let locked = crate::engine::LockedState {
+            safety,
+            _root: ResolvedRoot::for_test(state_root.clone(), false),
+            legacy_roots: Vec::new(),
+        };
+        let finished = engine
+            .admit_under_exclusion(locked, &mut consent)
+            .expect("settle staging failure using the verified backup fence");
+        assert_eq!(
+            finished.outcome(),
+            crate::engine::reviewed::ExecutionResult::NotDispatched,
+            "diagnostic: {:?}",
+            finished.execution_diagnostic()
+        );
+        assert_eq!(
+            finished.execution_diagnostic(),
+            Some("configuration_target_write_refused_without_change")
+        );
+
+        let operation_id = finished.operation().operation_id();
+        let backup_directory =
+            crate::configuration_backups::configuration_backup_directory(&state_root, operation_id)
+                .expect("open the durable backup for the settled operation");
+        assert_eq!(
+            fs::read(backup_directory.join("original.cfg")).expect("read stored original bytes"),
+            original_bytes
+        );
+        let receipt_path = state_root
+            .join("receipts")
+            .join(format!("{operation_id}.json"));
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(receipt_path).expect("read not-dispatched receipt"))
+                .expect("parse not-dispatched receipt");
+        assert_eq!(receipt["version"], 2);
+        assert_eq!(receipt["evidence"]["kind"], "notDispatched");
+        SafetyState::open_existing(&state_root)
+            .expect("reopen settled Engine state")
+            .ensure_admission_clear()
+            .expect("verified matching backup receipt clears admission");
     }
 
     #[test]
@@ -3518,6 +4832,7 @@ value"
             plan: serde_json::to_value(plan).expect("serialize frozen plan"),
             authority_digest: "test-authority".to_owned(),
             required_paths: Vec::new(),
+            restore_original_operation_id: None,
             writers: vec![WriterRequest {
                 recipe_id: "app.retroarch.provision".to_owned(),
                 app_id: "retroarch".to_owned(),
@@ -3590,7 +4905,7 @@ value"
             .expect("prepare a fence left by failed initial persistence");
 
         let cancellation = crate::engine::CancellationToken::new();
-        let (outcome, readback, terminal, diagnostic) =
+        let (outcome, readback, terminal, diagnostic, _) =
             effect.execute(&obligation, &cancellation, &safety);
         assert_eq!(outcome, ExecutionResult::NotDispatched);
         assert!(readback.is_none());
@@ -3630,18 +4945,253 @@ value"
 
     #[cfg(unix)]
     #[test]
+    fn verified_restore_uses_saved_original_and_rejects_a_stale_target() {
+        use crate::configuration_backups::ConfigurationBackupContext;
+        use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temporary, seed) = fake_configuration_effect();
+        let sandbox_root = temporary.path().join("configuration-sandbox");
+        let target = sandbox_root
+            .join("device")
+            .join(seed.destination.trim_start_matches('/'));
+        fs::create_dir_all(target.parent().expect("configuration target parent"))
+            .expect("create fake configuration target parent");
+        let malformed_current = b"this is not a configuration assignment\n";
+        fs::write(&target, malformed_current).expect("write malformed current target");
+
+        let state_root = temporary.path().join("engine-state");
+        fs::create_dir(&state_root).expect("create Engine state root");
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700))
+            .expect("make the test Engine root private");
+        let safety = SafetyState::initialize(&state_root).expect("initialize Engine state");
+        let backup_preference = BackupPreference {
+            enabled: false,
+            revision: 1,
+        };
+        assert_eq!(
+            super::super::recovery_originals::update_preference(&state_root, false, true)
+                .expect("persist the matching backup opt-out"),
+            backup_preference
+        );
+
+        let restore_operation_id = "restore-original-test";
+        let mut restore_plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
+        restore_plan.target_device = Some(crate::planner::TargetDeviceBinding {
+            serial: "configuration-fake-device".to_owned(),
+            manufacturer: None,
+            model: None,
+            android_api_level: None,
+        });
+        let step = restore_plan
+            .steps
+            .first_mut()
+            .expect("one configuration step");
+        let crate::planner::ExecutionParamValue::Literal { value } =
+            step.params.get_mut("source").expect("configuration source")
+        else {
+            panic!("configuration source is a literal");
+        };
+        value["sourceIdentity"]["kind"] = Value::String("recovery_original".to_owned());
+        value["sourceIdentity"]["operationId"] = Value::String(restore_operation_id.to_owned());
+        value["recoveryOriginalOperationId"] = Value::String(restore_operation_id.to_owned());
+        value["operation"] = Value::String("replace".to_owned());
+        let crate::planner::ExecutionParamValue::Literal { value: policy } = step
+            .params
+            .get_mut("copy_policy")
+            .expect("configuration copy policy")
+        else {
+            panic!("configuration copy policy is a literal");
+        };
+        *policy = Value::String("replace".to_owned());
+
+        let request = ApplyRequest {
+            format: "key_value/v1".to_owned(),
+            plan: serde_json::to_value(&restore_plan).expect("serialize reviewed plan"),
+            authority_digest: "test-authority".to_owned(),
+            required_paths: vec![vec!["missing_in_original".to_owned()]],
+            restore_original_operation_id: Some(restore_operation_id.to_owned()),
+            writers: Vec::new(),
+        };
+        let mut effect = prepare_effect_with_preference(
+            request,
+            PathBuf::from("test-only-adb"),
+            None,
+            Some(&sandbox_root),
+            backup_preference,
+        )
+        .expect("prepare restore without parsing the current target");
+        assert_eq!(effect.operation, "replace");
+        assert_eq!(
+            effect.precondition["sha256"],
+            crate::runtime_configuration::sha256_hex(malformed_current)
+        );
+        assert_eq!(
+            effect.precondition["byteLength"],
+            malformed_current.len() as u64
+        );
+
+        let invalid_original_operation_id = "restore-invalid-original-test";
+        let invalid_original = b"invalid saved configuration\n";
+        {
+            let context = ConfigurationBackupContext {
+                device_handle: &effect.device_serial,
+                runtime_generation: 1,
+                attempt_sequence: 1,
+                package_id: &effect.package_id,
+                target_path: &effect.destination,
+                operation: "replace",
+            };
+            super::super::recovery_originals::capture_original(
+                &state_root,
+                invalid_original_operation_id,
+                &context,
+                invalid_original,
+            )
+            .expect("store the malformed test original");
+        }
+        let invalid_verified = super::super::recovery_originals::reopen_original_for_target(
+            &state_root,
+            invalid_original_operation_id,
+            &effect.recovery_original_target(),
+        )
+        .expect("verify the malformed test original against the selected target");
+        effect.restore_original_operation_id = Some(invalid_original_operation_id.to_owned());
+        assert!(effect.use_recovery_original(invalid_verified).is_err());
+
+        let invalid_verified = super::super::recovery_originals::reopen_original_for_target(
+            &state_root,
+            invalid_original_operation_id,
+            &effect.recovery_original_target(),
+        )
+        .expect("reopen the malformed test original");
+        let step = effect
+            .plan
+            .steps
+            .first_mut()
+            .expect("one configuration step");
+        let crate::planner::ExecutionParamValue::Literal { value } =
+            step.params.get_mut("source").expect("configuration source")
+        else {
+            panic!("configuration source is a literal");
+        };
+        value["sourceIdentity"]["operationId"] =
+            Value::String(invalid_original_operation_id.to_owned());
+        value["recoveryOriginalOperationId"] =
+            Value::String(invalid_original_operation_id.to_owned());
+        assert!(effect.use_recovery_original(invalid_verified).is_err());
+        let step = effect
+            .plan
+            .steps
+            .first_mut()
+            .expect("one configuration step");
+        let crate::planner::ExecutionParamValue::Literal { value } =
+            step.params.get_mut("source").expect("configuration source")
+        else {
+            panic!("configuration source is a literal");
+        };
+        value["sourceIdentity"]["operationId"] = Value::String(restore_operation_id.to_owned());
+        value["recoveryOriginalOperationId"] = Value::String(restore_operation_id.to_owned());
+        effect.restore_original_operation_id = Some(restore_operation_id.to_owned());
+
+        let original = b"video_threaded = true\n";
+        {
+            let context = ConfigurationBackupContext {
+                device_handle: &effect.device_serial,
+                runtime_generation: 1,
+                attempt_sequence: 1,
+                package_id: &effect.package_id,
+                target_path: &effect.destination,
+                operation: "replace",
+            };
+            super::super::recovery_originals::capture_original(
+                &state_root,
+                restore_operation_id,
+                &context,
+                original,
+            )
+            .expect("store the verified restore source");
+        }
+        let verified = super::super::recovery_originals::reopen_original_for_target(
+            &state_root,
+            restore_operation_id,
+            &effect.recovery_original_target(),
+        )
+        .expect("verify the restore source against the selected target");
+        effect
+            .use_recovery_original(verified)
+            .expect("bind the verified original to the restore review");
+        let artifact = effect
+            .plan
+            .steps
+            .first()
+            .expect("one configuration step")
+            .params
+            .get("source")
+            .and_then(|source| match source {
+                crate::planner::ExecutionParamValue::Literal { value } => Some(value),
+                _ => None,
+            })
+            .expect("frozen restore artifact");
+        assert_eq!(
+            crate::executor::retroarch_config_write_artifact_bytes(artifact)
+                .expect("read frozen restore bytes"),
+            original
+        );
+
+        let mut engine = Engine::open_read_only();
+        let review = engine
+            .review_effect(Effect::Configuration(Box::new(effect)))
+            .expect("review the verified original");
+        let mut consent = engine
+            .consent_to(review)
+            .expect("consent to the restore review");
+        let stale_target = b"changed after restore review\n";
+        fs::write(&target, stale_target).expect("change target after consent");
+        let locked = crate::engine::LockedState {
+            safety,
+            _root: ResolvedRoot::for_test(state_root, false),
+            legacy_roots: Vec::new(),
+        };
+        let finished = engine
+            .admit_under_exclusion(locked, &mut consent)
+            .expect("settle stale target rejection");
+        assert_eq!(
+            finished.outcome(),
+            crate::engine::reviewed::ExecutionResult::NotDispatched
+        );
+        assert!(finished.configuration_readback().is_none());
+        assert_eq!(fs::read(&target).expect("read stale target"), stale_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn configuration_local_admission_failure_reconciles_the_initial_fence() {
         use crate::engine::{root::ResolvedRoot, safety_state::SafetyState};
-        let (temporary, mut effect) = fake_configuration_effect();
+        use std::os::unix::fs::PermissionsExt;
+
+        let backup_preference = BackupPreference {
+            enabled: false,
+            revision: 1,
+        };
+        let (temporary, mut effect) = fake_configuration_effect_with_preference(backup_preference);
         add_missing_local_artifact(&mut effect.plan, &temporary.path().join("missing.apk"));
         let root = temporary.path().join("engine-state");
+        fs::create_dir(&root).expect("create Engine state root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .expect("make the test Engine root private");
+        let safety = SafetyState::initialize(&root).unwrap();
+        assert_eq!(
+            super::super::recovery_originals::update_preference(&root, false, true).unwrap(),
+            backup_preference
+        );
         let mut engine = Engine::open_read_only();
         let review = engine
             .review_effect(Effect::Configuration(Box::new(effect)))
             .unwrap();
         let mut consent = engine.consent_to(review).unwrap();
         let locked = crate::engine::LockedState {
-            safety: SafetyState::initialize(&root).unwrap(),
+            safety,
             _root: ResolvedRoot::for_test(root.clone(), false),
             legacy_roots: Vec::new(),
         };
@@ -3688,7 +5238,7 @@ value"
         .unwrap();
         let obligation = effect.observe_identity().unwrap();
         safety.publish_obligation(obligation.clone()).unwrap();
-        let (outcome, readback, terminal, _) = effect.execute(
+        let (outcome, readback, terminal, _, _) = effect.execute(
             &obligation,
             &crate::engine::CancellationToken::new(),
             &safety,
@@ -3716,7 +5266,7 @@ value"
         let cancellation = crate::engine::CancellationToken::new();
         assert!(cancellation.request());
 
-        let (outcome, readback, terminal, diagnostic) =
+        let (outcome, readback, terminal, diagnostic, _) =
             effect.execute(&obligation, &cancellation, &safety);
         assert_eq!(outcome, ExecutionResult::NotDispatched);
         assert!(readback.is_none());
@@ -3773,7 +5323,7 @@ value"
             .expect("publish the operation obligation");
 
         let cancellation = crate::engine::CancellationToken::new();
-        let (outcome, readback, terminal, diagnostic) =
+        let (outcome, readback, terminal, diagnostic, _) =
             effect.execute(&obligation, &cancellation, &safety);
         assert_eq!(outcome, ExecutionResult::NotDispatched);
         assert!(readback.is_none());
