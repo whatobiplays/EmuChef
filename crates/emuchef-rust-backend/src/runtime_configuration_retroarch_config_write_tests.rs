@@ -66,12 +66,13 @@ fn restore_plan_forces_replace_for_saved_create_mode() {
         .runtime_capability_availability
         .clone()
         .expect("the test setup has confirmed runtime capabilities");
+    let restore_operation_id = "restore-original-plan-test";
     let normal = super::plan_confirmed_saved_configuration_for_apply(
         &prepared,
         &confirmation,
         runtime_availability.clone(),
         true,
-        false,
+        None,
     )
     .expect("the ordinary create plan should be available");
     let restore = super::plan_confirmed_saved_configuration_for_apply(
@@ -79,7 +80,7 @@ fn restore_plan_forces_replace_for_saved_create_mode() {
         &confirmation,
         runtime_availability,
         true,
-        true,
+        Some(restore_operation_id),
     )
     .expect("the restore plan should be available");
 
@@ -103,6 +104,246 @@ fn restore_plan_forces_replace_for_saved_create_mode() {
     assert_eq!(normal_artifact["backupMode"], "disabled");
     assert_eq!(restore_artifact["operation"], "replace");
     assert_eq!(restore_artifact["backupMode"], "verified");
+    assert_eq!(
+        restore_artifact["sourceIdentity"]["kind"],
+        "recovery_original"
+    );
+    assert_eq!(
+        restore_artifact["sourceIdentity"]["operationId"],
+        restore_operation_id
+    );
+    assert_eq!(
+        restore_artifact["recoveryOriginalOperationId"],
+        restore_operation_id
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_plan_uses_verified_original_when_saved_source_is_absent() {
+    let (mut prepared, confirmation, _) = super::test_prepared_retroarch_configure_apply_context();
+    prepared.explicit_bindings = OrderedMap::new();
+    prepared.user_configuration_bindings = OrderedMap::new();
+    prepared.binding_resolution.resolved_inputs.clear();
+    let runtime_availability = prepared
+        .runtime_capability_availability
+        .clone()
+        .expect("the test setup has confirmed runtime capabilities");
+    let normal = super::plan_confirmed_saved_configuration_for_apply(
+        &prepared,
+        &confirmation,
+        runtime_availability.clone(),
+        true,
+        None,
+    )
+    .expect("a setup with no configuration source remains planable");
+    assert!(normal.plan.as_ref().is_none_or(|plan| {
+        plan.steps
+            .iter()
+            .all(|step| crate::executor::retroarch_config_write_artifact_for_review(step).is_none())
+    }));
+
+    let restore = super::plan_confirmed_saved_configuration_for_apply(
+        &prepared,
+        &confirmation,
+        runtime_availability,
+        true,
+        Some("restore-without-source"),
+    )
+    .expect("restore planning should use the saved original identity");
+    let artifact = restore
+        .plan
+        .as_ref()
+        .and_then(|plan| {
+            plan.steps
+                .iter()
+                .find_map(crate::executor::retroarch_config_write_artifact_for_review)
+        })
+        .expect("restore plan contains a configuration artifact");
+    assert_eq!(artifact["sourceIdentity"]["kind"], "recovery_original");
+    let plan = restore.plan.expect("restore plan exists");
+    assert!(plan
+        .inputs
+        .iter()
+        .filter(|input| {
+            input.id == "app.retroarch.configure/retroarch_cfg"
+                || input.id == "app.retroarch.configure/retroarch_cfg_source"
+        })
+        .all(|input| input.value.value.is_null() && input.value.location.is_none()));
+    assert!(plan
+        .resolved_inputs
+        .iter()
+        .filter(|input| {
+            input.key == "app.retroarch.configure/retroarch_cfg"
+                || input.key == "app.retroarch.configure/retroarch_cfg_source"
+        })
+        .all(|input| input.value.is_none()));
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_preparation_ignores_an_unavailable_saved_upload_for_restore() {
+    let temporary = tempfile::tempdir().expect("create test staging directory");
+    let missing_source = temporary.path().join("missing-retroarch.cfg");
+    assert!(!missing_source.exists());
+    let recipe_id = "app.retroarch.configure";
+    let source_key = format!("{recipe_id}/retroarch_cfg_source");
+    let file_key = format!("{recipe_id}/retroarch_cfg");
+    let (baseline, confirmation, _) = super::test_prepared_retroarch_configure_apply_context();
+    let mut request = plan_request(OrderedMap::new());
+    request.catalog = baseline.catalog.clone();
+    request.device_plan = Some(baseline.effective_device_plan.clone());
+    request.selected_recipes = Some(baseline.selected_recipe_refs.clone());
+    request.explicit_bindings = baseline.explicit_bindings.clone();
+    request.device_context = baseline.device_context.clone();
+    request.target_device = baseline.target_device.clone();
+    request.runtime_capability_availability = baseline.runtime_capability_availability.clone();
+    request.explicit_bindings.shift_remove(&source_key);
+    request.explicit_bindings.shift_remove(&file_key);
+    let admitted = super::ConfirmedSavedCatalog::capture(&request.catalog)
+        .expect("the current catalog should be admitted");
+    std::fs::write(&missing_source, b"video_threaded = true\n")
+        .expect("create the source before saving its path");
+    let mut saved = match saved_configuration_source(
+        recipe_id,
+        "retroarch_cfg_source",
+        serde_json::json!("uploaded"),
+    ) {
+        super::UserConfigurationSource::Inline(configuration) => *configuration,
+        super::UserConfigurationSource::Reference(_) => {
+            panic!("the host fixture should retain an inline saved setup")
+        }
+    };
+    saved
+        .bindings
+        .insert(source_key, serde_json::json!("uploaded"));
+    saved.bindings.insert(
+        file_key,
+        serde_json::json!(missing_source.to_string_lossy()),
+    );
+    let authored_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("authored")
+        .canonicalize()
+        .expect("repo authored root should resolve");
+    crate::user_configuration::prepare_configuration_for_v3_write(
+        &mut saved,
+        &authored_root.join("saved-retroarch-source.yaml"),
+        &authored_root,
+    )
+    .expect("the saved upload fixture should retain a current baseline");
+    std::fs::remove_file(&missing_source).expect("remove the source before setup preparation");
+    assert!(
+        super::prepare_confirmed_saved_configuration_from_catalog_with_templates(
+            request.clone(),
+            saved.clone(),
+            &confirmation,
+            &admitted,
+            None,
+            None,
+            None,
+        )
+        .is_err()
+    );
+    let restore_operation_id = "restore-with-missing-upload";
+    let prepared = super::prepare_confirmed_saved_configuration_from_catalog_with_templates(
+        request,
+        saved,
+        &confirmation,
+        &admitted,
+        None,
+        None,
+        Some(restore_operation_id),
+    )
+    .expect("restore preparation must ignore the unavailable selected upload");
+    let runtime_availability = prepared
+        .runtime_capability_availability
+        .clone()
+        .expect("confirmed setup retains fresh runtime capability evidence");
+    let planned = super::plan_confirmed_saved_configuration_for_apply(
+        &prepared,
+        &confirmation,
+        runtime_availability,
+        false,
+        Some(restore_operation_id),
+    )
+    .expect("verified-original restore planning should succeed");
+    let plan = planned
+        .plan
+        .expect("restore should produce a reviewed plan");
+    assert!(plan.steps.iter().any(|step| {
+        crate::executor::retroarch_config_write_artifact_for_review(step).is_some_and(|artifact| {
+            artifact["sourceIdentity"]["kind"] == "recovery_original"
+                && artifact["sourceIdentity"]["operationId"] == restore_operation_id
+        })
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_planner_ignores_an_unavailable_saved_upload_after_preparation() {
+    let (mut prepared, confirmation, _) = super::test_prepared_retroarch_configure_apply_context();
+    let temporary = tempfile::tempdir().expect("create test staging directory");
+    let missing_source = temporary.path().join("missing-retroarch.cfg");
+    assert!(!missing_source.exists());
+    let recipe_id = "app.retroarch.configure";
+    let source_key = format!("{recipe_id}/retroarch_cfg_source");
+    let file_key = format!("{recipe_id}/retroarch_cfg");
+    let mut bindings = OrderedMap::new();
+    bindings.insert(source_key.clone(), serde_json::json!("uploaded"));
+    bindings.insert(
+        file_key.clone(),
+        serde_json::json!(missing_source.to_string_lossy()),
+    );
+    prepared.user_configuration_bindings = bindings;
+    for binding in &mut prepared.binding_resolution.resolved_inputs {
+        if binding.recipe_id != recipe_id {
+            continue;
+        }
+        match binding.input_id.as_str() {
+            "retroarch_cfg_source" => {
+                binding.value = Some(serde_json::json!("uploaded"));
+                binding.source = Some(BindingSource::UserConfiguration);
+            }
+            "retroarch_cfg" => {
+                binding.value = Some(serde_json::json!(missing_source.to_string_lossy()));
+                binding.source = Some(BindingSource::UserConfiguration);
+            }
+            _ => {}
+        }
+    }
+    let runtime_availability = prepared
+        .runtime_capability_availability
+        .clone()
+        .expect("the test setup has confirmed runtime capabilities");
+    let restore = super::plan_confirmed_saved_configuration_for_apply(
+        &prepared,
+        &confirmation,
+        runtime_availability.clone(),
+        true,
+        Some("restore-with-missing-upload"),
+    )
+    .expect("restore planning should not open an unrelated upload");
+    assert!(restore.plan.as_ref().is_some_and(|plan| {
+        plan.steps.iter().any(|step| {
+            crate::executor::retroarch_config_write_artifact_for_review(step)
+                .is_some_and(|artifact| artifact["sourceIdentity"]["kind"] == "recovery_original")
+        })
+    }));
+
+    let ordinary = super::plan_confirmed_saved_configuration_for_apply(
+        &prepared,
+        &confirmation,
+        runtime_availability,
+        true,
+        None,
+    )
+    .expect("ordinary source validation returns a planning result");
+    assert!(ordinary.plan.is_none());
+    assert!(ordinary
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == "configuration_upload_unavailable"));
 }
 
 fn binding(
@@ -2169,7 +2410,7 @@ fn confirmed_create_uses_admitted_template_bytes_after_live_template_changes() {
         false,
         None,
         Some(&confirmation),
-        false,
+        None,
     )
     .expect("the changed live template should not invalidate admitted create bytes")
     .plan

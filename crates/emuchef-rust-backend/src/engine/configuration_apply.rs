@@ -398,6 +398,15 @@ impl ConfigurationApplyEffect {
             .steps
             .first_mut()
             .ok_or("configuration step is missing")?;
+        let artifact = crate::executor::retroarch_config_write_artifact_for_review(step)
+            .ok_or("frozen configuration artifact is missing")?;
+        let operation_id = backup.backup.operation_id.as_str();
+        if artifact["sourceIdentity"]["kind"].as_str() != Some("recovery_original")
+            || artifact["sourceIdentity"]["operationId"].as_str() != Some(operation_id)
+            || artifact["recoveryOriginalOperationId"].as_str() != Some(operation_id)
+        {
+            return Err("recovery original does not match the reviewed source identity");
+        }
         crate::executor::update_retroarch_config_write_artifact_bytes(
             step,
             backup.original_bytes(),
@@ -4764,6 +4773,7 @@ value"
             backup_preference
         );
 
+        let restore_operation_id = "restore-original-test";
         let mut restore_plan = crate::runtime_configuration::test_generated_retroarch_config_plan();
         restore_plan.target_device = Some(crate::planner::TargetDeviceBinding {
             serial: "configuration-fake-device".to_owned(),
@@ -4780,6 +4790,9 @@ value"
         else {
             panic!("configuration source is a literal");
         };
+        value["sourceIdentity"]["kind"] = Value::String("recovery_original".to_owned());
+        value["sourceIdentity"]["operationId"] = Value::String(restore_operation_id.to_owned());
+        value["recoveryOriginalOperationId"] = Value::String(restore_operation_id.to_owned());
         value["operation"] = Value::String("replace".to_owned());
         let crate::planner::ExecutionParamValue::Literal { value: policy } = step
             .params
@@ -4790,7 +4803,6 @@ value"
         };
         *policy = Value::String("replace".to_owned());
 
-        let restore_operation_id = "restore-original-test";
         let request = ApplyRequest {
             format: "key_value/v1".to_owned(),
             plan: serde_json::to_value(&restore_plan).expect("serialize reviewed plan"),
@@ -4844,6 +4856,40 @@ value"
         .expect("verify the malformed test original against the selected target");
         effect.restore_original_operation_id = Some(invalid_original_operation_id.to_owned());
         assert!(effect.use_recovery_original(invalid_verified).is_err());
+
+        let invalid_verified = super::super::recovery_originals::reopen_original_for_target(
+            &state_root,
+            invalid_original_operation_id,
+            &effect.recovery_original_target(),
+        )
+        .expect("reopen the malformed test original");
+        let step = effect
+            .plan
+            .steps
+            .first_mut()
+            .expect("one configuration step");
+        let crate::planner::ExecutionParamValue::Literal { value } =
+            step.params.get_mut("source").expect("configuration source")
+        else {
+            panic!("configuration source is a literal");
+        };
+        value["sourceIdentity"]["operationId"] =
+            Value::String(invalid_original_operation_id.to_owned());
+        value["recoveryOriginalOperationId"] =
+            Value::String(invalid_original_operation_id.to_owned());
+        assert!(effect.use_recovery_original(invalid_verified).is_err());
+        let step = effect
+            .plan
+            .steps
+            .first_mut()
+            .expect("one configuration step");
+        let crate::planner::ExecutionParamValue::Literal { value } =
+            step.params.get_mut("source").expect("configuration source")
+        else {
+            panic!("configuration source is a literal");
+        };
+        value["sourceIdentity"]["operationId"] = Value::String(restore_operation_id.to_owned());
+        value["recoveryOriginalOperationId"] = Value::String(restore_operation_id.to_owned());
         effect.restore_original_operation_id = Some(restore_operation_id.to_owned());
 
         let original = b"video_threaded = true\n";

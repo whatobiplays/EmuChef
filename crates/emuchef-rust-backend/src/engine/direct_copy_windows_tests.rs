@@ -1,6 +1,8 @@
 //! Exercise the account lock and the native job runner without a device.
 use super::{root::ResolvedRoot, CancellationToken};
-use crate::owned_process::{run_owned_process_cancelable, ProcessCleanup, ProcessFailureKind};
+use crate::owned_process::{
+    run_owned_process_cancelable, ProcessCleanup, ProcessFailureKind, CLEANUP_TIMEOUT,
+};
 use std::{
     fs::{self, File},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
@@ -155,14 +157,19 @@ fn exercise(cancel: bool) {
     blocked();
     mark(d, if cancel { "cancel" } else { "finish" });
     wait(d, "completed");
+    // Job termination is asynchronous; observe each original process handle under the
+    // supervisor's existing cleanup bound before releasing the fixture barriers.
+    let cleanup_deadline = Instant::now() + CLEANUP_TIMEOUT;
     for (name, process) in ["client", "descendant"].into_iter().zip(processes) {
-        // SAFETY: the retained handle identifies the original process even after exit.
+        // SAFETY: the retained handle identifies the original process until it is closed.
         let start = Instant::now();
-        let outcome = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+        let remaining = cleanup_deadline.saturating_duration_since(start);
+        let timeout_ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
+        let outcome = unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) };
         assert_eq!(
             outcome,
             0,
-            "{name} process wait returned {outcome} after {:?} (expected WAIT_OBJECT_0)",
+            "{name} process wait returned {outcome} after {:?} (cleanup bound {CLEANUP_TIMEOUT:?})",
             start.elapsed()
         );
     }

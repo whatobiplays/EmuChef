@@ -170,12 +170,13 @@ fn run_configuration_apply_cli_with_io<R: BufRead, W: Write>(
         session: &mut observe,
         storage: &mut observe_storage,
     };
-    let prepared = match prepare_confirmed_setup_from_admitted_session(
+    let prepared = match prepare_confirmed_setup_from_admitted_session_with_restore(
         options.configuration_root.clone(),
         UserConfigurationSource::Reference(options.saved_reference.clone()),
         &catalog,
         &admitted,
         session,
+        request.restore_original_operation_id.as_deref(),
         (input, output, None),
         &mut observations,
     ) {
@@ -310,7 +311,7 @@ where
         confirmation,
         runtime_availability.clone(),
         backup_preference.enabled,
-        restore_original_operation_id.is_some(),
+        restore_original_operation_id.as_deref(),
     ) {
         Ok(planned) => planned,
         Err(error) => return setup_apply_failure(1, error.code()),
@@ -749,7 +750,40 @@ fn prepare_confirmed_setup_from_admitted_session<R, W, F, G>(
     setup_input: UserConfigurationSource,
     catalog: &CatalogSnapshot,
     admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
+    session: SetupSession,
+    io: (
+        &mut R,
+        &mut W,
+        Option<&crate::runtime_configuration::ConfirmedExternalTemplateCapture>,
+    ),
+    observations: &mut SetupObservationCallbacks<'_, F, G>,
+) -> Result<PreparedSetupResult, (&'static str, String, Value)>
+where
+    R: BufRead,
+    W: Write,
+    F: FnMut() -> Result<SessionObservation, SessionError>,
+    G: FnMut() -> Result<Vec<DeviceVolume>, SessionError>,
+{
+    prepare_confirmed_setup_from_admitted_session_with_restore(
+        configuration_root,
+        setup_input,
+        catalog,
+        admitted,
+        session,
+        None,
+        io,
+        observations,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_confirmed_setup_from_admitted_session_with_restore<R, W, F, G>(
+    configuration_root: Option<PathBuf>,
+    setup_input: UserConfigurationSource,
+    catalog: &CatalogSnapshot,
+    admitted: &crate::runtime_configuration::ConfirmedSavedCatalog,
     mut session: SetupSession,
+    restore_original_operation_id: Option<&str>,
     io: (
         &mut R,
         &mut W,
@@ -831,6 +865,7 @@ where
             admitted,
             None,
             verified_library_template,
+            restore_original_operation_id,
         );
     let initial_prepared = match initial_prepared {
         Ok(prepared) => prepared,
@@ -889,6 +924,7 @@ where
             admitted,
             Some(&retained_templates),
             verified_library_template,
+            restore_original_operation_id,
         ) {
             Ok(prepared) => prepared,
             Err("saved_setup_blank") => {

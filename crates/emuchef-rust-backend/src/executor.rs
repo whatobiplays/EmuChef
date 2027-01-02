@@ -4598,10 +4598,17 @@ pub(crate) fn plan_requires_retroarch_config_write(plan: &ExecutionPlan) -> bool
                 && target_identity["target"]["location"].as_str() == Some("external_app_data")
                 && target_identity["target"]["path"].as_str() == Some("files/retroarch.cfg")
                 && artifact["sourceIdentity"]["recipeId"].as_str() == Some(step.recipe_ref.as_str())
-                && matches!(
-                    artifact["sourceIdentity"]["kind"].as_str(),
-                    Some("generated" | "uploaded")
-                )
+                && {
+                    let source_kind = artifact["sourceIdentity"]["kind"].as_str();
+                    let recovery_operation_id = artifact["sourceIdentity"]["operationId"]
+                        .as_str()
+                        .filter(|operation_id| !operation_id.trim().is_empty());
+                    matches!(source_kind, Some("generated" | "uploaded"))
+                        || (source_kind == Some("recovery_original")
+                            && recovery_operation_id.is_some()
+                            && artifact["recoveryOriginalOperationId"].as_str()
+                                == recovery_operation_id)
+                }
         })
 }
 
@@ -5880,8 +5887,23 @@ pub(crate) fn retroarch_config_write_artifact_bytes(artifact: &Value) -> Result<
     let source_kind = artifact["sourceIdentity"]["kind"]
         .as_str()
         .ok_or_else(|| "Frozen RetroArch configuration source identity is missing.".to_string())?;
-    if !matches!(source_kind, "generated" | "uploaded") {
-        return Err("Frozen RetroArch configuration source identity is unsupported.".to_string());
+    match source_kind {
+        "generated" | "uploaded" => {}
+        "recovery_original" => {
+            let operation_id = artifact["sourceIdentity"]["operationId"]
+                .as_str()
+                .filter(|operation_id| !operation_id.trim().is_empty());
+            if operation_id.is_none()
+                || artifact["recoveryOriginalOperationId"].as_str() != operation_id
+            {
+                return Err("Frozen Recovery Original operation identity is invalid.".to_string());
+            }
+        }
+        _ => {
+            return Err(
+                "Frozen RetroArch configuration source identity is unsupported.".to_string(),
+            );
+        }
     }
     Ok(bytes)
 }
