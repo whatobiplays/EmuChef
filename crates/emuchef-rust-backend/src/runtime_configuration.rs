@@ -2110,15 +2110,19 @@ pub(crate) fn plan_configuration_with_restriction(
         configuration_backup_enabled,
         backup_waiver_digest,
         None,
+        false,
     )
 }
 
-/// Plans the current, confirmed setup with its admitted catalog and session facts.
+/// Plans the confirmed setup, using replacement semantics for an original restore.
+///
+/// `restore_original` selects a replacement operation for the saved original.
 pub(crate) fn plan_confirmed_saved_configuration_for_apply(
     prepared: &PreparedConfiguration,
     confirmation: &CurrentProfileConfirmation,
     runtime_availability: RuntimeCapabilityAvailability,
     configuration_backup_enabled: bool,
+    restore_original: bool,
 ) -> Result<PlanConfigurationResult, ConfigurationContextError> {
     let mut prepared = prepared.clone();
     prepared.runtime_capability_availability = Some(runtime_availability.clone());
@@ -2133,6 +2137,7 @@ pub(crate) fn plan_confirmed_saved_configuration_for_apply(
         configuration_backup_enabled,
         None,
         Some(confirmation),
+        restore_original,
     )
 }
 
@@ -2142,6 +2147,7 @@ fn plan_prepared_configuration_with_restriction(
     configuration_backup_enabled: bool,
     backup_waiver_digest: Option<&str>,
     confirmation: Option<&CurrentProfileConfirmation>,
+    force_replace: bool,
 ) -> Result<PlanConfigurationResult, ConfigurationContextError> {
     let resolved_inputs = prepared.binding_resolution.resolved_inputs.clone();
     if prepared
@@ -2179,6 +2185,19 @@ fn plan_prepared_configuration_with_restriction(
                 ..Default::default()
             });
         }
+    };
+    let selected_configuration = if force_replace {
+        selected_configuration.map(|mut source| {
+            match &mut source {
+                RetroArchConfigurationSource::Generated { operation, .. }
+                | RetroArchConfigurationSource::Uploaded { operation, .. } => {
+                    *operation = "replace".to_owned();
+                }
+            }
+            source
+        })
+    } else {
+        selected_configuration
     };
     let frozen_configuration = match selected_configuration.as_ref() {
         Some(RetroArchConfigurationSource::Generated {
@@ -5352,6 +5371,7 @@ fn test_prepared_retroarch_apply_context_for(
         false,
         None,
         Some(&confirmation),
+        false,
     )
     .expect("the current prepared setup should plan");
     let mut plan = planned

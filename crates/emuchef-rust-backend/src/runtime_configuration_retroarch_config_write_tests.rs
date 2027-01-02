@@ -58,6 +58,53 @@ fn one_time_backup_waiver_is_bound_into_the_replace_artifact() {
     assert_eq!(waived["backupWaiverDigest"], waiver_digest);
 }
 
+#[cfg(unix)]
+#[test]
+fn restore_plan_forces_replace_for_saved_create_mode() {
+    let (prepared, confirmation, _) = super::test_prepared_retroarch_configure_apply_context();
+    let runtime_availability = prepared
+        .runtime_capability_availability
+        .clone()
+        .expect("the test setup has confirmed runtime capabilities");
+    let normal = super::plan_confirmed_saved_configuration_for_apply(
+        &prepared,
+        &confirmation,
+        runtime_availability.clone(),
+        true,
+        false,
+    )
+    .expect("the ordinary create plan should be available");
+    let restore = super::plan_confirmed_saved_configuration_for_apply(
+        &prepared,
+        &confirmation,
+        runtime_availability,
+        true,
+        true,
+    )
+    .expect("the restore plan should be available");
+
+    let configuration_artifact = |plan: &ExecutionPlan| {
+        plan.steps
+            .iter()
+            .find_map(crate::executor::retroarch_config_write_artifact_for_review)
+            .cloned()
+            .expect("the plan contains the RetroArch configuration artifact")
+    };
+    let normal_artifact =
+        configuration_artifact(normal.plan.as_ref().expect("ordinary create plan exists"));
+    let restore_artifact = configuration_artifact(
+        restore
+            .plan
+            .as_ref()
+            .expect("restore replacement plan exists"),
+    );
+
+    assert_eq!(normal_artifact["operation"], "create");
+    assert_eq!(normal_artifact["backupMode"], "disabled");
+    assert_eq!(restore_artifact["operation"], "replace");
+    assert_eq!(restore_artifact["backupMode"], "verified");
+}
+
 fn binding(
     input_id: &str,
     type_name: &str,
@@ -2122,6 +2169,7 @@ fn confirmed_create_uses_admitted_template_bytes_after_live_template_changes() {
         false,
         None,
         Some(&confirmation),
+        false,
     )
     .expect("the changed live template should not invalidate admitted create bytes")
     .plan

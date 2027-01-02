@@ -310,6 +310,7 @@ where
         confirmation,
         runtime_availability.clone(),
         backup_preference.enabled,
+        restore_original_operation_id.is_some(),
     ) {
         Ok(planned) => planned,
         Err(error) => return setup_apply_failure(1, error.code()),

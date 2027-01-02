@@ -3911,18 +3911,10 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             .map_err(|_| {
                 qualification_failure(
                     "The verified private backup could not be attached to the durable operation record; no replacement was started.",
-                    configuration_backup_report(
-                        config_write_report(&report_artifact,
-                            "backup_fence_persistence_failed",
-                            expected_authority,
-                            true,
-                            false,
-                            "not_started",
-                            &[],
-                        ),
-                        &operation_id,
-                        "failed",
-                        Some(&backup),
+                    configuration_backup_fence_persistence_failure_report(
+                        &report_artifact,
+                        expected_authority,
+                        &backup,
                     ),
                 )
             })?;
@@ -4877,6 +4869,28 @@ fn config_write_report(
             "warnings": cleanup_warnings,
         },
     })
+}
+
+/// Builds a report when a verified backup cannot be attached to its fence before staging.
+pub(crate) fn configuration_backup_fence_persistence_failure_report(
+    artifact: &Value,
+    expected_authority: &str,
+    backup: &crate::configuration_backups::ConfigurationBackup,
+) -> Value {
+    configuration_backup_report(
+        config_write_report(
+            artifact,
+            "backup_fence_persistence_failed",
+            expected_authority,
+            false,
+            false,
+            "not_started",
+            &[],
+        ),
+        &backup.operation_id,
+        "failed",
+        Some(backup),
+    )
 }
 
 fn configuration_backup_report(
