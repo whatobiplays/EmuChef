@@ -104,7 +104,10 @@ impl ResolvedRoot {
     /// The witness is written only after the root directory has been flushed.
     /// The caller remains responsible for flushing any nested layout it creates.
     pub(crate) fn mark_initialized(&mut self) -> Result<(), RootError> {
-        ensure_engine_state_directory(&self.state_root, false)?;
+        ensure_engine_state_directory(
+            &self.state_root,
+            EngineStateDirectoryMode::ExistingUnwitnessed,
+        )?;
 
         if let (Some(intent_path), Some(binding_path)) = (&self.intent_path, &self.binding_path) {
             let intent = read_record(intent_path, "intent")?
@@ -356,7 +359,7 @@ fn resolve_existing_linux(home: &Path) -> Result<Option<ResolvedRoot>, RootError
             "a witnessed Engine state directory is missing",
         ));
     }
-    ensure_engine_state_directory(&witnessed_root, true)?;
+    ensure_engine_state_directory(&witnessed_root, EngineStateDirectoryMode::Witnessed)?;
     Ok(Some(ResolvedRoot {
         state_root: witnessed_root,
         #[cfg(test)]
@@ -396,7 +399,7 @@ fn resolve_fixed_root_existing(state_root: PathBuf) -> Result<ResolvedRoot, Root
             "a witnessed Engine state directory is missing",
         ));
     }
-    ensure_engine_state_directory(&state_root, true)?;
+    ensure_engine_state_directory(&state_root, EngineStateDirectoryMode::Witnessed)?;
     Ok(ResolvedRoot {
         state_root,
         #[cfg(test)]
@@ -591,14 +594,24 @@ fn resolve_linux(inputs: &RootInputs, home: &Path) -> Result<ResolvedRoot, RootE
                 "a bound Engine state directory is missing before initialization completed",
             ));
         }
-        ensure_engine_state_directory(&selected_root, bound_root.is_some())?;
+        let directory_mode = if bound_root.is_some() {
+            EngineStateDirectoryMode::ExistingUnwitnessed
+        } else {
+            EngineStateDirectoryMode::FirstUse
+        };
+        ensure_engine_state_directory(&selected_root, directory_mode)?;
         if bound_root.is_none() {
             write_record_if_missing(&binding_path, "binding", &selected_root)?;
         }
         selected_root
     };
 
-    ensure_engine_state_directory(&state_root, true)?;
+    let directory_mode = if needs_initialization {
+        EngineStateDirectoryMode::ExistingUnwitnessed
+    } else {
+        EngineStateDirectoryMode::Witnessed
+    };
+    ensure_engine_state_directory(&state_root, directory_mode)?;
     Ok(ResolvedRoot {
         state_root,
         #[cfg(test)]
@@ -666,7 +679,12 @@ fn resolve_fixed_root(state_root: PathBuf) -> Result<ResolvedRoot, RootError> {
         }
     }
 
-    ensure_engine_state_directory(&state_root, witnessed_root.is_some())?;
+    let directory_mode = if witnessed_root.is_some() {
+        EngineStateDirectoryMode::Witnessed
+    } else {
+        EngineStateDirectoryMode::FirstUse
+    };
+    ensure_engine_state_directory(&state_root, directory_mode)?;
     let needs_initialization = witnessed_root.is_none();
 
     Ok(ResolvedRoot {
@@ -735,20 +753,38 @@ fn acquire_lock(file: &File, path: &Path) -> Result<(), RootError> {
     }
 }
 
-/// Creates the exact Engine state directory with owner-only access on Unix.
-/// Existing permissions change only after Engine root records verify the directory's identity.
+#[derive(Clone, Copy)]
+enum EngineStateDirectoryMode {
+    FirstUse,
+    ExistingUnwitnessed,
+    Witnessed,
+}
+
+/// Checks the Engine state root, creating it only during first use.
+///
+/// A recorded root must still exist. Existing permissions are tightened only
+/// after the root witness confirms its identity.
 #[cfg(unix)]
-fn ensure_engine_state_directory(path: &Path, identity_verified: bool) -> Result<(), RootError> {
+fn ensure_engine_state_directory(
+    path: &Path,
+    mode: EngineStateDirectoryMode,
+) -> Result<(), RootError> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
+    let create_if_missing = matches!(mode, EngineStateDirectoryMode::FirstUse);
+    let witness_verified = matches!(mode, EngineStateDirectoryMode::Witnessed);
     let parent = path.parent().ok_or_else(|| RootError::Configuration {
         reason: "the Engine state directory has no parent".to_string(),
     })?;
-    ensure_directory_durable(parent)?;
+    if create_if_missing {
+        ensure_directory_durable(parent)?;
+    } else {
+        ensure_existing_directory_durable(parent)?;
+    }
 
     let created = match fs::symlink_metadata(path) {
         Ok(_) => false,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && create_if_missing => {
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
             match builder.create(path) {
@@ -758,6 +794,12 @@ fn ensure_engine_state_directory(path: &Path, identity_verified: bool) -> Result
                     return Err(io_error("create the Engine state directory", path, error))
                 }
             }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(integrity(
+                path,
+                "a recorded Engine state directory is missing",
+            ));
         }
         Err(error) => return Err(io_error("inspect the Engine state directory", path, error)),
     };
@@ -811,7 +853,7 @@ fn ensure_engine_state_directory(path: &Path, identity_verified: bool) -> Result
     }
 
     if opened.permissions().mode() & 0o777 != 0o700 {
-        if !created && !identity_verified {
+        if !created && !witness_verified {
             return Err(integrity(
                 path,
                 "an unverified Engine state directory does not have private permissions",
@@ -842,8 +884,16 @@ fn ensure_engine_state_directory(path: &Path, identity_verified: bool) -> Result
 }
 
 #[cfg(not(unix))]
-fn ensure_engine_state_directory(path: &Path, _identity_verified: bool) -> Result<(), RootError> {
-    ensure_directory_durable(path)
+fn ensure_engine_state_directory(
+    path: &Path,
+    mode: EngineStateDirectoryMode,
+) -> Result<(), RootError> {
+    match mode {
+        EngineStateDirectoryMode::FirstUse => ensure_directory_durable(path),
+        EngineStateDirectoryMode::ExistingUnwitnessed | EngineStateDirectoryMode::Witnessed => {
+            ensure_existing_directory_durable(path)
+        }
+    }
 }
 
 fn ensure_directory_durable(path: &Path) -> Result<(), RootError> {
@@ -1268,8 +1318,11 @@ mod tests {
 
         let temporary = TestRoot::new();
         let state_root = temporary.path().join("engine");
-        super::ensure_engine_state_directory(&state_root, false)
-            .expect("create a private Engine state directory");
+        super::ensure_engine_state_directory(
+            &state_root,
+            super::EngineStateDirectoryMode::FirstUse,
+        )
+        .expect("create a private Engine state directory");
         assert_eq!(
             fs::symlink_metadata(&state_root)
                 .expect("inspect the private state root")
@@ -1281,7 +1334,11 @@ mod tests {
 
         fs::set_permissions(&state_root, fs::Permissions::from_mode(0o755))
             .expect("make an existing root too broad");
-        assert!(super::ensure_engine_state_directory(&state_root, false).is_err());
+        assert!(super::ensure_engine_state_directory(
+            &state_root,
+            super::EngineStateDirectoryMode::ExistingUnwitnessed,
+        )
+        .is_err());
         assert_eq!(
             fs::symlink_metadata(&state_root)
                 .expect("inspect the unchanged unverified root")
@@ -1290,8 +1347,11 @@ mod tests {
                 & 0o777,
             0o755
         );
-        super::ensure_engine_state_directory(&state_root, true)
-            .expect("tighten the identity-verified root");
+        super::ensure_engine_state_directory(
+            &state_root,
+            super::EngineStateDirectoryMode::Witnessed,
+        )
+        .expect("tighten the identity-verified root");
         assert_eq!(
             fs::symlink_metadata(&state_root)
                 .expect("inspect the tightened root")
@@ -1310,7 +1370,11 @@ mod tests {
             & 0o777;
         let link = temporary.path().join("engine-link");
         std::os::unix::fs::symlink(&outside, &link).expect("create a symlinked root");
-        assert!(super::ensure_engine_state_directory(&link, true).is_err());
+        assert!(super::ensure_engine_state_directory(
+            &link,
+            super::EngineStateDirectoryMode::Witnessed,
+        )
+        .is_err());
         assert_eq!(
             fs::symlink_metadata(&outside)
                 .expect("inspect the untouched symlink target")
@@ -1729,6 +1793,23 @@ mod tests {
         assert!(is_integrity_error(result));
         assert!(!target.exists(), "a witnessed target must not be recreated");
         assert!(!second_xdg.join("emuchef/engine").exists());
+    }
+
+    #[test]
+    fn mark_initialized_does_not_recreate_a_missing_state_root() {
+        let temp = TestRoot::new();
+        let home = temp.path().join("home");
+        let xdg = temp.path().join("state");
+        let mut resolved = resolve_with_inputs(linux_inputs(&home, &xdg), HostPlatform::Linux)
+            .expect("first-use root should resolve");
+        let target = resolved.state_root().to_path_buf();
+        fs::remove_dir_all(&target).expect("remove the uninitialized Engine state root");
+
+        assert!(resolved.mark_initialized().is_err());
+        assert!(
+            !target.exists(),
+            "initialization must not recreate the root"
+        );
     }
 
     #[test]

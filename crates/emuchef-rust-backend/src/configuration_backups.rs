@@ -144,6 +144,12 @@ pub fn store_configuration_backup(
                 original_length: length,
             })
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if metadata.len() as u64 > MAX_BACKUP_METADATA_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "configuration backup metadata exceeds the supported size",
+                ));
+            }
             let mut metadata_file = create_private_file(&staged_metadata_path)?;
             metadata_file.write_all(&metadata)?;
             metadata_file.sync_all()?;
@@ -774,6 +780,30 @@ mod tests {
         assert!(metadata["capturedAtUnixMs"].as_u64().unwrap() > 0);
         assert_eq!(metadata["originalSha256"], ORIGINAL_SHA256);
         assert_eq!(metadata["originalLength"], 3);
+    }
+
+    #[test]
+    fn rejects_metadata_that_exceeds_the_supported_reader_size() {
+        let root = tempdir().unwrap();
+        let device_handle = "d".repeat(super::MAX_BACKUP_METADATA_BYTES as usize);
+        let context = ConfigurationBackupContext {
+            device_handle: &device_handle,
+            runtime_generation: 7,
+            attempt_sequence: 2,
+            package_id: "com.retroarch.aarch64",
+            target_path:
+                "/storage/emulated/0/Android/data/com.retroarch.aarch64/files/retroarch.cfg",
+            operation: "replace",
+        };
+
+        let error =
+            store_configuration_backup(root.path(), "op-oversized", &context, ORIGINAL_CONFIG)
+                .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let backup_root = root.path().join("configuration-backups");
+        assert!(!backup_root.join("op-oversized").exists());
+        assert!(!backup_root.join(".staging-op-oversized").exists());
     }
 
     #[test]

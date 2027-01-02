@@ -22,6 +22,8 @@ The state store uses the OS account's home or known folders. On Unix, the Engine
 | Windows | Account Local AppData under `EmuChef/Engine` |
 | Linux | `$XDG_STATE_HOME/emuchef/engine`, with `~/.local/state/emuchef/engine` as the fallback |
 
+On Linux, a custom `XDG_STATE_HOME` and every ancestor of the selected Engine root must be trusted and protected from renaming by untrusted local accounts. An untrusted local account that can rename an ancestor is outside the Engine state-root threat model.
+
 The per-account Linux anchor is fixed under the trusted account home. Under its permanent lock, the first invocation checks the configured and fallback roots for existing safety state. Without initialization intent, existing state in either root blocks startup. If initialization was interrupted, the durable intent identifies the directory to resume. A completed binding can only be restored to the root recorded in its witness. A missing directory or permanent lock after initialization blocks admission. Deliberate deletion of the entire anchor is outside this contract.
 
 Legacy marker discovery starts with the same account information. Linux checks the trusted fallback data root and the current absolute XDG data root. Previously configured, unknown XDG data paths require separate inspection. A present marker or an inspection error blocks admission, and the Engine preserves the original record.
