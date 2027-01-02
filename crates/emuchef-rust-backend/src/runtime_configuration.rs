@@ -2118,6 +2118,7 @@ pub(crate) fn plan_confirmed_saved_configuration_for_apply(
     prepared: &PreparedConfiguration,
     confirmation: &CurrentProfileConfirmation,
     runtime_availability: RuntimeCapabilityAvailability,
+    configuration_backup_enabled: bool,
 ) -> Result<PlanConfigurationResult, ConfigurationContextError> {
     let mut prepared = prepared.clone();
     prepared.runtime_capability_availability = Some(runtime_availability.clone());
@@ -2126,7 +2127,13 @@ pub(crate) fn plan_confirmed_saved_configuration_for_apply(
         Some(&runtime_availability),
         false,
     );
-    plan_prepared_configuration_with_restriction(&prepared, false, false, None, Some(confirmation))
+    plan_prepared_configuration_with_restriction(
+        &prepared,
+        false,
+        configuration_backup_enabled,
+        None,
+        Some(confirmation),
+    )
 }
 
 fn plan_prepared_configuration_with_restriction(

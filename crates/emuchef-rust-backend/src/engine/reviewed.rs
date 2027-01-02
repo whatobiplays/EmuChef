@@ -321,6 +321,7 @@ pub(super) struct FinishedOperation {
     remote_recovery_artifact_cleanup: Option<RemoteRecoveryArtifactCleanup>,
     remote_recovery_directory: Option<String>,
     configuration_readback: Option<crate::executor::ConfigurationWriteReadback>,
+    backup_failure_evidence: Option<super::configuration_apply::ConfigurationBackupFailureEvidence>,
 }
 
 impl FinishedOperation {
@@ -357,6 +358,39 @@ impl FinishedOperation {
         &self,
     ) -> Option<&crate::executor::ConfigurationWriteReadback> {
         self.configuration_readback.as_ref()
+    }
+
+    /// Takes evidence for a backup failure that completed with the target unchanged.
+    pub(super) fn take_backup_failure_evidence(
+        &mut self,
+    ) -> Option<super::configuration_apply::ConfigurationBackupFailureEvidence> {
+        self.backup_failure_evidence.take()
+    }
+
+    /// Builds a no-change result for testing the backup-waiver review lifecycle.
+    #[cfg(test)]
+    pub(super) fn test_backup_failure(
+        operation_id: &str,
+        evidence: super::configuration_apply::ConfigurationBackupFailureEvidence,
+    ) -> Self {
+        Self {
+            operation: super::safety_state::OperationObligation::new(
+                operation_id,
+                "a".repeat(64),
+                "b".repeat(64),
+            )
+            .expect("test operation identity is valid"),
+            outcome: ExecutionResult::NotDispatched,
+            execution_diagnostic: Some(
+                "configuration_target_write_refused_without_change".to_owned(),
+            ),
+            transfer_outcome: None,
+            remote_artifact_cleanup: None,
+            remote_recovery_artifact_cleanup: None,
+            remote_recovery_directory: None,
+            configuration_readback: None,
+            backup_failure_evidence: Some(evidence),
+        }
     }
 }
 
@@ -479,6 +513,9 @@ impl Engine {
         if let Some(reason) = reviewed.effect.mutation_ineligibility_reason() {
             return Err(EngineError::review(reason));
         }
+        reviewed
+            .effect
+            .revalidate_under_exclusion(locked.safety.root_path())?;
         if reviewed.effect.observe_identity()? != reviewed.obligation {
             return Err(EngineError::review(
                 "the reviewed operation changed during consent",
@@ -494,12 +531,23 @@ impl Engine {
             .current
             .take()
             .expect("the admitted operation is retained");
-        let (result, settlement, execution_diagnostic) = if self.cancellation.is_requested() {
-            reviewed.effect.not_dispatched(&reviewed.obligation)
+        let (result, settlement, execution_diagnostic, backup_failure_evidence) =
+            if self.cancellation.is_requested() {
+                reviewed.effect.not_dispatched(&reviewed.obligation)
+            } else {
+                reviewed
+                    .effect
+                    .execute(&reviewed.obligation, &self.cancellation, &locked.safety)
+            };
+        let backup_failure_evidence = if matches!(
+            &settlement,
+            Some(CompletionEvidence::Terminal(
+                TerminalObservation::ConfigurationTargetUnchanged
+            ))
+        ) {
+            backup_failure_evidence
         } else {
-            reviewed
-                .effect
-                .execute(&reviewed.obligation, &self.cancellation, &locked.safety)
+            None
         };
         let (
             transfer_outcome,
@@ -556,6 +604,7 @@ impl Engine {
             remote_recovery_artifact_cleanup,
             remote_recovery_directory,
             configuration_readback,
+            backup_failure_evidence,
         })
     }
 }
@@ -631,6 +680,15 @@ impl EngineError {
 }
 
 impl Effect {
+    fn revalidate_under_exclusion(&self, state_root: &Path) -> Result<(), EngineError> {
+        match self {
+            Self::Rom(_) => Ok(()),
+            Self::Configuration(effect) => effect.revalidate_backup_preference(state_root),
+            #[cfg(test)]
+            Self::Controlled(_) => Ok(()),
+        }
+    }
+
     fn mutation_ineligibility_reason(&self) -> Option<String> {
         match self {
             Self::Rom(effect) => effect.mutation_ineligibility_reason(),
@@ -663,11 +721,20 @@ impl Effect {
         obligation: &OperationObligation,
         cancellation: &super::CancellationToken,
         safety: &super::safety_state::SafetyState,
-    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
+    ) -> (
+        ExecutionResult,
+        Option<CompletionEvidence>,
+        Option<String>,
+        Option<super::configuration_apply::ConfigurationBackupFailureEvidence>,
+    ) {
         match self {
-            Self::Rom(effect) => effect.execute(obligation, cancellation, safety),
+            Self::Rom(effect) => {
+                let (result, evidence, diagnostic) =
+                    effect.execute(obligation, cancellation, safety);
+                (result, evidence, diagnostic, None)
+            }
             Self::Configuration(effect) => {
-                let (result, readback, terminal, diagnostic) =
+                let (result, readback, terminal, diagnostic, backup_failure) =
                     effect.execute(obligation, cancellation, safety);
                 let evidence = readback
                     .map(|readback| {
@@ -676,12 +743,17 @@ impl Effect {
                         ))
                     })
                     .or_else(|| terminal.map(CompletionEvidence::Terminal));
-                (result, evidence, diagnostic)
+                (result, evidence, diagnostic, backup_failure)
             }
             #[cfg(test)]
             Self::Controlled(effect) => {
                 let (result, observation) = effect.execute(cancellation);
-                (result, observation.map(CompletionEvidence::Terminal), None)
+                (
+                    result,
+                    observation.map(CompletionEvidence::Terminal),
+                    None,
+                    None,
+                )
             }
         }
     }
@@ -689,9 +761,17 @@ impl Effect {
     fn not_dispatched(
         self,
         obligation: &OperationObligation,
-    ) -> (ExecutionResult, Option<CompletionEvidence>, Option<String>) {
+    ) -> (
+        ExecutionResult,
+        Option<CompletionEvidence>,
+        Option<String>,
+        Option<super::configuration_apply::ConfigurationBackupFailureEvidence>,
+    ) {
         match self {
-            Self::Rom(effect) => effect.not_dispatched(obligation),
+            Self::Rom(effect) => {
+                let (result, evidence, diagnostic) = effect.not_dispatched(obligation);
+                (result, evidence, diagnostic, None)
+            }
             Self::Configuration(effect) => effect.not_dispatched(obligation),
             #[cfg(test)]
             Self::Controlled(_) => (
@@ -699,6 +779,7 @@ impl Effect {
                 Some(CompletionEvidence::Terminal(
                     TerminalObservation::CancelledBeforeDispatch,
                 )),
+                None,
                 None,
             ),
         }

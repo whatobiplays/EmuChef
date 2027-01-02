@@ -965,6 +965,7 @@ pub struct ExecutorRunner<D: ExecutorDevice = FakeDryRunDevice> {
     adapters: ExecutorAdapters<D>,
     setup_location_lease: Option<Arc<SetupLocationMutationLease>>,
     operation_fence: Option<crate::operation_fence::OperationFenceBinding>,
+    configuration_backup_root: Option<PathBuf>,
     root_preflight: RootPreflightState,
     root_preflight_failure: Option<String>,
     configuration_write_readback: Option<ConfigurationWriteReadback>,
@@ -993,6 +994,7 @@ impl Default for ExecutorRunner<FakeDryRunDevice> {
             adapters: ExecutorAdapters::default(),
             setup_location_lease: None,
             operation_fence: None,
+            configuration_backup_root: None,
             root_preflight: RootPreflightState::NotRun,
             root_preflight_failure: None,
             configuration_write_readback: None,
@@ -1064,6 +1066,7 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             adapters,
             setup_location_lease,
             operation_fence: None,
+            configuration_backup_root: None,
             root_preflight: RootPreflightState::NotRun,
             root_preflight_failure: None,
             configuration_write_readback: None,
@@ -1077,6 +1080,10 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
         operation_fence: Option<crate::operation_fence::OperationFenceBinding>,
     ) {
         self.operation_fence = operation_fence;
+    }
+
+    pub(crate) fn set_configuration_backup_root(&mut self, root: PathBuf) {
+        self.configuration_backup_root = Some(root);
     }
 
     /// Capture the source and selected destination state for each App Target
@@ -3809,10 +3816,12 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
             let original_bytes = original_config_bytes
                 .as_deref()
                 .expect("replacement captured the reviewed original bytes");
-            let app_data_root =
-                crate::configuration_backups::app_data_root_from_cache_root(&sandbox.cache_root)
-                    .map_err(|_| {
-                        qualification_failure(
+            let app_data_root = match self.configuration_backup_root.as_deref() {
+                Some(root) => root.to_path_buf(),
+                None => {
+                    crate::configuration_backups::app_data_root_from_cache_root(&sandbox.cache_root)
+                        .map_err(|_| {
+                            qualification_failure(
                 "Private configuration backup storage is unavailable; no replacement was started.",
                 configuration_backup_report(
                     config_write_report(&report_artifact,
@@ -3828,7 +3837,9 @@ impl<D: ExecutorDevice> ExecutorRunner<D> {
                     None,
                 ),
             )
-                    })?;
+                        })?
+                }
+            };
             let backup_context = crate::configuration_backups::ConfigurationBackupContext {
                 device_handle: &operation_fence.record.device_handle,
                 runtime_generation: operation_fence.record.runtime_generation,
