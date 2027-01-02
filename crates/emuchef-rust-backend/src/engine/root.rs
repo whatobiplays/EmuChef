@@ -785,13 +785,6 @@ fn ensure_engine_state_directory(path: &Path, identity_verified: bool) -> Result
             "the Engine state root is not owned by the current user",
         ));
     }
-    if metadata.uid() != parent_metadata.uid() {
-        return Err(integrity(
-            path,
-            "the Engine state root is not owned with its parent",
-        ));
-    }
-
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -809,7 +802,7 @@ fn ensure_engine_state_directory(path: &Path, identity_verified: bool) -> Result
     if !opened.file_type().is_dir()
         || opened.dev() != metadata.dev()
         || opened.ino() != metadata.ino()
-        || opened.uid() != parent_metadata.uid()
+        || opened.uid() != metadata.uid()
     {
         return Err(integrity(
             path,

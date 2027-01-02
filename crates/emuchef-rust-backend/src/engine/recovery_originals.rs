@@ -11,13 +11,14 @@ use std::io::Read;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use crate::configuration_backups::{
-    read_configuration_backup, store_configuration_backup, ConfigurationBackup,
-    ConfigurationBackupContext,
-};
+#[cfg(all(test, unix))]
+use crate::configuration_backups::read_configuration_backup;
 use crate::configuration_backups::{
     read_configuration_backup_for_target, ConfigurationBackupTarget, VerifiedConfigurationBackup,
+};
+#[cfg(test)]
+use crate::configuration_backups::{
+    store_configuration_backup, ConfigurationBackup, ConfigurationBackupContext,
 };
 
 const PREFERENCE_FILE_NAME: &str = "configuration-backup-preference.v1.json";
